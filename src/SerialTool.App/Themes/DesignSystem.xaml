@@ -1030,16 +1030,23 @@
                         <Border x:Name="Track" Width="38" Height="22" CornerRadius="11"
                                 Background="{DynamicResource SwOffBrush}"
                                 SnapsToDevicePixels="True">
-                            <Ellipse x:Name="Knob" Width="18" Height="18" Fill="#FFFFFF"
-                                     HorizontalAlignment="Left" VerticalAlignment="Center"
-                                     Margin="2,0,0,0">
-                                <Ellipse.Effect>
-                                    <DropShadowEffect Color="#000000" Opacity="0.22" BlurRadius="4" ShadowDepth="1"/>
-                                </Ellipse.Effect>
-                                <Ellipse.RenderTransform>
-                                    <TranslateTransform x:Name="KnobSlide" X="0"/>
-                                </Ellipse.RenderTransform>
-                            </Ellipse>
+                            <Grid>
+                                <!-- 独立开启色层：直接绑定 SwOnBrush DynamicResource，确保调色盘改色 100% 即时生效 -->
+                                <Border x:Name="TrackOn" CornerRadius="11"
+                                        Background="{DynamicResource SwOnBrush}"
+                                        Opacity="0" IsHitTestVisible="False"
+                                        SnapsToDevicePixels="True"/>
+                                <Ellipse x:Name="Knob" Width="18" Height="18" Fill="#FFFFFF"
+                                         HorizontalAlignment="Left" VerticalAlignment="Center"
+                                         Margin="2,0,0,0">
+                                    <Ellipse.Effect>
+                                        <DropShadowEffect Color="#000000" Opacity="0.22" BlurRadius="4" ShadowDepth="1"/>
+                                    </Ellipse.Effect>
+                                    <Ellipse.RenderTransform>
+                                        <TranslateTransform x:Name="KnobSlide" X="0"/>
+                                    </Ellipse.RenderTransform>
+                                </Ellipse>
+                            </Grid>
                         </Border>
                         <ContentPresenter x:Name="Lbl" Margin="7,0,0,0" VerticalAlignment="Center"/>
                     </StackPanel>
@@ -1048,10 +1055,16 @@
                             <Setter TargetName="Lbl" Property="Visibility" Value="Collapsed"/>
                         </Trigger>
                         <Trigger Property="IsChecked" Value="True">
-                            <Setter TargetName="Track" Property="Background" Value="{DynamicResource SwOnBrush}"/>
+                            <Setter TargetName="TrackOn" Property="Opacity" Value="1"/>
                             <Trigger.EnterActions>
                                 <BeginStoryboard>
                                     <Storyboard>
+                                        <DoubleAnimation Storyboard.TargetName="TrackOn" Storyboard.TargetProperty="Opacity"
+                                                         To="1" Duration="0:0:0.16">
+                                            <DoubleAnimation.EasingFunction>
+                                                <CubicEase EasingMode="EaseOut"/>
+                                            </DoubleAnimation.EasingFunction>
+                                        </DoubleAnimation>
                                         <DoubleAnimation Storyboard.TargetName="Knob" Storyboard.TargetProperty="(UIElement.RenderTransform).(TranslateTransform.X)"
                                                          To="16" Duration="0:0:0.18">
                                             <DoubleAnimation.EasingFunction>
@@ -1064,6 +1077,12 @@
                             <Trigger.ExitActions>
                                 <BeginStoryboard>
                                     <Storyboard>
+                                        <DoubleAnimation Storyboard.TargetName="TrackOn" Storyboard.TargetProperty="Opacity"
+                                                         To="0" Duration="0:0:0.15">
+                                            <DoubleAnimation.EasingFunction>
+                                                <CubicEase EasingMode="EaseOut"/>
+                                            </DoubleAnimation.EasingFunction>
+                                        </DoubleAnimation>
                                         <DoubleAnimation Storyboard.TargetName="Knob" Storyboard.TargetProperty="(UIElement.RenderTransform).(TranslateTransform.X)"
                                                          To="0" Duration="0:0:0.16">
                                             <DoubleAnimation.EasingFunction>
@@ -1096,16 +1115,23 @@
                         <Border x:Name="Track" Width="30" Height="17" CornerRadius="8.5"
                                 Background="{DynamicResource SwOffBrush}"
                                 SnapsToDevicePixels="True">
-                            <Ellipse x:Name="Knob" Width="13" Height="13" Fill="#FFFFFF"
-                                     HorizontalAlignment="Left" VerticalAlignment="Center"
-                                     Margin="2,0,0,0">
-                                <Ellipse.Effect>
-                                    <DropShadowEffect Color="#000000" Opacity="0.20" BlurRadius="3" ShadowDepth="1"/>
-                                </Ellipse.Effect>
-                                <Ellipse.RenderTransform>
-                                    <TranslateTransform x:Name="KnobSlide" X="0"/>
-                                </Ellipse.RenderTransform>
-                            </Ellipse>
+                            <Grid>
+                                <!-- 独立开启色层：直接绑定 SwOnBrush DynamicResource，确保调色盘改色 100% 即时生效 -->
+                                <Border x:Name="TrackOn" CornerRadius="8.5"
+                                        Background="{DynamicResource SwOnBrush}"
+                                        Opacity="0" IsHitTestVisible="False"
+                                        SnapsToDevicePixels="True"/>
+                                <Ellipse x:Name="Knob" Width="13" Height="13" Fill="#FFFFFF"
+                                         HorizontalAlignment="Left" VerticalAlignment="Center"
+                                         Margin="2,0,0,0">
+                                    <Ellipse.Effect>
+                                        <DropShadowEffect Color="#000000" Opacity="0.20" BlurRadius="3" ShadowDepth="1"/>
+                                    </Ellipse.Effect>
+                                    <Ellipse.RenderTransform>
+                                        <TranslateTransform x:Name="KnobSlide" X="0"/>
+                                    </Ellipse.RenderTransform>
+                                </Ellipse>
+                            </Grid>
                         </Border>
                         <ContentPresenter x:Name="Lbl" Margin="6,0,0,0" VerticalAlignment="Center"/>
                     </StackPanel>
@@ -1114,10 +1140,16 @@
                             <Setter TargetName="Lbl" Property="Visibility" Value="Collapsed"/>
                         </Trigger>
                         <Trigger Property="IsChecked" Value="True">
-                            <Setter TargetName="Track" Property="Background" Value="{DynamicResource SwOnBrush}"/>
+                            <Setter TargetName="TrackOn" Property="Opacity" Value="1"/>
                             <Trigger.EnterActions>
                                 <BeginStoryboard>
                                     <Storyboard>
+                                        <DoubleAnimation Storyboard.TargetName="TrackOn" Storyboard.TargetProperty="Opacity"
+                                                         To="1" Duration="0:0:0.15">
+                                            <DoubleAnimation.EasingFunction>
+                                                <CubicEase EasingMode="EaseOut"/>
+                                            </DoubleAnimation.EasingFunction>
+                                        </DoubleAnimation>
                                         <DoubleAnimation Storyboard.TargetName="Knob" Storyboard.TargetProperty="(UIElement.RenderTransform).(TranslateTransform.X)"
                                                          To="13" Duration="0:0:0.16">
                                             <DoubleAnimation.EasingFunction>
@@ -1130,6 +1162,12 @@
                             <Trigger.ExitActions>
                                 <BeginStoryboard>
                                     <Storyboard>
+                                        <DoubleAnimation Storyboard.TargetName="TrackOn" Storyboard.TargetProperty="Opacity"
+                                                         To="0" Duration="0:0:0.14">
+                                            <DoubleAnimation.EasingFunction>
+                                                <CubicEase EasingMode="EaseOut"/>
+                                            </DoubleAnimation.EasingFunction>
+                                        </DoubleAnimation>
                                         <DoubleAnimation Storyboard.TargetName="Knob" Storyboard.TargetProperty="(UIElement.RenderTransform).(TranslateTransform.X)"
                                                          To="0" Duration="0:0:0.15">
                                             <DoubleAnimation.EasingFunction>

@@ -266,7 +266,7 @@ public sealed partial class Appearance : ObservableObject
         ("琥珀橙", "#FF9500"), ("翡翠绿", "#34C759"), ("墨黑", "#1C1C1E"), ("纯白", "#FFFFFF"),
     };
 
-    /// <summary>精细调色 4 分类 × 26 项令牌定义（精确对齐 ui-mockup.html v32）。</summary>
+    /// <summary>精细调色 4 分类 × 28 项令牌定义（含开关开启/关闭色，全量实时可调）。</summary>
     public static PaletteCategory[] PaletteCategories { get; } =
     {
         new("win", "窗口", new[]
@@ -284,6 +284,8 @@ public sealed partial class Appearance : ObservableObject
             new PaletteTokenItem(nameof(SelBgHex), "下拉框底色"),
             new PaletteTokenItem(nameof(ButtonBgHex), "按钮底色"),
             new PaletteTokenItem(nameof(BorderHex), "边框 / 分割"),
+            new PaletteTokenItem(nameof(SwOnHex), "开关开启"),
+            new PaletteTokenItem(nameof(SwOffHex), "开关关闭"),
         }),
         new("text", "文字", new[]
         {
@@ -568,11 +570,13 @@ public sealed partial class Appearance : ObservableObject
                 Eq(TemplateBgHex, p.TemplateBg) && Eq(TermContentBgHex, p.TermContentBg) &&
                 Eq(PanelHex, p.Panel) && Eq(InputBgHex, p.InputBg) && Eq(SelBgHex, p.SelBg) &&
                 Eq(ButtonBgHex, p.ButtonBg) && Eq(BorderHex, p.Border) &&
+                Eq(SwOnHex, p.SwOn) && Eq(SwOffHex, p.SwOff) &&
                 Eq(TextHex, p.Text) && Eq(MutedHex, p.Muted) &&
                 Eq(TermTextHex, p.TermText) && Eq(TermMutedHex, p.TermMuted) &&
                 Eq(AccentHex, p.Accent) && Eq(AccentFgHex, p.AccentFg) &&
                 Eq(HoverHex, p.Hover) && Eq(SelectedHex, p.Selected) &&
-                Eq(TxHex, p.Tx) && Eq(RxHex, p.Rx) && Eq(OkHex, p.Ok) && Eq(ErrHex, p.Err) && Eq(WarnHex, p.Warn))
+                Eq(TxHex, p.Tx) && Eq(RxHex, p.Rx) && Eq(OkHex, p.Ok) && Eq(ErrHex, p.Err) && Eq(WarnHex, p.Warn) &&
+                Eq(CmdHex, p.Cmd) && Eq(TailHex, p.Tail) && Eq(AutoHex, p.Auto))
                 return p;
         }
         return null;
@@ -580,7 +584,7 @@ public sealed partial class Appearance : ObservableObject
         static bool Eq(string a, string b) => string.Equals(a, b, StringComparison.OrdinalIgnoreCase);
     }
 
-    /// <summary>将全部 26+ 配色画刷与字体资源整实例写入 Application.Resources，实时级联全部 DynamicResource。</summary>
+    /// <summary>将全部 28 项调色令牌及派生画刷、字体资源整实例写入 Application.Resources，实时级联全部 DynamicResource。</summary>
     public void ApplyAllToApplication(Application app)
     {
         var res = app.Resources;
