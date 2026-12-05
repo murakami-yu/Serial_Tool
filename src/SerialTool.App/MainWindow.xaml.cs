@@ -272,7 +272,7 @@ public partial class MainWindow : Window
             if (_isAnimatingToolsPanel) return;
             StopToolsResizeLoop(finalize: false);
             CenterColDef.Width = new GridLength(1, GridUnitType.Star);
-            var mouseInRoot = Mouse.GetPosition(RootGrid).X;
+            var mouseInRoot = GetCursorXInRoot();
             var splitterLeft = FramesSplitter.TranslatePoint(new Point(0, 0), RootGrid).X;
             _dragGrabOffset = mouseInRoot - splitterLeft;
             _dragStartToolsW = ToolsColDef.ActualWidth > 1 ? ToolsColDef.ActualWidth : _toolsPanelWidth;
@@ -1723,12 +1723,19 @@ public partial class MainWindow : Window
         AnimateToolsResizeTo(targetW, durationMs: 260);
     }
 
+    private double GetCursorXInRoot()
+    {
+        if (PresentationSource.FromVisual(RootGrid) is not null && GetCursorPos(out var pt))
+            return RootGrid.PointFromScreen(new Point(pt.X, pt.Y)).X;
+        return Mouse.GetPosition(RootGrid).X;
+    }
+
     private void UpdateLiveToolsResizeTarget()
     {
         var rootW = RootGrid.ActualWidth;
         var minW = ToolsPanelMinWidth;
         var maxW = Math.Max(minW, MaxToolsWidth());
-        var splitterLeft = Mouse.GetPosition(RootGrid).X - _dragGrabOffset;
+        var splitterLeft = GetCursorXInRoot() - _dragGrabOffset;
         _dragTargetToolsW = Math.Clamp(rootW - SplitterWidth - splitterLeft, minW, maxW);
     }
 
@@ -1839,16 +1846,20 @@ public partial class MainWindow : Window
             dt = 1.0 / 60.0;
         }
 
+        // 每渲染帧直采 Win32 实时光标坐标，消除 Render(7) 优先级饿死 Input(5) 消息队列造成的步进顿挫
+        if (FramesSplitter.IsDragging)
+            UpdateLiveToolsResizeTarget();
+
         var diff = _dragTargetToolsW - _dragDisplayToolsW;
-        if (Math.Abs(diff) < 0.25)
+        if (Math.Abs(diff) < 0.4)
         {
             _dragDisplayToolsW = _dragTargetToolsW;
             ApplyLiveToolsWidth(_dragDisplayToolsW);
             return;
         }
 
-        // 帧率无关指数缓出（38ms 阻尼常数：跟手敏捷且平滑吸收鼠标阶梯抖动）
-        var alpha = 1.0 - Math.Exp(-dt / 0.038);
+        // 帧率无关指数缓出（26ms 阻尼常数：跟手利落且柔和吸收鼠标阶梯毛刺，无尾段慢速爬行）
+        var alpha = 1.0 - Math.Exp(-dt / 0.026);
         _dragDisplayToolsW += diff * alpha;
         ApplyLiveToolsWidth(_dragDisplayToolsW);
     }
@@ -1902,8 +1913,14 @@ public partial class MainWindow : Window
     [StructLayout(LayoutKind.Sequential)]
     private struct CLIENTRECT { public int Left, Top, Right, Bottom; }
 
+    [StructLayout(LayoutKind.Sequential)]
+    private struct POINT { public int X, Y; }
+
     [DllImport("user32.dll")]
     private static extern bool GetClientRect(IntPtr hwnd, out CLIENTRECT rect);
+
+    [DllImport("user32.dll")]
+    private static extern bool GetCursorPos(out POINT pt);
 
     private static void OnToolsAnimWidthChanged(DependencyObject d, DependencyPropertyChangedEventArgs e)
     {
