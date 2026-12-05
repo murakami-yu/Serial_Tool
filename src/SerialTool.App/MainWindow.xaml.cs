@@ -718,6 +718,7 @@ public partial class MainWindow : Window
         _isDraggingCard = false;
         _cardDropIndex = -1;
         hd.CaptureMouse();
+        Mouse.OverrideCursor = DragCursors.Grabbing;
     }
 
     private void CardHeader_MouseMove(object sender, MouseEventArgs e)
@@ -814,12 +815,16 @@ public partial class MainWindow : Window
         CardDragGhostCanvas.Visibility = Visibility.Collapsed;
         CardDragGhostImage.Source = null;
         CardDropIndicator.Visibility = Visibility.Collapsed;
+        if (ReferenceEquals(Mouse.OverrideCursor, DragCursors.Grabbing))
+            Mouse.OverrideCursor = null;
     }
 
     private void CardHeader_LostMouseCapture(object sender, MouseEventArgs e)
     {
         if (_dragCard is not null)
             ClearCardDragGhost();
+        else if (ReferenceEquals(Mouse.OverrideCursor, DragCursors.Grabbing))
+            Mouse.OverrideCursor = null;
     }
 
     private void CardHeader_MouseUp(object sender, MouseButtonEventArgs e)
@@ -887,7 +892,8 @@ public partial class MainWindow : Window
         while (d is not null)
         {
             if (d is ButtonBase or TextBox or ComboBox or PasswordBox) return true;
-            if (d is Grid g && g.Cursor == Cursors.SizeNS) return false;
+            if (d is Grid g && (ReferenceEquals(g.Cursor, DragCursors.Grab) || ReferenceEquals(g.Cursor, DragCursors.Grabbing)))
+                return false;
             d = VisualTreeHelper.GetParent(d);
         }
         return false;

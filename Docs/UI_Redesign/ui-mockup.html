@@ -548,12 +548,13 @@ button{cursor:pointer}
 .side-cards{display:flex;flex-direction:column;gap:6px;position:relative}
 .drag-grip{
   position:absolute;left:50%;top:50%;transform:translate(-50%,-50%);
-  padding:3px 8px;border-radius:6px;flex:none;
+  padding:3px 8px;border-radius:6px;flex:none;cursor:grab;
   display:inline-flex;align-items:center;justify-content:center;
   color:var(--muted);opacity:.52;background:transparent;
   transition:opacity .14s,background .14s,color .14s;
 }
 #sideCards .card-hd{position:relative;cursor:grab;user-select:none}
+#sideCards .card-hd:active,#sideCards .card-hd:active .drag-grip{cursor:grabbing}
 #sideCards .card-hd .drag-grip:hover,#sideCards .card.card-dragging .drag-grip{opacity:.95;background:var(--fill)}
 #sideCards .card-hd:hover .drag-grip{opacity:.78}
 .sidebar.collapsed #sideCards .card-hd{cursor:pointer}

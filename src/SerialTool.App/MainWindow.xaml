@@ -326,7 +326,7 @@
             </Setter>
         </Style>
 
-        <!-- 侧栏卡片顶栏居中横排六点拖拽把手（悬停轻盈底色高亮） -->
+        <!-- 侧栏卡片顶栏居中横排六点拖拽把手（悬停轻盈底色高亮 + 张开手掌拖拽光标） -->
         <Style x:Key="CardDragHandleStyle" TargetType="Border">
             <Setter Property="CornerRadius" Value="6"/>
             <Setter Property="Padding" Value="8,3"/>
@@ -334,6 +334,7 @@
             <Setter Property="VerticalAlignment" Value="Center"/>
             <Setter Property="Background" Value="Transparent"/>
             <Setter Property="Opacity" Value="0.52"/>
+            <Setter Property="Cursor" Value="{x:Static s:DragCursors.Grab}"/>
             <Setter Property="ToolTip" Value="按住上下拖动可调整卡片顺序"/>
             <Setter Property="SnapsToDevicePixels" Value="True"/>
             <Style.Triggers>
@@ -505,7 +506,7 @@
                                 <!-- ============ Card 1: 连接（conn） ============ -->
                                 <Border x:Name="CardConn" Tag="conn" Style="{StaticResource CardBorder}" Margin="0,0,0,7">
                                     <StackPanel>
-                                        <Grid Height="34" Margin="10,2,10,0" Background="Transparent" Cursor="SizeNS"
+                                        <Grid Height="34" Margin="10,2,10,0" Background="Transparent" Cursor="{x:Static s:DragCursors.Grab}"
                                               PreviewMouseLeftButtonDown="CardHeader_MouseDown"
                                               PreviewMouseMove="CardHeader_MouseMove"
                                               PreviewMouseLeftButtonUp="CardHeader_MouseUp"
@@ -900,7 +901,7 @@
                                                 </TransformGroup>
                                             </Border.RenderTransform>
                                             <StackPanel>
-                                                <Grid Height="34" Margin="10,2,10,0" Background="Transparent" Cursor="SizeNS"
+                                                <Grid Height="34" Margin="10,2,10,0" Background="Transparent" Cursor="{x:Static s:DragCursors.Grab}"
                                                       PreviewMouseLeftButtonDown="CardHeader_MouseDown"
                                                       PreviewMouseMove="CardHeader_MouseMove"
                                                       PreviewMouseLeftButtonUp="CardHeader_MouseUp"
@@ -995,7 +996,7 @@
                                 <!-- ============ Card 3: 接收设置（rxcfg） ============ -->
                                 <Border x:Name="CardRxCfg" Tag="rxcfg" Style="{StaticResource CardBorder}" Margin="0,0,0,7">
                                     <StackPanel>
-                                        <Grid Height="34" Margin="10,2,10,0" Background="Transparent" Cursor="SizeNS"
+                                        <Grid Height="34" Margin="10,2,10,0" Background="Transparent" Cursor="{x:Static s:DragCursors.Grab}"
                                               PreviewMouseLeftButtonDown="CardHeader_MouseDown"
                                               PreviewMouseMove="CardHeader_MouseMove"
                                               PreviewMouseLeftButtonUp="CardHeader_MouseUp"
@@ -1121,7 +1122,7 @@
                                 <!-- ============ Card 4: 帧解析（parse；未启用仅保留顶栏，启停下拉展开/收起动效） ============ -->
                                 <Border x:Name="CardParse" Tag="parse" Style="{StaticResource CardBorder}" Margin="0,0,0,7">
                                     <StackPanel>
-                                        <Grid Height="38" Margin="10,0,10,0" Background="Transparent" Cursor="SizeNS"
+                                        <Grid Height="38" Margin="10,0,10,0" Background="Transparent" Cursor="{x:Static s:DragCursors.Grab}"
                                               PreviewMouseLeftButtonDown="CardHeader_MouseDown"
                                               PreviewMouseMove="CardHeader_MouseMove"
                                               PreviewMouseLeftButtonUp="CardHeader_MouseUp"
@@ -1199,7 +1200,7 @@
                                 <!-- ============ Card 5: 会话日志（log；未启用仅保留顶栏，启停下拉展开/收起 + 主题统一无框双按钮） ============ -->
                                 <Border x:Name="CardLog" Tag="log" Style="{StaticResource CardBorder}" Margin="0,0,0,4">
                                     <StackPanel>
-                                        <Grid Height="38" Margin="10,0,10,0" Background="Transparent" Cursor="SizeNS"
+                                        <Grid Height="38" Margin="10,0,10,0" Background="Transparent" Cursor="{x:Static s:DragCursors.Grab}"
                                               PreviewMouseLeftButtonDown="CardHeader_MouseDown"
                                               PreviewMouseMove="CardHeader_MouseMove"
                                               PreviewMouseLeftButtonUp="CardHeader_MouseUp"
