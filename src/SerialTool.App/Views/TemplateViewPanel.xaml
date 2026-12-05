@@ -1,0 +1,395 @@
+<UserControl x:Class="SerialTool.App.Views.TemplateViewPanel"
+             xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:ctl="clr-namespace:SerialTool.App.Controls"
+             xmlns:s="clr-namespace:SerialTool.App.Services"
+             FontFamily="{DynamicResource UiFontFamily}"
+             FontSize="{DynamicResource UiFontSize}"
+             UseLayoutRounding="True"
+             SnapsToDevicePixels="True">
+
+    <UserControl.Resources>
+        <!-- 协议工作室卡片标签（字段名） -->
+        <Style x:Key="FieldLabelStyle" TargetType="TextBlock">
+            <Setter Property="FontSize" Value="11.5"/>
+            <Setter Property="Foreground" Value="{DynamicResource MutedBrush}"/>
+            <Setter Property="Margin" Value="2,0,0,4"/>
+        </Style>
+
+        <!-- 卡片小标题 -->
+        <Style x:Key="CardTitleStyle" TargetType="TextBlock">
+            <Setter Property="FontWeight" Value="Bold"/>
+            <Setter Property="Foreground" Value="{DynamicResource TextBrush}"/>
+            <Setter Property="VerticalAlignment" Value="Center"/>
+        </Style>
+    </UserControl.Resources>
+
+    <Grid Background="{Binding Source={x:Static s:Appearance.Instance}, Path=TemplateBgHex, Converter={StaticResource HexToBrush}}">
+        <Grid.RowDefinitions>
+            <RowDefinition Height="*"/>
+            <RowDefinition Height="Auto"/>
+        </Grid.RowDefinitions>
+
+        <!-- 主体：左 248px 模板列表 + 右 协议工作室 5 张功能卡 -->
+        <Grid Grid.Row="0" Margin="8,8,8,8">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="248"/>
+                <ColumnDefinition Width="8"/>
+                <ColumnDefinition Width="*"/>
+            </Grid.ColumnDefinitions>
+
+            <!-- 左侧：协议模板列表卡片 -->
+            <Border Grid.Column="0" Style="{StaticResource CardBorder}" Padding="0">
+                <Grid>
+                    <Grid.RowDefinitions>
+                        <RowDefinition Height="Auto"/>
+                        <RowDefinition Height="*"/>
+                    </Grid.RowDefinitions>
+
+                    <Border Grid.Row="0" Padding="12,9,8,9"
+                            BorderBrush="{DynamicResource SeparatorBrush}" BorderThickness="0,0,0,1">
+                        <Grid>
+                            <TextBlock Text="协议模板" FontWeight="Bold" VerticalAlignment="Center"
+                                       Foreground="{DynamicResource TextBrush}"/>
+                            <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" VerticalAlignment="Center">
+                                <Button Style="{StaticResource BorderlessIconButton}"
+                                        Width="26" Height="26"
+                                        ctl:UiProps.IconData="{StaticResource IcoPlus}"
+                                        ctl:UiProps.IconSize="14"
+                                        ToolTip="新增协议模板"
+                                        Click="OnAddTemplate"/>
+                                <Button Style="{StaticResource BorderlessIconButton}"
+                                        Width="26" Height="26" Margin="2,0,0,0"
+                                        ctl:UiProps.IconData="{StaticResource IcoCopy}"
+                                        ctl:UiProps.IconSize="13.5"
+                                        ToolTip="复制当前模板"
+                                        Click="OnDuplicateTemplate"/>
+                                <Button Style="{StaticResource BorderlessIconButton}"
+                                        Width="26" Height="26" Margin="2,0,0,0"
+                                        ctl:UiProps.IconData="{StaticResource IcoTrash}"
+                                        ctl:UiProps.IconSize="13.5"
+                                        ToolTip="删除当前模板"
+                                        Click="OnDeleteTemplate"/>
+                            </StackPanel>
+                        </Grid>
+                    </Border>
+
+                    <ScrollViewer Grid.Row="1" VerticalScrollBarVisibility="Auto"
+                                  HorizontalScrollBarVisibility="Disabled"
+                                  Padding="7,7,7,8">
+                        <StackPanel x:Name="TemplateListHost"/>
+                    </ScrollViewer>
+                </Grid>
+            </Border>
+
+            <!-- 右侧：协议工作室主滚动区（5 张卡片） -->
+            <ScrollViewer x:Name="MainScroll" Grid.Column="2"
+                          VerticalScrollBarVisibility="Auto"
+                          HorizontalScrollBarVisibility="Disabled"
+                          Padding="0,0,2,0">
+                <StackPanel>
+
+                    <!-- 卡片 1：交互式帧结构解剖图 -->
+                    <Border x:Name="SecStruct" Style="{StaticResource CardBorder}" Padding="14,11,14,13" Margin="0,0,0,10">
+                        <StackPanel>
+                            <Grid>
+                                <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                    <ctl:LineIcon Data="{StaticResource IcoLayers}" Size="15"
+                                                  Foreground="{DynamicResource MutedBrush}" Margin="0,0,7,0"/>
+                                    <TextBlock Text="帧结构解剖图" Style="{StaticResource CardTitleStyle}"/>
+                                    <Border Style="{StaticResource PillBadge}" Margin="8,0,0,0">
+                                        <TextBlock x:Name="TotalSpanText" Text="示例 8 B"
+                                                   FontFamily="{DynamicResource MonoFont}" FontSize="11"
+                                                   Foreground="{DynamicResource MutedBrush}"/>
+                                    </Border>
+                                </StackPanel>
+                                <TextBlock Text="点击字节块可定位对应配置项"
+                                           HorizontalAlignment="Right" VerticalAlignment="Center"
+                                           FontSize="11.5" Foreground="{DynamicResource MutedBrush}"/>
+                            </Grid>
+
+                            <ScrollViewer HorizontalScrollBarVisibility="Auto"
+                                          VerticalScrollBarVisibility="Disabled"
+                                          Margin="0,10,0,0" Padding="0,0,0,3">
+                                <StackPanel x:Name="StructStrip" Orientation="Horizontal"/>
+                            </ScrollViewer>
+
+                            <StackPanel Orientation="Horizontal" Margin="0,7,0,0" VerticalAlignment="Center">
+                                <TextBlock Text="规范示例帧：" FontSize="12"
+                                           Foreground="{DynamicResource MutedBrush}" VerticalAlignment="Center"/>
+                                <TextBlock x:Name="ExampleHexText" FontSize="12"
+                                           FontFamily="{DynamicResource MonoFont}"
+                                           Foreground="{DynamicResource TextBrush}"
+                                           TextTrimming="CharacterEllipsis" VerticalAlignment="Center"/>
+                            </StackPanel>
+                        </StackPanel>
+                    </Border>
+
+                    <!-- 卡片 2：帧边界与定界约定 -->
+                    <Border x:Name="SecBoundary" Style="{StaticResource CardBorder}" Padding="14,11,14,13" Margin="0,0,0,10">
+                        <StackPanel>
+                            <Grid Margin="0,0,0,8">
+                                <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                    <ctl:LineIcon Data="{StaticResource IcoGear}" Size="15"
+                                                  Foreground="{DynamicResource MutedBrush}" Margin="0,0,7,0"/>
+                                    <TextBlock Text="帧边界与定界约定" Style="{StaticResource CardTitleStyle}"/>
+                                </StackPanel>
+                                <CheckBox x:Name="EnableSwitch"
+                                          Style="{StaticResource ToggleSwitchStyle}"
+                                          Content="启用并行仲裁"
+                                          HorizontalAlignment="Right" VerticalAlignment="Center"
+                                          Checked="EnableSwitch_Changed"
+                                          Unchecked="EnableSwitch_Changed"/>
+                            </Grid>
+
+                            <!-- 第 1 行：协议名称 + 编码格式 + 定界方式 -->
+                            <Grid Margin="0,0,0,10">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="1.15*"/>
+                                    <ColumnDefinition Width="10"/>
+                                    <ColumnDefinition Width="Auto"/>
+                                    <ColumnDefinition Width="10"/>
+                                    <ColumnDefinition Width="1.45*"/>
+                                </Grid.ColumnDefinitions>
+
+                                <StackPanel Grid.Column="0">
+                                    <TextBlock Text="协议名称" Style="{StaticResource FieldLabelStyle}"/>
+                                    <TextBox x:Name="NameInput" Height="30"
+                                             Style="{StaticResource LeftTextBox}"
+                                             TextChanged="NameInput_TextChanged"/>
+                                </StackPanel>
+
+                                <StackPanel Grid.Column="2">
+                                    <TextBlock Text="编码格式" Style="{StaticResource FieldLabelStyle}"/>
+                                    <ctl:SegmentedControl x:Name="FormatSeg" Compact="True"
+                                                          UniformWidth="False" ItemPadding="11,0"
+                                                          SelectionChanged="FormatSeg_SelectionChanged"/>
+                                </StackPanel>
+
+                                <StackPanel Grid.Column="4">
+                                    <TextBlock Text="定界方式" Style="{StaticResource FieldLabelStyle}"/>
+                                    <ctl:SegmentedControl x:Name="FramingSeg" Compact="True"
+                                                          UniformWidth="True" ItemPadding="6,0"
+                                                          SelectionChanged="FramingSeg_SelectionChanged"/>
+                                </StackPanel>
+                            </Grid>
+
+                            <!-- 第 2 行：帧头 + 帧尾/超时 + 默认字节序 + 帧长上限 -->
+                            <Grid>
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="*"/>
+                                    <ColumnDefinition Width="10"/>
+                                    <ColumnDefinition Width="*"/>
+                                    <ColumnDefinition Width="10"/>
+                                    <ColumnDefinition Width="152"/>
+                                    <ColumnDefinition Width="10"/>
+                                    <ColumnDefinition Width="110"/>
+                                </Grid.ColumnDefinitions>
+
+                                <StackPanel Grid.Column="0">
+                                    <TextBlock x:Name="HeaderLabel" Text="帧头 Sync (HEX)" Style="{StaticResource FieldLabelStyle}"/>
+                                    <TextBox x:Name="HeaderInput" Height="30" Style="{StaticResource Mono}"
+                                             TextChanged="HeaderInput_TextChanged"/>
+                                </StackPanel>
+
+                                <StackPanel Grid.Column="2">
+                                    <TextBlock x:Name="Bound2Label" Text="帧尾 Tail (可选 · HEX)" Style="{StaticResource FieldLabelStyle}"/>
+                                    <TextBox x:Name="Bound2Input" Height="30" Style="{StaticResource Mono}"
+                                             TextChanged="Bound2Input_TextChanged"/>
+                                </StackPanel>
+
+                                <StackPanel Grid.Column="4">
+                                    <TextBlock Text="默认字节序" Style="{StaticResource FieldLabelStyle}"/>
+                                    <ctl:SegmentedControl x:Name="EndianSeg" Compact="True"
+                                                          UniformWidth="True" ItemPadding="6,0"
+                                                          SelectionChanged="EndianSeg_SelectionChanged"/>
+                                </StackPanel>
+
+                                <StackPanel Grid.Column="6">
+                                    <TextBlock Text="帧长上限 (B)" Style="{StaticResource FieldLabelStyle}"/>
+                                    <TextBox x:Name="MaxLenInput" Height="30" Style="{StaticResource Mono}"
+                                             TextChanged="MaxLenInput_TextChanged"/>
+                                </StackPanel>
+                            </Grid>
+                        </StackPanel>
+                    </Border>
+
+                    <!-- 卡片 3：帧结构段链（按段类型渲染动态参数，零冗余横杠列） -->
+                    <Border x:Name="SecChain" Style="{StaticResource CardBorder}" Padding="14,11,14,13" Margin="0,0,0,10">
+                        <StackPanel>
+                            <Grid Margin="0,0,0,8">
+                                <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                    <ctl:LineIcon Data="{StaticResource IcoTemplate}" Size="15"
+                                                  Foreground="{DynamicResource MutedBrush}" Margin="0,0,7,0"/>
+                                    <TextBlock Text="帧结构段链" Style="{StaticResource CardTitleStyle}"/>
+                                    <TextBlock Text="帧头之后 → 校验之前，按通信字节序排列"
+                                               Margin="10,0,0,0" FontSize="11.5"
+                                               Foreground="{DynamicResource MutedBrush}" VerticalAlignment="Center"/>
+                                </StackPanel>
+                                <Button Style="{StaticResource TintedButton}"
+                                        HorizontalAlignment="Right" Height="27" Padding="10,0"
+                                        Click="OnAddField">
+                                    <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                        <ctl:LineIcon Data="{StaticResource IcoPlus}" Size="12.5"
+                                                      Foreground="{DynamicResource TintTextBrush}" Margin="0,0,4,0"/>
+                                        <TextBlock Text="添加段" FontSize="12"/>
+                                    </StackPanel>
+                                </Button>
+                            </Grid>
+
+                            <Border CornerRadius="10"
+                                    Background="{DynamicResource SubCardBrush}"
+                                    BorderBrush="{DynamicResource SeparatorBrush}"
+                                    BorderThickness="1"
+                                    ClipToBounds="True">
+                                <StackPanel>
+                                    <!-- 表头 -->
+                                    <Border Background="{DynamicResource FillBrush}"
+                                            BorderBrush="{DynamicResource SeparatorBrush}"
+                                            BorderThickness="0,0,0,1"
+                                            Padding="6,6">
+                                        <Grid>
+                                            <Grid.ColumnDefinitions>
+                                                <ColumnDefinition Width="52"/>
+                                                <ColumnDefinition Width="166"/>
+                                                <ColumnDefinition Width="*"/>
+                                                <ColumnDefinition Width="36"/>
+                                            </Grid.ColumnDefinitions>
+                                            <TextBlock Grid.Column="0" Text="顺序" HorizontalAlignment="Center"
+                                                       FontSize="11.5" FontWeight="SemiBold" Foreground="{DynamicResource MutedBrush}"/>
+                                            <TextBlock Grid.Column="1" Text="段类型" Margin="6,0,0,0"
+                                                       FontSize="11.5" FontWeight="SemiBold" Foreground="{DynamicResource MutedBrush}"/>
+                                            <TextBlock Grid.Column="2" Text="动态参数配置" Margin="8,0,0,0"
+                                                       FontSize="11.5" FontWeight="SemiBold" Foreground="{DynamicResource MutedBrush}"/>
+                                        </Grid>
+                                    </Border>
+
+                                    <!-- 动态段行容器 -->
+                                    <StackPanel x:Name="FieldsHost" Background="{DynamicResource PanelBrush}"/>
+                                </StackPanel>
+                            </Border>
+                        </StackPanel>
+                    </Border>
+
+                    <!-- 卡片 4：校验规则 -->
+                    <Border x:Name="SecChecksum" Style="{StaticResource CardBorder}" Padding="14,11,14,13" Margin="0,0,0,10">
+                        <StackPanel>
+                            <StackPanel Orientation="Horizontal" Margin="0,0,0,8" VerticalAlignment="Center">
+                                <ctl:LineIcon Data="{StaticResource IcoCheck}" Size="15"
+                                              Foreground="{DynamicResource MutedBrush}" Margin="0,0,7,0"/>
+                                <TextBlock Text="校验规则" Style="{StaticResource CardTitleStyle}"/>
+                                <TextBlock Text="切换校验算法自动匹配标准字节序"
+                                           Margin="10,0,0,0" FontSize="11.5"
+                                           Foreground="{DynamicResource MutedBrush}" VerticalAlignment="Center"/>
+                            </StackPanel>
+
+                            <Grid>
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="1.1*"/>
+                                    <ColumnDefinition Width="10"/>
+                                    <ColumnDefinition Width="1.1*"/>
+                                    <ColumnDefinition Width="10"/>
+                                    <ColumnDefinition Width="1.2*"/>
+                                </Grid.ColumnDefinitions>
+
+                                <StackPanel Grid.Column="0">
+                                    <TextBlock Text="校验算法" Style="{StaticResource FieldLabelStyle}"/>
+                                    <ComboBox x:Name="ChecksumCombo" Height="30" MinWidth="0"
+                                              SelectionChanged="ChecksumCombo_SelectionChanged"/>
+                                </StackPanel>
+
+                                <StackPanel Grid.Column="2">
+                                    <TextBlock Text="校验字节序" Style="{StaticResource FieldLabelStyle}"/>
+                                    <ComboBox x:Name="ChecksumEndianCombo" Height="30" MinWidth="0"
+                                              SelectionChanged="ChecksumEndianCombo_SelectionChanged"/>
+                                </StackPanel>
+
+                                <StackPanel Grid.Column="4">
+                                    <TextBlock Text="校验覆盖范围" Style="{StaticResource FieldLabelStyle}"/>
+                                    <ComboBox x:Name="ChecksumScopeCombo" Height="30" MinWidth="0"
+                                              SelectionChanged="ChecksumScopeCombo_SelectionChanged"/>
+                                </StackPanel>
+                            </Grid>
+                        </StackPanel>
+                    </Border>
+
+                    <!-- 卡片 5：实时报文测试台 -->
+                    <Border x:Name="SecBench" Style="{StaticResource CardBorder}" Padding="14,11,14,13" Margin="0,0,0,4">
+                        <StackPanel>
+                            <Grid Margin="0,0,0,8">
+                                <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                    <ctl:LineIcon Data="{StaticResource IcoPlay}" Size="14.5"
+                                                  Foreground="{DynamicResource MutedBrush}" Margin="0,0,7,0"/>
+                                    <TextBlock Text="实时报文测试台" Style="{StaticResource CardTitleStyle}"/>
+                                    <Border x:Name="BenchBadge" CornerRadius="10" Padding="9,3" Margin="10,0,0,0"
+                                            Background="{DynamicResource OkBgBrush}">
+                                        <TextBlock x:Name="BenchBadgeText" Text="✓ 校验通过"
+                                                   FontSize="11.5" FontWeight="SemiBold"
+                                                   Foreground="{DynamicResource OkBrush}"/>
+                                    </Border>
+                                </StackPanel>
+                                <Button Style="{StaticResource AgyEmphasisButton}"
+                                        HorizontalAlignment="Right" Height="27" Padding="10,0"
+                                        Click="OnLoadSample">
+                                    <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                        <ctl:LineIcon Data="{StaticResource IcoRefresh}" Size="12"
+                                                      Foreground="{DynamicResource TintTextBrush}" Margin="0,0,5,0"/>
+                                        <TextBlock Text="载入示例帧" FontSize="12"/>
+                                    </StackPanel>
+                                </Button>
+                            </Grid>
+
+                            <TextBox x:Name="TestInput" MinHeight="32"
+                                     Style="{StaticResource LeftTextBox}"
+                                     FontFamily="{DynamicResource MonoFont}"
+                                     Padding="10,2"
+                                     ctl:UiProps.Placeholder="粘贴或编辑原始报文 HEX（如 AA 55 06 81 ...）实时验证解析与校验和"
+                                     TextChanged="TestInput_TextChanged"/>
+
+                            <Border Style="{StaticResource SubCardBorder}" Padding="10,9" Margin="0,8,0,0">
+                                <StackPanel>
+                                    <WrapPanel x:Name="BenchSegsHost"/>
+                                    <TextBlock x:Name="BenchEmptyText" Visibility="Collapsed"
+                                               FontSize="12" Foreground="{DynamicResource MutedBrush}"/>
+                                    <Border x:Name="BenchValsSep" Visibility="Collapsed"
+                                            BorderBrush="{DynamicResource SeparatorBrush}"
+                                            BorderThickness="0,1,0,0"
+                                            Margin="0,4,0,7"/>
+                                    <WrapPanel x:Name="BenchValsHost" Visibility="Collapsed"/>
+                                </StackPanel>
+                            </Border>
+                        </StackPanel>
+                    </Border>
+                </StackPanel>
+            </ScrollViewer>
+        </Grid>
+
+        <!-- 底部操作栏（54px） -->
+        <Border Grid.Row="1" Height="54"
+                Background="{DynamicResource BarBgBrush}"
+                BorderBrush="{DynamicResource SeparatorBrush}"
+                BorderThickness="0,1,0,0"
+                Padding="14,0">
+            <Grid>
+                <TextBlock x:Name="FooterStatusText"
+                           Text="协议模板修改实时同步"
+                           VerticalAlignment="Center"
+                           FontSize="12"
+                           Foreground="{DynamicResource MutedBrush}"
+                           TextTrimming="CharacterEllipsis"
+                           Margin="0,0,240,0"/>
+
+                <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" VerticalAlignment="Center">
+                    <Button Content="返回调试"
+                            Style="{StaticResource GhostButton}"
+                            Height="32" MinWidth="88" Padding="14,0"
+                            Click="OnBackToDebug"/>
+                    <Button Content="保存并返回"
+                            Style="{StaticResource PrimaryButton}"
+                            Height="32" MinWidth="116" Padding="16,0" Margin="8,0,0,0"
+                            Click="OnSaveAndBack"/>
+                </StackPanel>
+            </Grid>
+        </Border>
+    </Grid>
+</UserControl>

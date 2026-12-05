@@ -13,11 +13,20 @@ public readonly record struct PlotPt(double T, double Y);
 /// </summary>
 public partial class FieldPlotViewModel : ObservableObject
 {
+    public static readonly string[] DefaultPalette =
+    {
+        "#007AFF", "#FF2D55", "#28A745", "#AF52DE", "#FF9500", "#00A6D6",
+    };
+
     [ObservableProperty]
     private bool _enabled = true;
 
     [ObservableProperty]
     private string _name = "curve1";
+
+    /// <summary>曲线颜色（HEX，如 #007AFF；空串由视图按索引回退默认调色板）。</summary>
+    [ObservableProperty]
+    private string _colorHex = DefaultPalette[0];
 
     /// <summary>限定来源模板名，空 = 任意模板。</summary>
     [ObservableProperty]
@@ -58,14 +67,22 @@ public partial class FieldPlotViewModel : ObservableObject
     /// <summary>配置快照：任意属性变更后重建（读线程只读此对象）。</summary>
     public FieldPlotConfig Snapshot { get; private set; }
 
-    /// <summary>配置变化通知（MainViewModel 订阅：清该曲线点集 + 自动保存 + 触发重绘）。</summary>
+    /// <summary>数据语义配置变化通知（MainViewModel 订阅：清该曲线点集 + 自动保存 + 触发重绘）。</summary>
     public event Action<FieldPlotViewModel>? ConfigChanged;
+
+    /// <summary>纯视觉属性（如 ColorHex）变化通知（只保存 + 重绘，不清空历史点集）。</summary>
+    public event Action<FieldPlotViewModel>? VisualChanged;
 
     public FieldPlotViewModel() => Snapshot = BuildSnapshot();
 
     protected override void OnPropertyChanged(System.ComponentModel.PropertyChangedEventArgs e)
     {
         base.OnPropertyChanged(e);
+        if (e.PropertyName == nameof(ColorHex))
+        {
+            VisualChanged?.Invoke(this);
+            return;
+        }
         Snapshot = BuildSnapshot(); // 引用原子替换：读线程要么旧快照要么新快照，不撕裂
         ConfigChanged?.Invoke(this);
     }

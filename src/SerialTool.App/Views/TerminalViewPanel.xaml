@@ -1,0 +1,551 @@
+<UserControl x:Class="SerialTool.App.Views.TerminalViewPanel"
+             xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:ctl="clr-namespace:SerialTool.App.Controls"
+             xmlns:s="clr-namespace:SerialTool.App.Services"
+             UseLayoutRounding="True"
+             SnapsToDevicePixels="True">
+
+    <UserControl.Resources>
+        <!-- 新建会话毛玻璃浮层菜单项 -->
+        <Style x:Key="NewSessMenuItemStyle" TargetType="Button">
+            <Setter Property="Background" Value="Transparent"/>
+            <Setter Property="Foreground" Value="{DynamicResource TextBrush}"/>
+            <Setter Property="BorderThickness" Value="0"/>
+            <Setter Property="Padding" Value="9,7"/>
+            <Setter Property="MinWidth" Value="0"/>
+            <Setter Property="MinHeight" Value="0"/>
+            <Setter Property="HorizontalContentAlignment" Value="Stretch"/>
+            <Setter Property="Cursor" Value="Hand"/>
+            <Setter Property="FocusVisualStyle" Value="{x:Null}"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="Button">
+                        <Border x:Name="Bd"
+                                CornerRadius="8"
+                                Background="{TemplateBinding Background}"
+                                Padding="{TemplateBinding Padding}"
+                                SnapsToDevicePixels="True">
+                            <ContentPresenter HorizontalAlignment="Stretch" VerticalAlignment="Center"/>
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter TargetName="Bd" Property="Background" Value="{DynamicResource FillBrush}"/>
+                            </Trigger>
+                            <Trigger Property="IsPressed" Value="True">
+                                <Setter TargetName="Bd" Property="Background" Value="{DynamicResource Fill2Brush}"/>
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+
+        <!-- 菜单单线条图标框（.menu-ico） -->
+        <Style x:Key="MenuIconBoxStyle" TargetType="Border">
+            <Setter Property="Width" Value="30"/>
+            <Setter Property="Height" Value="30"/>
+            <Setter Property="CornerRadius" Value="8"/>
+            <Setter Property="BorderThickness" Value="1"/>
+            <Setter Property="BorderBrush" Value="{DynamicResource ControlBorderBrush}"/>
+            <Setter Property="Background" Value="{DynamicResource AgyBgBrush}"/>
+            <Setter Property="VerticalAlignment" Value="Center"/>
+            <Setter Property="Margin" Value="0,0,10,0"/>
+            <Setter Property="SnapsToDevicePixels" Value="True"/>
+        </Style>
+
+        <!-- 实时日志胶囊开关（.tgl.rec：录制中转红色 REC 高亮与光环圆点） -->
+        <Style x:Key="TermLogToggleStyle" TargetType="Button">
+            <Setter Property="Height" Value="30"/>
+            <Setter Property="MinWidth" Value="0"/>
+            <Setter Property="MinHeight" Value="30"/>
+            <Setter Property="Padding" Value="12,0"/>
+            <Setter Property="Background" Value="{DynamicResource FillBrush}"/>
+            <Setter Property="Foreground" Value="{DynamicResource TextBrush}"/>
+            <Setter Property="FontWeight" Value="Medium"/>
+            <Setter Property="Cursor" Value="Hand"/>
+            <Setter Property="FocusVisualStyle" Value="{x:Null}"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="Button">
+                        <Grid>
+                            <Border x:Name="Bd"
+                                    CornerRadius="15"
+                                    Background="{TemplateBinding Background}"
+                                    SnapsToDevicePixels="True"/>
+                            <Border x:Name="Ring"
+                                    CornerRadius="15"
+                                    BorderBrush="Transparent"
+                                    BorderThickness="1"
+                                    Opacity="0.38"
+                                    IsHitTestVisible="False"
+                                    SnapsToDevicePixels="True"/>
+                            <StackPanel Orientation="Horizontal"
+                                        Margin="{TemplateBinding Padding}"
+                                        VerticalAlignment="Center"
+                                        HorizontalAlignment="Center">
+                                <Grid Width="14" Height="14" Margin="-3,0,4,0" VerticalAlignment="Center">
+                                    <Ellipse x:Name="DotHalo" Width="14" Height="14"
+                                             Fill="{DynamicResource DangerBgBrush}"
+                                             Visibility="Collapsed"/>
+                                    <Ellipse x:Name="DotCore" Width="8" Height="8"
+                                             Fill="{TemplateBinding Foreground}"
+                                             Opacity="0.42"/>
+                                </Grid>
+                                <ContentPresenter VerticalAlignment="Center"
+                                                  TextElement.Foreground="{TemplateBinding Foreground}"/>
+                            </StackPanel>
+                        </Grid>
+                        <ControlTemplate.Triggers>
+                            <MultiTrigger>
+                                <MultiTrigger.Conditions>
+                                    <Condition Property="IsMouseOver" Value="True"/>
+                                    <Condition Property="ctl:UiProps.IsLive" Value="False"/>
+                                </MultiTrigger.Conditions>
+                                <Setter TargetName="Bd" Property="Background" Value="{DynamicResource Fill2Brush}"/>
+                            </MultiTrigger>
+                            <Trigger Property="ctl:UiProps.IsLive" Value="True">
+                                <Setter TargetName="Bd" Property="Background" Value="{DynamicResource DangerBgBrush}"/>
+                                <Setter TargetName="Ring" Property="BorderBrush" Value="{DynamicResource DangerBrush}"/>
+                                <Setter Property="Foreground" Value="{DynamicResource DangerBrush}"/>
+                                <Setter Property="FontWeight" Value="SemiBold"/>
+                                <Setter TargetName="DotCore" Property="Opacity" Value="1"/>
+                                <Setter TargetName="DotHalo" Property="Visibility" Value="Visible"/>
+                            </Trigger>
+                            <Trigger Property="IsPressed" Value="True">
+                                <Setter TargetName="Bd" Property="Opacity" Value="0.82"/>
+                            </Trigger>
+                            <Trigger Property="IsEnabled" Value="False">
+                                <Setter Property="Opacity" Value="0.42"/>
+                                <Setter Property="Cursor" Value="Arrow"/>
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+
+        <!-- 时间戳胶囊开关（.tgl：开启时呈主题 Tint 高亮胶囊） -->
+        <Style x:Key="TermTsToggleStyle" TargetType="Button">
+            <Setter Property="Height" Value="30"/>
+            <Setter Property="MinWidth" Value="0"/>
+            <Setter Property="MinHeight" Value="30"/>
+            <Setter Property="Padding" Value="12,0"/>
+            <Setter Property="Background" Value="{DynamicResource FillBrush}"/>
+            <Setter Property="Foreground" Value="{DynamicResource TextBrush}"/>
+            <Setter Property="FontWeight" Value="Medium"/>
+            <Setter Property="Cursor" Value="Hand"/>
+            <Setter Property="FocusVisualStyle" Value="{x:Null}"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="Button">
+                        <Grid>
+                            <Border x:Name="Bd"
+                                    CornerRadius="15"
+                                    Background="{TemplateBinding Background}"
+                                    SnapsToDevicePixels="True"/>
+                            <Border x:Name="Ring"
+                                    CornerRadius="15"
+                                    BorderBrush="Transparent"
+                                    BorderThickness="1"
+                                    Opacity="0.34"
+                                    IsHitTestVisible="False"
+                                    SnapsToDevicePixels="True"/>
+                            <ContentPresenter Margin="{TemplateBinding Padding}"
+                                              VerticalAlignment="Center"
+                                              HorizontalAlignment="Center"
+                                              TextElement.Foreground="{TemplateBinding Foreground}"/>
+                        </Grid>
+                        <ControlTemplate.Triggers>
+                            <MultiTrigger>
+                                <MultiTrigger.Conditions>
+                                    <Condition Property="IsMouseOver" Value="True"/>
+                                    <Condition Property="ctl:UiProps.IsLive" Value="False"/>
+                                </MultiTrigger.Conditions>
+                                <Setter TargetName="Bd" Property="Background" Value="{DynamicResource Fill2Brush}"/>
+                            </MultiTrigger>
+                            <Trigger Property="ctl:UiProps.IsLive" Value="True">
+                                <Setter TargetName="Bd" Property="Background" Value="{DynamicResource TintBgBrush}"/>
+                                <Setter TargetName="Ring" Property="BorderBrush" Value="{DynamicResource AccentBrush}"/>
+                                <Setter Property="Foreground" Value="{DynamicResource TintTextBrush}"/>
+                                <Setter Property="FontWeight" Value="SemiBold"/>
+                            </Trigger>
+                            <Trigger Property="IsPressed" Value="True">
+                                <Setter TargetName="Bd" Property="Opacity" Value="0.82"/>
+                            </Trigger>
+                            <Trigger Property="IsEnabled" Value="False">
+                                <Setter Property="Opacity" Value="0.42"/>
+                                <Setter Property="Cursor" Value="Arrow"/>
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+
+        <!-- 导出胶囊按钮（.btn.pill-btn） -->
+        <Style x:Key="TermExportPillStyle" TargetType="Button" BasedOn="{StaticResource {x:Type Button}}">
+            <Setter Property="Height" Value="30"/>
+            <Setter Property="MinWidth" Value="0"/>
+            <Setter Property="MinHeight" Value="30"/>
+            <Setter Property="Padding" Value="12,0"/>
+            <Setter Property="FontWeight" Value="Medium"/>
+            <Setter Property="ctl:UiProps.CornerRadius" Value="15"/>
+        </Style>
+
+        <!-- 会话标签关闭圆钮（悬停显半透明圆底，无硬边框） -->
+        <Style x:Key="TabCloseButtonStyle" TargetType="Button">
+            <Setter Property="Width" Value="20"/>
+            <Setter Property="Height" Value="20"/>
+            <Setter Property="MinWidth" Value="0"/>
+            <Setter Property="MinHeight" Value="0"/>
+            <Setter Property="Padding" Value="0"/>
+            <Setter Property="Background" Value="Transparent"/>
+            <Setter Property="BorderThickness" Value="0"/>
+            <Setter Property="Opacity" Value="0.68"/>
+            <Setter Property="Cursor" Value="Hand"/>
+            <Setter Property="FocusVisualStyle" Value="{x:Null}"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="Button">
+                        <Border x:Name="Bd" CornerRadius="10" Background="{TemplateBinding Background}"
+                                SnapsToDevicePixels="True">
+                            <ctl:LineIcon Data="{StaticResource IcoXmark}"
+                                          Size="10.5"
+                                          StrokeThickness="1.9"
+                                          Foreground="{TemplateBinding Foreground}"/>
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter TargetName="Bd" Property="Background" Value="#52808080"/>
+                                <Setter Property="Opacity" Value="1"/>
+                            </Trigger>
+                            <Trigger Property="IsPressed" Value="True">
+                                <Setter TargetName="Bd" Property="Opacity" Value="0.72"/>
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+
+        <!-- 标签栏尾部圆形 + 新建按钮 -->
+        <Style x:Key="TabPlusButtonStyle" TargetType="Button" BasedOn="{StaticResource BorderlessIconButton}">
+            <Setter Property="Width" Value="28"/>
+            <Setter Property="Height" Value="28"/>
+            <Setter Property="ctl:UiProps.CornerRadius" Value="14"/>
+            <Setter Property="ctl:UiProps.IconData" Value="{StaticResource IcoPlus}"/>
+            <Setter Property="ctl:UiProps.IconSize" Value="14"/>
+        </Style>
+    </UserControl.Resources>
+
+    <Grid Background="{Binding Source={x:Static s:Appearance.Instance}, Path=TerminalBgHex, Converter={StaticResource HexToBrush}}">
+        <Grid.RowDefinitions>
+            <!-- 0: 终端工具栏（50px） -->
+            <RowDefinition Height="50"/>
+            <!-- 1: 顶部贴合会话标签栏（40px） -->
+            <RowDefinition Height="40"/>
+            <!-- 2: 终端内容卡片主体 -->
+            <RowDefinition Height="*"/>
+            <!-- 3: 底部终端状态栏（30px） -->
+            <RowDefinition Height="30"/>
+        </Grid.RowDefinitions>
+
+        <!-- ==================== Row 0: 现代化工具栏 ==================== -->
+        <Border Grid.Row="0"
+                Background="{DynamicResource BarBgBrush}"
+                BorderBrush="{DynamicResource SeparatorBrush}"
+                BorderThickness="0,0,0,1"
+                Padding="12,0"
+                SnapsToDevicePixels="True">
+            <Grid>
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="*"/>
+                    <ColumnDefinition Width="Auto"/>
+                </Grid.ColumnDefinitions>
+
+                <!-- 左侧：新建会话下拉胶囊 + 已保存会话快捷组 -->
+                <StackPanel Grid.Column="0" Orientation="Horizontal" VerticalAlignment="Center">
+                    <Button x:Name="NewSessBtn"
+                            Style="{StaticResource PrimaryButton}"
+                            ctl:UiProps.CornerRadius="15"
+                            Height="30"
+                            Padding="12,0"
+                            Click="NewSessBtn_Click"
+                            ToolTip="新建 SSH / Telnet / 本地终端 / RTT 会话">
+                        <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                            <ctl:LineIcon Data="{StaticResource IcoPlus}"
+                                          Size="13" StrokeThickness="1.95"
+                                          Foreground="{DynamicResource AccentFgBrush}"/>
+                            <TextBlock Text="新建会话"
+                                       Margin="5,0,5,0"
+                                       VerticalAlignment="Center"
+                                       Foreground="{DynamicResource AccentFgBrush}"/>
+                            <ctl:LineIcon x:Name="NewSessChevron"
+                                          Data="{StaticResource IcoChevronDown}"
+                                          Size="11" StrokeThickness="1.95"
+                                          Foreground="{DynamicResource AccentFgBrush}"
+                                          RenderTransformOrigin="0.5,0.5">
+                                <ctl:LineIcon.RenderTransform>
+                                    <RotateTransform x:Name="NewSessChevronRot" Angle="0"/>
+                                </ctl:LineIcon.RenderTransform>
+                            </ctl:LineIcon>
+                        </StackPanel>
+                    </Button>
+
+                    <!-- 新建会话圆角浮层菜单 -->
+                    <Popup x:Name="NewSessPopup"
+                           StaysOpen="False"
+                           AllowsTransparency="True"
+                           PopupAnimation="Fade"
+                           Placement="Bottom"
+                           VerticalOffset="6"
+                           Opened="NewSessPopup_Opened"
+                           Closed="NewSessPopup_Closed">
+                        <Border MinWidth="306"
+                                CornerRadius="12"
+                                Background="{DynamicResource PopBgBrush}"
+                                BorderBrush="{DynamicResource ControlBorderBrush}"
+                                BorderThickness="1"
+                                Padding="5"
+                                Margin="6,2,10,12"
+                                TextElement.FontSize="13"
+                                SnapsToDevicePixels="True">
+                            <Border.Effect>
+                                <DropShadowEffect Color="#000000" Opacity="0.18" BlurRadius="22" ShadowDepth="5"/>
+                            </Border.Effect>
+                            <StackPanel>
+                                <Button Style="{StaticResource NewSessMenuItemStyle}" Click="NewSsh_Click">
+                                    <Grid>
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="Auto"/>
+                                            <ColumnDefinition Width="*"/>
+                                        </Grid.ColumnDefinitions>
+                                        <Border Grid.Column="0" Style="{StaticResource MenuIconBoxStyle}">
+                                            <ctl:LineIcon Data="{StaticResource IcoGlobe}" Size="15"
+                                                          Foreground="{DynamicResource TextBrush}"/>
+                                        </Border>
+                                        <StackPanel Grid.Column="1" VerticalAlignment="Center">
+                                            <TextBlock Text="SSH 远程会话" FontWeight="SemiBold" FontSize="12.5"
+                                                       Foreground="{DynamicResource TextBrush}"/>
+                                            <TextBlock Text="密码 / 私钥 · Host key TOFU · resize 跟随" FontSize="11.5"
+                                                       Foreground="{DynamicResource MutedBrush}" Margin="0,1,0,0"/>
+                                        </StackPanel>
+                                    </Grid>
+                                </Button>
+
+                                <Button Style="{StaticResource NewSessMenuItemStyle}" Click="NewTelnet_Click">
+                                    <Grid>
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="Auto"/>
+                                            <ColumnDefinition Width="*"/>
+                                        </Grid.ColumnDefinitions>
+                                        <Border Grid.Column="0" Style="{StaticResource MenuIconBoxStyle}">
+                                            <ctl:LineIcon Data="{StaticResource IcoTelnet}" Size="15"
+                                                          Foreground="{DynamicResource TextBrush}"/>
+                                        </Border>
+                                        <StackPanel Grid.Column="1" VerticalAlignment="Center">
+                                            <TextBlock Text="Telnet" FontWeight="SemiBold" FontSize="12.5"
+                                                       Foreground="{DynamicResource TextBrush}"/>
+                                            <TextBlock Text="RFC 854 IAC 协商，自动接受服务器回显" FontSize="11.5"
+                                                       Foreground="{DynamicResource MutedBrush}" Margin="0,1,0,0"/>
+                                        </StackPanel>
+                                    </Grid>
+                                </Button>
+
+                                <Button Style="{StaticResource NewSessMenuItemStyle}" Click="NewLocal_Click">
+                                    <Grid>
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="Auto"/>
+                                            <ColumnDefinition Width="*"/>
+                                        </Grid.ColumnDefinitions>
+                                        <Border Grid.Column="0" Style="{StaticResource MenuIconBoxStyle}">
+                                            <ctl:LineIcon Data="{StaticResource IcoTerminal}" Size="15"
+                                                          Foreground="{DynamicResource TextBrush}"/>
+                                        </Border>
+                                        <StackPanel Grid.Column="1" VerticalAlignment="Center">
+                                            <TextBlock Text="本地终端" FontWeight="SemiBold" FontSize="12.5"
+                                                       Foreground="{DynamicResource TextBrush}"/>
+                                            <TextBlock Text="ConPTY 承载 PowerShell / cmd" FontSize="11.5"
+                                                       Foreground="{DynamicResource MutedBrush}" Margin="0,1,0,0"/>
+                                        </StackPanel>
+                                    </Grid>
+                                </Button>
+
+                                <Button Style="{StaticResource NewSessMenuItemStyle}" Click="NewRtt_Click">
+                                    <Grid>
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="Auto"/>
+                                            <ColumnDefinition Width="*"/>
+                                        </Grid.ColumnDefinitions>
+                                        <Border Grid.Column="0" Style="{StaticResource MenuIconBoxStyle}">
+                                            <ctl:LineIcon Data="{StaticResource IcoCpu}" Size="15"
+                                                          Foreground="{DynamicResource TextBrush}"/>
+                                        </Border>
+                                        <StackPanel Grid.Column="1" VerticalAlignment="Center">
+                                            <TextBlock Text="RTT（J-Link）" FontWeight="SemiBold" FontSize="12.5"
+                                                       Foreground="{DynamicResource TextBrush}"/>
+                                            <TextBlock Text="SEGGER Real-Time Transfer · 同时仅一个连接" FontSize="11.5"
+                                                       Foreground="{DynamicResource MutedBrush}" Margin="0,1,0,0"/>
+                                        </StackPanel>
+                                    </Grid>
+                                </Button>
+                            </StackPanel>
+                        </Border>
+                    </Popup>
+
+                    <!-- 分隔竖线 -->
+                    <Border Width="1" Height="18"
+                            Background="{DynamicResource SeparatorBrush}"
+                            Margin="10,0"
+                            VerticalAlignment="Center"/>
+
+                    <TextBlock Text="已保存"
+                               Foreground="{DynamicResource MutedBrush}"
+                               FontSize="12"
+                               VerticalAlignment="Center"
+                               Margin="0,0,7,0"/>
+
+                    <ComboBox x:Name="SavedCombo"
+                              ctl:UiProps.AlignLeft="True"
+                              Width="248"
+                              Height="30"
+                              DisplayMemberPath="Name"
+                              VerticalAlignment="Center"
+                              ToolTip="已保存的会话（Config/terminal_sessions.json）"/>
+
+                    <Button x:Name="ConnectSavedBtn"
+                            Style="{StaticResource TintedButton}"
+                            Content="快速连接"
+                            Height="30"
+                            Margin="7,0,0,0"
+                            Click="ConnectSaved_Click"
+                            ToolTip="按所选已保存会话参数打开连接对话框（凭据仍需输入）"/>
+
+                    <Button x:Name="DeleteSavedBtn"
+                            Style="{StaticResource BorderlessIconButton}"
+                            ctl:UiProps.CornerRadius="15"
+                            Width="30" Height="30"
+                            Margin="5,0,0,0"
+                            ctl:UiProps.IconData="{StaticResource IcoTrash}"
+                            ctl:UiProps.IconSize="15"
+                            Click="DeleteSaved_Click"
+                            ToolTip="删除选中的已保存会话（仅列表项，不影响连接）"/>
+                </StackPanel>
+
+                <!-- 右侧：日志 / 时间戳 / 导出 胶囊工具组 -->
+                <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center" Margin="10,0,0,0">
+                    <Button x:Name="LogToggleBtn"
+                            Style="{StaticResource TermLogToggleStyle}"
+                            Content="日志"
+                            Click="LogToggle_Click"
+                            ToolTip="实时日志：接收数据落盘到 Logs/terminal/（开启即倾倒当前全部内容含滚回）"/>
+
+                    <Button x:Name="TsToggleBtn"
+                            Style="{StaticResource TermTsToggleStyle}"
+                            Margin="7,0,0,0"
+                            Click="TsToggle_Click"
+                            ToolTip="开启/关闭当前标签的实时时间戳：每行行首注入 [HH:mm:ss.fff]（显示/日志/导出一致）">
+                        <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                            <ctl:LineIcon Data="{StaticResource IcoClock}" Size="13.5" Margin="0,0,6,0"/>
+                            <TextBlock Text="时间戳" VerticalAlignment="Center"/>
+                        </StackPanel>
+                    </Button>
+
+                    <Button x:Name="ExportBtn"
+                            Style="{StaticResource TermExportPillStyle}"
+                            Margin="7,0,0,0"
+                            Click="ExportActive_Click"
+                            ToolTip="把当前标签终端的全部内容（含滚回）另存为 txt 文件">
+                        <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                            <ctl:LineIcon Data="{StaticResource IcoExport}" Size="13.5" Margin="0,0,6,0"/>
+                            <TextBlock Text="导出" VerticalAlignment="Center"/>
+                        </StackPanel>
+                    </Button>
+                </StackPanel>
+            </Grid>
+        </Border>
+
+        <!-- ==================== Row 1: 顶部贴合会话标签栏 ==================== -->
+        <Grid Grid.Row="1" Margin="12,0,12,-1" Panel.ZIndex="2">
+            <ScrollViewer x:Name="TabsScroll"
+                          HorizontalScrollBarVisibility="Hidden"
+                          VerticalScrollBarVisibility="Disabled"
+                          PreviewMouseWheel="TabsScroll_PreviewMouseWheel">
+                <StackPanel x:Name="TabStrip"
+                            Orientation="Horizontal"
+                            VerticalAlignment="Bottom">
+                    <!-- 代码动态插入会话标签；尾部固定圆形 + 按钮 -->
+                    <Button x:Name="TabPlusBtn"
+                            Style="{StaticResource TabPlusButtonStyle}"
+                            VerticalAlignment="Center"
+                            Margin="4,0,0,3"
+                            Click="TabPlusBtn_Click"
+                            ToolTip="新建会话"/>
+                </StackPanel>
+            </ScrollViewer>
+        </Grid>
+
+        <!-- ==================== Row 2: 终端内容主体卡片 ==================== -->
+        <Border x:Name="TermBodyCard"
+                Grid.Row="2"
+                Panel.ZIndex="1"
+                Margin="12,0,12,0"
+                CornerRadius="0,12,12,12"
+                Background="{DynamicResource TermBgBrush}"
+                BorderBrush="{DynamicResource BorderBrush}"
+                BorderThickness="1"
+                SnapsToDevicePixels="True">
+            <Grid x:Name="TermViewsHost"
+                  ClipToBounds="True"
+                  SizeChanged="TermViewsHost_SizeChanged"/>
+        </Border>
+
+        <!-- ==================== Row 3: 底部终端状态栏 ==================== -->
+        <Grid x:Name="StatusBarGrid" Grid.Row="3" Margin="14,0">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="*"/>
+                <ColumnDefinition Width="Auto"/>
+            </Grid.ColumnDefinitions>
+
+            <!-- 左侧：实时状态 LED + 当前会话描述 -->
+            <StackPanel Grid.Column="0" Orientation="Horizontal" VerticalAlignment="Center">
+                <Grid Width="15" Height="15" VerticalAlignment="Center" Margin="0,0,6,0">
+                    <Ellipse x:Name="StatusLedGlow" Width="15" Height="15"
+                             Fill="{DynamicResource LiveGlowBrush}"
+                             Visibility="Collapsed"/>
+                    <Ellipse x:Name="StatusLedDot" Width="8" Height="8"
+                             Fill="{DynamicResource MutedBrush}"
+                             Opacity="0.42"/>
+                </Grid>
+                <TextBlock x:Name="StatusConnText"
+                           Foreground="{DynamicResource TextBrush}"
+                           VerticalAlignment="Center"
+                           TextTrimming="CharacterEllipsis"/>
+            </StackPanel>
+
+            <!-- 右侧：尺寸 / 编码 / 日志状态 -->
+            <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center" Margin="16,0,0,0">
+                <TextBlock Text="尺寸 " Foreground="{DynamicResource MutedBrush}" VerticalAlignment="Center"/>
+                <TextBlock x:Name="StatusSizeText" Text="80×24"
+                           Foreground="{DynamicResource TextBrush}"
+                           FontWeight="SemiBold"
+                           VerticalAlignment="Center"/>
+
+                <TextBlock Text="编码 " Foreground="{DynamicResource MutedBrush}" VerticalAlignment="Center" Margin="18,0,0,0"/>
+                <TextBlock Text="UTF-8"
+                           Foreground="{DynamicResource TextBrush}"
+                           FontWeight="SemiBold"
+                           VerticalAlignment="Center"/>
+
+                <TextBlock Text="日志 " Foreground="{DynamicResource MutedBrush}" VerticalAlignment="Center" Margin="18,0,0,0"/>
+                <TextBlock x:Name="StatusLogText" Text="关"
+                           Foreground="{DynamicResource TextBrush}"
+                           FontWeight="SemiBold"
+                           VerticalAlignment="Center"
+                           MaxWidth="340"
+                           TextTrimming="CharacterEllipsis"/>
+            </StackPanel>
+        </Grid>
+    </Grid>
+</UserControl>

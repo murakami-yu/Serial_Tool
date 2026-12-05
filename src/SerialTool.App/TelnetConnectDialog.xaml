@@ -3,43 +3,56 @@
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         xmlns:s="clr-namespace:SerialTool.App.Services"
         Title="新建 Telnet 会话" SizeToContent="WidthAndHeight"
-        Background="{Binding Source={x:Static s:Appearance.Instance}, Path=MainBgHex, Converter={StaticResource HexToBrush}}" WindowStartupLocation="CenterOwner"
+        Background="{Binding Source={x:Static s:Appearance.Instance}, Path=MainBgHex, Converter={StaticResource HexToBrush}}"
+        WindowStartupLocation="CenterOwner"
         FontFamily="{DynamicResource UiFontFamily}" FontSize="{DynamicResource UiFontSize}"
-        ResizeMode="NoResize" ShowInTaskbar="False">
+        Foreground="{DynamicResource TextBrush}"
+        ResizeMode="NoResize" ShowInTaskbar="False"
+        UseLayoutRounding="True" SnapsToDevicePixels="True">
 
-    <StackPanel Margin="16" Width="300">
-        <Grid>
-            <Grid.ColumnDefinitions>
-                <ColumnDefinition Width="Auto"/>
-                <ColumnDefinition Width="*"/>
-            </Grid.ColumnDefinitions>
-            <Grid.RowDefinitions>
-                <RowDefinition Height="Auto"/>
-                <RowDefinition Height="Auto"/>
-            </Grid.RowDefinitions>
+    <StackPanel Margin="14" Width="340">
+        <Border Style="{StaticResource CardBorder}" Padding="14,12">
+            <StackPanel>
+                <Grid>
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="44"/>
+                        <ColumnDefinition Width="*"/>
+                    </Grid.ColumnDefinitions>
+                    <Grid.RowDefinitions>
+                        <RowDefinition Height="Auto"/>
+                        <RowDefinition Height="Auto"/>
+                    </Grid.RowDefinitions>
 
-            <TextBlock Grid.Row="0" Grid.Column="0" Text="名称" VerticalAlignment="Center"
-                       Foreground="{DynamicResource MutedBrush}"/>
-            <TextBox x:Name="NameBox" Grid.Row="0" Grid.Column="1" Margin="12,4,0,4" VerticalAlignment="Center"
-                     ToolTip="保存到会话列表时使用的显示名（留空则用 host:port）"/>
+                    <TextBlock Grid.Row="0" Grid.Column="0" Text="名称" VerticalAlignment="Center"
+                               Foreground="{DynamicResource MutedBrush}"/>
+                    <TextBox x:Name="NameBox" Grid.Row="0" Grid.Column="1" Height="30" Margin="8,4,0,4"
+                             Style="{StaticResource LeftTextBox}" VerticalAlignment="Center"
+                             ToolTip="保存到会话列表时使用的显示名（留空则用 host:port）"/>
 
-            <TextBlock Grid.Row="1" Grid.Column="0" Text="主机" VerticalAlignment="Center"
-                       Foreground="{DynamicResource MutedBrush}"/>
-            <DockPanel Grid.Row="1" Grid.Column="1" Margin="12,4,0,4">
-                <TextBox x:Name="PortBox" DockPanel.Dock="Right" Width="56" VerticalAlignment="Center"/>
-                <TextBlock DockPanel.Dock="Right" Text="端口" Margin="0,0,6,0" VerticalAlignment="Center"
-                           Foreground="{DynamicResource MutedBrush}"/>
-                <TextBox x:Name="HostBox" VerticalAlignment="Center" MinWidth="120"/>
-            </DockPanel>
-        </Grid>
+                    <TextBlock Grid.Row="1" Grid.Column="0" Text="主机" VerticalAlignment="Center"
+                               Foreground="{DynamicResource MutedBrush}"/>
+                    <DockPanel Grid.Row="1" Grid.Column="1" Margin="8,4,0,4">
+                        <TextBox x:Name="PortBox" DockPanel.Dock="Right" Width="62" Height="30"
+                                 Style="{StaticResource Mono}" VerticalAlignment="Center"/>
+                        <TextBlock DockPanel.Dock="Right" Text="端口" Margin="10,0,6,0" VerticalAlignment="Center"
+                                   Foreground="{DynamicResource MutedBrush}"/>
+                        <TextBox x:Name="HostBox" Height="30" Style="{StaticResource LeftTextBox}"
+                                 VerticalAlignment="Center" MinWidth="120"/>
+                    </DockPanel>
+                </Grid>
 
-        <CheckBox x:Name="SaveBox" Content="保存到会话列表" Margin="0,12,0,0"/>
+                <CheckBox x:Name="SaveBox" Style="{StaticResource RoundedCheckBoxStyle}"
+                          Content="保存到会话列表" Margin="0,12,0,0"/>
+            </StackPanel>
+        </Border>
 
-        <TextBlock x:Name="Err" Foreground="#C00000" Margin="0,8,0,0" Visibility="Collapsed" TextWrapping="Wrap"/>
+        <TextBlock x:Name="Err" Foreground="{DynamicResource DangerBrush}" FontSize="12"
+                   Margin="4,8,4,0" Visibility="Collapsed" TextWrapping="Wrap"/>
 
         <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,12,0,0">
-            <Button Content="连接" IsDefault="True" Click="OnConnect" Width="76"/>
-            <Button Content="取消" IsCancel="True" Margin="8,0,0,0" Width="70"/>
+            <Button Content="取消" Style="{StaticResource GhostButton}" IsCancel="True" Height="32" MinWidth="74"/>
+            <Button Content="连接" Style="{StaticResource PrimaryButton}" IsDefault="True" Click="OnConnect"
+                    Height="32" MinWidth="84" Margin="8,0,0,0"/>
         </StackPanel>
     </StackPanel>
 </Window>

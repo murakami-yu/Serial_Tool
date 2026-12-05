@@ -1,141 +1,817 @@
+using System.Windows;
+using System.Windows.Media;
 using CommunityToolkit.Mvvm.ComponentModel;
 
 namespace SerialTool.App.Services;
 
-/// <summary>外观设置单例：各窗口背景色 + 控件级配色（HEX 字符串），x:Static 绑定源。
-/// 各窗口 DataContext 类型不统一（TerminalWindow 甚至没有 DataContext，对话框各有自己的），
-/// 单例 + Source={x:Static} 是唯一让所有窗口 XAML 绑定路径一致的方案。
-/// 持久化由 MainViewModel 桥接（ui_settings.json）：加载时写入本单例，属性变化时落盘。</summary>
+/// <summary>外观设置单例：6 套主题预设 + 26 项实时可调配色令牌 + 全局字体/字号（默认 iOS 浅色，13px）。
+/// 各窗口 DataContext 类型不同，通过静态单例 + Application.Resources 动态画刷整实例替换，
+/// 实现四窗（调试 / 终端 / 图表 / 模板）及全部弹窗 100% 实时级联换肤。</summary>
 public sealed partial class Appearance : ObservableObject
 {
     public static Appearance Instance { get; } = new();
 
-    public const string DefaultMainBg = "#F4F4F4";        // 主窗口（含全部对话框，跟随主窗）
-    public const string DefaultTerminalBg = "#F4F4F4";    // 终端窗口框架
-    public const string DefaultChartBg = "#F4F4F4";       // 波形窗口
-    public const string DefaultTemplateBg = "#F4F4F4";    // 模板编辑器
-    public const string DefaultTermContentBg = "#1E1E1E"; // 终端内容区（Campbell 深底；ANSI 调色板不动）
+    // ---------- 默认色常量（与 iOS 浅色预设保持单一事实源，兼容旧版 MainViewModel 引用） ----------
 
-    /// <summary>主窗口背景（对话框跟随）。</summary>
-    [ObservableProperty]
-    private string _mainBgHex = DefaultMainBg;
+    public const string DefaultMainBg = "#F2F2F7";
+    public const string DefaultTerminalBg = "#F2F2F7";
+    public const string DefaultChartBg = "#F2F2F7";
+    public const string DefaultTemplateBg = "#F2F2F7";
+    public const string DefaultTermContentBg = "#16161A";
 
-    /// <summary>终端窗口背景（框架区，非终端内容）。</summary>
-    [ObservableProperty]
-    private string _terminalBgHex = DefaultTerminalBg;
+    public const string DefaultPanel = "#FFFFFF";
+    public const string DefaultButtonBg = "#EFEFF4";
+    public const string DefaultBorder = "#243C3C43";
+    public const string DefaultControlBorder = "#333C3C43";
+    public const string DefaultSeparator = "#1A3C3C43";
+    public const string DefaultText = "#1C1C1E";
+    public const string DefaultMuted = "#6C6C70";
+    public const string DefaultAccent = "#007AFF";
+    public const string DefaultAccentFg = "#FFFFFF";
+    public const string DefaultTintText = "#007AFF";
+    public const string DefaultTintBg = "#1F007AFF";
+    public const string DefaultHover = "#12007AFF";
+    public const string DefaultSelected = "#26007AFF";
 
-    /// <summary>波形窗口背景。</summary>
-    [ObservableProperty]
-    private string _chartBgHex = DefaultChartBg;
+    public const string DefaultTermText = "#D6D9E0";
+    public const string DefaultTermMuted = "#8E8E93";
+    public const string DefaultInputBg = "#FFFFFF";
+    public const string DefaultSelBg = "#FFFFFF";
+    public const string DefaultSubCard = "#F7F7FA";
+    public const string DefaultFill = "#1C767680";
+    public const string DefaultFill2 = "#2E767680";
+    public const string DefaultSegBg = "#1F767680";
+    public const string DefaultSegActive = "#FFFFFF";
+    public const string DefaultSwOff = "#D1D1D6";
+    public const string DefaultSwOn = "#34C759";
+    public const string DefaultBarBg = "#E0F9F9FB";
+    public const string DefaultPopBg = "#FFFFFF";
 
-    /// <summary>模板编辑器背景。</summary>
-    [ObservableProperty]
-    private string _templateBgHex = DefaultTemplateBg;
+    public const string DefaultOk = "#28A745";
+    public const string DefaultErr = "#FF3B30";
+    public const string DefaultWarn = "#E08200";
+    public const string DefaultTx = "#007AFF";
+    public const string DefaultRx = "#1C1C1E";
+    public const string DefaultCmd = "#AF52DE";
+    public const string DefaultTail = "#D97706";
+    public const string DefaultAuto = "#FF2D55";
 
-    /// <summary>终端内容区底色（引擎默认背景；对端 OSC 11 仍可运行时改写）。</summary>
-    [ObservableProperty]
-    private string _termContentBgHex = DefaultTermContentBg;
+    public const double DefaultUiFontSizeValue = 13.0;
 
-    // ---------- 控件级配色（全局，改 App.xaml 资源画刷实时级联；边框色派生控件边框/分隔线） ----------
+    /// <summary>等宽字体默认链。</summary>
+    public static readonly FontFamily DefaultMonoFont = new("Cascadia Mono, Consolas, Courier New");
 
-    public const string DefaultPanel = "#FFFFFF";       // 面板/输入框/下拉框/勾选框底色
-    public const string DefaultButtonBg = "#F0F0F0";    // 按钮底色
-    public const string DefaultBorder = "#C9C9C9";      // 边框色（控件边框加深派生 #ADADAD、分隔线调亮派生 #E2E2E2）
-    public const string DefaultText = "#1E1E1E";        // 正文文字
-    public const string DefaultMuted = "#5A5A5A";       // 次要文字
-    public const string DefaultAccent = "#0078D7";      // 强调色（聚焦边/勾选勾底）
-    public const string DefaultHover = "#CCE4F7";       // 悬停高亮
-    public const string DefaultSelected = "#B3D4F0";    // 选中/按下/文本选择
+    // ---------- 窗口背景 ----------
 
-    /// <summary>面板/输入框底色（PanelBrush）。</summary>
-    [ObservableProperty]
-    private string _panelHex = DefaultPanel;
+    [ObservableProperty] private string _mainBgHex = DefaultMainBg;
+    [ObservableProperty] private string _terminalBgHex = DefaultTerminalBg;
+    [ObservableProperty] private string _chartBgHex = DefaultChartBg;
+    [ObservableProperty] private string _templateBgHex = DefaultTemplateBg;
+    [ObservableProperty] private string _termContentBgHex = DefaultTermContentBg;
 
-    /// <summary>按钮底色（ButtonBgBrush）。</summary>
-    [ObservableProperty]
-    private string _buttonBgHex = DefaultButtonBg;
+    // ---------- 控件表面与边框 ----------
 
-    /// <summary>边框色（BorderBrush；控件边框/分隔线/滚动条滑块由此派生）。</summary>
-    [ObservableProperty]
-    private string _borderHex = DefaultBorder;
+    [ObservableProperty] private string _panelHex = DefaultPanel;
+    [ObservableProperty] private string _inputBgHex = DefaultInputBg;
+    [ObservableProperty] private string _selBgHex = DefaultSelBg;
+    [ObservableProperty] private string _subCardHex = DefaultSubCard;
+    [ObservableProperty] private string _buttonBgHex = DefaultButtonBg;
+    [ObservableProperty] private string _borderHex = DefaultBorder;
+    [ObservableProperty] private string _controlBorderHex = DefaultControlBorder;
+    [ObservableProperty] private string _separatorHex = DefaultSeparator;
+    [ObservableProperty] private string _fillHex = DefaultFill;
+    [ObservableProperty] private string _fill2Hex = DefaultFill2;
+    [ObservableProperty] private string _segBgHex = DefaultSegBg;
+    [ObservableProperty] private string _segActiveHex = DefaultSegActive;
+    [ObservableProperty] private string _swOffHex = DefaultSwOff;
+    [ObservableProperty] private string _swOnHex = DefaultSwOn;
+    [ObservableProperty] private string _barBgHex = DefaultBarBg;
+    [ObservableProperty] private string _popBgHex = DefaultPopBg;
 
-    /// <summary>正文文字（TextBrush）。</summary>
-    [ObservableProperty]
-    private string _textHex = DefaultText;
+    // ---------- 文字与高亮 ----------
 
-    /// <summary>次要文字（MutedBrush）。</summary>
-    [ObservableProperty]
-    private string _mutedHex = DefaultMuted;
+    [ObservableProperty] private string _textHex = DefaultText;
+    [ObservableProperty] private string _mutedHex = DefaultMuted;
+    [ObservableProperty] private string _termTextHex = DefaultTermText;
+    [ObservableProperty] private string _termMutedHex = DefaultTermMuted;
+    [ObservableProperty] private string _accentHex = DefaultAccent;
+    [ObservableProperty] private string _accentFgHex = DefaultAccentFg;
+    [ObservableProperty] private string _tintTextHex = DefaultTintText;
+    [ObservableProperty] private string _tintBgHex = DefaultTintBg;
+    [ObservableProperty] private string _hoverHex = DefaultHover;
+    [ObservableProperty] private string _selectedHex = DefaultSelected;
 
-    /// <summary>强调色（AccentBrush）。</summary>
-    [ObservableProperty]
-    private string _accentHex = DefaultAccent;
+    // ---------- 数据与状态语义色 ----------
 
-    /// <summary>悬停高亮（HoverBrush）。</summary>
-    [ObservableProperty]
-    private string _hoverHex = DefaultHover;
+    [ObservableProperty] private string _okHex = DefaultOk;
+    [ObservableProperty] private string _errHex = DefaultErr;
+    [ObservableProperty] private string _warnHex = DefaultWarn;
+    [ObservableProperty] private string _txHex = DefaultTx;
+    [ObservableProperty] private string _rxHex = DefaultRx;
+    [ObservableProperty] private string _cmdHex = DefaultCmd;
+    [ObservableProperty] private string _tailHex = DefaultTail;
+    [ObservableProperty] private string _autoHex = DefaultAuto;
 
-    /// <summary>选中/按下/文本选择（SelectedBrush）。</summary>
-    [ObservableProperty]
-    private string _selectedHex = DefaultSelected;
+    // ---------- 字体与当前预设 ----------
 
-    // ---------- 界面字体（全局：字体族 + 字号；空 = 未设置，维持系统默认/等宽区默认链） ----------
+    [ObservableProperty] private string _uiFontFamily = "";
+    [ObservableProperty] private string _uiFontSize = "";
+    [ObservableProperty] private string _activePresetName = "iOS 浅色";
 
-    /// <summary>全局界面字体族名（空 = 跟随系统；等宽区空时回退默认 Cascadia 链，设置后跟随用户字体）。</summary>
-    [ObservableProperty]
-    private string _uiFontFamily = "";
+    private bool _batchUpdating;
+    private AppearancePreset? _basePreset;
 
-    /// <summary>全局字号（字符串存储与 HEX 一致；空 = 默认 12px/终端 14px，合法范围 6~72）。</summary>
-    [ObservableProperty]
-    private string _uiFontSize = "";
+    /// <summary>当前作为「单项默认 / 恢复默认」基准的预设。</summary>
+    public AppearancePreset BasePreset => _basePreset ??= Presets[0];
+
+    /// <summary>当前主题是否为深色底（由 MainBgHex 相对亮度判断）。</summary>
+    public bool IsDarkTheme
+    {
+        get
+        {
+            var c = ParseColorOrDefault(MainBgHex, Colors.White);
+            var luma = 0.299 * c.R + 0.587 * c.G + 0.114 * c.B;
+            return luma < 128;
+        }
+    }
 
     private Appearance() { }
 
-    // ---------- 预设主题（整套 13 项打包；选中态不落盘，由 MatchPreset 按当前值反推） ----------
-
-    /// <summary>内置预设主题。经典浅色引用默认色常量（单一事实源）。</summary>
-    public static AppearancePreset[] Presets { get; } =
+    partial void OnBorderHexChanged(string value)
     {
-        new("经典浅色", DefaultMainBg, DefaultTerminalBg, DefaultChartBg, DefaultTemplateBg, DefaultTermContentBg,
-            DefaultPanel, DefaultButtonBg, DefaultBorder, DefaultText, DefaultMuted, DefaultAccent,
-            DefaultHover, DefaultSelected),
-        new("深色夜间", "#2B2B2B", "#2B2B2B", "#2B2B2B", "#2B2B2B", "#1E1E1E",
-            "#2D2D30", "#3E3E42", "#3F3F46", "#E8E8E8", "#9D9DA3", "#0078D7", "#3A4756", "#264F78"),
-        new("护眼绿", "#E8F3E8", "#E8F3E8", "#E8F3E8", "#E8F3E8", "#1E1E1E",
-            "#F2FAF2", "#DCEDDC", "#9CC5A0", "#1E3A1E", "#5A7A5A", "#2E9E5B", "#D0EBD0", "#B8E0B8"),
-        new("高对比", "#000000", "#000000", "#000000", "#000000", "#000000",
-            "#000000", "#1A1A1A", "#FFFFFF", "#FFFFFF", "#C0C0C0", "#0090FF", "#1F3A52", "#005A9E"),
-    };
-
-    /// <summary>整套应用预设：逐属性写入（相等值源生成器自动跳过通知），各订阅方实时级联。</summary>
-    public void ApplyPreset(AppearancePreset p)
-    {
-        MainBgHex = p.MainBg; TerminalBgHex = p.TerminalBg; ChartBgHex = p.ChartBg;
-        TemplateBgHex = p.TemplateBg; TermContentBgHex = p.TermContentBg;
-        PanelHex = p.Panel; ButtonBgHex = p.ButtonBg; BorderHex = p.Border;
-        TextHex = p.Text; MutedHex = p.Muted; AccentHex = p.Accent;
-        HoverHex = p.Hover; SelectedHex = p.Selected;
+        if (_batchUpdating) return;
+        if (TryParseColor(value, out var b))
+        {
+            _batchUpdating = true;
+            try
+            {
+                if (b.A < 255)
+                {
+                    ControlBorderHex = FormatColor(Color.FromArgb((byte)Math.Min(255, b.A + 18), b.R, b.G, b.B));
+                    SeparatorHex = FormatColor(Color.FromArgb((byte)Math.Max(14, b.A - 10), b.R, b.G, b.B));
+                }
+                else
+                {
+                    ControlBorderHex = FormatColor(IsDarkTheme ? Lighten(b, 0.16) : Darken(b, 0.14));
+                    SeparatorHex = FormatColor(IsDarkTheme ? Darken(b, 0.18) : Lighten(b, 0.42));
+                }
+            }
+            finally
+            {
+                _batchUpdating = false;
+            }
+        }
     }
 
-    /// <summary>当前 13 值与某预设全等（大小写不敏感）则返回该预设，否则 null（= 自定义）。</summary>
+    // ---------- 6 套内置主题预设（精确对应 ui-mockup.html v32） ----------
+
+    public static AppearancePreset[] Presets { get; } =
+    {
+        new(
+            Name: "iOS 浅色",
+            Badge: "推荐",
+            MainBg: DefaultMainBg, TerminalBg: DefaultTerminalBg, ChartBg: DefaultChartBg, TemplateBg: DefaultTemplateBg,
+            TermContentBg: DefaultTermContentBg, TermText: DefaultTermText, TermMuted: DefaultTermMuted,
+            Panel: DefaultPanel, InputBg: DefaultInputBg, SelBg: DefaultSelBg, SubCard: DefaultSubCard,
+            ButtonBg: DefaultButtonBg, Border: DefaultBorder, ControlBorder: DefaultControlBorder, Separator: DefaultSeparator,
+            Fill: DefaultFill, Fill2: DefaultFill2, SegBg: DefaultSegBg, SegActive: DefaultSegActive,
+            SwOff: DefaultSwOff, SwOn: DefaultSwOn, BarBg: DefaultBarBg, PopBg: DefaultPopBg,
+            Text: DefaultText, Muted: DefaultMuted, Accent: DefaultAccent, AccentFg: DefaultAccentFg,
+            TintText: DefaultTintText, TintBg: DefaultTintBg, Hover: DefaultHover, Selected: DefaultSelected,
+            Ok: DefaultOk, Err: DefaultErr, Warn: DefaultWarn, Tx: DefaultTx, Rx: DefaultRx,
+            Cmd: DefaultCmd, Tail: DefaultTail, Auto: DefaultAuto),
+
+        new(
+            Name: "iOS 深色",
+            Badge: "新",
+            MainBg: "#111114", TerminalBg: "#111114", ChartBg: "#111114", TemplateBg: "#111114",
+            TermContentBg: "#0E0E11", TermText: "#E2E5EC", TermMuted: "#8E8E93",
+            Panel: "#1C1C1F", InputBg: "#252529", SelBg: "#252529", SubCard: "#242428",
+            ButtonBg: "#2C2C30", Border: "#1CFFFFFF", ControlBorder: "#2EFFFFFF", Separator: "#14FFFFFF",
+            Fill: "#3D787880", Fill2: "#57787880", SegBg: "#3D767680", SegActive: "#3A3A3E",
+            SwOff: "#39393D", SwOn: "#30D158", BarBg: "#E01C1C1F", PopBg: "#222226",
+            Text: "#F5F5F7", Muted: "#98989F", Accent: "#0A84FF", AccentFg: "#FFFFFF",
+            TintText: "#66B8FF", TintBg: "#380A84FF", Hover: "#10FFFFFF", Selected: "#470A84FF",
+            Ok: "#30D158", Err: "#FF5449", Warn: "#FF9F0A", Tx: "#5AC8FA", Rx: "#F2F2F7",
+            Cmd: "#C878FF", Tail: "#FFB340", Auto: "#FF5C8D"),
+
+        new(
+            Name: "经典浅色",
+            Badge: "",
+            MainBg: "#F4F4F4", TerminalBg: "#F4F4F4", ChartBg: "#F4F4F4", TemplateBg: "#F4F4F4",
+            TermContentBg: "#1E1E1E", TermText: "#D4D4D4", TermMuted: "#8A8A8A",
+            Panel: "#FFFFFF", InputBg: "#FFFFFF", SelBg: "#FFFFFF", SubCard: "#F7F7F7",
+            ButtonBg: "#F0F0F0", Border: "#D4D4D4", ControlBorder: "#BCBCBC", Separator: "#E5E5E5",
+            Fill: "#ECECEE", Fill2: "#E0E2E6", SegBg: "#E6E7EA", SegActive: "#FFFFFF",
+            SwOff: "#CCCCCC", SwOn: "#34C759", BarBg: "#F6F6F6", PopBg: "#FFFFFF",
+            Text: "#1E1E1E", Muted: "#5A5A5A", Accent: "#0078D7", AccentFg: "#FFFFFF",
+            TintText: "#0078D7", TintBg: "#210078D7", Hover: "#E8F2FC", Selected: "#CFE4FA",
+            Ok: "#2E7D32", Err: "#C62828", Warn: "#C87A00", Tx: "#0078D7", Rx: "#1E1E1E",
+            Cmd: "#8E24AA", Tail: "#B35900", Auto: "#AD1457"),
+
+        new(
+            Name: "深色夜间",
+            Badge: "",
+            MainBg: "#232326", TerminalBg: "#232326", ChartBg: "#232326", TemplateBg: "#232326",
+            TermContentBg: "#1E1E1E", TermText: "#DCDCDC", TermMuted: "#909098",
+            Panel: "#2D2D30", InputBg: "#252529", SelBg: "#252529", SubCard: "#26262A",
+            ButtonBg: "#3E3E42", Border: "#424248", ControlBorder: "#56565E", Separator: "#38383E",
+            Fill: "#3A3A40", Fill2: "#484850", SegBg: "#36363C", SegActive: "#4E4E56",
+            SwOff: "#4A4A52", SwOn: "#30D158", BarBg: "#2A2A2E", PopBg: "#2E2E33",
+            Text: "#E8E8E8", Muted: "#A0A0A8", Accent: "#0A84FF", AccentFg: "#FFFFFF",
+            TintText: "#58A6FF", TintBg: "#380A84FF", Hover: "#38414C", Selected: "#264F78",
+            Ok: "#4EC97A", Err: "#F14C4C", Warn: "#E5A50A", Tx: "#58A6FF", Rx: "#E8E8E8",
+            Cmd: "#C586C0", Tail: "#CE9178", Auto: "#F48FB1"),
+
+        new(
+            Name: "护眼绿",
+            Badge: "",
+            MainBg: "#E6F2E6", TerminalBg: "#E6F2E6", ChartBg: "#E6F2E6", TemplateBg: "#E6F2E6",
+            TermContentBg: "#1E1E1E", TermText: "#D8E2D8", TermMuted: "#8CA08E",
+            Panel: "#F4FBF4", InputBg: "#F8FDF8", SelBg: "#F8FDF8", SubCard: "#EBF6EB",
+            ButtonBg: "#DCECDC", Border: "#B2D4B5", ControlBorder: "#8EBC93", Separator: "#D0E6D2",
+            Fill: "#DFEFDF", Fill2: "#CFE5D0", SegBg: "#D8EAD9", SegActive: "#F7FDF7",
+            SwOff: "#B8D4BA", SwOn: "#28A745", BarBg: "#EDF7ED", PopBg: "#F4FBF4",
+            Text: "#1C361E", Muted: "#537356", Accent: "#28A745", AccentFg: "#FFFFFF",
+            TintText: "#1F883D", TintBg: "#2428A745", Hover: "#D5ECD6", Selected: "#BEE0C0",
+            Ok: "#1E7B3C", Err: "#C92A2A", Warn: "#C27D00", Tx: "#1F6FB2", Rx: "#1C361E",
+            Cmd: "#7B3FA0", Tail: "#9A5B00", Auto: "#A4336B"),
+
+        new(
+            Name: "高对比",
+            Badge: "",
+            MainBg: "#000000", TerminalBg: "#000000", ChartBg: "#000000", TemplateBg: "#000000",
+            TermContentBg: "#000000", TermText: "#FFFFFF", TermMuted: "#C8C8C8",
+            Panel: "#0A0A0A", InputBg: "#000000", SelBg: "#000000", SubCard: "#121212",
+            ButtonBg: "#1A1A1A", Border: "#FFFFFF", ControlBorder: "#FFFFFF", Separator: "#666666",
+            Fill: "#1F1F1F", Fill2: "#333333", SegBg: "#1A1A1A", SegActive: "#005A9E",
+            SwOff: "#444444", SwOn: "#30D158", BarBg: "#000000", PopBg: "#0A0A0A",
+            Text: "#FFFFFF", Muted: "#D0D0D0", Accent: "#0A95FF", AccentFg: "#FFFFFF",
+            TintText: "#66C2FF", TintBg: "#520A95FF", Hover: "#1F3A52", Selected: "#005A9E",
+            Ok: "#3FF23F", Err: "#FF5C5C", Warn: "#FFD700", Tx: "#4FC3FF", Rx: "#FFFFFF",
+            Cmd: "#FF7BFF", Tail: "#FFB86B", Auto: "#FF8AD8"),
+    };
+
+    /// <summary>外观面板 8 色强调色环。</summary>
+    public static (string Name, string Hex)[] AccentSwatches { get; } =
+    {
+        ("系统蓝", "#007AFF"), ("靛紫", "#5856D6"), ("紫罗兰", "#AF52DE"), ("玫红", "#FF2D55"),
+        ("珊瑚橙", "#FF9500"), ("翡翠绿", "#34C759"), ("青碧", "#00A6D6"), ("石墨", "#636366"),
+    };
+
+    /// <summary>精细调色 & 快捷取色 8 色常用色环。</summary>
+    public static (string Name, string Hex)[] QuickSwatches { get; } =
+    {
+        ("系统蓝", "#007AFF"), ("天青", "#00A6D6"), ("紫罗兰", "#AF52DE"), ("玫红", "#FF2D55"),
+        ("琥珀橙", "#FF9500"), ("翡翠绿", "#34C759"), ("墨黑", "#1C1C1E"), ("纯白", "#FFFFFF"),
+    };
+
+    /// <summary>精细调色 4 分类 × 26 项令牌定义（精确对齐 ui-mockup.html v32）。</summary>
+    public static PaletteCategory[] PaletteCategories { get; } =
+    {
+        new("win", "窗口", new[]
+        {
+            new PaletteTokenItem(nameof(MainBgHex), "主窗口背景"),
+            new PaletteTokenItem(nameof(TerminalBgHex), "终端窗背景"),
+            new PaletteTokenItem(nameof(ChartBgHex), "图表窗背景"),
+            new PaletteTokenItem(nameof(TemplateBgHex), "模板窗背景"),
+            new PaletteTokenItem(nameof(TermContentBgHex), "终端内容底"),
+        }),
+        new("ctrl", "控件", new[]
+        {
+            new PaletteTokenItem(nameof(PanelHex), "面板 / 卡片"),
+            new PaletteTokenItem(nameof(InputBgHex), "输入框底色"),
+            new PaletteTokenItem(nameof(SelBgHex), "下拉框底色"),
+            new PaletteTokenItem(nameof(ButtonBgHex), "按钮底色"),
+            new PaletteTokenItem(nameof(BorderHex), "边框 / 分割"),
+        }),
+        new("text", "文字", new[]
+        {
+            new PaletteTokenItem(nameof(TextHex), "正文文字"),
+            new PaletteTokenItem(nameof(MutedHex), "次要文字"),
+            new PaletteTokenItem(nameof(TermTextHex), "终端正文"),
+            new PaletteTokenItem(nameof(TermMutedHex), "终端弱化字"),
+            new PaletteTokenItem(nameof(AccentHex), "强调色"),
+            new PaletteTokenItem(nameof(AccentFgHex), "高亮按钮字"),
+            new PaletteTokenItem(nameof(HoverHex), "悬停高亮"),
+            new PaletteTokenItem(nameof(SelectedHex), "选中高亮"),
+        }),
+        new("data", "数据", new[]
+        {
+            new PaletteTokenItem(nameof(TxHex), "发送行 TX"),
+            new PaletteTokenItem(nameof(RxHex), "接收行 RX"),
+            new PaletteTokenItem(nameof(AutoHex), "自动应答"),
+            new PaletteTokenItem(nameof(CmdHex), "命令字节"),
+            new PaletteTokenItem(nameof(TailHex), "校验字节"),
+            new PaletteTokenItem(nameof(OkHex), "连接 / 通过"),
+            new PaletteTokenItem(nameof(WarnHex), "警告 / TX波"),
+            new PaletteTokenItem(nameof(ErrHex), "错误 / 断开"),
+        }),
+    };
+
+    /// <summary>整套应用预设主题。</summary>
+    public void ApplyPreset(AppearancePreset p)
+    {
+        _basePreset = p;
+        _batchUpdating = true;
+        try
+        {
+            MainBgHex = p.MainBg;
+            TerminalBgHex = p.TerminalBg;
+            ChartBgHex = p.ChartBg;
+            TemplateBgHex = p.TemplateBg;
+            TermContentBgHex = p.TermContentBg;
+            TermTextHex = p.TermText;
+            TermMutedHex = p.TermMuted;
+
+            PanelHex = p.Panel;
+            InputBgHex = p.InputBg;
+            SelBgHex = p.SelBg;
+            SubCardHex = p.SubCard;
+            ButtonBgHex = p.ButtonBg;
+            BorderHex = p.Border;
+            ControlBorderHex = p.ControlBorder;
+            SeparatorHex = p.Separator;
+            FillHex = p.Fill;
+            Fill2Hex = p.Fill2;
+            SegBgHex = p.SegBg;
+            SegActiveHex = p.SegActive;
+            SwOffHex = p.SwOff;
+            SwOnHex = p.SwOn;
+            BarBgHex = p.BarBg;
+            PopBgHex = p.PopBg;
+
+            TextHex = p.Text;
+            MutedHex = p.Muted;
+            AccentHex = p.Accent;
+            AccentFgHex = p.AccentFg;
+            TintTextHex = p.TintText;
+            TintBgHex = p.TintBg;
+            HoverHex = p.Hover;
+            SelectedHex = p.Selected;
+
+            OkHex = p.Ok;
+            ErrHex = p.Err;
+            WarnHex = p.Warn;
+            TxHex = p.Tx;
+            RxHex = p.Rx;
+            CmdHex = p.Cmd;
+            TailHex = p.Tail;
+            AutoHex = p.Auto;
+
+            ActivePresetName = p.Name;
+        }
+        finally
+        {
+            _batchUpdating = false;
+        }
+
+        if (Application.Current is not null)
+            ApplyAllToApplication(Application.Current);
+    }
+
+    /// <summary>按预设名查找并应用（忽略旧版后缀差异）。</summary>
+    public bool ApplyPresetByName(string? name)
+    {
+        if (string.IsNullOrWhiteSpace(name)) return false;
+        var p = Presets.FirstOrDefault(x => string.Equals(x.Name, name, StringComparison.OrdinalIgnoreCase));
+        if (p is null) return false;
+        ApplyPreset(p);
+        return true;
+    }
+
+    /// <summary>一键切换强调色：同步联动 AccentHex、TintTextHex、TintBgHex 与 TxHex，兼顾深浅底可读性。</summary>
+    public void ApplyAccent(string accentHex)
+    {
+        if (!TryParseColor(accentHex, out var c)) return;
+        var hex = FormatRgb(c);
+        var dark = IsDarkTheme;
+        var tintText = dark ? Lighten(c, 0.32) : c;
+        var tintBg = Color.FromArgb(dark ? (byte)0x3A : (byte)0x20, c.R, c.G, c.B);
+        var txColor = dark ? Lighten(c, 0.28) : c;
+
+        _batchUpdating = true;
+        try
+        {
+            AccentHex = hex;
+            TintTextHex = FormatRgb(tintText);
+            TintBgHex = FormatColor(tintBg);
+            TxHex = FormatRgb(txColor);
+            HoverHex = FormatColor(Color.FromArgb(dark ? (byte)0x18 : (byte)0x14, c.R, c.G, c.B));
+            SelectedHex = FormatColor(Color.FromArgb(dark ? (byte)0x47 : (byte)0x26, c.R, c.G, c.B));
+        }
+        finally
+        {
+            _batchUpdating = false;
+        }
+
+        if (Application.Current is not null)
+            ApplyAllToApplication(Application.Current);
+    }
+
+    /// <summary>单项恢复为当前基准预设的默认色。</summary>
+    public void ResetToken(string propName)
+    {
+        var def = GetPresetTokenHex(BasePreset, propName);
+        if (def is not null)
+            SetTokenHex(propName, def);
+    }
+
+    /// <summary>整套恢复当前基准预设的默认配色。</summary>
+    public void ResetCurrentTheme() => ApplyPreset(BasePreset);
+
+    /// <summary>读取指定属性名对应的当前色值。</summary>
+    public string GetTokenHex(string propName) => propName switch
+    {
+        nameof(MainBgHex) => MainBgHex,
+        nameof(TerminalBgHex) => TerminalBgHex,
+        nameof(ChartBgHex) => ChartBgHex,
+        nameof(TemplateBgHex) => TemplateBgHex,
+        nameof(TermContentBgHex) => TermContentBgHex,
+        nameof(PanelHex) => PanelHex,
+        nameof(InputBgHex) => InputBgHex,
+        nameof(SelBgHex) => SelBgHex,
+        nameof(SubCardHex) => SubCardHex,
+        nameof(ButtonBgHex) => ButtonBgHex,
+        nameof(BorderHex) => BorderHex,
+        nameof(ControlBorderHex) => ControlBorderHex,
+        nameof(SeparatorHex) => SeparatorHex,
+        nameof(FillHex) => FillHex,
+        nameof(Fill2Hex) => Fill2Hex,
+        nameof(SegBgHex) => SegBgHex,
+        nameof(SegActiveHex) => SegActiveHex,
+        nameof(SwOffHex) => SwOffHex,
+        nameof(SwOnHex) => SwOnHex,
+        nameof(BarBgHex) => BarBgHex,
+        nameof(PopBgHex) => PopBgHex,
+        nameof(TextHex) => TextHex,
+        nameof(MutedHex) => MutedHex,
+        nameof(TermTextHex) => TermTextHex,
+        nameof(TermMutedHex) => TermMutedHex,
+        nameof(AccentHex) => AccentHex,
+        nameof(AccentFgHex) => AccentFgHex,
+        nameof(TintTextHex) => TintTextHex,
+        nameof(TintBgHex) => TintBgHex,
+        nameof(HoverHex) => HoverHex,
+        nameof(SelectedHex) => SelectedHex,
+        nameof(OkHex) => OkHex,
+        nameof(ErrHex) => ErrHex,
+        nameof(WarnHex) => WarnHex,
+        nameof(TxHex) => TxHex,
+        nameof(RxHex) => RxHex,
+        nameof(CmdHex) => CmdHex,
+        nameof(TailHex) => TailHex,
+        nameof(AutoHex) => AutoHex,
+        _ => DefaultAccent,
+    };
+
+    /// <summary>写入指定属性名对应的色值。</summary>
+    public void SetTokenHex(string propName, string hex)
+    {
+        if (!TryParseColor(hex, out _)) return;
+        switch (propName)
+        {
+            case nameof(MainBgHex): MainBgHex = hex; break;
+            case nameof(TerminalBgHex): TerminalBgHex = hex; break;
+            case nameof(ChartBgHex): ChartBgHex = hex; break;
+            case nameof(TemplateBgHex): TemplateBgHex = hex; break;
+            case nameof(TermContentBgHex): TermContentBgHex = hex; break;
+            case nameof(PanelHex): PanelHex = hex; break;
+            case nameof(InputBgHex): InputBgHex = hex; break;
+            case nameof(SelBgHex): SelBgHex = hex; break;
+            case nameof(SubCardHex): SubCardHex = hex; break;
+            case nameof(ButtonBgHex): ButtonBgHex = hex; break;
+            case nameof(BorderHex): BorderHex = hex; break;
+            case nameof(ControlBorderHex): ControlBorderHex = hex; break;
+            case nameof(SeparatorHex): SeparatorHex = hex; break;
+            case nameof(FillHex): FillHex = hex; break;
+            case nameof(Fill2Hex): Fill2Hex = hex; break;
+            case nameof(SegBgHex): SegBgHex = hex; break;
+            case nameof(SegActiveHex): SegActiveHex = hex; break;
+            case nameof(SwOffHex): SwOffHex = hex; break;
+            case nameof(SwOnHex): SwOnHex = hex; break;
+            case nameof(BarBgHex): BarBgHex = hex; break;
+            case nameof(PopBgHex): PopBgHex = hex; break;
+            case nameof(TextHex): TextHex = hex; break;
+            case nameof(MutedHex): MutedHex = hex; break;
+            case nameof(TermTextHex): TermTextHex = hex; break;
+            case nameof(TermMutedHex): TermMutedHex = hex; break;
+            case nameof(AccentHex):
+                ApplyAccent(hex);
+                return;
+            case nameof(AccentFgHex): AccentFgHex = hex; break;
+            case nameof(TintTextHex): TintTextHex = hex; break;
+            case nameof(TintBgHex): TintBgHex = hex; break;
+            case nameof(HoverHex): HoverHex = hex; break;
+            case nameof(SelectedHex): SelectedHex = hex; break;
+            case nameof(OkHex): OkHex = hex; break;
+            case nameof(ErrHex): ErrHex = hex; break;
+            case nameof(WarnHex): WarnHex = hex; break;
+            case nameof(TxHex): TxHex = hex; break;
+            case nameof(RxHex): RxHex = hex; break;
+            case nameof(CmdHex): CmdHex = hex; break;
+            case nameof(TailHex): TailHex = hex; break;
+            case nameof(AutoHex): AutoHex = hex; break;
+        }
+    }
+
+    public static string? GetPresetTokenHex(AppearancePreset p, string propName) => propName switch
+    {
+        nameof(MainBgHex) => p.MainBg,
+        nameof(TerminalBgHex) => p.TerminalBg,
+        nameof(ChartBgHex) => p.ChartBg,
+        nameof(TemplateBgHex) => p.TemplateBg,
+        nameof(TermContentBgHex) => p.TermContentBg,
+        nameof(PanelHex) => p.Panel,
+        nameof(InputBgHex) => p.InputBg,
+        nameof(SelBgHex) => p.SelBg,
+        nameof(SubCardHex) => p.SubCard,
+        nameof(ButtonBgHex) => p.ButtonBg,
+        nameof(BorderHex) => p.Border,
+        nameof(ControlBorderHex) => p.ControlBorder,
+        nameof(SeparatorHex) => p.Separator,
+        nameof(FillHex) => p.Fill,
+        nameof(Fill2Hex) => p.Fill2,
+        nameof(SegBgHex) => p.SegBg,
+        nameof(SegActiveHex) => p.SegActive,
+        nameof(SwOffHex) => p.SwOff,
+        nameof(SwOnHex) => p.SwOn,
+        nameof(BarBgHex) => p.BarBg,
+        nameof(PopBgHex) => p.PopBg,
+        nameof(TextHex) => p.Text,
+        nameof(MutedHex) => p.Muted,
+        nameof(TermTextHex) => p.TermText,
+        nameof(TermMutedHex) => p.TermMuted,
+        nameof(AccentHex) => p.Accent,
+        nameof(AccentFgHex) => p.AccentFg,
+        nameof(TintTextHex) => p.TintText,
+        nameof(TintBgHex) => p.TintBg,
+        nameof(HoverHex) => p.Hover,
+        nameof(SelectedHex) => p.Selected,
+        nameof(OkHex) => p.Ok,
+        nameof(ErrHex) => p.Err,
+        nameof(WarnHex) => p.Warn,
+        nameof(TxHex) => p.Tx,
+        nameof(RxHex) => p.Rx,
+        nameof(CmdHex) => p.Cmd,
+        nameof(TailHex) => p.Tail,
+        nameof(AutoHex) => p.Auto,
+        _ => null,
+    };
+
+    /// <summary>当前色值与某预设核心色全等则返回该预设，否则返回 null（自定义）。</summary>
     public AppearancePreset? MatchPreset()
     {
         foreach (var p in Presets)
+        {
             if (Eq(MainBgHex, p.MainBg) && Eq(TerminalBgHex, p.TerminalBg) && Eq(ChartBgHex, p.ChartBg) &&
                 Eq(TemplateBgHex, p.TemplateBg) && Eq(TermContentBgHex, p.TermContentBg) &&
-                Eq(PanelHex, p.Panel) && Eq(ButtonBgHex, p.ButtonBg) && Eq(BorderHex, p.Border) &&
-                Eq(TextHex, p.Text) && Eq(MutedHex, p.Muted) && Eq(AccentHex, p.Accent) &&
-                Eq(HoverHex, p.Hover) && Eq(SelectedHex, p.Selected))
+                Eq(PanelHex, p.Panel) && Eq(InputBgHex, p.InputBg) && Eq(SelBgHex, p.SelBg) &&
+                Eq(ButtonBgHex, p.ButtonBg) && Eq(BorderHex, p.Border) &&
+                Eq(TextHex, p.Text) && Eq(MutedHex, p.Muted) &&
+                Eq(TermTextHex, p.TermText) && Eq(TermMutedHex, p.TermMuted) &&
+                Eq(AccentHex, p.Accent) && Eq(AccentFgHex, p.AccentFg) &&
+                Eq(HoverHex, p.Hover) && Eq(SelectedHex, p.Selected) &&
+                Eq(TxHex, p.Tx) && Eq(RxHex, p.Rx) && Eq(OkHex, p.Ok) && Eq(ErrHex, p.Err) && Eq(WarnHex, p.Warn))
                 return p;
+        }
         return null;
 
         static bool Eq(string a, string b) => string.Equals(a, b, StringComparison.OrdinalIgnoreCase);
     }
+
+    /// <summary>将全部 26+ 配色画刷与字体资源整实例写入 Application.Resources，实时级联全部 DynamicResource。</summary>
+    public void ApplyAllToApplication(Application app)
+    {
+        var res = app.Resources;
+        SetBrush(res, "BgBrush", MainBgHex);
+        SetBrush(res, "PanelBrush", PanelHex);
+        SetBrush(res, "InputBgBrush", InputBgHex);
+        SetBrush(res, "SelBgBrush", SelBgHex);
+        SetBrush(res, "SubCardBrush", SubCardHex);
+        SetBrush(res, "ButtonBgBrush", ButtonBgHex);
+        SetBrush(res, "BorderBrush", BorderHex);
+        SetBrush(res, "ControlBorderBrush", ControlBorderHex);
+        SetBrush(res, "SeparatorBrush", SeparatorHex);
+        SetBrush(res, "TextBrush", TextHex);
+        SetBrush(res, "MutedBrush", MutedHex);
+        SetBrush(res, "TermBgBrush", TermContentBgHex);
+        SetBrush(res, "TermTextBrush", TermTextHex);
+        SetBrush(res, "TermMutedBrush", TermMutedHex);
+        SetBrush(res, "AccentBrush", AccentHex);
+        SetBrush(res, "AccentFgBrush", AccentFgHex);
+        SetBrush(res, "TintBgBrush", TintBgHex);
+        SetBrush(res, "TintTextBrush", TintTextHex);
+        SetBrush(res, "HoverBrush", HoverHex);
+        SetBrush(res, "SelectedBrush", SelectedHex);
+        SetBrush(res, "FillBrush", FillHex);
+        SetBrush(res, "Fill2Brush", Fill2Hex);
+        SetBrush(res, "SegBgBrush", SegBgHex);
+        SetBrush(res, "SegActiveBrush", SegActiveHex);
+        SetBrush(res, "SwOffBrush", SwOffHex);
+        SetBrush(res, "SwOnBrush", SwOnHex);
+        SetBrush(res, "BarBgBrush", BarBgHex);
+        SetBrush(res, "PopBgBrush", PopBgHex);
+        SetBrush(res, "OkBrush", OkHex);
+        SetBrush(res, "DangerBrush", ErrHex);
+        SetBrush(res, "WarnBrush", WarnHex);
+        SetBrush(res, "TxBrush", TxHex);
+        SetBrush(res, "RxBrush", RxHex);
+        SetBrush(res, "CmdBrush", CmdHex);
+        SetBrush(res, "TailBrush", TailHex);
+        SetBrush(res, "AutoBrush", AutoHex);
+
+        ApplyDerivedBrushes(res);
+        ApplyFontsToApplication(app);
+    }
+
+    /// <summary>按单个属性名增量更新 Application.Resources（用于单色微调时降低开销）。</summary>
+    public void ApplyPropertyToApplication(Application app, string? propertyName)
+    {
+        if (_batchUpdating) return;
+        var res = app.Resources;
+        switch (propertyName)
+        {
+            case nameof(MainBgHex): SetBrush(res, "BgBrush", MainBgHex); ApplyDerivedBrushes(res); break;
+            case nameof(PanelHex): SetBrush(res, "PanelBrush", PanelHex); break;
+            case nameof(InputBgHex): SetBrush(res, "InputBgBrush", InputBgHex); break;
+            case nameof(SelBgHex): SetBrush(res, "SelBgBrush", SelBgHex); break;
+            case nameof(SubCardHex): SetBrush(res, "SubCardBrush", SubCardHex); break;
+            case nameof(ButtonBgHex): SetBrush(res, "ButtonBgBrush", ButtonBgHex); break;
+            case nameof(BorderHex):
+                SetBrush(res, "BorderBrush", BorderHex);
+                SetBrush(res, "ControlBorderBrush", ControlBorderHex);
+                SetBrush(res, "SeparatorBrush", SeparatorHex);
+                ApplyDerivedBrushes(res);
+                break;
+            case nameof(ControlBorderHex): SetBrush(res, "ControlBorderBrush", ControlBorderHex); ApplyDerivedBrushes(res); break;
+            case nameof(SeparatorHex): SetBrush(res, "SeparatorBrush", SeparatorHex); break;
+            case nameof(TextHex): SetBrush(res, "TextBrush", TextHex); break;
+            case nameof(MutedHex): SetBrush(res, "MutedBrush", MutedHex); break;
+            case nameof(TermContentBgHex): SetBrush(res, "TermBgBrush", TermContentBgHex); break;
+            case nameof(TermTextHex): SetBrush(res, "TermTextBrush", TermTextHex); break;
+            case nameof(TermMutedHex): SetBrush(res, "TermMutedBrush", TermMutedHex); break;
+            case nameof(AccentHex): SetBrush(res, "AccentBrush", AccentHex); ApplyDerivedBrushes(res); break;
+            case nameof(AccentFgHex): SetBrush(res, "AccentFgBrush", AccentFgHex); break;
+            case nameof(TintBgHex): SetBrush(res, "TintBgBrush", TintBgHex); break;
+            case nameof(TintTextHex): SetBrush(res, "TintTextBrush", TintTextHex); break;
+            case nameof(HoverHex): SetBrush(res, "HoverBrush", HoverHex); break;
+            case nameof(SelectedHex): SetBrush(res, "SelectedBrush", SelectedHex); break;
+            case nameof(FillHex): SetBrush(res, "FillBrush", FillHex); ApplyDerivedBrushes(res); break;
+            case nameof(Fill2Hex): SetBrush(res, "Fill2Brush", Fill2Hex); break;
+            case nameof(SegBgHex): SetBrush(res, "SegBgBrush", SegBgHex); break;
+            case nameof(SegActiveHex): SetBrush(res, "SegActiveBrush", SegActiveHex); break;
+            case nameof(SwOffHex): SetBrush(res, "SwOffBrush", SwOffHex); break;
+            case nameof(SwOnHex): SetBrush(res, "SwOnBrush", SwOnHex); break;
+            case nameof(BarBgHex): SetBrush(res, "BarBgBrush", BarBgHex); break;
+            case nameof(PopBgHex): SetBrush(res, "PopBgBrush", PopBgHex); break;
+            case nameof(OkHex): SetBrush(res, "OkBrush", OkHex); ApplyDerivedBrushes(res); break;
+            case nameof(ErrHex): SetBrush(res, "DangerBrush", ErrHex); ApplyDerivedBrushes(res); break;
+            case nameof(WarnHex): SetBrush(res, "WarnBrush", WarnHex); break;
+            case nameof(TxHex): SetBrush(res, "TxBrush", TxHex); break;
+            case nameof(RxHex): SetBrush(res, "RxBrush", RxHex); break;
+            case nameof(CmdHex): SetBrush(res, "CmdBrush", CmdHex); break;
+            case nameof(TailHex): SetBrush(res, "TailBrush", TailHex); break;
+            case nameof(AutoHex): SetBrush(res, "AutoBrush", AutoHex); break;
+            case nameof(UiFontFamily):
+            case nameof(UiFontSize):
+                ApplyFontsToApplication(app);
+                break;
+        }
+    }
+
+    public void ApplyFontsToApplication(Application app)
+    {
+        var res = app.Resources;
+        var name = UiFontFamily.Trim();
+        if (name.Length > 0 && IsKnownFont(name))
+        {
+            var font = new FontFamily(name);
+            res["UiFontFamily"] = font;
+            res["MonoFont"] = font;
+        }
+        else
+        {
+            res.Remove("UiFontFamily");
+            res["MonoFont"] = DefaultMonoFont;
+        }
+
+        if (double.TryParse(UiFontSize.Trim(), out var size) && size is >= 6 and <= 72)
+            res["UiFontSize"] = size;
+        else
+            res["UiFontSize"] = DefaultUiFontSizeValue;
+    }
+
+    /// <summary>解析当前生效的字号（空串时返回 13.0）。</summary>
+    public double EffectiveFontSize
+        => double.TryParse(UiFontSize.Trim(), out var s) && s is >= 6 and <= 72 ? s : DefaultUiFontSizeValue;
+
+    /// <summary>将含透明通道的色值与面板底色合成不透明 #RRGGBB（用于 HSV 取色器初始化）。</summary>
+    public Color ResolveOpaqueColor(string hex)
+    {
+        var c = ParseColorOrDefault(hex, Colors.DodgerBlue);
+        if (c.A == 255) return c;
+        var bg = ParseColorOrDefault(PanelHex, Colors.White);
+        double a = c.A / 255.0;
+        return Color.FromRgb(
+            (byte)Math.Clamp(Math.Round(c.R * a + bg.R * (1 - a)), 0, 255),
+            (byte)Math.Clamp(Math.Round(c.G * a + bg.G * (1 - a)), 0, 255),
+            (byte)Math.Clamp(Math.Round(c.B * a + bg.B * (1 - a)), 0, 255));
+    }
+
+    private void ApplyDerivedBrushes(ResourceDictionary res)
+    {
+        var acc = ParseColorOrDefault(AccentHex, Color.FromRgb(0, 122, 255));
+        var ok = ParseColorOrDefault(OkHex, Color.FromRgb(40, 167, 69));
+        var err = ParseColorOrDefault(ErrHex, Color.FromRgb(255, 59, 48));
+        var dark = IsDarkTheme;
+
+        res["AccentGlowBrush"] = CreateFrozenBrush(Color.FromArgb(dark ? (byte)0x42 : (byte)0x2E, acc.R, acc.G, acc.B));
+        res["LiveBorderBrush"] = CreateFrozenBrush(Color.FromArgb(dark ? (byte)0xB0 : (byte)0x9E, ok.R, ok.G, ok.B));
+        res["LiveGlowBrush"] = CreateFrozenBrush(Color.FromArgb(dark ? (byte)0x30 : (byte)0x22, ok.R, ok.G, ok.B));
+        res["OkBgBrush"] = CreateFrozenBrush(Color.FromArgb(dark ? (byte)0x34 : (byte)0x20, ok.R, ok.G, ok.B));
+        res["DangerBgBrush"] = CreateFrozenBrush(Color.FromArgb(dark ? (byte)0x34 : (byte)0x1E, err.R, err.G, err.B));
+        res["AgyBgBrush"] = CreateFrozenBrush(dark
+            ? Color.FromArgb(0x10, 255, 255, 255)
+            : Color.FromArgb(0x0D, 118, 118, 128));
+        res["AgyHoverBrush"] = CreateFrozenBrush(dark
+            ? Color.FromArgb(0x24, 255, 255, 255)
+            : Color.FromArgb(0x21, 118, 118, 128));
+    }
+
+    private static void SetBrush(ResourceDictionary res, string key, string hex)
+    {
+        if (TryParseColor(hex, out var c))
+            res[key] = CreateFrozenBrush(c);
+    }
+
+    private static SolidColorBrush CreateFrozenBrush(Color c)
+    {
+        var b = new SolidColorBrush(c);
+        b.Freeze();
+        return b;
+    }
+
+    private static bool IsKnownFont(string name)
+        => Fonts.SystemFontFamilies.Any(f => string.Equals(f.Source, name, StringComparison.OrdinalIgnoreCase));
+
+    public static bool TryParseColor(string? hex, out Color color)
+    {
+        if (string.IsNullOrWhiteSpace(hex))
+        {
+            color = default;
+            return false;
+        }
+        try
+        {
+            color = (Color)ColorConverter.ConvertFromString(hex.Trim());
+            return true;
+        }
+        catch
+        {
+            color = default;
+            return false;
+        }
+    }
+
+    public static Color ParseColorOrDefault(string? hex, Color fallback)
+        => TryParseColor(hex, out var c) ? c : fallback;
+
+    public static string FormatRgb(Color c) => $"#{c.R:X2}{c.G:X2}{c.B:X2}";
+
+    public static string FormatColor(Color c)
+        => c.A == 255 ? $"#{c.R:X2}{c.G:X2}{c.B:X2}" : $"#{c.A:X2}{c.R:X2}{c.G:X2}{c.B:X2}";
+
+    public static Color Darken(Color c, double factor)
+        => Color.FromRgb(
+            (byte)Math.Clamp(Math.Round(c.R * (1 - factor)), 0, 255),
+            (byte)Math.Clamp(Math.Round(c.G * (1 - factor)), 0, 255),
+            (byte)Math.Clamp(Math.Round(c.B * (1 - factor)), 0, 255));
+
+    public static Color Lighten(Color c, double factor)
+        => Color.FromRgb(
+            (byte)Math.Clamp(Math.Round(c.R + (255 - c.R) * factor), 0, 255),
+            (byte)Math.Clamp(Math.Round(c.G + (255 - c.G) * factor), 0, 255),
+            (byte)Math.Clamp(Math.Round(c.B + (255 - c.B) * factor), 0, 255));
 }
 
-/// <summary>外观预设主题：13 项色值整套打包（4 窗口背景 + 终端内容底色 + 8 控件色）。</summary>
+/// <summary>外观预设主题：完整打包 6 套主题的全部窗口、控件、文字与数据色。</summary>
 public sealed record AppearancePreset(
     string Name,
-    string MainBg, string TerminalBg, string ChartBg, string TemplateBg, string TermContentBg,
-    string Panel, string ButtonBg, string Border, string Text, string Muted, string Accent,
-    string Hover, string Selected);
+    string Badge,
+    string MainBg, string TerminalBg, string ChartBg, string TemplateBg,
+    string TermContentBg, string TermText, string TermMuted,
+    string Panel, string InputBg, string SelBg, string SubCard,
+    string ButtonBg, string Border, string ControlBorder, string Separator,
+    string Fill, string Fill2, string SegBg, string SegActive,
+    string SwOff, string SwOn, string BarBg, string PopBg,
+    string Text, string Muted, string Accent, string AccentFg,
+    string TintText, string TintBg, string Hover, string Selected,
+    string Ok, string Err, string Warn, string Tx, string Rx,
+    string Cmd, string Tail, string Auto);
+
+/// <summary>精细调色分类。</summary>
+public sealed record PaletteCategory(string Key, string Label, PaletteTokenItem[] Items);
+
+/// <summary>精细调色单项。</summary>
+public sealed record PaletteTokenItem(string PropertyName, string Label);

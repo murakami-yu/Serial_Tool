@@ -7,6 +7,10 @@
 $ErrorActionPreference = "Stop"
 Set-Location (Join-Path $PSScriptRoot "..")
 
+$dotnet = (Get-Command dotnet -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source -First 1)
+if (-not $dotnet -and (Test-Path "C:\Program Files\dotnet\dotnet.exe")) { $dotnet = "C:\Program Files\dotnet\dotnet.exe" }
+if (-not $dotnet) { throw "找不到 dotnet CLI" }
+
 # 版本号唯一来源 = csproj <Version>（exe 文件版本号随之一致）
 $csprojPath = "src/SerialTool.App/SerialTool.App.csproj"
 $version = ([xml](Get-Content $csprojPath -Encoding UTF8)).Project.PropertyGroup.Version | Select-Object -First 1
@@ -19,7 +23,7 @@ if (Test-Path $dest) {
     Write-Host "dist/v$version 已存在 → 改发布到 $dest（不覆盖历史版本）" -ForegroundColor Yellow
 }
 
-dotnet publish src/SerialTool.App `
+& $dotnet publish src/SerialTool.App `
   -c Release -r win-x64 --self-contained `
   -p:PublishSingleFile=true `
   -p:EnableCompressionInSingleFile=true `

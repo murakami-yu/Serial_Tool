@@ -11,6 +11,7 @@ public partial class HostKeyConfirmWindow : Window
     public HostKeyConfirmWindow(SshHostKeyChallenge challenge)
     {
         InitializeComponent();
+        Services.WindowChromeHelper.EnableRoundedCorners(this);
         _challenge = challenge;
         DataContext = challenge;
 

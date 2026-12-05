@@ -3,78 +3,95 @@
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         xmlns:s="clr-namespace:SerialTool.App.Services"
         Title="新建 SSH 会话" SizeToContent="WidthAndHeight"
-        Background="{Binding Source={x:Static s:Appearance.Instance}, Path=MainBgHex, Converter={StaticResource HexToBrush}}" WindowStartupLocation="CenterOwner"
+        Background="{Binding Source={x:Static s:Appearance.Instance}, Path=MainBgHex, Converter={StaticResource HexToBrush}}"
+        WindowStartupLocation="CenterOwner"
         FontFamily="{DynamicResource UiFontFamily}" FontSize="{DynamicResource UiFontSize}"
-        ResizeMode="NoResize" ShowInTaskbar="False">
+        Foreground="{DynamicResource TextBrush}"
+        ResizeMode="NoResize" ShowInTaskbar="False"
+        UseLayoutRounding="True" SnapsToDevicePixels="True">
 
     <!-- 终端窗「+ SSH」入口：独立会话连接（与主面板连接互不影响）。
          「保存到会话列表」勾选后按名称写入 Config/terminal_sessions.json（凭据不落盘） -->
 
-    <StackPanel Margin="16" Width="360">
-        <Grid>
-            <Grid.ColumnDefinitions>
-                <ColumnDefinition Width="Auto"/>
-                <ColumnDefinition Width="*"/>
-            </Grid.ColumnDefinitions>
-            <Grid.RowDefinitions>
-                <RowDefinition Height="Auto"/>
-                <RowDefinition Height="Auto"/>
-                <RowDefinition Height="Auto"/>
-                <RowDefinition Height="Auto"/>
-            </Grid.RowDefinitions>
+    <StackPanel Margin="14" Width="388">
+        <Border Style="{StaticResource CardBorder}" Padding="14,12">
+            <StackPanel>
+                <Grid>
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="52"/>
+                        <ColumnDefinition Width="*"/>
+                    </Grid.ColumnDefinitions>
+                    <Grid.RowDefinitions>
+                        <RowDefinition Height="Auto"/>
+                        <RowDefinition Height="Auto"/>
+                        <RowDefinition Height="Auto"/>
+                        <RowDefinition Height="Auto"/>
+                    </Grid.RowDefinitions>
 
-            <TextBlock Grid.Row="0" Grid.Column="0" Text="名称" VerticalAlignment="Center"
-                       Foreground="{DynamicResource MutedBrush}"/>
-            <TextBox x:Name="NameBox" Grid.Row="0" Grid.Column="1" Margin="12,4,0,4" VerticalAlignment="Center"
-                     ToolTip="保存到会话列表时使用的显示名（留空则用 user@host）"/>
+                    <TextBlock Grid.Row="0" Grid.Column="0" Text="名称" VerticalAlignment="Center"
+                               Foreground="{DynamicResource MutedBrush}"/>
+                    <TextBox x:Name="NameBox" Grid.Row="0" Grid.Column="1" Height="30" Margin="8,4,0,4"
+                             Style="{StaticResource LeftTextBox}" VerticalAlignment="Center"
+                             ToolTip="保存到会话列表时使用的显示名（留空则用 user@host）"/>
 
-            <TextBlock Grid.Row="1" Grid.Column="0" Text="主机" VerticalAlignment="Center"
-                       Foreground="{DynamicResource MutedBrush}"/>
-            <DockPanel Grid.Row="1" Grid.Column="1" Margin="12,4,0,4">
-                <TextBox x:Name="PortBox" DockPanel.Dock="Right" Width="56" VerticalAlignment="Center"/>
-                <TextBlock DockPanel.Dock="Right" Text="端口" Margin="0,0,6,0" VerticalAlignment="Center"
-                           Foreground="{DynamicResource MutedBrush}"/>
-                <TextBox x:Name="HostBox" VerticalAlignment="Center" MinWidth="150"/>
-            </DockPanel>
+                    <TextBlock Grid.Row="1" Grid.Column="0" Text="主机" VerticalAlignment="Center"
+                               Foreground="{DynamicResource MutedBrush}"/>
+                    <DockPanel Grid.Row="1" Grid.Column="1" Margin="8,4,0,4">
+                        <TextBox x:Name="PortBox" DockPanel.Dock="Right" Width="62" Height="30"
+                                 Style="{StaticResource Mono}" VerticalAlignment="Center"/>
+                        <TextBlock DockPanel.Dock="Right" Text="端口" Margin="10,0,6,0" VerticalAlignment="Center"
+                                   Foreground="{DynamicResource MutedBrush}"/>
+                        <TextBox x:Name="HostBox" Height="30" Style="{StaticResource LeftTextBox}"
+                                 VerticalAlignment="Center" MinWidth="140"/>
+                    </DockPanel>
 
-            <TextBlock Grid.Row="2" Grid.Column="0" Text="用户名" VerticalAlignment="Center"
-                       Foreground="{DynamicResource MutedBrush}"/>
-            <TextBox x:Name="UserBox" Grid.Row="2" Grid.Column="1" Margin="12,4,0,4" VerticalAlignment="Center"/>
+                    <TextBlock Grid.Row="2" Grid.Column="0" Text="用户名" VerticalAlignment="Center"
+                               Foreground="{DynamicResource MutedBrush}"/>
+                    <TextBox x:Name="UserBox" Grid.Row="2" Grid.Column="1" Height="30" Margin="8,4,0,4"
+                             Style="{StaticResource LeftTextBox}" VerticalAlignment="Center"/>
 
-            <TextBlock Grid.Row="3" Grid.Column="0" Text="认证" VerticalAlignment="Center"
-                       Foreground="{DynamicResource MutedBrush}"/>
-            <DockPanel Grid.Row="3" Grid.Column="1" Margin="12,4,0,4">
-                <ComboBox x:Name="AuthBox" DockPanel.Dock="Right" Width="76" VerticalAlignment="Center"
-                          SelectionChanged="AuthBox_SelectionChanged">
-                    <ComboBoxItem Content="密码" IsSelected="True"/>
-                    <ComboBoxItem Content="私钥"/>
-                </ComboBox>
-                <PasswordBox x:Name="PasswordBox" VerticalAlignment="Center" MinWidth="120"/>
-            </DockPanel>
-        </Grid>
+                    <TextBlock Grid.Row="3" Grid.Column="0" Text="认证" VerticalAlignment="Center"
+                               Foreground="{DynamicResource MutedBrush}"/>
+                    <DockPanel Grid.Row="3" Grid.Column="1" Margin="8,4,0,4">
+                        <ComboBox x:Name="AuthBox" DockPanel.Dock="Right" Width="82" Height="30" MinWidth="0"
+                                  Margin="8,0,0,0" VerticalAlignment="Center"
+                                  SelectionChanged="AuthBox_SelectionChanged">
+                            <ComboBoxItem Content="密码" IsSelected="True"/>
+                            <ComboBoxItem Content="私钥"/>
+                        </ComboBox>
+                        <PasswordBox x:Name="PasswordBox" Height="30" VerticalAlignment="Center" MinWidth="120"/>
+                    </DockPanel>
+                </Grid>
 
-        <!-- 私钥明细（认证=私钥时显示） -->
-        <DockPanel x:Name="KeyPanel" Margin="0,6,0,0" Visibility="Collapsed">
-            <TextBlock Text="私钥" VerticalAlignment="Center" Foreground="{DynamicResource MutedBrush}"/>
-            <StackPanel DockPanel.Dock="Right" Orientation="Horizontal">
-                <TextBlock Text="口令" VerticalAlignment="Center" Margin="10,0,0,0"
-                           Foreground="{DynamicResource MutedBrush}"/>
-                <PasswordBox x:Name="KeyPassBox" Width="86" Margin="4,0,0,0" VerticalAlignment="Center"
-                             ToolTip="私钥口令（无口令可留空，不落盘）"/>
+                <!-- 私钥明细（认证=私钥时显示） -->
+                <DockPanel x:Name="KeyPanel" Margin="0,8,0,0" Visibility="Collapsed">
+                    <TextBlock Text="私钥" Width="52" VerticalAlignment="Center" Foreground="{DynamicResource MutedBrush}"/>
+                    <StackPanel DockPanel.Dock="Right" Orientation="Horizontal">
+                        <TextBlock Text="口令" VerticalAlignment="Center" Margin="8,0,5,0"
+                                   Foreground="{DynamicResource MutedBrush}"/>
+                        <PasswordBox x:Name="KeyPassBox" Width="82" Height="30" VerticalAlignment="Center"
+                                     ToolTip="私钥口令（无口令可留空，不落盘）"/>
+                    </StackPanel>
+                    <Button DockPanel.Dock="Right" Content="浏览…" Style="{StaticResource TintedButton}"
+                            Height="30" Padding="10,0" Margin="6,0,0,0" VerticalAlignment="Center"
+                            Click="BrowseKey_Click"/>
+                    <TextBox x:Name="KeyBox" Height="30" Margin="8,0,0,0" Style="{StaticResource LeftTextBox}"
+                             VerticalAlignment="Center" MinWidth="80"
+                             ToolTip="私钥文件路径（OpenSSH / PEM；PuTTY .ppk 需转换）"/>
+                </DockPanel>
+
+                <CheckBox x:Name="SaveBox" Style="{StaticResource RoundedCheckBoxStyle}"
+                          Content="保存到会话列表（不含密码/口令）" Margin="0,12,0,0"/>
             </StackPanel>
-            <Button DockPanel.Dock="Right" Content="浏览…" Margin="6,0,0,0" VerticalAlignment="Center"
-                    Click="BrowseKey_Click"/>
-            <TextBox x:Name="KeyBox" Margin="12,0,6,0" VerticalAlignment="Center" MinWidth="80"
-                     ToolTip="私钥文件路径（OpenSSH / PEM；PuTTY .ppk 需转换）"/>
-        </DockPanel>
+        </Border>
 
-        <CheckBox x:Name="SaveBox" Content="保存到会话列表（不含密码/口令）" Margin="0,12,0,0"/>
-
-        <TextBlock x:Name="Err" Foreground="#C00000" Margin="0,8,0,0" Visibility="Collapsed" TextWrapping="Wrap"/>
+        <TextBlock x:Name="Err" Foreground="{DynamicResource DangerBrush}" FontSize="12"
+                   Margin="4,8,4,0" Visibility="Collapsed" TextWrapping="Wrap"/>
 
         <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,12,0,0">
-            <Button Content="连接" IsDefault="True" Click="OnConnect" Width="76"/>
-            <Button Content="取消" IsCancel="True" Margin="8,0,0,0" Width="70"/>
+            <Button Content="取消" Style="{StaticResource GhostButton}" IsCancel="True" Height="32" MinWidth="74"/>
+            <Button Content="连接" Style="{StaticResource PrimaryButton}" IsDefault="True" Click="OnConnect"
+                    Height="32" MinWidth="84" Margin="8,0,0,0"/>
         </StackPanel>
     </StackPanel>
 </Window>

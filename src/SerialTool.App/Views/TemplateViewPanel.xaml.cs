@@ -1,0 +1,1719 @@
+using System.ComponentModel;
+using System.Globalization;
+using System.Text.Json;
+using System.Windows;
+using System.Windows.Controls;
+using System.Windows.Input;
+using System.Windows.Media;
+using System.Windows.Threading;
+using SerialTool.App.Controls;
+using SerialTool.App.Services;
+using SerialTool.App.ViewModels;
+using SerialTool.Core;
+using SerialTool.Core.Checksum;
+using SerialTool.Core.Framing;
+
+namespace SerialTool.App.Views;
+
+/// <summary>
+/// v32 协议工作室内置视图面板（承载于统一主窗「模板」页签）：
+/// 左侧模板列表 + 右侧 5 卡工作室（帧结构解剖图 / 边界约定 / 动态段链+载荷子字段 / 校验规则 / 实时报文测试台）。
+/// </summary>
+public partial class TemplateViewPanel : UserControl, IDisposable
+{
+    private readonly MainViewModel _vm;
+    private readonly List<Border> _fieldRowBorders = new();
+    private readonly DispatcherTimer _pulseTimer;
+
+    private bool _syncingUi;
+    private bool _selfNotifyingTemplates;
+    private bool _disposed;
+    private int _openSubFieldAddIdx = -1;
+    private Border? _pulsingElement;
+    private string _pulsingRestoreBrushKey = "BorderBrush";
+    private Thickness _pulsingRestoreThickness = new(0.75);
+
+    private sealed record OptionItem(string Value, string Label)
+    {
+        public override string ToString() => Label;
+    }
+
+    private static readonly OptionItem[] SegmentKindOptions =
+    {
+        new("addr", "地址/控制 (addr)"),
+        new("cmd", "命令/功能码 (cmd)"),
+        new("length", "长度域 (length)"),
+        new("fixed", "保留/固定 (fixed)"),
+        new("data", "载荷数据 (data)"),
+    };
+
+    private static readonly OptionItem[] LengthScopeOptions =
+    {
+        new("payload", "仅载荷"),
+        new("cmdAndPayload", "命令 + 载荷"),
+        new("total", "整帧总长"),
+    };
+
+    private static readonly OptionItem[] ChecksumOptions =
+    {
+        new("none", "无校验 (none)"),
+        new("xor", "XOR8 异或"),
+        new("sum8", "Sum8 累加和"),
+        new("crc8", "CRC-8"),
+        new("crc16Modbus", "CRC-16 Modbus"),
+        new("crc16Ccitt", "CRC-16 CCITT"),
+        new("crc32", "CRC-32 IEEE"),
+    };
+
+    private static readonly OptionItem[] ChecksumEndianOptions =
+    {
+        new("le", "低字节在前 (LE · Modbus)"),
+        new("be", "高字节在前 (BE · 网络序)"),
+    };
+
+    private static readonly OptionItem[] ChecksumScopeOptions =
+    {
+        new("all", "含帧头 → 校验前"),
+        new("afterHeader", "帧头后 → 校验前"),
+        new("payload", "仅载荷 (Payload)"),
+    };
+
+    private static readonly string[] SubFieldDataTypes =
+    {
+        "u8", "i8", "u16", "i16", "u32", "i32", "f32", "ascii",
+    };
+
+    public TemplateViewPanel(MainViewModel vm)
+    {
+        _vm = vm;
+        InitializeComponent();
+
+        FormatSeg.ItemsSource = new[] { "二进制 HEX", "ASCII 文本" };
+        FramingSeg.ItemsSource = new[] { "长度域", "固定总长", "帧尾定界", "超时分帧" };
+        EndianSeg.ItemsSource = new[] { "大端 BE", "小端 LE" };
+
+        ChecksumCombo.ItemsSource = ChecksumOptions;
+        ChecksumEndianCombo.ItemsSource = ChecksumEndianOptions;
+        ChecksumScopeCombo.ItemsSource = ChecksumScopeOptions;
+
+        _pulseTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(950) };
+        _pulseTimer.Tick += (_, _) => ClearPulse();
+
+        if (_vm.SelectedTemplate is null && _vm.Templates.Count > 0)
+            _vm.SelectedTemplate = _vm.Templates[0];
+
+        _vm.PropertyChanged += OnVmPropertyChanged;
+        _vm.TemplatesChanged += OnVmTemplatesChanged;
+        Appearance.Instance.PropertyChanged += OnAppearanceChanged;
+
+        Loaded += (_, _) => RenderAll(resetTestInput: true);
+        IsVisibleChanged += OnPanelIsVisibleChanged;
+    }
+
+    public void Dispose()
+    {
+        if (_disposed) return;
+        _disposed = true;
+        _pulseTimer.Stop();
+        IsVisibleChanged -= OnPanelIsVisibleChanged;
+        _vm.PropertyChanged -= OnVmPropertyChanged;
+        _vm.TemplatesChanged -= OnVmTemplatesChanged;
+        Appearance.Instance.PropertyChanged -= OnAppearanceChanged;
+
+        // 退出时若所有模板均合法，自动落盘防止未点击保存的实时改动丢失
+        if (_vm.Templates.All(IsTemplateValid))
+            _vm.SaveTemplates();
+    }
+
+    private void OnPanelIsVisibleChanged(object sender, DependencyPropertyChangedEventArgs e)
+    {
+        if (_disposed) return;
+        if (e.NewValue is true)
+        {
+            // 切回模板页签时同步外部（如调试页仲裁胶囊）所做的启用/切换变更
+            if (_vm.SelectedTemplate is null && _vm.Templates.Count > 0)
+                _vm.SelectedTemplate = _vm.Templates[0];
+            RenderAll(resetTestInput: true);
+        }
+        else if (e.NewValue is false)
+        {
+            // 切离模板页签时静默持久化合法模板并重建解析器，实现真正实时同步
+            if (_vm.Templates.All(IsTemplateValid))
+            {
+                _vm.SaveTemplates();
+                _vm.RebuildParser();
+                RaiseTemplatesChangedSafe();
+            }
+        }
+    }
+
+    private static bool IsTemplateValid(FrameTemplate t)
+    {
+        try { t.Validate(); return true; }
+        catch { return false; }
+    }
+
+    private FrameTemplate? Current => _vm.SelectedTemplate;
+
+    private void OnVmPropertyChanged(object? sender, PropertyChangedEventArgs e)
+    {
+        if (_disposed || !IsVisible) return;
+        if (e.PropertyName == nameof(MainViewModel.SelectedTemplate))
+            Dispatcher.BeginInvoke(() => RenderAll(resetTestInput: true));
+    }
+
+    private void OnVmTemplatesChanged(object? sender, EventArgs e)
+    {
+        if (_disposed || _selfNotifyingTemplates || !IsVisible) return;
+        Dispatcher.BeginInvoke(() => RenderAll(resetTestInput: false));
+    }
+
+    private void OnAppearanceChanged(object? sender, PropertyChangedEventArgs e)
+    {
+        if (_disposed) return;
+        Dispatcher.BeginInvoke(() =>
+        {
+            if (_disposed) return;
+            RenderTemplateList();
+            RenderStructureDiagram();
+            RenderTestBench();
+        }, DispatcherPriority.Background);
+    }
+
+    private void RaiseTemplatesChangedSafe()
+    {
+        _selfNotifyingTemplates = true;
+        try { _vm.NotifyTemplatesChanged(); }
+        finally { _selfNotifyingTemplates = false; }
+    }
+
+    // ---------- 整页刷新协调 ----------
+
+    private void RenderAll(bool resetTestInput)
+    {
+        _openSubFieldAddIdx = -1;
+        RenderTemplateList();
+        var t = Current;
+        if (t is null)
+        {
+            StructStrip.Children.Clear();
+            FieldsHost.Children.Clear();
+            BenchSegsHost.Children.Clear();
+            BenchValsHost.Children.Clear();
+            return;
+        }
+
+        _syncingUi = true;
+        try
+        {
+            EnableSwitch.IsChecked = t.Enabled;
+            NameInput.Text = t.Name;
+
+            bool isAscii = string.Equals(t.Format, "ascii", StringComparison.OrdinalIgnoreCase);
+            FormatSeg.SelectedIndex = isAscii ? 1 : 0;
+
+            FramingSeg.SelectedIndex = t.FramingMode switch
+            {
+                "fixed" => 1,
+                "footer" => 2,
+                "timeout" => 3,
+                _ => 0,
+            };
+
+            EndianSeg.SelectedIndex = t.DefaultBigEndian ? 0 : 1;
+
+            HeaderLabel.Text = isAscii ? "帧头 Sync (HEX / 如 24=$)" : "帧头 Sync (HEX)";
+            HeaderInput.Text = t.Header;
+            UpdateBound2Field(t);
+            MaxLenInput.Text = t.MaxFrameLength.ToString(CultureInfo.InvariantCulture);
+
+            SelectOption(ChecksumCombo, t.Checksum, "none");
+            SelectOption(ChecksumEndianCombo, t.ChecksumBigEndian ? "be" : "le", "be");
+            SelectOption(ChecksumScopeCombo, NormalizeScope(t.ChecksumScope), "all");
+            UpdateChecksumControlStates(t);
+
+            if (string.IsNullOrWhiteSpace(t.SampleHex))
+                t.SampleHex = SafeBuildSampleHex(t);
+            if (resetTestInput)
+                TestInput.Text = t.SampleHex;
+        }
+        finally
+        {
+            _syncingUi = false;
+        }
+
+        RenderFields();
+        RenderStructureDiagram();
+        RenderTestBench();
+        SetFooterStatus("协议模板修改实时同步", isError: false);
+    }
+
+    private void UpdateBound2Field(FrameTemplate t)
+    {
+        if (t.FramingMode == "timeout")
+        {
+            Bound2Label.Text = "分帧超时 (ms)";
+            Bound2Input.Text = t.TimeoutMs.ToString(CultureInfo.InvariantCulture);
+            UiProps.SetPlaceholder(Bound2Input, "20");
+        }
+        else
+        {
+            bool req = t.FramingMode == "footer";
+            Bound2Label.Text = req ? "帧尾 Tail (必填 · HEX)" : "帧尾 Tail (可选 · HEX)";
+            Bound2Input.Text = t.Footer;
+            UiProps.SetPlaceholder(Bound2Input, req ? "如 0D 0A 或 ED" : "可留空");
+        }
+    }
+
+    private void UpdateChecksumControlStates(FrameTemplate t)
+    {
+        int ckSize = Checksums.SizeOf(t.ChecksumAlg);
+        ChecksumEndianCombo.IsEnabled = ckSize > 1;
+        ChecksumScopeCombo.IsEnabled = ckSize > 0;
+    }
+
+    private void NotifyLiveSync()
+    {
+        RenderTemplateList();
+        RenderStructureDiagram();
+        RenderTestBench();
+        RaiseTemplatesChangedSafe();
+        if (Current is { } t && IsTemplateValid(t))
+            SetFooterStatus("协议模板修改实时同步", isError: false);
+    }
+
+    private void SetFooterStatus(string text, bool isError)
+    {
+        FooterStatusText.Text = text;
+        FooterStatusText.SetResourceReference(TextBlock.ForegroundProperty, isError ? "DangerBrush" : "MutedBrush");
+    }
+
+    // ---------- 左侧：协议模板列表 ----------
+
+    private void RenderTemplateList()
+    {
+        TemplateListHost.Children.Clear();
+        var cur = Current;
+
+        for (int i = 0; i < _vm.Templates.Count; i++)
+        {
+            var t = _vm.Templates[i];
+            bool selected = ReferenceEquals(t, cur);
+
+            var card = new Border
+            {
+                CornerRadius = new CornerRadius(10),
+                Padding = new Thickness(8, 7, 8, 7),
+                Margin = new Thickness(0, 0, 0, 5),
+                BorderThickness = new Thickness(1),
+                Cursor = Cursors.Hand,
+                SnapsToDevicePixels = true,
+            };
+
+            if (selected)
+            {
+                card.SetResourceReference(Border.BackgroundProperty, "TintBgBrush");
+                card.SetResourceReference(Border.BorderBrushProperty, "AccentBrush");
+            }
+            else
+            {
+                card.Background = Brushes.Transparent;
+                card.BorderBrush = Brushes.Transparent;
+                card.MouseEnter += (_, _) => card.SetResourceReference(Border.BackgroundProperty, "FillBrush");
+                card.MouseLeave += (_, _) => card.Background = Brushes.Transparent;
+            }
+
+            var row = new Grid();
+            row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(8) });
+            row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+
+            var sw = new CheckBox
+            {
+                Style = (Style)FindResource("ToggleSwitchXsStyle"),
+                IsChecked = t.Enabled,
+                VerticalAlignment = VerticalAlignment.Center,
+                ToolTip = t.Enabled ? "停用并行仲裁" : "启用并行仲裁",
+            };
+            sw.PreviewMouseLeftButtonDown += (_, args) => args.Handled = false;
+            sw.Click += (_, args) =>
+            {
+                args.Handled = true;
+                t.Enabled = sw.IsChecked == true;
+                if (ReferenceEquals(t, Current))
+                {
+                    _syncingUi = true;
+                    try { EnableSwitch.IsChecked = t.Enabled; }
+                    finally { _syncingUi = false; }
+                }
+                _vm.SaveTemplates();
+                _vm.RebuildParser();
+                RaiseTemplatesChangedSafe();
+                SetFooterStatus($"模板「{t.Name}」已{(t.Enabled ? "启用" : "停用")}并行仲裁", isError: false);
+            };
+            Grid.SetColumn(sw, 0);
+            row.Children.Add(sw);
+
+            var body = new StackPanel();
+            Grid.SetColumn(body, 2);
+
+            var topGrid = new Grid();
+            topGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            topGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+            var nameTb = new TextBlock
+            {
+                Text = string.IsNullOrWhiteSpace(t.Name) ? "未命名协议" : t.Name,
+                FontWeight = selected ? FontWeights.SemiBold : FontWeights.Medium,
+                FontSize = 12.5,
+                TextTrimming = TextTrimming.CharacterEllipsis,
+                VerticalAlignment = VerticalAlignment.Center,
+            };
+            nameTb.SetResourceReference(TextBlock.ForegroundProperty, selected ? "TintTextBrush" : "TextBrush");
+            Grid.SetColumn(nameTb, 0);
+            topGrid.Children.Add(nameTb);
+
+            bool isAscii = string.Equals(t.Format, "ascii", StringComparison.OrdinalIgnoreCase);
+            var fmtPill = new Border
+            {
+                CornerRadius = new CornerRadius(5),
+                Padding = new Thickness(5, 1, 5, 1),
+                Margin = new Thickness(5, 0, 0, 0),
+                VerticalAlignment = VerticalAlignment.Center,
+            };
+            fmtPill.SetResourceReference(Border.BackgroundProperty, isAscii ? "OkBgBrush" : "TintBgBrush");
+            var fmtTb = new TextBlock
+            {
+                Text = isAscii ? "ASCII" : "BIN",
+                FontSize = 9.5,
+                FontWeight = FontWeights.Bold,
+            };
+            fmtTb.SetResourceReference(TextBlock.ForegroundProperty, isAscii ? "OkBrush" : "TintTextBrush");
+            fmtPill.Child = fmtTb;
+            Grid.SetColumn(fmtPill, 1);
+            topGrid.Children.Add(fmtPill);
+
+            body.Children.Add(topGrid);
+
+            var metaGrid = new Grid { Margin = new Thickness(0, 3, 0, 0) };
+            metaGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            metaGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+
+            var modePill = new Border
+            {
+                CornerRadius = new CornerRadius(4),
+                Padding = new Thickness(5, 1, 5, 1),
+                Margin = new Thickness(0, 0, 5, 0),
+                VerticalAlignment = VerticalAlignment.Center,
+            };
+            modePill.SetResourceReference(Border.BackgroundProperty, "FillBrush");
+            var modeTb = new TextBlock
+            {
+                Text = FormatModeShort(t),
+                FontSize = 10,
+            };
+            modeTb.SetResourceReference(TextBlock.ForegroundProperty, "MutedBrush");
+            modePill.Child = modeTb;
+            Grid.SetColumn(modePill, 0);
+            metaGrid.Children.Add(modePill);
+
+            var sumTb = new TextBlock
+            {
+                Text = $"{(string.IsNullOrWhiteSpace(t.Header) ? "无帧头" : t.Header.Trim())} · {ChecksumShort(t.Checksum)}",
+                FontSize = 10.5,
+                TextTrimming = TextTrimming.CharacterEllipsis,
+                VerticalAlignment = VerticalAlignment.Center,
+            };
+            sumTb.SetResourceReference(TextBlock.FontFamilyProperty, "MonoFont");
+            sumTb.SetResourceReference(TextBlock.ForegroundProperty, "MutedBrush");
+            Grid.SetColumn(sumTb, 1);
+            metaGrid.Children.Add(sumTb);
+
+            body.Children.Add(metaGrid);
+            row.Children.Add(body);
+            card.Child = row;
+
+            card.MouseLeftButtonDown += (_, _) =>
+            {
+                if (!ReferenceEquals(_vm.SelectedTemplate, t))
+                {
+                    _vm.SelectedTemplate = t;
+                    RenderAll(resetTestInput: true);
+                }
+            };
+
+            TemplateListHost.Children.Add(card);
+        }
+    }
+
+    // ---------- 卡片 1：交互式帧结构解剖图 ----------
+
+    private void RenderStructureDiagram()
+    {
+        StructStrip.Children.Clear();
+        var t = Current;
+        if (t is null) return;
+
+        int off = 0;
+        bool varLen = false;
+        string NextOffset(int sz)
+        {
+            if (varLen) return $"变长 · {sz}B";
+            var s = sz == 1 ? $"B{off}" : $"B{off}..{off + sz - 1}";
+            off += sz;
+            return s;
+        }
+
+        var hb = Hex.TryParse(t.Header, out var hBytes) ? hBytes : Array.Empty<byte>();
+        if (hb.Length > 0)
+        {
+            StructStrip.Children.Add(BuildDiagramBlock(
+                "head", NextOffset(hb.Length), "帧头 Sync", $"{hb.Length}B · {Hex.Encode(hb)}",
+                onClick: () => PulseElement(SecBoundary, isSection: true)));
+        }
+
+        var hasLen = t.Fields.Any(x => x.Kind == "length");
+        for (int i = 0; i < t.Fields.Count; i++)
+        {
+            int rowIdx = i;
+            var f = t.Fields[i];
+            if (f.Kind == "data")
+            {
+                bool isFixed = !hasLen && !f.ScanToFooter && t.FramingMode is not ("footer" or "timeout");
+                string offLbl = isFixed && !varLen && f.DataFixedSize >= 0
+                    ? (f.DataFixedSize == 0 ? "0B" : NextOffset(f.DataFixedSize))
+                    : (varLen = true, $"B{off}..N").Item2;
+                string spec = t.FramingMode == "timeout"
+                    ? $"超时 {t.TimeoutMs}ms"
+                    : f.ScanToFooter || t.FramingMode == "footer"
+                        ? "扫描至帧尾"
+                        : isFixed
+                            ? $"定长 {f.DataFixedSize}B"
+                            : "由长度域定界";
+                string title = string.IsNullOrWhiteSpace(f.Label) ? "载荷 Payload" : f.Label;
+                StructStrip.Children.Add(BuildDiagramBlock(
+                    "data", offLbl, title, spec, minWidth: 132,
+                    onClick: () => PulseFieldRow(rowIdx)));
+            }
+            else
+            {
+                int sz = Math.Clamp(f.Size, 1, 4);
+                string extra = f.Kind == "length"
+                    ? $" · {(f.BigEndian ? "BE" : "LE")}"
+                    : (!string.IsNullOrWhiteSpace(f.MatchHex) ? $" · {f.MatchHex.Trim()}" : "");
+                string title = string.IsNullOrWhiteSpace(f.Label) ? FieldKindTitle(f.Kind) : f.Label;
+                StructStrip.Children.Add(BuildDiagramBlock(
+                    f.Kind, NextOffset(sz), title, $"{sz}B{extra}",
+                    onClick: () => PulseFieldRow(rowIdx)));
+            }
+        }
+
+        int ckSize = Checksums.SizeOf(t.ChecksumAlg);
+        if (ckSize > 0)
+        {
+            string ckOff = varLen ? $"尾-{ckSize}B" : NextOffset(ckSize);
+            string ckSpec = ckSize > 1 ? $"{ckSize}B · {(t.ChecksumBigEndian ? "BE" : "LE")}" : $"{ckSize}B";
+            StructStrip.Children.Add(BuildDiagramBlock(
+                "checksum", ckOff, ChecksumShort(t.Checksum), ckSpec,
+                onClick: () => PulseElement(SecChecksum, isSection: true)));
+        }
+
+        var fb = Hex.TryParse(t.Footer, out var fBytes) ? fBytes : Array.Empty<byte>();
+        if (fb.Length > 0)
+        {
+            string fOff = varLen ? $"尾{fb.Length}B" : NextOffset(fb.Length);
+            StructStrip.Children.Add(BuildDiagramBlock(
+                "tail", fOff, "帧尾 Tail", $"{fb.Length}B · {Hex.Encode(fb)}",
+                onClick: () => PulseElement(SecBoundary, isSection: true)));
+        }
+
+        var sample = SafeBuildSampleHex(t);
+        var sampleBytes = Hex.TryParse(sample, out var sb) ? sb.Length : 0;
+        TotalSpanText.Text = t.FramingMode == "fixed" && !varLen
+            ? $"定长 {sampleBytes} B · 上限 {t.MaxFrameLength} B"
+            : $"示例 {sampleBytes} B · 上限 {t.MaxFrameLength} B";
+        ExampleHexText.Text = string.IsNullOrEmpty(sample) ? "（请完善帧头或字段配置）" : sample;
+    }
+
+    private Border BuildDiagramBlock(
+        string kind, string offsetText, string titleText, string specText,
+        Action onClick, double minWidth = 84)
+    {
+        var (fgKey, bgBrush, bdBrush) = ResolveBlockBrushes(kind, isError: false, isOk: false);
+
+        var sp = new StackPanel { HorizontalAlignment = HorizontalAlignment.Center };
+
+        var offTb = new TextBlock
+        {
+            Text = offsetText,
+            FontSize = 10,
+            Opacity = 0.78,
+            HorizontalAlignment = HorizontalAlignment.Center,
+        };
+        offTb.SetResourceReference(TextBlock.FontFamilyProperty, "MonoFont");
+        offTb.SetResourceReference(TextBlock.ForegroundProperty, fgKey);
+        sp.Children.Add(offTb);
+
+        var titleTb = new TextBlock
+        {
+            Text = titleText,
+            FontSize = 12,
+            FontWeight = FontWeights.SemiBold,
+            Margin = new Thickness(0, 1, 0, 1),
+            HorizontalAlignment = HorizontalAlignment.Center,
+        };
+        titleTb.SetResourceReference(TextBlock.ForegroundProperty, fgKey);
+        sp.Children.Add(titleTb);
+
+        var specTb = new TextBlock
+        {
+            Text = specText,
+            FontSize = 10.5,
+            Opacity = 0.92,
+            HorizontalAlignment = HorizontalAlignment.Center,
+        };
+        specTb.SetResourceReference(TextBlock.FontFamilyProperty, "MonoFont");
+        specTb.SetResourceReference(TextBlock.ForegroundProperty, fgKey);
+        sp.Children.Add(specTb);
+
+        var blk = new Border
+        {
+            CornerRadius = new CornerRadius(10),
+            Padding = new Thickness(10, 7, 10, 7),
+            Margin = new Thickness(0, 0, 6, 0),
+            MinWidth = minWidth,
+            Background = bgBrush,
+            BorderBrush = bdBrush,
+            BorderThickness = new Thickness(1),
+            Cursor = Cursors.Hand,
+            ToolTip = "点击定位对应配置项",
+            Child = sp,
+            SnapsToDevicePixels = true,
+        };
+
+        blk.MouseEnter += (_, _) => blk.Opacity = 0.88;
+        blk.MouseLeave += (_, _) => blk.Opacity = 1.0;
+        blk.MouseLeftButtonDown += (_, args) =>
+        {
+            args.Handled = true;
+            onClick();
+        };
+        return blk;
+    }
+
+    private void PulseFieldRow(int rowIdx)
+    {
+        if (rowIdx >= 0 && rowIdx < _fieldRowBorders.Count)
+            PulseElement(_fieldRowBorders[rowIdx], isSection: false);
+        else
+            PulseElement(SecChain, isSection: true);
+    }
+
+    private void PulseElement(Border el, bool isSection)
+    {
+        ClearPulse();
+        el.BringIntoView();
+
+        _pulsingElement = el;
+        _pulsingRestoreBrushKey = isSection ? "BorderBrush" : "SeparatorBrush";
+        _pulsingRestoreThickness = isSection ? new Thickness(0.75) : new Thickness(0, 0, 0, 1);
+
+        el.SetResourceReference(Border.BorderBrushProperty, "AccentBrush");
+        el.BorderThickness = new Thickness(1.6);
+        if (!isSection)
+            el.SetResourceReference(Border.BackgroundProperty, "TintBgBrush");
+
+        _pulseTimer.Stop();
+        _pulseTimer.Start();
+    }
+
+    private void ClearPulse()
+    {
+        _pulseTimer.Stop();
+        if (_pulsingElement is null) return;
+        _pulsingElement.SetResourceReference(Border.BorderBrushProperty, _pulsingRestoreBrushKey);
+        _pulsingElement.BorderThickness = _pulsingRestoreThickness;
+        if (_pulsingRestoreBrushKey == "SeparatorBrush")
+            _pulsingElement.Background = Brushes.Transparent;
+        _pulsingElement = null;
+    }
+
+    // ---------- 卡片 3：帧结构段链（零冗余禁用横杠列） ----------
+
+    private void RenderFields()
+    {
+        FieldsHost.Children.Clear();
+        _fieldRowBorders.Clear();
+        var t = Current;
+        if (t is null) return;
+
+        for (int i = 0; i < t.Fields.Count; i++)
+        {
+            int idx = i;
+            var f = t.Fields[i];
+
+            var rowBorder = new Border
+            {
+                Padding = new Thickness(6, 7, 6, 7),
+                Background = Brushes.Transparent,
+                BorderThickness = new Thickness(0, 0, 0, i < t.Fields.Count - 1 ? 1 : 0),
+                SnapsToDevicePixels = true,
+            };
+            rowBorder.SetResourceReference(Border.BorderBrushProperty, "SeparatorBrush");
+
+            var grid = new Grid();
+            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(52) });
+            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(166) });
+            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(36) });
+
+            var mvPanel = new StackPanel
+            {
+                Orientation = Orientation.Horizontal,
+                HorizontalAlignment = HorizontalAlignment.Center,
+                VerticalAlignment = VerticalAlignment.Center,
+            };
+            var upBtn = MakeMiniIconButton("IcoChevronUp", "上移", i > 0, () => MoveField(idx, -1));
+            var dnBtn = MakeMiniIconButton("IcoChevronDown", "下移", i < t.Fields.Count - 1, () => MoveField(idx, 1));
+            mvPanel.Children.Add(upBtn);
+            mvPanel.Children.Add(dnBtn);
+            Grid.SetColumn(mvPanel, 0);
+            grid.Children.Add(mvPanel);
+
+            var kindBox = new ComboBox
+            {
+                ItemsSource = SegmentKindOptions,
+                Height = 28,
+                MinWidth = 0,
+                Margin = new Thickness(4, 0, 6, 0),
+                VerticalAlignment = VerticalAlignment.Center,
+            };
+            SelectOption(kindBox, f.Kind, "fixed");
+            kindBox.SelectionChanged += (_, _) =>
+            {
+                if (kindBox.SelectedItem is not OptionItem opt || opt.Value == f.Kind) return;
+                f.Kind = opt.Value;
+                if (f.Kind != "data" && f.Size <= 0) f.Size = 1;
+                if (f.Kind == "length") f.BigEndian = t.DefaultBigEndian;
+                if (f.Kind == "data") f.ScanToFooter = t.FramingMode == "footer";
+                _openSubFieldAddIdx = -1;
+                RenderFields();
+                NotifyLiveSync();
+            };
+            Grid.SetColumn(kindBox, 1);
+            grid.Children.Add(kindBox);
+
+            var paramsEl = BuildDynamicFieldParams(t, f, idx);
+            Grid.SetColumn(paramsEl, 2);
+            grid.Children.Add(paramsEl);
+
+            var delBtn = new Button
+            {
+                Style = (Style)FindResource("BorderlessIconButton"),
+                Width = 26,
+                Height = 26,
+                ToolTip = "删除该段",
+                HorizontalAlignment = HorizontalAlignment.Center,
+                VerticalAlignment = VerticalAlignment.Center,
+            };
+            UiProps.SetIconData(delBtn, TryFindResource("IcoTrash") as Geometry);
+            UiProps.SetIconSize(delBtn, 13.5);
+            delBtn.Click += (_, _) =>
+            {
+                if (t.Fields.Count <= 1)
+                {
+                    SetFooterStatus("字段链至少保留 1 个段", isError: true);
+                    return;
+                }
+                t.Fields.RemoveAt(idx);
+                _openSubFieldAddIdx = -1;
+                RenderFields();
+                NotifyLiveSync();
+            };
+            Grid.SetColumn(delBtn, 3);
+            grid.Children.Add(delBtn);
+
+            rowBorder.Child = grid;
+            _fieldRowBorders.Add(rowBorder);
+            FieldsHost.Children.Add(rowBorder);
+        }
+    }
+
+    private FrameworkElement BuildDynamicFieldParams(FrameTemplate t, FrameField f, int idx)
+    {
+        if (f.Kind is "addr" or "fixed")
+        {
+            var wrap = new WrapPanel { VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(4, 0, 4, 0) };
+
+            wrap.Children.Add(MakeInlineLabeledInput("字节数", f.Size.ToString(CultureInfo.InvariantCulture), 46, "B", true, txt =>
+            {
+                if (int.TryParse(txt.Trim(), out var v) && v is >= 1 and <= 4)
+                {
+                    f.Size = v;
+                    NotifyLiveSync();
+                }
+            }));
+
+            wrap.Children.Add(MakeInlineLabeledInput("固定匹配 HEX", f.MatchHex, 88, null, true, txt =>
+            {
+                f.MatchHex = txt.Trim();
+                NotifyLiveSync();
+            }, placeholder: "任意"));
+
+            wrap.Children.Add(MakeInlineLabeledInput("标签", f.Label, 86, null, false, txt =>
+            {
+                f.Label = txt.Trim();
+                NotifyLiveSync();
+            }, placeholder: "可选"));
+
+            return wrap;
+        }
+
+        if (f.Kind == "cmd")
+        {
+            var wrap = new WrapPanel { VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(4, 0, 4, 0) };
+
+            wrap.Children.Add(MakeInlineLabeledInput("字节数", f.Size.ToString(CultureInfo.InvariantCulture), 46, "B", true, txt =>
+            {
+                if (int.TryParse(txt.Trim(), out var v) && v is >= 1 and <= 4)
+                {
+                    f.Size = v;
+                    NotifyLiveSync();
+                }
+            }));
+
+            wrap.Children.Add(MakeInlineLabeledInput("匹配 HEX", f.MatchHex, 76, null, true, txt =>
+            {
+                f.MatchHex = txt.Trim();
+                NotifyLiveSync();
+            }, placeholder: "任意"));
+
+            var hint = new TextBlock
+            {
+                Text = "用于自动应答与字段曲线过滤",
+                FontSize = 11.5,
+                VerticalAlignment = VerticalAlignment.Center,
+                Margin = new Thickness(4, 2, 0, 2),
+            };
+            hint.SetResourceReference(TextBlock.ForegroundProperty, "MutedBrush");
+            wrap.Children.Add(hint);
+
+            return wrap;
+        }
+
+        if (f.Kind == "length")
+        {
+            var wrap = new WrapPanel { VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(4, 0, 4, 0) };
+
+            wrap.Children.Add(MakeInlineLabeledInput("宽", f.Size.ToString(CultureInfo.InvariantCulture), 42, "B", true, txt =>
+            {
+                if (int.TryParse(txt.Trim(), out var v) && v is >= 1 and <= 4)
+                {
+                    f.Size = v;
+                    NotifyLiveSync();
+                }
+            }));
+
+            var beBtn = new Button
+            {
+                Style = (Style)FindResource("AgySubtleButton"),
+                Content = f.BigEndian ? "大端 BE" : "小端 LE",
+                Height = 26,
+                Padding = new Thickness(9, 0, 9, 0),
+                Margin = new Thickness(0, 2, 10, 2),
+                FontSize = 11.5,
+                ToolTip = "点击切换长度域字节序",
+            };
+            beBtn.SetResourceReference(Control.FontFamilyProperty, "MonoFont");
+            beBtn.Click += (_, _) =>
+            {
+                f.BigEndian = !f.BigEndian;
+                beBtn.Content = f.BigEndian ? "大端 BE" : "小端 LE";
+                NotifyLiveSync();
+            };
+            wrap.Children.Add(beBtn);
+
+            var scopePanel = new StackPanel
+            {
+                Orientation = Orientation.Horizontal,
+                VerticalAlignment = VerticalAlignment.Center,
+                Margin = new Thickness(0, 2, 10, 2),
+            };
+            var scopeLbl = new TextBlock { Text = "口径", FontSize = 11.5, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 5, 0) };
+            scopeLbl.SetResourceReference(TextBlock.ForegroundProperty, "MutedBrush");
+            scopePanel.Children.Add(scopeLbl);
+
+            var scopeCombo = new ComboBox
+            {
+                ItemsSource = LengthScopeOptions,
+                Width = 112,
+                Height = 26,
+                MinWidth = 0,
+                FontSize = 11.5,
+            };
+            SelectOption(scopeCombo, NormalizeLengthScope(f.LengthScope), "payload");
+            scopeCombo.SelectionChanged += (_, _) =>
+            {
+                if (scopeCombo.SelectedItem is OptionItem opt)
+                {
+                    f.LengthScope = opt.Value;
+                    NotifyLiveSync();
+                }
+            };
+            scopePanel.Children.Add(scopeCombo);
+            wrap.Children.Add(scopePanel);
+
+            wrap.Children.Add(MakeInlineLabeledInput("补偿", f.LengthOffset.ToString(CultureInfo.InvariantCulture), 46, null, true, txt =>
+            {
+                if (int.TryParse(txt.Trim(), out var v) && v is >= -64 and <= 64)
+                {
+                    f.LengthOffset = v;
+                    NotifyLiveSync();
+                }
+            }));
+
+            return wrap;
+        }
+
+        // data（载荷段）：定界方式说明 + 固定长度输入 + 载荷解析子字段胶囊 + 内联添加表
+        var root = new StackPanel { Margin = new Thickness(4, 0, 4, 0) };
+        var topWrap = new WrapPanel { VerticalAlignment = VerticalAlignment.Center };
+
+        bool hasLength = t.Fields.Any(x => x.Kind == "length");
+        string badgeText = t.FramingMode switch
+        {
+            "fixed" => "按固定载荷长定界",
+            "footer" => string.IsNullOrWhiteSpace(t.Footer) ? "扫描至帧尾" : $"扫描至帧尾 ({t.Footer.Trim()})",
+            "timeout" => $"空闲 {t.TimeoutMs}ms 截断至校验前",
+            _ => hasLength ? "由长度域界定" : (f.ScanToFooter ? "扫描至帧尾" : "固定载荷长"),
+        };
+
+        var badge = new Border
+        {
+            CornerRadius = new CornerRadius(10),
+            Padding = new Thickness(9, 3, 9, 3),
+            Margin = new Thickness(0, 2, 8, 2),
+        };
+        badge.SetResourceReference(Border.BackgroundProperty, "FillBrush");
+        var badgeTb = new TextBlock { Text = badgeText, FontSize = 11.5, FontWeight = FontWeights.Medium };
+        badgeTb.SetResourceReference(TextBlock.ForegroundProperty, "TextBrush");
+        badge.Child = badgeTb;
+        topWrap.Children.Add(badge);
+
+        if (t.FramingMode == "fixed" || (!hasLength && !f.ScanToFooter && t.FramingMode is not ("footer" or "timeout")))
+        {
+            topWrap.Children.Add(MakeInlineLabeledInput("固定长度", f.DataFixedSize.ToString(CultureInfo.InvariantCulture), 48, "B", true, txt =>
+            {
+                if (int.TryParse(txt.Trim(), out var v) && v is >= 0 and <= 4096)
+                {
+                    f.DataFixedSize = v;
+                    NotifyLiveSync();
+                }
+            }));
+        }
+
+        root.Children.Add(topWrap);
+
+        var subBarSep = new Border
+        {
+            BorderThickness = new Thickness(0, 1, 0, 0),
+            Margin = new Thickness(0, 5, 0, 5),
+        };
+        subBarSep.SetResourceReference(Border.BorderBrushProperty, "SeparatorBrush");
+        root.Children.Add(subBarSep);
+
+        var subWrap = new WrapPanel { VerticalAlignment = VerticalAlignment.Center };
+        f.SubFields ??= new List<PayloadSubField>();
+
+        if (f.SubFields.Count == 0)
+        {
+            var emptyHint = new TextBlock
+            {
+                Text = "可定义载荷子字段用于测试台物理量解码",
+                FontSize = 11,
+                VerticalAlignment = VerticalAlignment.Center,
+                Margin = new Thickness(0, 2, 8, 2),
+            };
+            emptyHint.SetResourceReference(TextBlock.ForegroundProperty, "MutedBrush");
+            subWrap.Children.Add(emptyHint);
+        }
+        else
+        {
+            for (int si = 0; si < f.SubFields.Count; si++)
+            {
+                int sfIdx = si;
+                var sf = f.SubFields[si];
+                subWrap.Children.Add(BuildSubFieldChip(sf, () =>
+                {
+                    f.SubFields.RemoveAt(sfIdx);
+                    RenderFields();
+                    NotifyLiveSync();
+                }));
+            }
+        }
+
+        var addSfBtn = new Button
+        {
+            Style = (Style)FindResource("AgySubtleButton"),
+            Height = 23,
+            Padding = new Thickness(8, 0, 8, 0),
+            Margin = new Thickness(0, 2, 0, 2),
+        };
+        var addSfStack = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+        var plusIco = new LineIcon { Data = TryFindResource("IcoPlus") as Geometry, Size = 10.5, Margin = new Thickness(0, 0, 4, 0) };
+        plusIco.SetResourceReference(Control.ForegroundProperty, "TextBrush");
+        addSfStack.Children.Add(plusIco);
+        addSfStack.Children.Add(new TextBlock { Text = "解析字段", FontSize = 11 });
+        addSfBtn.Content = addSfStack;
+        addSfBtn.Click += (_, _) =>
+        {
+            _openSubFieldAddIdx = _openSubFieldAddIdx == idx ? -1 : idx;
+            RenderFields();
+        };
+        subWrap.Children.Add(addSfBtn);
+        root.Children.Add(subWrap);
+
+        if (_openSubFieldAddIdx == idx)
+            root.Children.Add(BuildAddSubFieldForm(t, f));
+
+        return root;
+    }
+
+    private Border BuildSubFieldChip(PayloadSubField sf, Action onRemove)
+    {
+        var chip = new Border
+        {
+            CornerRadius = new CornerRadius(11),
+            Padding = new Thickness(8, 2, 4, 2),
+            Margin = new Thickness(0, 2, 5, 2),
+            BorderThickness = new Thickness(1),
+        };
+        chip.SetResourceReference(Border.BackgroundProperty, "TintBgBrush");
+        chip.SetResourceReference(Border.BorderBrushProperty, "SeparatorBrush");
+
+        var sp = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+
+        var nm = new TextBlock { Text = sf.Name, FontWeight = FontWeights.SemiBold, FontSize = 11, VerticalAlignment = VerticalAlignment.Center };
+        nm.SetResourceReference(TextBlock.FontFamilyProperty, "MonoFont");
+        nm.SetResourceReference(TextBlock.ForegroundProperty, "TintTextBrush");
+        sp.Children.Add(nm);
+
+        string scalePart = Math.Abs(sf.Scale - 1.0) > 1e-12 ? $"×{sf.Scale.ToString(CultureInfo.InvariantCulture)}" : "";
+        string unitPart = string.IsNullOrWhiteSpace(sf.Unit) ? "" : $" {sf.Unit.Trim()}";
+        var spec = new TextBlock
+        {
+            Text = $":{sf.DataType}@{sf.Offset}{scalePart}{unitPart}",
+            FontSize = 11,
+            VerticalAlignment = VerticalAlignment.Center,
+        };
+        spec.SetResourceReference(TextBlock.FontFamilyProperty, "MonoFont");
+        spec.SetResourceReference(TextBlock.ForegroundProperty, "TextBrush");
+        sp.Children.Add(spec);
+
+        var rmBtn = new Button
+        {
+            Style = (Style)FindResource("BorderlessIconButton"),
+            Width = 17,
+            Height = 17,
+            Margin = new Thickness(4, 0, 0, 0),
+            ToolTip = "移除子字段",
+        };
+        UiProps.SetIconData(rmBtn, TryFindResource("IcoXmark") as Geometry);
+        UiProps.SetIconSize(rmBtn, 9);
+        rmBtn.Click += (_, _) => onRemove();
+        sp.Children.Add(rmBtn);
+
+        chip.Child = sp;
+        return chip;
+    }
+
+    private Border BuildAddSubFieldForm(FrameTemplate t, FrameField dataField)
+    {
+        int nextOff = dataField.SubFields.Count > 0
+            ? dataField.SubFields.Max(x => x.Offset + Math.Max(1, x.ByteWidth))
+            : 0;
+
+        var form = new Border
+        {
+            Style = (Style)FindResource("SubCardBorder"),
+            Padding = new Thickness(8, 6, 8, 6),
+            Margin = new Thickness(0, 6, 0, 0),
+        };
+
+        var wrap = new WrapPanel { VerticalAlignment = VerticalAlignment.Center };
+
+        var nameBox = new TextBox
+        {
+            Style = (Style)FindResource("CompactTextBox"),
+            Width = 72,
+            Height = 25,
+            Margin = new Thickness(0, 2, 5, 2),
+        };
+        UiProps.SetPlaceholder(nameBox, "字段名");
+
+        var typeCombo = new ComboBox
+        {
+            ItemsSource = SubFieldDataTypes,
+            SelectedItem = "i16",
+            Width = 68,
+            Height = 25,
+            MinWidth = 0,
+            FontSize = 11,
+            Margin = new Thickness(0, 2, 5, 2),
+        };
+        typeCombo.SetResourceReference(Control.FontFamilyProperty, "MonoFont");
+
+        var offBox = new TextBox
+        {
+            Style = (Style)FindResource("CompactTextBox"),
+            Text = nextOff.ToString(CultureInfo.InvariantCulture),
+            Width = 46,
+            Height = 25,
+            Margin = new Thickness(0, 2, 5, 2),
+            ToolTip = "载荷内字节偏移（0起）",
+        };
+        offBox.SetResourceReference(Control.FontFamilyProperty, "MonoFont");
+
+        bool sfBigEndian = t.DefaultBigEndian;
+        var beToggle = new Button
+        {
+            Style = (Style)FindResource("AgySubtleButton"),
+            Content = sfBigEndian ? "BE" : "LE",
+            Height = 25,
+            Padding = new Thickness(7, 0, 7, 0),
+            FontSize = 11,
+            Margin = new Thickness(0, 2, 5, 2),
+            ToolTip = "子字段字节序",
+        };
+        beToggle.SetResourceReference(Control.FontFamilyProperty, "MonoFont");
+        beToggle.Click += (_, _) =>
+        {
+            sfBigEndian = !sfBigEndian;
+            beToggle.Content = sfBigEndian ? "BE" : "LE";
+        };
+
+        var scaleBox = new TextBox
+        {
+            Style = (Style)FindResource("CompactTextBox"),
+            Text = "0.01",
+            Width = 56,
+            Height = 25,
+            Margin = new Thickness(0, 2, 5, 2),
+            ToolTip = "缩放系数",
+        };
+        scaleBox.SetResourceReference(Control.FontFamilyProperty, "MonoFont");
+
+        var unitBox = new TextBox
+        {
+            Style = (Style)FindResource("CompactTextBox"),
+            Width = 52,
+            Height = 25,
+            Margin = new Thickness(0, 2, 6, 2),
+        };
+        UiProps.SetPlaceholder(unitBox, "单位");
+
+        var okBtn = new Button
+        {
+            Style = (Style)FindResource("AgyEmphasisButton"),
+            Content = "确定",
+            Height = 25,
+            Padding = new Thickness(10, 0, 10, 0),
+            FontSize = 11.5,
+            Margin = new Thickness(0, 2, 4, 2),
+        };
+        okBtn.Click += (_, _) =>
+        {
+            var nm = nameBox.Text.Trim();
+            if (nm.Length == 0) nm = $"val{dataField.SubFields.Count + 1}";
+            var tp = typeCombo.SelectedItem as string ?? "u16";
+            int off = int.TryParse(offBox.Text.Trim(), out var ov) && ov >= 0 ? ov : 0;
+            double sc = double.TryParse(scaleBox.Text.Trim(), NumberStyles.Float, CultureInfo.InvariantCulture, out var sv) && double.IsFinite(sv) ? sv : 1.0;
+
+            dataField.SubFields.Add(new PayloadSubField
+            {
+                Name = nm,
+                DataType = tp,
+                Offset = off,
+                BigEndian = sfBigEndian,
+                Scale = sc,
+                Unit = unitBox.Text.Trim(),
+            });
+            _openSubFieldAddIdx = -1;
+            RenderFields();
+            NotifyLiveSync();
+        };
+
+        var cancelBtn = new Button
+        {
+            Style = (Style)FindResource("AgySubtleButton"),
+            Content = "取消",
+            Height = 25,
+            Padding = new Thickness(8, 0, 8, 0),
+            FontSize = 11.5,
+            Margin = new Thickness(0, 2, 0, 2),
+        };
+        cancelBtn.Click += (_, _) =>
+        {
+            _openSubFieldAddIdx = -1;
+            RenderFields();
+        };
+
+        wrap.Children.Add(nameBox);
+        wrap.Children.Add(typeCombo);
+        wrap.Children.Add(offBox);
+        wrap.Children.Add(beToggle);
+        wrap.Children.Add(scaleBox);
+        wrap.Children.Add(unitBox);
+        wrap.Children.Add(okBtn);
+        wrap.Children.Add(cancelBtn);
+
+        form.Child = wrap;
+        return form;
+    }
+
+    private void MoveField(int idx, int delta)
+    {
+        var t = Current;
+        if (t is null) return;
+        int next = idx + delta;
+        if (next < 0 || next >= t.Fields.Count) return;
+        (t.Fields[idx], t.Fields[next]) = (t.Fields[next], t.Fields[idx]);
+        _openSubFieldAddIdx = -1;
+        RenderFields();
+        NotifyLiveSync();
+    }
+
+    // ---------- 卡片 5：实时报文测试台 ----------
+
+    private void RenderTestBench()
+    {
+        BenchSegsHost.Children.Clear();
+        BenchValsHost.Children.Clear();
+
+        var t = Current;
+        if (t is null) return;
+
+        var res = FrameTester.Test(t, TestInput.Text ?? string.Empty);
+
+        BenchBadge.SetResourceReference(Border.BackgroundProperty, res.Ok ? "OkBgBrush" : "DangerBgBrush");
+        BenchBadgeText.SetResourceReference(TextBlock.ForegroundProperty, res.Ok ? "OkBrush" : "DangerBrush");
+        BenchBadgeText.Text = res.Ok ? $"✓ 校验通过 · {res.TotalBytes} B" : $"✗ {res.Error}";
+
+        if (res.Segments.Count == 0)
+        {
+            BenchEmptyText.Text = string.IsNullOrEmpty(res.Error) ? "无有效段" : res.Error;
+            BenchEmptyText.Visibility = Visibility.Visible;
+        }
+        else
+        {
+            BenchEmptyText.Visibility = Visibility.Collapsed;
+            foreach (var seg in res.Segments)
+            {
+                bool isCkOk = seg.Kind == "checksum" && !seg.IsError;
+                var (fgKey, bgBrush, bdBrush) = ResolveBlockBrushes(seg.Kind, seg.IsError, isCkOk);
+
+                var sp = new StackPanel();
+                var lbl = new TextBlock
+                {
+                    Text = seg.Label,
+                    FontSize = 10,
+                    FontWeight = FontWeights.SemiBold,
+                };
+                lbl.SetResourceReference(TextBlock.ForegroundProperty, seg.IsError ? "DangerBrush" : "MutedBrush");
+                sp.Children.Add(lbl);
+
+                var code = new TextBlock
+                {
+                    Text = seg.DisplayText,
+                    FontSize = 11.5,
+                    FontWeight = seg.Kind is "cmd" or "length" or "checksum" ? FontWeights.SemiBold : FontWeights.Normal,
+                    Margin = new Thickness(0, 2, 0, 0),
+                };
+                code.SetResourceReference(TextBlock.FontFamilyProperty, "MonoFont");
+                code.SetResourceReference(TextBlock.ForegroundProperty, fgKey);
+                sp.Children.Add(code);
+
+                var chip = new Border
+                {
+                    CornerRadius = new CornerRadius(8),
+                    Padding = new Thickness(8, 5, 8, 5),
+                    Margin = new Thickness(0, 0, 6, 6),
+                    MinWidth = 62,
+                    Background = bgBrush,
+                    BorderBrush = bdBrush,
+                    BorderThickness = new Thickness(1),
+                    Child = sp,
+                    SnapsToDevicePixels = true,
+                };
+                BenchSegsHost.Children.Add(chip);
+            }
+        }
+
+        if (res.SubFields.Count > 0)
+        {
+            BenchValsSep.Visibility = Visibility.Visible;
+            BenchValsHost.Visibility = Visibility.Visible;
+            foreach (var sf in res.SubFields)
+            {
+                var pill = new Border
+                {
+                    CornerRadius = new CornerRadius(11),
+                    Padding = new Thickness(10, 3, 10, 3),
+                    Margin = new Thickness(0, 0, 6, 4),
+                    BorderThickness = new Thickness(1),
+                };
+                pill.SetResourceReference(Border.BackgroundProperty, "PanelBrush");
+                pill.SetResourceReference(Border.BorderBrushProperty, "SeparatorBrush");
+
+                var sp = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+                var nm = new TextBlock { Text = $"{sf.Name} = ", FontSize = 11.5 };
+                nm.SetResourceReference(TextBlock.ForegroundProperty, "MutedBrush");
+                sp.Children.Add(nm);
+
+                var val = new TextBlock { Text = sf.ValueText, FontSize = 11.5, FontWeight = FontWeights.SemiBold };
+                val.SetResourceReference(TextBlock.FontFamilyProperty, "MonoFont");
+                val.SetResourceReference(TextBlock.ForegroundProperty, "TextBrush");
+                sp.Children.Add(val);
+
+                if (!string.IsNullOrWhiteSpace(sf.Unit))
+                {
+                    var un = new TextBlock { Text = $" {sf.Unit}", FontSize = 11.5 };
+                    un.SetResourceReference(TextBlock.ForegroundProperty, "MutedBrush");
+                    sp.Children.Add(un);
+                }
+
+                pill.Child = sp;
+                BenchValsHost.Children.Add(pill);
+            }
+        }
+        else
+        {
+            BenchValsSep.Visibility = Visibility.Collapsed;
+            BenchValsHost.Visibility = Visibility.Collapsed;
+        }
+    }
+
+    // ---------- 事件处理：模板增删改 & 卡片编辑 ----------
+
+    private void OnAddTemplate(object sender, RoutedEventArgs e)
+    {
+        var t = new FrameTemplate
+        {
+            Name = $"新协议 {_vm.Templates.Count + 1}",
+            Enabled = true,
+            Format = "binary",
+            FramingMode = "length",
+            DefaultBigEndian = true,
+            TimeoutMs = 20,
+            Header = "AA 55",
+            Checksum = "crc16Modbus",
+            ChecksumBigEndian = false,
+            ChecksumScope = "all",
+            MaxFrameLength = 256,
+            Fields =
+            {
+                new FrameField { Kind = "cmd", Label = "命令", Size = 1 },
+                new FrameField { Kind = "length", Label = "长度", Size = 1, BigEndian = true, LengthScope = "payload" },
+                new FrameField { Kind = "data", Label = "载荷" },
+            },
+        };
+        t.SampleHex = SafeBuildSampleHex(t);
+        _vm.Templates.Add(t);
+        _vm.SelectedTemplate = t;
+        RenderAll(resetTestInput: true);
+        RaiseTemplatesChangedSafe();
+        SetFooterStatus($"已新增模板「{t.Name}」", isError: false);
+    }
+
+    private void OnDuplicateTemplate(object sender, RoutedEventArgs e)
+    {
+        if (Current is null) return;
+        var json = JsonSerializer.Serialize(Current);
+        var copy = JsonSerializer.Deserialize<FrameTemplate>(json);
+        if (copy is null) return;
+        copy.Name = $"{Current.Name} 副本";
+        _vm.Templates.Add(copy);
+        _vm.SelectedTemplate = copy;
+        RenderAll(resetTestInput: true);
+        RaiseTemplatesChangedSafe();
+        SetFooterStatus($"已复制模板「{copy.Name}」", isError: false);
+    }
+
+    private void OnDeleteTemplate(object sender, RoutedEventArgs e)
+    {
+        if (Current is null) return;
+        if (_vm.Templates.Count <= 1)
+        {
+            SetFooterStatus("至少需保留 1 套协议模板", isError: true);
+            return;
+        }
+        int idx = _vm.Templates.IndexOf(Current);
+        string name = Current.Name;
+        _vm.Templates.Remove(Current);
+        _vm.SelectedTemplate = _vm.Templates[Math.Max(0, idx - 1)];
+        RenderAll(resetTestInput: true);
+        RaiseTemplatesChangedSafe();
+        SetFooterStatus($"已删除模板「{name}」", isError: false);
+    }
+
+    private void OnAddField(object sender, RoutedEventArgs e)
+    {
+        if (Current is null) return;
+        Current.Fields.Add(new FrameField { Kind = "fixed", Size = 1 });
+        RenderFields();
+        NotifyLiveSync();
+    }
+
+    private void EnableSwitch_Changed(object sender, RoutedEventArgs e)
+    {
+        if (_syncingUi || Current is null) return;
+        Current.Enabled = EnableSwitch.IsChecked == true;
+        _vm.SaveTemplates();
+        _vm.RebuildParser();
+        NotifyLiveSync();
+    }
+
+    private void NameInput_TextChanged(object sender, TextChangedEventArgs e)
+    {
+        if (_syncingUi || Current is null) return;
+        Current.Name = NameInput.Text;
+        NotifyLiveSync();
+    }
+
+    private void FormatSeg_SelectionChanged(object? sender, int index)
+    {
+        if (_syncingUi || Current is null) return;
+        Current.Format = index == 1 ? "ascii" : "binary";
+        HeaderLabel.Text = index == 1 ? "帧头 Sync (HEX / 如 24=$)" : "帧头 Sync (HEX)";
+        Current.SampleHex = SafeBuildSampleHex(Current);
+        _syncingUi = true;
+        try { TestInput.Text = Current.SampleHex; }
+        finally { _syncingUi = false; }
+        NotifyLiveSync();
+    }
+
+    private void FramingSeg_SelectionChanged(object? sender, int index)
+    {
+        if (_syncingUi || Current is null) return;
+        Current.FramingMode = index switch
+        {
+            1 => "fixed",
+            2 => "footer",
+            3 => "timeout",
+            _ => "length",
+        };
+        var dataField = Current.Fields.FirstOrDefault(f => f.Kind == "data");
+        if (dataField is not null)
+            dataField.ScanToFooter = Current.FramingMode == "footer";
+
+        _syncingUi = true;
+        try { UpdateBound2Field(Current); }
+        finally { _syncingUi = false; }
+        RenderFields();
+        NotifyLiveSync();
+    }
+
+    private void EndianSeg_SelectionChanged(object? sender, int index)
+    {
+        if (_syncingUi || Current is null) return;
+        Current.DefaultBigEndian = index == 0;
+        NotifyLiveSync();
+    }
+
+    private void HeaderInput_TextChanged(object sender, TextChangedEventArgs e)
+    {
+        if (_syncingUi || Current is null) return;
+        Current.Header = HeaderInput.Text;
+        NotifyLiveSync();
+    }
+
+    private void Bound2Input_TextChanged(object sender, TextChangedEventArgs e)
+    {
+        if (_syncingUi || Current is null) return;
+        if (Current.FramingMode == "timeout")
+        {
+            if (int.TryParse(Bound2Input.Text.Trim(), out var ms) && ms >= 0)
+                Current.TimeoutMs = Math.Clamp(ms, 1, 5000);
+        }
+        else
+        {
+            Current.Footer = Bound2Input.Text;
+        }
+        RenderFields();
+        NotifyLiveSync();
+    }
+
+    private void MaxLenInput_TextChanged(object sender, TextChangedEventArgs e)
+    {
+        if (_syncingUi || Current is null) return;
+        if (int.TryParse(MaxLenInput.Text.Trim(), out var max) && max is >= 16 and <= 4096)
+        {
+            Current.MaxFrameLength = max;
+            NotifyLiveSync();
+        }
+    }
+
+    private void ChecksumCombo_SelectionChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (_syncingUi || Current is null || ChecksumCombo.SelectedItem is not OptionItem opt) return;
+        Current.Checksum = opt.Value;
+        Current.ChecksumBigEndian = Checksums.WireIsBigEndian(Current.ChecksumAlg);
+        _syncingUi = true;
+        try
+        {
+            SelectOption(ChecksumEndianCombo, Current.ChecksumBigEndian ? "be" : "le", "be");
+            UpdateChecksumControlStates(Current);
+        }
+        finally { _syncingUi = false; }
+        NotifyLiveSync();
+    }
+
+    private void ChecksumEndianCombo_SelectionChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (_syncingUi || Current is null || ChecksumEndianCombo.SelectedItem is not OptionItem opt) return;
+        Current.ChecksumBigEndian = opt.Value == "be";
+        NotifyLiveSync();
+    }
+
+    private void ChecksumScopeCombo_SelectionChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (_syncingUi || Current is null || ChecksumScopeCombo.SelectedItem is not OptionItem opt) return;
+        Current.ChecksumScope = opt.Value;
+        NotifyLiveSync();
+    }
+
+    private void TestInput_TextChanged(object sender, TextChangedEventArgs e)
+    {
+        if (_syncingUi || Current is null) return;
+        Current.SampleHex = TestInput.Text;
+        RenderTestBench();
+    }
+
+    private void OnLoadSample(object sender, RoutedEventArgs e)
+    {
+        if (Current is null) return;
+        var sample = SafeBuildSampleHex(Current);
+        Current.SampleHex = sample;
+        _syncingUi = true;
+        try { TestInput.Text = sample; }
+        finally { _syncingUi = false; }
+        RenderTestBench();
+        SetFooterStatus("已按当前帧结构重新生成规范示例帧", isError: false);
+    }
+
+    private void OnBackToDebug(object sender, RoutedEventArgs e)
+        => WindowCoordinator.Instance.NavigateTo(AppWindowKind.Debug, AppWindowKind.Template);
+
+    private void OnSaveAndBack(object sender, RoutedEventArgs e)
+    {
+        foreach (var t in _vm.Templates)
+        {
+            try
+            {
+                t.Validate();
+            }
+            catch (FormatException ex)
+            {
+                _vm.SelectedTemplate = t;
+                RenderAll(resetTestInput: true);
+                SetFooterStatus($"模板「{t.Name}」校验失败：{ex.Message}", isError: true);
+                PulseElement(SecBoundary, isSection: true);
+                var owner = Window.GetWindow(this);
+                if (owner is not null)
+                    MessageBox.Show(owner, $"模板「{t.Name}」校验失败：{ex.Message}", "校验失败",
+                        MessageBoxButton.OK, MessageBoxImage.Warning);
+                return;
+            }
+        }
+
+        _vm.SaveTemplates();
+        _vm.RebuildParser();
+        RaiseTemplatesChangedSafe();
+        SetFooterStatus("协议模板已保存并生效", isError: false);
+        WindowCoordinator.Instance.NavigateTo(AppWindowKind.Debug, AppWindowKind.Template);
+    }
+
+    // ---------- UI 构建与混色辅助 ----------
+
+    private Button MakeMiniIconButton(string iconKey, string tip, bool enabled, Action onClick)
+    {
+        var btn = new Button
+        {
+            Style = (Style)FindResource("BorderlessIconButton"),
+            Width = 22,
+            Height = 22,
+            IsEnabled = enabled,
+            ToolTip = tip,
+            Opacity = enabled ? 1.0 : 0.35,
+        };
+        UiProps.SetIconData(btn, TryFindResource(iconKey) as Geometry);
+        UiProps.SetIconSize(btn, 11.5);
+        btn.Click += (_, _) => onClick();
+        return btn;
+    }
+
+    private StackPanel MakeInlineLabeledInput(
+        string label, string value, double width, string? suffix, bool mono,
+        Action<string> onChanged, string? placeholder = null)
+    {
+        var sp = new StackPanel
+        {
+            Orientation = Orientation.Horizontal,
+            VerticalAlignment = VerticalAlignment.Center,
+            Margin = new Thickness(0, 2, 10, 2),
+        };
+
+        var lbl = new TextBlock
+        {
+            Text = label,
+            FontSize = 11.5,
+            VerticalAlignment = VerticalAlignment.Center,
+            Margin = new Thickness(0, 0, 5, 0),
+        };
+        lbl.SetResourceReference(TextBlock.ForegroundProperty, "MutedBrush");
+        sp.Children.Add(lbl);
+
+        var tb = new TextBox
+        {
+            Style = (Style)FindResource("CompactTextBox"),
+            Text = value,
+            Width = width,
+            Height = 26,
+        };
+        if (mono) tb.SetResourceReference(Control.FontFamilyProperty, "MonoFont");
+        if (!string.IsNullOrEmpty(placeholder)) UiProps.SetPlaceholder(tb, placeholder);
+        tb.TextChanged += (_, _) => onChanged(tb.Text);
+        sp.Children.Add(tb);
+
+        if (!string.IsNullOrEmpty(suffix))
+        {
+            var sf = new TextBlock
+            {
+                Text = suffix,
+                FontSize = 11.5,
+                VerticalAlignment = VerticalAlignment.Center,
+                Margin = new Thickness(4, 0, 0, 0),
+            };
+            sf.SetResourceReference(TextBlock.ForegroundProperty, "MutedBrush");
+            sp.Children.Add(sf);
+        }
+
+        return sp;
+    }
+
+    private (string FgKey, Brush Bg, Brush Border) ResolveBlockBrushes(string kind, bool isError, bool isOk)
+    {
+        var ap = Appearance.Instance;
+        if (isError)
+        {
+            var err = Appearance.ParseColorOrDefault(ap.ErrHex, Colors.Red);
+            return ("DangerBrush", FrozenTint(err, 0x1E), FrozenTint(err, 0x85));
+        }
+        if (isOk)
+        {
+            var ok = Appearance.ParseColorOrDefault(ap.OkHex, Colors.Green);
+            return ("OkBrush", FrozenTint(ok, 0x1A), FrozenTint(ok, 0x7A));
+        }
+
+        switch (kind)
+        {
+            case "addr":
+            {
+                var c = Appearance.ParseColorOrDefault(ap.WarnHex, Colors.Orange);
+                return ("WarnBrush", FrozenTint(c, 0x1A), FrozenTint(c, 0x70));
+            }
+            case "cmd":
+            {
+                var c = Appearance.ParseColorOrDefault(ap.CmdHex, Colors.Purple);
+                return ("CmdBrush", FrozenTint(c, 0x1A), FrozenTint(c, 0x70));
+            }
+            case "length":
+            {
+                var c = Appearance.ParseColorOrDefault(ap.AccentHex, Colors.DodgerBlue);
+                return ("TintTextBrush", FrozenTint(c, 0x1A), FrozenTint(c, 0x70));
+            }
+            case "checksum":
+            {
+                var c = Appearance.ParseColorOrDefault(ap.TailHex, Colors.DarkOrange);
+                return ("TailBrush", FrozenTint(c, 0x1A), FrozenTint(c, 0x74));
+            }
+            case "data":
+                return ("RxBrush",
+                    (Brush)FindResource("SubCardBrush"),
+                    (Brush)FindResource("ControlBorderBrush"));
+            case "fixed":
+                return ("TextBrush",
+                    (Brush)FindResource("SubCardBrush"),
+                    (Brush)FindResource("ControlBorderBrush"));
+            default:
+                return ("MutedBrush",
+                    (Brush)FindResource("FillBrush"),
+                    (Brush)FindResource("ControlBorderBrush"));
+        }
+    }
+
+    private static SolidColorBrush FrozenTint(Color baseColor, byte alpha)
+    {
+        var b = new SolidColorBrush(Color.FromArgb(alpha, baseColor.R, baseColor.G, baseColor.B));
+        b.Freeze();
+        return b;
+    }
+
+    private static string SafeBuildSampleHex(FrameTemplate t)
+    {
+        try { return FrameTester.BuildSampleHex(t); }
+        catch { return string.Empty; }
+    }
+
+    private static void SelectOption(ComboBox combo, string? value, string fallback)
+    {
+        if (combo.ItemsSource is not IEnumerable<OptionItem> items) return;
+        var match = items.FirstOrDefault(x => string.Equals(x.Value, value, StringComparison.OrdinalIgnoreCase))
+                 ?? items.FirstOrDefault(x => x.Value == fallback);
+        combo.SelectedItem = match;
+    }
+
+    private static string NormalizeScope(string? scope) => scope switch
+    {
+        "afterHeader" => "afterHeader",
+        "payload" or "payloadOnly" => "payload",
+        _ => "all",
+    };
+
+    private static string NormalizeLengthScope(string? scope) => scope switch
+    {
+        "cmdAndPayload" or "cmdPayload" => "cmdAndPayload",
+        "total" or "full" => "total",
+        _ => "payload",
+    };
+
+    private static string FormatModeShort(FrameTemplate t) => t.FramingMode switch
+    {
+        "fixed" => "定长",
+        "footer" => string.IsNullOrWhiteSpace(t.Footer) ? "帧尾" : $"帧尾 {t.Footer.Trim()}",
+        "timeout" => $"超时 {t.TimeoutMs}ms",
+        _ => "长度域",
+    };
+
+    private static string ChecksumShort(string ck) => ck switch
+    {
+        "none" => "无校验",
+        "xor" => "XOR8",
+        "sum8" => "Sum8",
+        "crc8" => "CRC8",
+        "crc16Modbus" => "CRC16-Modbus",
+        "crc16Ccitt" => "CRC16-CCITT",
+        "crc32" => "CRC32",
+        _ => ck,
+    };
+
+    private static string FieldKindTitle(string kind) => kind switch
+    {
+        "addr" => "地址 Addr",
+        "cmd" => "命令 Cmd",
+        "length" => "长度 Len",
+        "fixed" => "固定 Fixed",
+        "data" => "载荷 Payload",
+        _ => kind,
+    };
+}

@@ -41,7 +41,7 @@ SerialTool/
 │   ├── SerialTool.App/          # WPF 主程序（MVVM 收发控制台 + 会话日志 + 多帧定时发送）
 │   ├── SerialTool.Core/         # 解析引擎（Hex + Checksum + Framing 帧解析）
 │   └── SerialTool.Backends/     # 硬件后端（IBusBackend + SerialBackend + TcpBackend）
-├── tests/SerialTool.Core.Tests/ # xUnit（92 用例）
+├── tests/SerialTool.Core.Tests/ # xUnit（152 用例）
 ├── scripts/publish.ps1          # 自包含单文件发布（版本目录制，不覆盖历史版本）
 ├── Docs/                        # 设计文档 + 技术调查
 └── legacy/                      # v0.2 Go B/S 方案归档
@@ -82,6 +82,7 @@ SerialTool/
 | V1.4.x | 终端会话日志与时间戳（RTT-T「实时保存/全量导出/时间戳」三功能对齐）：终端窗工具栏「日志」开关（当前独立会话标签 RTT/SSH/Telnet/本地通用，接收数据 UTF-8 解码〔Decoder 保持跨包多字节状态防中文乱码〕实时落盘 `Logs/terminal/{标题}_{时间戳}.log`，AutoFlush 崩溃不丢已写内容；**开启即倾倒当前终端全部内容含滚回**——日志包含开启前已收到的数据，倾倒内容与实时数据**直接拼接零插入标记**〔v1.4.21 用户定稿〕）+「时间」开关（每行行首注入 `[HH:mm:ss.fff]` 实时时间戳，注入只发生在行首不触碰行内 ANSI 转义与多字节 UTF-8，**显示/日志/导出三者一致**〔单点转换〕）+「导出」（全缓冲含滚回经 XTerm.NET BufferLine.TranslateToString 逐行转文本另存 txt）；主窗串口/TCP 会话日志同倾倒规则（CaptureRxText 回调）；SessionLogger 加锁防读线程写/UI 线程停竞态 | ✅ 完成（E2E 全链路：命令注入→终端回显→日志逐字命中〔含 ANSI 转义无损/时间戳行首/倾倒+实时拼接〕；110 单测全绿） |
 | V1.3 | 发送历史 / 热插拔 / 多端口标签 / 流控 | 规划 |
 | V1.4 | 终端/Shell：XTerm.NET 终端仿真（WPF 自绘，零 WebView）—— M1 串口/TCP VT 终端模式 ✅ → M2 SSH.NET 远程会话（密码/私钥、host key TOFU、resize 跟随）✅ → M3 多会话标签+会话管理器 ✅ → M4 Telnet（IAC 协商）+ 本地终端（ConPTY 纯 P/Invoke）✅；SFTP/端口转发按需待启（[执行计划](Docs/Shell功能执行计划.md)） | ✅ 主体完成（2026-09-19：107 单测全绿 + ConPTY 实测回显/resize；2026-09-29 M2 SSH 真机验收通过；回环/多会话/真机项待人工验收） |
+| V1.5.0 | **全量 UI 重构与单圆角窗四视图架构**：① 定稿 S1 极简线条双向流「S」图标与全应用细线矢量图标字典，收敛为 Windows 11 DWM 原生圆角单主窗（顶栏正中对称两字滑块原地切换 `调试 / 终端 / 图表 / 模板`）；② 常驻调色盘工作台支持 6 套主题预设（默认 `iOS 浅色`）、8 种强调色、26 项全元素实时精细调色与 9–24px 全应用动态字号联动（含波特率/超时分帧/定时发送/多帧单元格零裁切）；③ 连接三模（串口/TCP/SSH）等高热切换与 6 档内联自定义波特率（零弹窗），新增 SSCOM 超时分帧独立数值框、手动波特率 UART 逐位方波解码及五卡协议模板工作室 + 实时报文测试台；④ AGY 风格一体化发送编辑器（蓝色圆形纸飞机发送键 + 单次 Padding 0px 精确光标对齐）、多帧单行删除 + 底部全宽添加与贴底溢出滚动、侧栏整卡半透明拖拽预览 + 固定 8px 细长滚动条通道、信号线左窗缘对称挤出/挤入动效、发送工具右窗缘锁宽挤入/挤出动效、帧解析/会话日志未启用折叠 + 零弹动下拉展开/收起动效与无框主题统一双按钮、底栏长路径自动省略 | ✅ 完成（2026-12-05，全量实机多轮验证 + 152 单测全绿） |
 | V2 | I2C 后端（FT232H 官方包）+ 事务解析 | 规划 |
 | V3 | CAN 后端（PCAN/slcan）+ DBC 解析 + 信号曲线 | 规划 |
 

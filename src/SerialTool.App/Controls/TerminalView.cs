@@ -40,6 +40,7 @@ public class TerminalView : Grid
     private readonly DispatcherTimer _pump;    // 字节泵 + 重绘合帧
     private readonly DispatcherTimer _blink;   // 光标闪烁
     private bool _cursorOn = true;
+    private bool _disposed;
     private double _pixelsPerDip = 1.0;
 
     // 默认 VS Code 终端方案（2026-09-19 用户对比选定）：英文 Cascadia Mono（等宽，字距天然均匀），中文宋体回退（GB2312 字符集标准字体）；
@@ -88,7 +89,7 @@ public class TerminalView : Grid
         _terminal.TitleChanged += (_, _) => TitleChanged?.Invoke();
         _terminal.Scrolled += (_, _) => { InvalidateVisual(); ViewportChanged?.Invoke(); };
         _terminal.Selection.SelectionChanged += () => InvalidateVisual();
-        _terminal.Colors.ColorChanged += (_, _) => { _brushCache.Clear(); InvalidateVisual(); };
+        _terminal.Colors.ColorChanged += (_, _) => { _brushCache.Clear(); _ftCache.Clear(); InvalidateVisual(); };
 
         _typeface = new Typeface(_font, FontStyles.Normal, FontWeights.Normal, FontStretches.Normal);
         _typefaceBold = new Typeface(_font, FontStyles.Normal, FontWeights.Bold, FontStretches.Normal);
@@ -138,6 +139,8 @@ public class TerminalView : Grid
 
     public void Dispose()
     {
+        if (_disposed) return;
+        _disposed = true;
         DetachImeHook();
         _pump.Stop();
         _blink.Stop();
@@ -204,11 +207,19 @@ public class TerminalView : Grid
         if (cols != _terminal.Cols || rows != _terminal.Rows)
         {
             _terminal.Resize(cols, rows);
-            Resized?.Invoke(cols, rows);
-            ViewportChanged?.Invoke();
+            var c = cols;
+            var r = rows;
+            // 禁止在 OnRender 遍历期同步改外部 WPF 布局/文本（会导致状态栏等未重排被裁切）：
+            // 推迟到 Loaded 优先级在渲染结束后立即通知宿主与后端
+            Dispatcher.BeginInvoke(() =>
+            {
+                if (_disposed) return;
+                Resized?.Invoke(c, r);
+                ViewportChanged?.Invoke();
+            }, DispatcherPriority.Loaded);
         }
 
-        var bgDef = ResolveColor(_terminal.Colors.Background, FallbackBg);
+        var bgDef = ResolveColor(_terminal.Colors.Background, _fallbackBg);
         dc.DrawRectangle(bgDef, null, new Rect(0, 0, size.Width, size.Height));
 
         var buf = _terminal.Buffer;
@@ -255,7 +266,7 @@ public class TerminalView : Grid
                 bgEnd += Math.Max(1, c2.Width);
             }
             if (cell.Attributes.IsInverse() || bgVal != _terminal.Colors.Background)
-                dc.DrawRectangle(ResolveColor(bgVal, FallbackBg), null,
+                dc.DrawRectangle(ResolveColor(bgVal, _fallbackBg), null,
                     new Rect(PadH + col * _cellW, top, (bgEnd - col) * _cellW, _cellH));
 
             // 文字：段内逐格绘制（缓存 FormattedText）
@@ -309,7 +320,7 @@ public class TerminalView : Grid
         var x = PadH + col * _cellW;
         var w = cells * _cellW;
         var (fgVal, _) = ResolveCellColors(attr);
-        var fgBrush = ResolveColor(fgVal, FallbackFg);
+        var fgBrush = ResolveColor(fgVal, _fallbackFg);
         var bold = attr.IsBold();
         var italic = attr.IsItalic();
         var ft = GetCellText(text, bold, italic, fgVal, fgBrush);
@@ -339,7 +350,9 @@ public class TerminalView : Grid
     private void RenderSelection(DrawingContext dc)
     {
         if (!_terminal.Selection.HasSelection) return;
-        var selBrush = new SolidColorBrush(Color.FromArgb(110, 38, 79, 120)); // 主题 Selection #264F78 半透明
+        var sel = ThemeSelection;
+        var alpha = sel.A == 255 ? (byte)115 : (byte)Math.Clamp((int)sel.A, 92, 160);
+        var selBrush = new SolidColorBrush(Color.FromArgb(alpha, sel.R, sel.G, sel.B));
         selBrush.Freeze();
         for (var r = 0; r < _terminal.Rows; r++)
         {
@@ -384,7 +397,7 @@ public class TerminalView : Grid
         var x = PadH + buf.X * _cellW;
         var y = PadV + row * _cellH;
         var w = cellWidth * _cellW;
-        var cursorBrush = ResolveColor(_terminal.Colors.Cursor, FallbackFg);
+        var cursorBrush = ResolveColor(_terminal.Colors.Cursor, _fallbackFg);
 
         switch (_terminal.Options.CursorStyle)
         {
@@ -402,7 +415,7 @@ public class TerminalView : Grid
                     var underRgb = cellAttr.IsInverse()
                         ? ResolveAttrColor(cellAttr.GetFgColorMode(), cellAttr.GetFgColor(), _terminal.Colors.Foreground)
                         : ResolveAttrColor(cellAttr.GetBgColorMode(), cellAttr.GetBgColor(), _terminal.Colors.Background);
-                    var fg = ResolveColor(underRgb, FallbackBg);
+                    var fg = ResolveColor(underRgb, _fallbackBg);
                     var ft = MakeText(cellText,
                         cellAttr.IsBold() ? _typefaceBold : _typeface, fg);
                     var ty = y + (_cellH - ft.Height) / 2;
@@ -422,33 +435,64 @@ public class TerminalView : Grid
     // ---------- 颜色 ----------
 
     /// <summary>终端背景色（与主题 Background 一致；宿主边框、遮罩同步用此色）。
-    /// 读外观设置单例（默认 #1E1E1E），每次访问取当前值——改色后新建/更新即用新值。</summary>
-    public static Color ThemeBackground => ParseHexOrDefault(Appearance.Instance.TermContentBgHex);
+    /// 读外观设置单例（默认 #16161A），每次访问取当前值——改色后新建/更新即用新值。</summary>
+    public static Color ThemeBackground =>
+        Appearance.ParseColorOrDefault(Appearance.Instance.TermContentBgHex, Color.FromRgb(0x16, 0x16, 0x1A));
 
-    /// <summary>HEX → Color；非法值回退终端默认深底（手改配置文件兜底）。</summary>
-    private static Color ParseHexOrDefault(string hex)
-    {
-        try { return (Color)ColorConverter.ConvertFromString(hex); }
-        catch { return Color.FromRgb(0x1E, 0x1E, 0x1E); }
-    }
+    /// <summary>终端正文前景色（读外观设置单例 TermTextHex，默认 #D6D9E0）。</summary>
+    public static Color ThemeForeground =>
+        Appearance.ParseColorOrDefault(Appearance.Instance.TermTextHex, Color.FromRgb(0xD6, 0xD9, 0xE0));
 
-    /// <summary>外观设置改终端底色时调用：引擎默认背景运行时可改（SetBackground 即 OSC 11 同路径），
-    /// 画刷缓存整清 + 全量重绘（OnRender 每帧读 Colors.Background，无需其他干预）。</summary>
+    /// <summary>终端弱化字颜色（读外观设置单例 TermMutedHex，默认 #8E8E93）。</summary>
+    public static Color ThemeMuted =>
+        Appearance.ParseColorOrDefault(Appearance.Instance.TermMutedHex, Color.FromRgb(0x8E, 0x8E, 0x93));
+
+    /// <summary>终端选区高亮色（读外观设置单例 SelectedHex）。</summary>
+    public static Color ThemeSelection =>
+        Appearance.ParseColorOrDefault(Appearance.Instance.SelectedHex, Color.FromRgb(0x26, 0x4F, 0x78));
+
+    private static int ToRgb(Color c) => (c.R << 16) | (c.G << 8) | c.B;
+
+    /// <summary>外观设置改终端底色时调用：引擎默认背景 + 动态兜底同步更新，画刷缓存整清 + 全量重绘。</summary>
     public void SetContentBackground(Color c)
     {
-        _terminal.Colors.SetBackground((c.R << 16) | (c.G << 8) | c.B);
+        var rgb = ToRgb(c);
+        _fallbackBg = rgb;
+        _terminal.Colors.SetBackground(rgb);
         _brushCache.Clear();
         InvalidateVisual();
     }
 
-    /// <summary>外观设置当前应使用的终端字体：用户选了字体族/字号则跟随，否则维持 VS Code 方案默认。
+    /// <summary>外观设置改终端正文色时调用：同步更新引擎默认前景、光标色与动态兜底，清画刷与文字缓存并立即重绘。</summary>
+    public void SetContentForeground(Color fg)
+    {
+        var rgb = ToRgb(fg);
+        _fallbackFg = rgb;
+        _terminal.Colors.SetForeground(rgb);
+        _terminal.Colors.SetCursor(rgb);
+        _brushCache.Clear();
+        _ftCache.Clear();
+        InvalidateVisual();
+    }
+
+    /// <summary>外观设置改终端弱化字颜色时调用：同步更新 ANSI BrightBlack（索引 8，常见于 shell 提示/注释）并立即重绘。</summary>
+    public void SetContentMuted(Color muted)
+    {
+        _terminal.Colors.SetColor(8, ToRgb(muted));
+        _brushCache.Clear();
+        _ftCache.Clear();
+        InvalidateVisual();
+    }
+
+    /// <summary>外观设置当前应使用的终端字体：用户选了字体族/字号则跟随，否则维持等宽默认链 + 全局生效字号。
     /// 构造与 TerminalWindow 广播字体变化时都经此解析（任何路径 new 的实例都一致）。</summary>
     public static (FontFamily family, double size) ResolveFont()
     {
         var ap = Appearance.Instance;
         var name = ap.UiFontFamily.Trim();
-        var size = double.TryParse(ap.UiFontSize.Trim(), out var v) && v is >= 6 and <= 72 ? v : 14.0;
-        return name.Length > 0 ? (new FontFamily(name), size) : (new FontFamily("Cascadia Mono, SimSun"), 14.0);
+        var size = ap.EffectiveFontSize;
+        var family = name.Length > 0 ? new FontFamily(name) : new FontFamily("Cascadia Mono, SimSun");
+        return (family, size);
     }
 
     /// <summary>运行时换字体（外观设置）：重建 4 个字形面 + 度量失效 + 文字缓存整清 + IME 框跟随 + 重绘。
@@ -474,15 +518,14 @@ public class TerminalView : Grid
         InvalidateVisual();
     }
 
-    /// <summary>终端主题：Campbell 调色板（Windows Terminal 默认）+ 外观设置的内容底色
-    /// （默认 VS Code 式柔和深底 #1E1E1E）。每实例新建——背景色取自外观设置单例，
-    /// 静态共享会被「后建实例改色」牵连。仅引擎默认色——对端 OSC 10/11/104 仍可运行时改写。</summary>
+    /// <summary>终端主题：Campbell 调色板（Windows Terminal 默认）+ 外观设置的实时底色/正文/光标/选区/弱化字色。
+    /// 每实例新建——仅引擎默认色，对端 OSC 10/11/104 仍可运行时改写。</summary>
     private static ThemeOptions BuildTheme() => new()
     {
-        Background = Appearance.Instance.TermContentBgHex,
-        Foreground = "#D4D4D4",
-        Cursor = "#AEAFAD",
-        Selection = "#264F78",
+        Background = Appearance.FormatRgb(ThemeBackground),
+        Foreground = Appearance.FormatRgb(ThemeForeground),
+        Cursor = Appearance.FormatRgb(ThemeForeground),
+        Selection = Appearance.FormatRgb(ThemeSelection),
         Black = "#0C0C0C",
         Red = "#C50F1F",
         Green = "#13A10E",
@@ -491,7 +534,7 @@ public class TerminalView : Grid
         Magenta = "#881798",
         Cyan = "#3A96DD",
         White = "#CCCCCC",
-        BrightBlack = "#767676",
+        BrightBlack = Appearance.FormatRgb(ThemeMuted),
         BrightRed = "#E74856",
         BrightGreen = "#16C60C",
         BrightYellow = "#F9F1A5",
@@ -501,10 +544,10 @@ public class TerminalView : Grid
         BrightWhite = "#F2F2F2",
     };
 
-    private const int FallbackFg = 0xD4D4D4;
-    private const int FallbackBg = 0x1E1E1E;
+    private int _fallbackFg = ToRgb(ThemeForeground);
+    private int _fallbackBg = ToRgb(ThemeBackground);
 
-    /// <summary>0xRRGGBB → 冻结画刷（缓存）。OSC 104/10/11 改调色板时整缓存失效。</summary>
+    /// <summary>0xRRGGBB → 冻结画刷（缓存）。OSC 104/10/11 或外观调色时整缓存失效。</summary>
     private SolidColorBrush ResolveColor(int rgb, int fallback)
     {
         var key = rgb == 0 ? fallback : rgb;
@@ -541,7 +584,7 @@ public class TerminalView : Grid
             var g = 8 + (index - 232) * 10;
             return (g << 16) | (g << 8) | g;
         }
-        return FallbackFg;
+        return _fallbackFg;
     }
 
     // ---------- 键盘输入 ----------
@@ -715,7 +758,7 @@ public class TerminalView : Grid
         var w = Math.Max(_cellW * 2, RenderSize.Width - x);
         if (Math.Abs(_imeBox.Width - w) > 0.5) _imeBox.Width = w;
         if (Math.Abs(_imeBox.Height - _cellH) > 0.5) _imeBox.Height = _cellH;
-        var fgBrush = ResolveColor(_terminal.Colors.Foreground, FallbackFg);
+        var fgBrush = ResolveColor(_terminal.Colors.Foreground, _fallbackFg);
         _imeBox.Foreground = fgBrush;
         _imeBox.SelectionTextBrush = fgBrush;
     }
@@ -1090,7 +1133,7 @@ public class TerminalView : Grid
         var buf = _terminal.Buffer;
         for (var i = 0; i < buf.Length; i++)
         {
-            sb.AppendLine(buf.GetLine(i).TranslateToString(true, 0, buf.Cols));
+            sb.AppendLine(buf.GetLine(i)?.TranslateToString(true, 0, buf.Cols) ?? string.Empty);
         }
         return sb.ToString();
     }

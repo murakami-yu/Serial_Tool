@@ -1,0 +1,256 @@
+<UserControl x:Class="SerialTool.App.Controls.PaletteFlyout"
+             xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:ctl="clr-namespace:SerialTool.App.Controls"
+             Focusable="False">
+    <!-- 现代毛玻璃外观工作室浮层（Width=404，字号恒定 13px 不随应用字号缩放撑破） -->
+    <Grid>
+        <Popup x:Name="HostPopup"
+               StaysOpen="False"
+               AllowsTransparency="True"
+               PopupAnimation="Fade"
+               Focusable="True"
+               Placement="Bottom"
+               HorizontalOffset="-364"
+               VerticalOffset="6"
+               Opened="HostPopup_Opened"
+               Closed="HostPopup_Closed">
+            <Border Width="404"
+                    CornerRadius="16"
+                    Background="{DynamicResource PopBgBrush}"
+                    BorderBrush="{DynamicResource BorderBrush}"
+                    BorderThickness="1"
+                    Margin="8,4,10,14"
+                    Padding="14"
+                    TextElement.FontSize="13"
+                    SnapsToDevicePixels="True">
+                <Border.Effect>
+                    <DropShadowEffect Color="#000000" Opacity="0.20" BlurRadius="24" ShadowDepth="6"/>
+                </Border.Effect>
+                <StackPanel>
+                    <!-- 顶栏 -->
+                    <Grid Margin="0,0,0,10">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="Auto"/>
+                            <ColumnDefinition Width="*"/>
+                            <ColumnDefinition Width="Auto"/>
+                        </Grid.ColumnDefinitions>
+                        <ctl:LineIcon Grid.Column="0" Data="{StaticResource IcoPalette}" Size="16"
+                                      Foreground="{DynamicResource TintTextBrush}" Margin="0,0,7,0"/>
+                        <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
+                            <TextBlock Text="外观与实时配色" FontWeight="SemiBold" FontSize="13.5"
+                                       Foreground="{DynamicResource TextBrush}" VerticalAlignment="Center"/>
+                            <Border Style="{StaticResource PillBadge}" Margin="8,0,0,0" Padding="7,1">
+                                <TextBlock x:Name="ActivePresetBadge" Text="iOS 浅色" FontSize="11"
+                                           Foreground="{DynamicResource MutedBrush}"/>
+                            </Border>
+                        </StackPanel>
+                        <Button Grid.Column="2" Style="{StaticResource BorderlessIconButton}"
+                                Width="26" Height="26"
+                                ctl:UiProps.IconData="{StaticResource IcoXmark}"
+                                ctl:UiProps.IconSize="13"
+                                ToolTip="关闭"
+                                Click="Close_Click"/>
+                    </Grid>
+
+                    <!-- 主页签：外观预设 / 精细调色 -->
+                    <ctl:SegmentedControl x:Name="MainTabSeg" Margin="0,0,0,12" UniformWidth="True"/>
+
+                    <!-- ==================== Tab 1: 外观预设 ==================== -->
+                    <StackPanel x:Name="PresetsPanel">
+                        <TextBlock Text="主题风格" FontSize="11.5" FontWeight="SemiBold"
+                                   Foreground="{DynamicResource MutedBrush}" Margin="2,0,0,6"/>
+                        <UniformGrid x:Name="ThemeCardsGrid" Columns="3" Margin="-3,0,-3,12"/>
+
+                        <TextBlock Text="强调色" FontSize="11.5" FontWeight="SemiBold"
+                                   Foreground="{DynamicResource MutedBrush}" Margin="2,0,0,6"/>
+                        <UniformGrid x:Name="AccentRingsGrid" Columns="8" Margin="0,0,0,12"/>
+
+                        <Grid Margin="2,0,2,6">
+                            <TextBlock Text="界面字号" FontSize="11.5" FontWeight="SemiBold"
+                                       Foreground="{DynamicResource MutedBrush}" HorizontalAlignment="Left"/>
+                            <TextBlock x:Name="FontSizeReadout" Text="默认 · 13 px" FontSize="11"
+                                       Foreground="{DynamicResource MutedBrush}" HorizontalAlignment="Right"/>
+                        </Grid>
+                        <ctl:SegmentedControl x:Name="FontSeg" Compact="True" UniformWidth="True"/>
+                    </StackPanel>
+
+                    <!-- ==================== Tab 2: 精细调色（4 分类 · 26 令牌） ==================== -->
+                    <StackPanel x:Name="CustomPanel" Visibility="Collapsed">
+                        <ctl:SegmentedControl x:Name="CatSeg" Compact="True" UniformWidth="True" Margin="0,0,0,9"/>
+
+                        <!-- 令牌选择网格 -->
+                        <UniformGrid x:Name="TokenChipsGrid" Columns="2" Margin="-3,0,-3,10"/>
+
+                        <!-- 当前编辑项抬头 -->
+                        <Grid Margin="2,0,2,8">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="Auto"/>
+                                <ColumnDefinition Width="*"/>
+                                <ColumnDefinition Width="Auto"/>
+                            </Grid.ColumnDefinitions>
+                            <Border x:Name="EditPreviewDot" Grid.Column="0" Width="15" Height="15" CornerRadius="7.5"
+                                    BorderBrush="{DynamicResource ControlBorderBrush}" BorderThickness="1"
+                                    VerticalAlignment="Center" Margin="0,0,7,0"/>
+                            <TextBlock x:Name="EditTokenTitle" Grid.Column="1" Text="主窗口背景"
+                                       FontWeight="SemiBold" FontSize="12.5"
+                                       Foreground="{DynamicResource TextBrush}" VerticalAlignment="Center"/>
+                            <Button Grid.Column="2" Content="单项默认" Style="{StaticResource GhostButton}"
+                                    Height="22" MinHeight="22" Padding="8,0" FontSize="11.5"
+                                    Click="ResetSingleToken_Click"/>
+                        </Grid>
+
+                        <!-- 8 色快捷色环 -->
+                        <UniformGrid x:Name="CustomSwatchesGrid" Columns="8" Margin="0,0,0,8"/>
+
+                        <!-- 无裁切 2D HSV 色板 -->
+                        <Border x:Name="SvStage" Height="128" Margin="-4,0,-4,6" Padding="7" Background="Transparent"
+                                Cursor="Cross"
+                                MouseLeftButtonDown="Sv_MouseDown"
+                                MouseMove="Sv_MouseMove"
+                                MouseLeftButtonUp="Sv_MouseUp">
+                            <Grid x:Name="SvArea">
+                                <Border CornerRadius="8" ClipToBounds="True">
+                                    <Grid>
+                                        <Rectangle>
+                                            <Rectangle.Fill>
+                                                <LinearGradientBrush StartPoint="0,0" EndPoint="1,0">
+                                                    <GradientStop Color="#FFFFFF" Offset="0"/>
+                                                    <GradientStop x:Name="HueStop" Color="#007AFF" Offset="1"/>
+                                                </LinearGradientBrush>
+                                            </Rectangle.Fill>
+                                        </Rectangle>
+                                        <Rectangle>
+                                            <Rectangle.Fill>
+                                                <LinearGradientBrush StartPoint="0,0" EndPoint="0,1">
+                                                    <GradientStop Color="#00000000" Offset="0"/>
+                                                    <GradientStop Color="#FF000000" Offset="1"/>
+                                                </LinearGradientBrush>
+                                            </Rectangle.Fill>
+                                        </Rectangle>
+                                    </Grid>
+                                </Border>
+                                <Border CornerRadius="8" BorderBrush="{DynamicResource ControlBorderBrush}" BorderThickness="0.8" IsHitTestVisible="False"/>
+                                <Canvas IsHitTestVisible="False">
+                                    <Ellipse x:Name="SvThumb" Width="14" Height="14" Fill="#007AFF"
+                                             Stroke="#FFFFFF" StrokeThickness="2.2">
+                                        <Ellipse.Effect>
+                                            <DropShadowEffect Color="#000000" Opacity="0.45" BlurRadius="4" ShadowDepth="0"/>
+                                        </Ellipse.Effect>
+                                    </Ellipse>
+                                </Canvas>
+                            </Grid>
+                        </Border>
+
+                        <!-- 彩虹色相条 -->
+                        <Border x:Name="HueStage" Height="22" Margin="-4,0,-4,8" Padding="7,5" Background="Transparent"
+                                Cursor="Hand"
+                                MouseLeftButtonDown="Hue_MouseDown"
+                                MouseMove="Hue_MouseMove"
+                                MouseLeftButtonUp="Hue_MouseUp">
+                            <Grid x:Name="HueArea">
+                                <Border Height="12" CornerRadius="6" VerticalAlignment="Center">
+                                    <Border.Background>
+                                        <LinearGradientBrush StartPoint="0,0" EndPoint="1,0">
+                                            <GradientStop Color="#FF0000" Offset="0"/>
+                                            <GradientStop Color="#FFFF00" Offset="0.1667"/>
+                                            <GradientStop Color="#00FF00" Offset="0.3333"/>
+                                            <GradientStop Color="#00FFFF" Offset="0.5"/>
+                                            <GradientStop Color="#0000FF" Offset="0.6667"/>
+                                            <GradientStop Color="#FF00FF" Offset="0.8333"/>
+                                            <GradientStop Color="#FF0000" Offset="1"/>
+                                        </LinearGradientBrush>
+                                    </Border.Background>
+                                </Border>
+                                <Canvas IsHitTestVisible="False">
+                                    <Ellipse x:Name="HueThumb" Width="14" Height="14" Fill="#007AFF"
+                                             Stroke="#FFFFFF" StrokeThickness="2.2">
+                                        <Ellipse.Effect>
+                                            <DropShadowEffect Color="#000000" Opacity="0.38" BlurRadius="4" ShadowDepth="0"/>
+                                        </Ellipse.Effect>
+                                    </Ellipse>
+                                </Canvas>
+                            </Grid>
+                        </Border>
+
+                        <!-- HEX / R / G / B 精确输入 -->
+                        <Grid>
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="1.6*"/>
+                                <ColumnDefinition Width="6"/>
+                                <ColumnDefinition Width="*"/>
+                                <ColumnDefinition Width="5"/>
+                                <ColumnDefinition Width="*"/>
+                                <ColumnDefinition Width="5"/>
+                                <ColumnDefinition Width="*"/>
+                            </Grid.ColumnDefinitions>
+                            <StackPanel Grid.Column="0">
+                                <TextBox x:Name="HexBox" Style="{StaticResource CompactTextBox}"
+                                         FontFamily="{DynamicResource MonoFont}" FontSize="11.5" MaxLength="7"
+                                         InputMethod.IsInputMethodEnabled="False"
+                                         TextChanged="HexBox_TextChanged"/>
+                                <TextBlock Text="HEX" FontSize="10" Foreground="{DynamicResource MutedBrush}" HorizontalAlignment="Center" Margin="0,2,0,0"/>
+                            </StackPanel>
+                            <StackPanel Grid.Column="2">
+                                <TextBox x:Name="RBox" Style="{StaticResource CompactTextBox}"
+                                         FontFamily="{DynamicResource MonoFont}" FontSize="11.5" MaxLength="3"
+                                         InputMethod.IsInputMethodEnabled="False"
+                                         TextChanged="RgbBox_TextChanged"/>
+                                <TextBlock Text="R" FontSize="10" Foreground="{DynamicResource MutedBrush}" HorizontalAlignment="Center" Margin="0,2,0,0"/>
+                            </StackPanel>
+                            <StackPanel Grid.Column="4">
+                                <TextBox x:Name="GBox" Style="{StaticResource CompactTextBox}"
+                                         FontFamily="{DynamicResource MonoFont}" FontSize="11.5" MaxLength="3"
+                                         InputMethod.IsInputMethodEnabled="False"
+                                         TextChanged="RgbBox_TextChanged"/>
+                                <TextBlock Text="G" FontSize="10" Foreground="{DynamicResource MutedBrush}" HorizontalAlignment="Center" Margin="0,2,0,0"/>
+                            </StackPanel>
+                            <StackPanel Grid.Column="6">
+                                <TextBox x:Name="BBox" Style="{StaticResource CompactTextBox}"
+                                         FontFamily="{DynamicResource MonoFont}" FontSize="11.5" MaxLength="3"
+                                         InputMethod.IsInputMethodEnabled="False"
+                                         TextChanged="RgbBox_TextChanged"/>
+                                <TextBlock Text="B" FontSize="10" Foreground="{DynamicResource MutedBrush}" HorizontalAlignment="Center" Margin="0,2,0,0"/>
+                            </StackPanel>
+                        </Grid>
+                    </StackPanel>
+
+                    <!-- 底栏 -->
+                    <Border Height="1" Background="{DynamicResource SeparatorBrush}" Margin="0,12,0,8"/>
+                    <Grid>
+                        <TextBlock Text="所有更改实时生效于全部 4 个窗口" FontSize="11"
+                                   Foreground="{DynamicResource MutedBrush}" VerticalAlignment="Center"/>
+                        <Button Content="恢复默认" Style="{StaticResource GhostButton}"
+                                Height="26" FontSize="12" HorizontalAlignment="Right"
+                                Click="ResetAll_Click"/>
+                    </Grid>
+                </StackPanel>
+            </Border>
+        </Popup>
+
+        <!-- 第 5 段「其他 ⌄」9~24 px 字号选择弹层 -->
+        <Popup x:Name="FontMenuPopup"
+               StaysOpen="False"
+               AllowsTransparency="True"
+               PopupAnimation="Fade"
+               Placement="Bottom"
+               VerticalOffset="4">
+            <Border Width="96"
+                    CornerRadius="11"
+                    Background="{DynamicResource PopBgBrush}"
+                    BorderBrush="{DynamicResource BorderBrush}"
+                    BorderThickness="1"
+                    Margin="4,2,6,8"
+                    Padding="4"
+                    TextElement.FontSize="13"
+                    SnapsToDevicePixels="True">
+                <Border.Effect>
+                    <DropShadowEffect Color="#000000" Opacity="0.16" BlurRadius="14" ShadowDepth="3"/>
+                </Border.Effect>
+                <ScrollViewer MaxHeight="220" VerticalScrollBarVisibility="Auto">
+                    <StackPanel x:Name="FontSizeList"/>
+                </ScrollViewer>
+            </Border>
+        </Popup>
+    </Grid>
+</UserControl>

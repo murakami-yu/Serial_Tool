@@ -1,0 +1,701 @@
+using System.ComponentModel;
+using System.Windows;
+using System.Windows.Controls;
+using System.Windows.Input;
+using System.Windows.Media;
+using System.Windows.Shapes;
+using SerialTool.App.Services;
+
+namespace SerialTool.App.Controls;
+
+/// <summary>现代毛玻璃外观工作室浮层（附着于四窗标题栏右上角常驻调色盘按钮）：
+/// Tab 1「外观预设」（6 张迷你窗口主题卡 + 8 色强调圆环 + 一体化 5 段字号条含 9~24 px 列表）；
+/// Tab 2「精细调色」（4 分类 × 26 项实时可调令牌 + 无裁切 2D HSV 色板 + HEX/RGB）。</summary>
+public partial class PaletteFlyout : UserControl
+{
+    private static readonly int[] QuickFontPresets = { 12, 13, 14, 16 };
+
+    private int _catIndex;
+    private string _activeTokenProp = nameof(Appearance.MainBgHex);
+    private double _h = 211;
+    private double _s = 1;
+    private double _v = 1;
+    private bool _syncing;
+    private bool _draggingSv;
+    private bool _draggingHue;
+
+    public bool IsOpen => HostPopup.IsOpen;
+
+    public event EventHandler<bool>? OpenStateChanged;
+
+    public PaletteFlyout()
+    {
+        InitializeComponent();
+
+        MainTabSeg.ItemsSource = new[]
+        {
+            new SegmentItem("外观预设"),
+            new SegmentItem("精细调色")
+        };
+        MainTabSeg.SelectionChanged += (_, idx) =>
+        {
+            PresetsPanel.Visibility = idx == 0 ? Visibility.Visible : Visibility.Collapsed;
+            CustomPanel.Visibility = idx == 1 ? Visibility.Visible : Visibility.Collapsed;
+            if (idx == 1)
+            {
+                BuildTokenChips();
+                LoadActiveTokenToPicker();
+                Dispatcher.BeginInvoke(UpdateHsvThumbs, System.Windows.Threading.DispatcherPriority.Loaded);
+            }
+        };
+
+        CatSeg.ItemsSource = Appearance.PaletteCategories
+            .Select(c => new SegmentItem(c.Label))
+            .ToArray();
+        CatSeg.SelectionChanged += (_, idx) =>
+        {
+            _catIndex = Math.Clamp(idx, 0, Appearance.PaletteCategories.Length - 1);
+            var items = Appearance.PaletteCategories[_catIndex].Items;
+            if (!items.Any(i => i.PropertyName == _activeTokenProp))
+                _activeTokenProp = items[0].PropertyName;
+            BuildTokenChips();
+            LoadActiveTokenToPicker();
+        };
+
+        FontSeg.SegmentClicked += OnFontSegmentClicked;
+
+        BuildThemeCards();
+        BuildAccentRings();
+        BuildCustomSwatches();
+        BuildFontSizeMenu();
+        RebuildFontSegments();
+
+        SvArea.SizeChanged += (_, _) => UpdateHsvThumbs();
+        HueArea.SizeChanged += (_, _) => UpdateHsvThumbs();
+
+        Loaded += (_, _) => Appearance.Instance.PropertyChanged += OnAppearancePropertyChanged;
+        Unloaded += (_, _) => Appearance.Instance.PropertyChanged -= OnAppearancePropertyChanged;
+    }
+
+    public void Toggle(FrameworkElement anchor)
+    {
+        if (HostPopup.IsOpen)
+        {
+            HostPopup.IsOpen = false;
+            return;
+        }
+        HostPopup.PlacementTarget = anchor;
+        HostPopup.HorizontalOffset = anchor.ActualWidth - 404;
+        HostPopup.IsOpen = true;
+    }
+
+    public void Close()
+    {
+        FontMenuPopup.IsOpen = false;
+        HostPopup.IsOpen = false;
+    }
+
+    private void HostPopup_Opened(object? sender, EventArgs e)
+    {
+        RefreshAllUi();
+        OpenStateChanged?.Invoke(this, true);
+        Dispatcher.BeginInvoke(UpdateHsvThumbs, System.Windows.Threading.DispatcherPriority.Loaded);
+    }
+
+    private void HostPopup_Closed(object? sender, EventArgs e)
+    {
+        FontMenuPopup.IsOpen = false;
+        OpenStateChanged?.Invoke(this, false);
+    }
+
+    private void OnAppearancePropertyChanged(object? sender, PropertyChangedEventArgs e)
+    {
+        if (!HostPopup.IsOpen || _syncing) return;
+        RefreshPresetAndRingHighlights();
+        if (CustomPanel.Visibility == Visibility.Visible)
+        {
+            RefreshTokenChipSwatches();
+            if (e.PropertyName == _activeTokenProp)
+                LoadActiveTokenToPicker();
+        }
+        if (e.PropertyName == nameof(Appearance.UiFontSize))
+            RebuildFontSegments();
+    }
+
+    private void RefreshAllUi()
+    {
+        RefreshPresetAndRingHighlights();
+        RebuildFontSegments();
+        BuildTokenChips();
+        LoadActiveTokenToPicker();
+    }
+
+    private void BuildThemeCards()
+    {
+        ThemeCardsGrid.Children.Clear();
+        foreach (var preset in Appearance.Presets)
+        {
+            var p = preset;
+            var mainBg = new SolidColorBrush(Appearance.ParseColorOrDefault(p.MainBg, Colors.White));
+            var panelBg = new SolidColorBrush(Appearance.ParseColorOrDefault(p.Panel, Colors.White));
+            var barBg = new SolidColorBrush(Appearance.ParseColorOrDefault(p.BarBg, Colors.White));
+            var accBg = new SolidColorBrush(Appearance.ParseColorOrDefault(p.Accent, Colors.DodgerBlue));
+            var borderBrush = new SolidColorBrush(Appearance.ParseColorOrDefault(p.Border, Colors.Gray));
+            var mutedBg = new SolidColorBrush(Appearance.ParseColorOrDefault(p.Muted, Colors.Gray));
+            mutedBg.Opacity = 0.35;
+
+            // 迷你窗口预览图
+            var miniWin = new Border
+            {
+                Height = 46,
+                CornerRadius = new CornerRadius(7),
+                Background = mainBg,
+                BorderBrush = borderBrush,
+                BorderThickness = new Thickness(0.75),
+                ClipToBounds = true,
+                Margin = new Thickness(0, 0, 0, 5)
+            };
+
+            var winGrid = new Grid();
+            winGrid.RowDefinitions.Add(new RowDefinition { Height = new GridLength(11) });
+            winGrid.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
+
+            var titleStrip = new Border { Background = barBg, Padding = new Thickness(4, 0, 4, 0) };
+            var dots = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+            dots.Children.Add(new Ellipse { Width = 3.5, Height = 3.5, Fill = new SolidColorBrush(Color.FromRgb(255, 95, 86)), Margin = new Thickness(0, 0, 2, 0) });
+            dots.Children.Add(new Ellipse { Width = 3.5, Height = 3.5, Fill = new SolidColorBrush(Color.FromRgb(255, 189, 46)), Margin = new Thickness(0, 0, 2, 0) });
+            dots.Children.Add(new Ellipse { Width = 3.5, Height = 3.5, Fill = new SolidColorBrush(Color.FromRgb(39, 201, 63)) });
+            titleStrip.Child = dots;
+            Grid.SetRow(titleStrip, 0);
+
+            var bodyGrid = new Grid { Margin = new Thickness(4) };
+            bodyGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(24) });
+            bodyGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(3) });
+            bodyGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+
+            var sideCard = new Border { CornerRadius = new CornerRadius(3), Background = panelBg, Padding = new Thickness(2.5) };
+            var sideStack = new StackPanel();
+            sideStack.Children.Add(new Border { Height = 3, CornerRadius = new CornerRadius(1.5), Background = accBg, Margin = new Thickness(0, 1, 2, 2.5) });
+            sideStack.Children.Add(new Border { Height = 2.5, CornerRadius = new CornerRadius(1), Background = mutedBg, Margin = new Thickness(0, 0, 5, 2) });
+            sideStack.Children.Add(new Border { Height = 2.5, CornerRadius = new CornerRadius(1), Background = mutedBg, Margin = new Thickness(0, 0, 3, 0) });
+            sideCard.Child = sideStack;
+            Grid.SetColumn(sideCard, 0);
+
+            var mainCard = new Border { CornerRadius = new CornerRadius(3), Background = panelBg, Padding = new Thickness(3.5) };
+            var mainStack = new StackPanel();
+            mainStack.Children.Add(new Border { Height = 3, Width = 28, HorizontalAlignment = HorizontalAlignment.Left, CornerRadius = new CornerRadius(1.5), Background = accBg, Margin = new Thickness(0, 1, 0, 3) });
+            mainStack.Children.Add(new Border { Height = 2.5, CornerRadius = new CornerRadius(1), Background = mutedBg, Margin = new Thickness(0, 0, 6, 2.5) });
+            mainStack.Children.Add(new Border { Height = 2.5, CornerRadius = new CornerRadius(1), Background = mutedBg, Margin = new Thickness(0, 0, 14, 0) });
+            mainCard.Child = mainStack;
+            Grid.SetColumn(mainCard, 2);
+
+            bodyGrid.Children.Add(sideCard);
+            bodyGrid.Children.Add(mainCard);
+            Grid.SetRow(bodyGrid, 1);
+
+            winGrid.Children.Add(titleStrip);
+            winGrid.Children.Add(bodyGrid);
+            miniWin.Child = winGrid;
+
+            var labelRow = new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Center };
+            var nameTb = new TextBlock { Text = p.Name, FontSize = 11.5, FontWeight = FontWeights.Medium };
+            nameTb.SetResourceReference(TextBlock.ForegroundProperty, "TextBrush");
+            labelRow.Children.Add(nameTb);
+
+            if (!string.IsNullOrEmpty(p.Badge))
+            {
+                var badge = new Border
+                {
+                    CornerRadius = new CornerRadius(4),
+                    Padding = new Thickness(4, 0.5, 4, 0.5),
+                    Margin = new Thickness(4, 0, 0, 0),
+                    VerticalAlignment = VerticalAlignment.Center,
+                    Child = new TextBlock { Text = p.Badge, FontSize = 9.5, FontWeight = FontWeights.SemiBold }
+                };
+                badge.SetResourceReference(Border.BackgroundProperty, "TintBgBrush");
+                ((TextBlock)badge.Child).SetResourceReference(TextBlock.ForegroundProperty, "TintTextBrush");
+                labelRow.Children.Add(badge);
+            }
+
+            var content = new StackPanel();
+            content.Children.Add(miniWin);
+            content.Children.Add(labelRow);
+
+            var card = new Border
+            {
+                Tag = p,
+                CornerRadius = new CornerRadius(10),
+                Padding = new Thickness(6, 6, 6, 6),
+                Margin = new Thickness(3),
+                BorderThickness = new Thickness(1.5),
+                Cursor = Cursors.Hand,
+                Child = content
+            };
+            card.SetResourceReference(Border.BackgroundProperty, "SubCardBrush");
+            card.SetResourceReference(Border.BorderBrushProperty, "SeparatorBrush");
+
+            card.MouseLeftButtonDown += (_, e) =>
+            {
+                e.Handled = true;
+                Appearance.Instance.ApplyPreset(p);
+                RefreshPresetAndRingHighlights();
+            };
+
+            ThemeCardsGrid.Children.Add(card);
+        }
+    }
+
+    private void BuildAccentRings()
+    {
+        AccentRingsGrid.Children.Clear();
+        foreach (var (name, hex) in Appearance.AccentSwatches)
+        {
+            var h = hex;
+            var ring = new Border
+            {
+                Width = 28,
+                Height = 28,
+                CornerRadius = new CornerRadius(14),
+                Padding = new Thickness(2.5),
+                Margin = new Thickness(2),
+                BorderThickness = new Thickness(2),
+                BorderBrush = Brushes.Transparent,
+                Cursor = Cursors.Hand,
+                ToolTip = $"{name} ({h})",
+                Tag = h,
+                Child = new Border
+                {
+                    CornerRadius = new CornerRadius(11),
+                    Background = new SolidColorBrush(Appearance.ParseColorOrDefault(h, Colors.DodgerBlue))
+                }
+            };
+            ring.MouseLeftButtonDown += (_, e) =>
+            {
+                e.Handled = true;
+                Appearance.Instance.ApplyAccent(h);
+                RefreshPresetAndRingHighlights();
+            };
+            AccentRingsGrid.Children.Add(ring);
+        }
+    }
+
+    private void BuildCustomSwatches()
+    {
+        CustomSwatchesGrid.Children.Clear();
+        foreach (var (name, hex) in Appearance.QuickSwatches)
+        {
+            var h = hex;
+            var ring = new Border
+            {
+                Width = 24,
+                Height = 24,
+                CornerRadius = new CornerRadius(12),
+                Padding = new Thickness(2),
+                Margin = new Thickness(2),
+                BorderThickness = new Thickness(1.6),
+                BorderBrush = Brushes.Transparent,
+                Cursor = Cursors.Hand,
+                ToolTip = $"{name} ({h})",
+                Tag = h,
+                Child = new Border
+                {
+                    CornerRadius = new CornerRadius(10),
+                    Background = new SolidColorBrush(Appearance.ParseColorOrDefault(h, Colors.DodgerBlue)),
+                    BorderBrush = new SolidColorBrush(Color.FromArgb(48, 128, 128, 128)),
+                    BorderThickness = new Thickness(0.75)
+                }
+            };
+            ring.MouseLeftButtonDown += (_, e) =>
+            {
+                e.Handled = true;
+                var c = Appearance.ParseColorOrDefault(h, Colors.DodgerBlue);
+                LoadColorToPicker(c, applyToAppearance: true);
+            };
+            CustomSwatchesGrid.Children.Add(ring);
+        }
+    }
+
+    private void BuildFontSizeMenu()
+    {
+        FontSizeList.Children.Clear();
+        for (int sz = 9; sz <= 24; sz++)
+        {
+            var s = sz;
+            var grid = new Grid();
+            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+            var tb = new TextBlock
+            {
+                Text = s == 13 ? "13 px · 默认" : $"{s} px",
+                FontSize = 12,
+                VerticalAlignment = VerticalAlignment.Center
+            };
+            Grid.SetColumn(tb, 0);
+
+            var chk = new LineIcon
+            {
+                Data = TryFindResource("IcoCheck") as Geometry,
+                Size = 12,
+                StrokeThickness = 2,
+                Visibility = Visibility.Collapsed
+            };
+            chk.SetResourceReference(ForegroundProperty, "TintTextBrush");
+            Grid.SetColumn(chk, 1);
+
+            grid.Children.Add(tb);
+            grid.Children.Add(chk);
+
+            var row = new Border
+            {
+                Tag = (s, tb, chk),
+                CornerRadius = new CornerRadius(6),
+                Padding = new Thickness(8, 5, 8, 5),
+                Margin = new Thickness(0, 1, 0, 1),
+                Background = Brushes.Transparent,
+                Cursor = Cursors.Hand,
+                Child = grid
+            };
+            row.MouseEnter += (_, _) =>
+            {
+                if (Math.Abs(Appearance.Instance.EffectiveFontSize - s) > 0.1)
+                    row.SetResourceReference(Border.BackgroundProperty, "FillBrush");
+            };
+            row.MouseLeave += (_, _) =>
+            {
+                if (Math.Abs(Appearance.Instance.EffectiveFontSize - s) > 0.1)
+                    row.Background = Brushes.Transparent;
+            };
+            row.MouseLeftButtonDown += (_, e) =>
+            {
+                e.Handled = true;
+                ApplyFontSize(s);
+                FontMenuPopup.IsOpen = false;
+            };
+            FontSizeList.Children.Add(row);
+        }
+    }
+
+    private void RebuildFontSegments()
+    {
+        var cur = (int)Math.Round(Appearance.Instance.EffectiveFontSize);
+        var idx = Array.IndexOf(QuickFontPresets, cur);
+        var otherLabel = idx >= 0 ? "其他" : $"{cur}";
+
+        FontSeg.ItemsSource = new[]
+        {
+            new SegmentItem("12"),
+            new SegmentItem("默认"),
+            new SegmentItem("14"),
+            new SegmentItem("16"),
+            new SegmentItem(otherLabel, HasChevron: true)
+        };
+        FontSeg.SelectedIndex = idx >= 0 ? idx : 4;
+        FontSizeReadout.Text = cur == 13 ? "默认 · 13 px" : $"{cur} px";
+        RefreshFontMenuHighlights(cur);
+    }
+
+    private void RefreshFontMenuHighlights(int cur)
+    {
+        foreach (var child in FontSizeList.Children)
+        {
+            if (child is not Border row || row.Tag is not ValueTuple<int, TextBlock, LineIcon> tag) continue;
+            var active = tag.Item1 == cur;
+            if (active)
+            {
+                row.SetResourceReference(Border.BackgroundProperty, "TintBgBrush");
+                tag.Item2.SetResourceReference(TextBlock.ForegroundProperty, "TintTextBrush");
+                tag.Item2.FontWeight = FontWeights.SemiBold;
+                tag.Item3.Visibility = Visibility.Visible;
+            }
+            else
+            {
+                row.Background = Brushes.Transparent;
+                tag.Item2.SetResourceReference(TextBlock.ForegroundProperty, "TextBrush");
+                tag.Item2.FontWeight = FontWeights.Normal;
+                tag.Item3.Visibility = Visibility.Collapsed;
+            }
+        }
+    }
+
+    private void OnFontSegmentClicked(object? sender, SegmentClickedEventArgs e)
+    {
+        if (e.Index < 4)
+        {
+            FontMenuPopup.IsOpen = false;
+            ApplyFontSize(QuickFontPresets[e.Index]);
+            return;
+        }
+
+        // 第 5 段「其他 ⌄」：锚定在该分段正下方弹出 9~24 px 选单
+        e.Handled = true;
+        RefreshFontMenuHighlights((int)Math.Round(Appearance.Instance.EffectiveFontSize));
+        FontMenuPopup.PlacementTarget = e.Element;
+        FontMenuPopup.IsOpen = !FontMenuPopup.IsOpen;
+    }
+
+    private void ApplyFontSize(int size)
+    {
+        Appearance.Instance.UiFontSize = size == 13 ? "" : size.ToString();
+        RebuildFontSegments();
+    }
+
+    private void RefreshPresetAndRingHighlights()
+    {
+        var ap = Appearance.Instance;
+        var matched = ap.MatchPreset();
+        ActivePresetBadge.Text = matched?.Name ?? "自定义";
+
+        foreach (var child in ThemeCardsGrid.Children)
+        {
+            if (child is not Border card || card.Tag is not AppearancePreset p) continue;
+            var active = matched is not null && string.Equals(matched.Name, p.Name, StringComparison.OrdinalIgnoreCase);
+            card.SetResourceReference(Border.BorderBrushProperty, active ? "AccentBrush" : "SeparatorBrush");
+            card.SetResourceReference(Border.BackgroundProperty, active ? "TintBgBrush" : "SubCardBrush");
+        }
+
+        foreach (var child in AccentRingsGrid.Children)
+        {
+            if (child is not Border ring || ring.Tag is not string h) continue;
+            var active = string.Equals(h, ap.AccentHex, StringComparison.OrdinalIgnoreCase);
+            ring.BorderBrush = active
+                ? new SolidColorBrush(Appearance.ParseColorOrDefault(h, Colors.DodgerBlue))
+                : Brushes.Transparent;
+        }
+    }
+
+    private void BuildTokenChips()
+    {
+        TokenChipsGrid.Children.Clear();
+        var cat = Appearance.PaletteCategories[_catIndex];
+        foreach (var item in cat.Items)
+        {
+            var tk = item;
+            var dot = new Border
+            {
+                Width = 14,
+                Height = 14,
+                CornerRadius = new CornerRadius(7),
+                BorderBrush = new SolidColorBrush(Color.FromArgb(64, 128, 128, 128)),
+                BorderThickness = new Thickness(0.8),
+                VerticalAlignment = VerticalAlignment.Center,
+                Margin = new Thickness(0, 0, 7, 0),
+                Background = new SolidColorBrush(Appearance.Instance.ResolveOpaqueColor(Appearance.Instance.GetTokenHex(tk.PropertyName)))
+            };
+            var lbl = new TextBlock
+            {
+                Text = tk.Label,
+                FontSize = 12,
+                VerticalAlignment = VerticalAlignment.Center,
+                TextTrimming = TextTrimming.CharacterEllipsis
+            };
+            lbl.SetResourceReference(TextBlock.ForegroundProperty, "TextBrush");
+
+            var sp = new StackPanel { Orientation = Orientation.Horizontal };
+            sp.Children.Add(dot);
+            sp.Children.Add(lbl);
+
+            var chip = new Border
+            {
+                Tag = (tk, dot, lbl),
+                CornerRadius = new CornerRadius(8),
+                Padding = new Thickness(8, 5.5, 8, 5.5),
+                Margin = new Thickness(3),
+                BorderThickness = new Thickness(1.2),
+                Cursor = Cursors.Hand,
+                Child = sp
+            };
+            chip.MouseLeftButtonDown += (_, e) =>
+            {
+                e.Handled = true;
+                _activeTokenProp = tk.PropertyName;
+                RefreshTokenChipSwatches();
+                LoadActiveTokenToPicker();
+            };
+
+            TokenChipsGrid.Children.Add(chip);
+        }
+        RefreshTokenChipSwatches();
+    }
+
+    private void RefreshTokenChipSwatches()
+    {
+        foreach (var child in TokenChipsGrid.Children)
+        {
+            if (child is not Border chip || chip.Tag is not ValueTuple<PaletteTokenItem, Border, TextBlock> tag) continue;
+            var (tk, dot, lbl) = tag;
+            dot.Background = new SolidColorBrush(Appearance.Instance.ResolveOpaqueColor(Appearance.Instance.GetTokenHex(tk.PropertyName)));
+            var active = tk.PropertyName == _activeTokenProp;
+            chip.SetResourceReference(Border.BackgroundProperty, active ? "TintBgBrush" : "SubCardBrush");
+            chip.SetResourceReference(Border.BorderBrushProperty, active ? "AccentBrush" : "SeparatorBrush");
+            lbl.SetResourceReference(TextBlock.ForegroundProperty, active ? "TintTextBrush" : "TextBrush");
+            lbl.FontWeight = active ? FontWeights.SemiBold : FontWeights.Normal;
+        }
+    }
+
+    private void LoadActiveTokenToPicker()
+    {
+        var tokenItem = Appearance.PaletteCategories
+            .SelectMany(c => c.Items)
+            .FirstOrDefault(i => i.PropertyName == _activeTokenProp);
+        EditTokenTitle.Text = tokenItem?.Label ?? _activeTokenProp;
+
+        var raw = Appearance.Instance.GetTokenHex(_activeTokenProp);
+        var opaque = Appearance.Instance.ResolveOpaqueColor(raw);
+        LoadColorToPicker(opaque, applyToAppearance: false);
+    }
+
+    private void LoadColorToPicker(Color c, bool applyToAppearance)
+    {
+        var (h, s, v) = QuickColorPopover.RgbToHsv(c);
+        if (s > 0.001) _h = h;
+        _s = s;
+        _v = v;
+        SyncPickerFromHsv(applyToAppearance);
+    }
+
+    private void SyncPickerFromHsv(bool applyToAppearance)
+    {
+        var c = QuickColorPopover.HsvToRgb(_h, _s, _v);
+        var hex = Appearance.FormatRgb(c);
+        var pureHue = QuickColorPopover.HsvToRgb(_h, 1, 1);
+
+        _syncing = true;
+        try
+        {
+            HueStop.Color = pureHue;
+            EditPreviewDot.Background = new SolidColorBrush(c);
+            SvThumb.Fill = new SolidColorBrush(c);
+            HueThumb.Fill = new SolidColorBrush(pureHue);
+            HexBox.Text = hex;
+            RBox.Text = c.R.ToString();
+            GBox.Text = c.G.ToString();
+            BBox.Text = c.B.ToString();
+
+            foreach (var child in CustomSwatchesGrid.Children)
+            {
+                if (child is not Border ring || ring.Tag is not string h) continue;
+                if (string.Equals(h, hex, StringComparison.OrdinalIgnoreCase))
+                    ring.SetResourceReference(Border.BorderBrushProperty, "AccentBrush");
+                else
+                    ring.BorderBrush = Brushes.Transparent;
+            }
+            UpdateHsvThumbs();
+
+            if (applyToAppearance)
+            {
+                Appearance.Instance.SetTokenHex(_activeTokenProp, hex);
+                RefreshTokenChipSwatches();
+                RefreshPresetAndRingHighlights();
+            }
+        }
+        finally
+        {
+            _syncing = false;
+        }
+    }
+
+    private void UpdateHsvThumbs()
+    {
+        if (SvArea.ActualWidth > 1 && SvArea.ActualHeight > 1)
+        {
+            Canvas.SetLeft(SvThumb, _s * SvArea.ActualWidth - SvThumb.Width / 2);
+            Canvas.SetTop(SvThumb, (1 - _v) * SvArea.ActualHeight - SvThumb.Height / 2);
+        }
+        if (HueArea.ActualWidth > 1)
+        {
+            Canvas.SetLeft(HueThumb, (_h / 360.0) * HueArea.ActualWidth - HueThumb.Width / 2);
+            Canvas.SetTop(HueThumb, (HueArea.ActualHeight - HueThumb.Height) / 2);
+        }
+    }
+
+    private void UpdateSvFromPoint(Point pt)
+    {
+        if (SvArea.ActualWidth <= 1 || SvArea.ActualHeight <= 1) return;
+        _s = Math.Clamp(pt.X / SvArea.ActualWidth, 0, 1);
+        _v = Math.Clamp(1 - pt.Y / SvArea.ActualHeight, 0, 1);
+        SyncPickerFromHsv(applyToAppearance: true);
+    }
+
+    private void UpdateHueFromPoint(Point pt)
+    {
+        if (HueArea.ActualWidth <= 1) return;
+        _h = Math.Clamp(pt.X / HueArea.ActualWidth, 0, 1) * 359.99;
+        SyncPickerFromHsv(applyToAppearance: true);
+    }
+
+    private void Sv_MouseDown(object sender, MouseButtonEventArgs e)
+    {
+        _draggingSv = true;
+        SvStage.CaptureMouse();
+        UpdateSvFromPoint(e.GetPosition(SvArea));
+    }
+
+    private void Sv_MouseMove(object sender, MouseEventArgs e)
+    {
+        if (_draggingSv) UpdateSvFromPoint(e.GetPosition(SvArea));
+    }
+
+    private void Sv_MouseUp(object sender, MouseButtonEventArgs e)
+    {
+        if (!_draggingSv) return;
+        _draggingSv = false;
+        SvStage.ReleaseMouseCapture();
+    }
+
+    private void Hue_MouseDown(object sender, MouseButtonEventArgs e)
+    {
+        _draggingHue = true;
+        HueStage.CaptureMouse();
+        UpdateHueFromPoint(e.GetPosition(HueArea));
+    }
+
+    private void Hue_MouseMove(object sender, MouseEventArgs e)
+    {
+        if (_draggingHue) UpdateHueFromPoint(e.GetPosition(HueArea));
+    }
+
+    private void Hue_MouseUp(object sender, MouseButtonEventArgs e)
+    {
+        if (!_draggingHue) return;
+        _draggingHue = false;
+        HueStage.ReleaseMouseCapture();
+    }
+
+    private void HexBox_TextChanged(object sender, TextChangedEventArgs e)
+    {
+        if (_syncing) return;
+        var raw = HexBox.Text.Trim();
+        if (!raw.StartsWith('#')) raw = "#" + raw;
+        if (raw.Length == 7 && Appearance.TryParseColor(raw, out var c))
+            LoadColorToPicker(c, applyToAppearance: true);
+    }
+
+    private void RgbBox_TextChanged(object sender, TextChangedEventArgs e)
+    {
+        if (_syncing) return;
+        if (byte.TryParse(RBox.Text.Trim(), out var r) &&
+            byte.TryParse(GBox.Text.Trim(), out var g) &&
+            byte.TryParse(BBox.Text.Trim(), out var b))
+        {
+            LoadColorToPicker(Color.FromRgb(r, g, b), applyToAppearance: true);
+        }
+    }
+
+    private void ResetSingleToken_Click(object sender, RoutedEventArgs e)
+    {
+        Appearance.Instance.ResetToken(_activeTokenProp);
+        RefreshTokenChipSwatches();
+        RefreshPresetAndRingHighlights();
+        LoadActiveTokenToPicker();
+    }
+
+    private void ResetAll_Click(object sender, RoutedEventArgs e)
+    {
+        Appearance.Instance.ResetCurrentTheme();
+        Appearance.Instance.UiFontSize = "";
+        RefreshAllUi();
+    }
+
+    private void Close_Click(object sender, RoutedEventArgs e) => Close();
+}

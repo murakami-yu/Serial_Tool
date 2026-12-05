@@ -12,3 +12,6 @@ dist/
 
 # Python
 __pycache__/
+
+#user_log
+Device_Log/

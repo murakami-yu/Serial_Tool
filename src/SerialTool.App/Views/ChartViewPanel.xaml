@@ -1,0 +1,975 @@
+<UserControl x:Class="SerialTool.App.Views.ChartViewPanel"
+             xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:sp="clr-namespace:ScottPlot.WPF;assembly=ScottPlot.WPF"
+             xmlns:ctl="clr-namespace:SerialTool.App.Controls"
+             xmlns:s="clr-namespace:SerialTool.App.Services"
+             UseLayoutRounding="True"
+             SnapsToDevicePixels="True">
+
+    <UserControl.Resources>
+        <!-- 无边框轻量中文「ⓘ 使用说明」按钮（.qbtn：静置透明无框，悬停柔灰，打开呈主题 Tint 高亮） -->
+        <Style x:Key="HelpGhostButtonStyle" TargetType="Button">
+            <Setter Property="Height" Value="30"/>
+            <Setter Property="MinWidth" Value="0"/>
+            <Setter Property="MinHeight" Value="30"/>
+            <Setter Property="Padding" Value="10,0"/>
+            <Setter Property="Background" Value="Transparent"/>
+            <Setter Property="Foreground" Value="{DynamicResource MutedBrush}"/>
+            <Setter Property="BorderThickness" Value="0"/>
+            <Setter Property="FontWeight" Value="Medium"/>
+            <Setter Property="Cursor" Value="Hand"/>
+            <Setter Property="FocusVisualStyle" Value="{x:Null}"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="Button">
+                        <Border x:Name="Bd"
+                                CornerRadius="8"
+                                Background="{TemplateBinding Background}"
+                                Padding="{TemplateBinding Padding}"
+                                SnapsToDevicePixels="True">
+                            <ContentPresenter HorizontalAlignment="Center"
+                                              VerticalAlignment="Center"
+                                              TextElement.Foreground="{TemplateBinding Foreground}"/>
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <MultiTrigger>
+                                <MultiTrigger.Conditions>
+                                    <Condition Property="IsMouseOver" Value="True"/>
+                                    <Condition Property="ctl:UiProps.IsLive" Value="False"/>
+                                </MultiTrigger.Conditions>
+                                <Setter TargetName="Bd" Property="Background" Value="{DynamicResource FillBrush}"/>
+                                <Setter Property="Foreground" Value="{DynamicResource TextBrush}"/>
+                            </MultiTrigger>
+                            <Trigger Property="ctl:UiProps.IsLive" Value="True">
+                                <Setter TargetName="Bd" Property="Background" Value="{DynamicResource TintBgBrush}"/>
+                                <Setter Property="Foreground" Value="{DynamicResource TintTextBrush}"/>
+                                <Setter Property="FontWeight" Value="SemiBold"/>
+                            </Trigger>
+                            <Trigger Property="IsPressed" Value="True">
+                                <Setter TargetName="Bd" Property="Opacity" Value="0.82"/>
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+
+        <!-- 「跟随最新」胶囊开关（.chip） -->
+        <Style x:Key="FollowChipStyle" TargetType="CheckBox">
+            <Setter Property="Height" Value="28"/>
+            <Setter Property="Foreground" Value="{DynamicResource TextBrush}"/>
+            <Setter Property="FontWeight" Value="Medium"/>
+            <Setter Property="Cursor" Value="Hand"/>
+            <Setter Property="FocusVisualStyle" Value="{x:Null}"/>
+            <Setter Property="VerticalAlignment" Value="Center"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="CheckBox">
+                        <Grid>
+                            <Border x:Name="Bd"
+                                    CornerRadius="14"
+                                    Background="{DynamicResource FillBrush}"
+                                    SnapsToDevicePixels="True"/>
+                            <Border x:Name="Ring"
+                                    CornerRadius="14"
+                                    BorderBrush="Transparent"
+                                    BorderThickness="1"
+                                    Opacity="0.34"
+                                    IsHitTestVisible="False"
+                                    SnapsToDevicePixels="True"/>
+                            <ContentPresenter Margin="10,0"
+                                              HorizontalAlignment="Center"
+                                              VerticalAlignment="Center"
+                                              TextElement.Foreground="{TemplateBinding Foreground}"/>
+                        </Grid>
+                        <ControlTemplate.Triggers>
+                            <MultiTrigger>
+                                <MultiTrigger.Conditions>
+                                    <Condition Property="IsMouseOver" Value="True"/>
+                                    <Condition Property="IsChecked" Value="False"/>
+                                </MultiTrigger.Conditions>
+                                <Setter TargetName="Bd" Property="Background" Value="{DynamicResource Fill2Brush}"/>
+                            </MultiTrigger>
+                            <Trigger Property="IsChecked" Value="True">
+                                <Setter TargetName="Bd" Property="Background" Value="{DynamicResource TintBgBrush}"/>
+                                <Setter TargetName="Ring" Property="BorderBrush" Value="{DynamicResource AccentBrush}"/>
+                                <Setter Property="Foreground" Value="{DynamicResource TintTextBrush}"/>
+                                <Setter Property="FontWeight" Value="SemiBold"/>
+                            </Trigger>
+                            <Trigger Property="IsPressed" Value="True">
+                                <Setter TargetName="Bd" Property="Opacity" Value="0.84"/>
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+
+        <!-- 缩放分组胶囊内按钮（.zoom-grp .btn） -->
+        <Style x:Key="ZoomGroupButtonStyle" TargetType="Button">
+            <Setter Property="Height" Value="24"/>
+            <Setter Property="MinWidth" Value="24"/>
+            <Setter Property="MinHeight" Value="24"/>
+            <Setter Property="Padding" Value="6,0"/>
+            <Setter Property="Background" Value="Transparent"/>
+            <Setter Property="Foreground" Value="{DynamicResource TextBrush}"/>
+            <Setter Property="BorderThickness" Value="0"/>
+            <Setter Property="FontSize" Value="12"/>
+            <Setter Property="FontWeight" Value="Medium"/>
+            <Setter Property="Cursor" Value="Hand"/>
+            <Setter Property="FocusVisualStyle" Value="{x:Null}"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="Button">
+                        <Border x:Name="Bd"
+                                CornerRadius="7"
+                                Background="{TemplateBinding Background}"
+                                Padding="{TemplateBinding Padding}"
+                                SnapsToDevicePixels="True">
+                            <ContentPresenter HorizontalAlignment="Center"
+                                              VerticalAlignment="Center"
+                                              TextElement.Foreground="{TemplateBinding Foreground}"/>
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter TargetName="Bd" Property="Background" Value="{DynamicResource SegActiveBrush}"/>
+                            </Trigger>
+                            <Trigger Property="IsPressed" Value="True">
+                                <Setter TargetName="Bd" Property="Opacity" Value="0.78"/>
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+
+        <!-- 解析结果可点击字节胶囊（正常 / FE 帧错误） -->
+        <Style x:Key="WaveByteChipStyle" TargetType="Button">
+            <Setter Property="MinWidth" Value="0"/>
+            <Setter Property="MinHeight" Value="0"/>
+            <Setter Property="Padding" Value="5,1.5"/>
+            <Setter Property="Margin" Value="0,0,4,0"/>
+            <Setter Property="FontFamily" Value="{DynamicResource MonoFont}"/>
+            <Setter Property="FontSize" Value="11.5"/>
+            <Setter Property="Background" Value="{DynamicResource PanelBrush}"/>
+            <Setter Property="Foreground" Value="{DynamicResource TextBrush}"/>
+            <Setter Property="BorderBrush" Value="{DynamicResource SeparatorBrush}"/>
+            <Setter Property="BorderThickness" Value="1"/>
+            <Setter Property="Cursor" Value="Hand"/>
+            <Setter Property="FocusVisualStyle" Value="{x:Null}"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="Button">
+                        <Border x:Name="Bd"
+                                CornerRadius="5"
+                                Background="{TemplateBinding Background}"
+                                BorderBrush="{TemplateBinding BorderBrush}"
+                                BorderThickness="{TemplateBinding BorderThickness}"
+                                Padding="{TemplateBinding Padding}"
+                                SnapsToDevicePixels="True">
+                            <ContentPresenter HorizontalAlignment="Center"
+                                              VerticalAlignment="Center"
+                                              TextElement.Foreground="{TemplateBinding Foreground}"/>
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter TargetName="Bd" Property="Background" Value="{DynamicResource TintBgBrush}"/>
+                                <Setter TargetName="Bd" Property="BorderBrush" Value="{DynamicResource AccentBrush}"/>
+                                <Setter Property="Foreground" Value="{DynamicResource TintTextBrush}"/>
+                            </Trigger>
+                            <Trigger Property="IsPressed" Value="True">
+                                <Setter TargetName="Bd" Property="Opacity" Value="0.80"/>
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+
+        <Style x:Key="WaveByteFeChipStyle" TargetType="Button" BasedOn="{StaticResource WaveByteChipStyle}">
+            <Setter Property="Background" Value="{DynamicResource DangerBgBrush}"/>
+            <Setter Property="Foreground" Value="{DynamicResource DangerBrush}"/>
+            <Setter Property="BorderBrush" Value="{DynamicResource DangerBrush}"/>
+            <Setter Property="FontWeight" Value="SemiBold"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="Button">
+                        <Border x:Name="Bd"
+                                CornerRadius="5"
+                                Background="{TemplateBinding Background}"
+                                BorderBrush="{TemplateBinding BorderBrush}"
+                                BorderThickness="{TemplateBinding BorderThickness}"
+                                Padding="{TemplateBinding Padding}"
+                                SnapsToDevicePixels="True">
+                            <ContentPresenter HorizontalAlignment="Center"
+                                              VerticalAlignment="Center"
+                                              TextElement.Foreground="{TemplateBinding Foreground}"/>
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter TargetName="Bd" Property="Opacity" Value="0.84"/>
+                            </Trigger>
+                            <Trigger Property="IsPressed" Value="True">
+                                <Setter TargetName="Bd" Property="Opacity" Value="0.68"/>
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+
+        <!-- 曲线颜色圆点按钮（.swatch） -->
+        <Style x:Key="CurveSwatchButtonStyle" TargetType="Button">
+            <Setter Property="Width" Value="18"/>
+            <Setter Property="Height" Value="18"/>
+            <Setter Property="MinWidth" Value="0"/>
+            <Setter Property="MinHeight" Value="0"/>
+            <Setter Property="Padding" Value="0"/>
+            <Setter Property="Cursor" Value="Hand"/>
+            <Setter Property="FocusVisualStyle" Value="{x:Null}"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="Button">
+                        <Border x:Name="Ring"
+                                Width="18" Height="18"
+                                CornerRadius="9"
+                                Padding="1.5"
+                                BorderThickness="1.2"
+                                BorderBrush="Transparent"
+                                Background="Transparent"
+                                SnapsToDevicePixels="True">
+                            <Border CornerRadius="7"
+                                    Background="{TemplateBinding Background}"
+                                    BorderBrush="#33000000"
+                                    BorderThickness="0.75"/>
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter TargetName="Ring" Property="BorderBrush" Value="{DynamicResource AccentBrush}"/>
+                            </Trigger>
+                            <Trigger Property="IsPressed" Value="True">
+                                <Setter TargetName="Ring" Property="Opacity" Value="0.76"/>
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+    </UserControl.Resources>
+
+    <Grid Background="{Binding Source={x:Static s:Appearance.Instance}, Path=ChartBgHex, Converter={StaticResource HexToBrush}}">
+        <!-- ==================== 主圆角卡片 ==================== -->
+        <Border Margin="12" Style="{StaticResource CardBorder}">
+            <Grid>
+                <Grid.RowDefinitions>
+                    <!-- 卡片顶栏（46px）：左侧滑动分页器 + 右侧无边框「ⓘ 使用说明」 -->
+                    <RowDefinition Height="46"/>
+                    <!-- 主内容区（时序图 / 字段曲线） -->
+                    <RowDefinition Height="*"/>
+                </Grid.RowDefinitions>
+
+                <!-- 卡片顶栏 -->
+                <Border Grid.Row="0"
+                        BorderBrush="{DynamicResource SeparatorBrush}"
+                        BorderThickness="0,0,0,1"
+                        Padding="12,0"
+                        SnapsToDevicePixels="True">
+                    <Grid>
+                        <ctl:SegmentedControl x:Name="ChartTabSeg"
+                                              HorizontalAlignment="Left"
+                                              VerticalAlignment="Center"
+                                              Compact="False"
+                                              UniformWidth="True"
+                                              ItemMinWidth="84"
+                                              ItemPadding="14,0"
+                                              CornerRadius="10"/>
+
+                        <Button x:Name="HelpBtn"
+                                Style="{StaticResource HelpGhostButtonStyle}"
+                                HorizontalAlignment="Right"
+                                VerticalAlignment="Center"
+                                Click="HelpBtn_Click"
+                                ToolTip="查看当前图表使用说明">
+                            <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                <ctl:LineIcon Data="{StaticResource IcoInfo}" Size="14.5" Margin="0,0,5,0"/>
+                                <TextBlock Text="使用说明" VerticalAlignment="Center"/>
+                            </StackPanel>
+                        </Button>
+                    </Grid>
+                </Border>
+
+                <!-- ==================== Tab 1: 时序图（UART 物理波形 + 手动波特率解码） ==================== -->
+                <Grid x:Name="WavePane" Grid.Row="1">
+                    <Grid.RowDefinitions>
+                        <RowDefinition Height="Auto"/>
+                        <RowDefinition Height="*"/>
+                        <RowDefinition Height="Auto"/>
+                    </Grid.RowDefinitions>
+
+                    <!-- 时序图工具栏（.c-bar） -->
+                    <Border Grid.Row="0"
+                            BorderBrush="{DynamicResource SeparatorBrush}"
+                            BorderThickness="0,0,0,1"
+                            Padding="12,8"
+                            SnapsToDevicePixels="True">
+                        <DockPanel LastChildFill="True">
+                            <!-- 右侧实时视窗读数 -->
+                            <TextBlock x:Name="WaveInfoText"
+                                       DockPanel.Dock="Right"
+                                       Text="解码 115200 bps"
+                                       Foreground="{DynamicResource MutedBrush}"
+                                       FontSize="11.5"
+                                       VerticalAlignment="Center"
+                                       Margin="10,0,0,0"/>
+
+                            <!-- 左侧工具组（窄窗自动折行，绝不裁切） -->
+                            <WrapPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                <CheckBox Style="{StaticResource FollowChipStyle}"
+                                          IsChecked="{Binding WaveFollow, Mode=TwoWay}"
+                                          Margin="0,2,8,2"
+                                          ToolTip="锁定最近 100 ms 并随新数据滚动；手动缩放 / 平移时自动取消">
+                                    <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                        <ctl:LineIcon Data="{StaticResource IcoFollow}" Size="13" Margin="0,0,5,0"/>
+                                        <TextBlock Text="跟随最新" VerticalAlignment="Center"/>
+                                    </StackPanel>
+                                </CheckBox>
+
+                                <!-- 紧凑缩放胶囊组 -->
+                                <Border CornerRadius="9"
+                                        Background="{DynamicResource SegBgBrush}"
+                                        BorderBrush="{DynamicResource SeparatorBrush}"
+                                        BorderThickness="0.5"
+                                        Padding="2"
+                                        Margin="0,2,0,2"
+                                        VerticalAlignment="Center"
+                                        SnapsToDevicePixels="True">
+                                    <StackPanel Orientation="Horizontal">
+                                        <Button Style="{StaticResource ZoomGroupButtonStyle}"
+                                                Width="26" Padding="0"
+                                                Click="WaveZoomOut_Click"
+                                                ToolTip="缩小">
+                                            <ctl:LineIcon Data="{StaticResource IcoZoomOut}" Size="13.5"/>
+                                        </Button>
+                                        <Button Style="{StaticResource ZoomGroupButtonStyle}"
+                                                Width="26" Padding="0" Margin="2,0,0,0"
+                                                Click="WaveZoomIn_Click"
+                                                ToolTip="放大">
+                                            <ctl:LineIcon Data="{StaticResource IcoZoomIn}" Size="13.5"/>
+                                        </Button>
+                                        <Button Style="{StaticResource ZoomGroupButtonStyle}"
+                                                Padding="8,0" Margin="2,0,0,0"
+                                                Click="WaveFit_Click"
+                                                ToolTip="显示全部数据（同双击画布）">
+                                            <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                                <ctl:LineIcon Data="{StaticResource IcoFit}" Size="12" Margin="0,0,4,0"/>
+                                                <TextBlock Text="适应全部" VerticalAlignment="Center"/>
+                                            </StackPanel>
+                                        </Button>
+                                    </StackPanel>
+                                </Border>
+
+                                <!-- 分隔线 -->
+                                <Border Width="1" Height="18"
+                                        Background="{DynamicResource SeparatorBrush}"
+                                        Margin="8,2"
+                                        VerticalAlignment="Center"/>
+
+                                <!-- 解码波特率组 -->
+                                <StackPanel Orientation="Horizontal" VerticalAlignment="Center" Margin="0,2,0,2">
+                                    <TextBlock Text="解码波特率"
+                                               Foreground="{DynamicResource MutedBrush}"
+                                               FontSize="12"
+                                               VerticalAlignment="Center"
+                                               Margin="0,0,6,0"/>
+                                    <ctl:InlineBaudComboBox x:Name="WaveBaudBox"
+                                                            BaudValue="{Binding WaveDecodeBaud, Mode=TwoWay}"
+                                                            Width="112"
+                                                            VerticalAlignment="Center"
+                                                            ToolTip="手动设置时序图 UART 解码波特率（下拉底部可直接输入自定义值）"/>
+                                    <Button Style="{StaticResource AgyEmphasisButton}"
+                                            Height="28"
+                                            Margin="6,0,0,0"
+                                            Command="{Binding RedecodeWaveCommand}"
+                                            Click="WaveRedecode_Click"
+                                            ToolTip="按当前波特率重新解码物理波形并刷新解析结果">
+                                        <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                            <ctl:LineIcon Data="{StaticResource IcoRefresh}" Size="12" Margin="0,0,5,0"/>
+                                            <TextBlock Text="重新解析" VerticalAlignment="Center"/>
+                                        </StackPanel>
+                                    </Button>
+                                    <Button Style="{StaticResource AgySubtleButton}"
+                                            Height="28"
+                                            Margin="6,0,0,0"
+                                            Content="{Binding WaveSyncButtonText}"
+                                            Visibility="{Binding WaveBaudDiffersFromMain, Converter={StaticResource BoolToVis}}"
+                                            Command="{Binding SyncWaveBaudToMainCommand}"
+                                            Click="WaveRedecode_Click"
+                                            ToolTip="同步为主窗口当前串口波特率"/>
+                                </StackPanel>
+
+                                <!-- 分隔线 -->
+                                <Border Width="1" Height="18"
+                                        Background="{DynamicResource SeparatorBrush}"
+                                        Margin="8,2"
+                                        VerticalAlignment="Center"/>
+
+                                <!-- 通道图例 -->
+                                <StackPanel Orientation="Horizontal" VerticalAlignment="Center" Margin="0,2,0,2">
+                                    <Border Width="14" Height="3.5" CornerRadius="2"
+                                            Background="{DynamicResource TxBrush}"
+                                            VerticalAlignment="Center" Margin="0,0,5,0"/>
+                                    <TextBlock Text="RX" FontSize="12" FontWeight="Medium"
+                                               Foreground="{DynamicResource MutedBrush}"
+                                               VerticalAlignment="Center" Margin="0,0,10,0"/>
+
+                                    <Border Width="14" Height="3.5" CornerRadius="2"
+                                            Background="{DynamicResource WarnBrush}"
+                                            VerticalAlignment="Center" Margin="0,0,5,0"/>
+                                    <TextBlock Text="TX" FontSize="12" FontWeight="Medium"
+                                               Foreground="{DynamicResource MutedBrush}"
+                                               VerticalAlignment="Center"/>
+
+                                    <StackPanel x:Name="FeLegend"
+                                                Orientation="Horizontal"
+                                                VerticalAlignment="Center"
+                                                Margin="10,0,0,0"
+                                                Visibility="Collapsed">
+                                        <Border Width="14" Height="3.5" CornerRadius="2"
+                                                Background="{DynamicResource DangerBrush}"
+                                                VerticalAlignment="Center" Margin="0,0,5,0"/>
+                                        <TextBlock Text="FE 帧错" FontSize="12" FontWeight="Medium"
+                                                   Foreground="{DynamicResource DangerBrush}"
+                                                   VerticalAlignment="Center"/>
+                                    </StackPanel>
+                                </StackPanel>
+                            </WrapPanel>
+                        </DockPanel>
+                    </Border>
+
+                    <!-- ScottPlot 时序图画布 -->
+                    <Grid Grid.Row="1" MinHeight="200" Background="Transparent" ClipToBounds="True">
+                        <sp:WpfPlot x:Name="WavePlot"
+                                    Background="Transparent"
+                                    PreviewMouseWheel="WavePlot_PreviewMouseWheel"
+                                    PreviewMouseLeftButtonDown="WavePlot_PreviewMouseLeftButtonDown"
+                                    PreviewMouseMove="WavePlot_PreviewMouseMove"
+                                    PreviewMouseLeftButtonUp="WavePlot_PreviewMouseUp"
+                                    PreviewMouseRightButtonDown="WavePlot_PreviewMouseRightButtonDown"
+                                    PreviewMouseRightButtonUp="WavePlot_PreviewMouseUp"/>
+                    </Grid>
+
+                    <!-- 底部紧凑「解析结果」条（.wres） -->
+                    <Border x:Name="WaveResBox"
+                            Grid.Row="2"
+                            Background="{DynamicResource SubCardBrush}"
+                            BorderBrush="{DynamicResource SeparatorBrush}"
+                            BorderThickness="0,1,0,0"
+                            CornerRadius="0,0,13.5,13.5"
+                            SnapsToDevicePixels="True">
+                        <StackPanel>
+                            <!-- 标题与统计行（34px） -->
+                            <Border Height="34"
+                                    BorderBrush="{DynamicResource SeparatorBrush}"
+                                    BorderThickness="0,0,0,1"
+                                    Padding="12,0"
+                                    SnapsToDevicePixels="True">
+                                <DockPanel LastChildFill="True">
+                                    <!-- 右侧：提示 + HEX / 文本 滑动切换 -->
+                                    <StackPanel DockPanel.Dock="Right"
+                                                Orientation="Horizontal"
+                                                VerticalAlignment="Center"
+                                                Margin="10,0,0,0">
+                                        <TextBlock Text="点击字节定位波形 · 滚轮缩放 / 拖动平移 / 双击适应"
+                                                   Foreground="{DynamicResource MutedBrush}"
+                                                   FontSize="11.5"
+                                                   VerticalAlignment="Center"
+                                                   Margin="0,0,10,0"
+                                                   TextTrimming="CharacterEllipsis"/>
+                                        <ctl:SegmentedControl x:Name="WresFmtSeg"
+                                                              Compact="True"
+                                                              UniformWidth="True"
+                                                              ItemMinWidth="46"
+                                                              ItemPadding="8,0"
+                                                              CornerRadius="8"/>
+                                    </StackPanel>
+
+                                    <!-- 左侧：标题 + 波特率胶囊 + 统计 + 帧错误状态 -->
+                                    <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                        <TextBlock Text="解析结果"
+                                                   FontWeight="Bold"
+                                                   FontSize="12.5"
+                                                   Foreground="{DynamicResource TextBrush}"
+                                                   VerticalAlignment="Center"/>
+                                        <Border Style="{StaticResource PillBadge}" Margin="8,0,0,0">
+                                            <TextBlock x:Name="WresBaudText"
+                                                       Text="115200 bps · 8N1"
+                                                       FontFamily="{DynamicResource MonoFont}"
+                                                       FontSize="11"
+                                                       FontWeight="SemiBold"
+                                                       Foreground="{DynamicResource MutedBrush}"/>
+                                        </Border>
+                                        <TextBlock x:Name="WresStatText"
+                                                   Text="RX 0 B · TX 0 B"
+                                                   Foreground="{DynamicResource MutedBrush}"
+                                                   FontSize="11.5"
+                                                   VerticalAlignment="Center"
+                                                   Margin="8,0,0,0"/>
+                                        <Border x:Name="WresErrPill"
+                                                CornerRadius="10"
+                                                Padding="8,2"
+                                                Margin="8,0,0,0"
+                                                Background="{DynamicResource OkBgBrush}"
+                                                VerticalAlignment="Center"
+                                                SnapsToDevicePixels="True">
+                                            <TextBlock x:Name="WresErrText"
+                                                       Text="0 帧错误"
+                                                       FontSize="11"
+                                                       FontWeight="SemiBold"
+                                                       Foreground="{DynamicResource OkBrush}"/>
+                                        </Border>
+                                    </StackPanel>
+                                </DockPanel>
+                            </Border>
+
+                            <!-- RX / TX 可点击字节流（MaxHeight=74） -->
+                            <Border Padding="12,6,12,8" MaxHeight="74">
+                                <StackPanel>
+                                    <!-- RX 行 -->
+                                    <Grid MinHeight="24">
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="Auto"/>
+                                            <ColumnDefinition Width="*"/>
+                                        </Grid.ColumnDefinitions>
+                                        <Border Grid.Column="0"
+                                                CornerRadius="5"
+                                                Background="{DynamicResource TintBgBrush}"
+                                                Width="32" Height="20"
+                                                VerticalAlignment="Center"
+                                                Margin="0,0,8,0">
+                                            <TextBlock Text="RX"
+                                                       FontSize="10.5"
+                                                       FontWeight="Bold"
+                                                       Foreground="{DynamicResource TxBrush}"
+                                                       HorizontalAlignment="Center"
+                                                       VerticalAlignment="Center"/>
+                                        </Border>
+                                        <ScrollViewer Grid.Column="1"
+                                                      HorizontalScrollBarVisibility="Hidden"
+                                                      VerticalScrollBarVisibility="Disabled"
+                                                      VerticalAlignment="Center"
+                                                      PreviewMouseWheel="ByteStrip_PreviewMouseWheel">
+                                            <StackPanel x:Name="WresRxBytes"
+                                                        Orientation="Horizontal"
+                                                        VerticalAlignment="Center"/>
+                                        </ScrollViewer>
+                                    </Grid>
+
+                                    <!-- TX 行 -->
+                                    <Grid MinHeight="24" Margin="0,4,0,0">
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="Auto"/>
+                                            <ColumnDefinition Width="*"/>
+                                        </Grid.ColumnDefinitions>
+                                        <Border Grid.Column="0"
+                                                CornerRadius="5"
+                                                Background="{DynamicResource FillBrush}"
+                                                Width="32" Height="20"
+                                                VerticalAlignment="Center"
+                                                Margin="0,0,8,0">
+                                            <TextBlock Text="TX"
+                                                       FontSize="10.5"
+                                                       FontWeight="Bold"
+                                                       Foreground="{DynamicResource WarnBrush}"
+                                                       HorizontalAlignment="Center"
+                                                       VerticalAlignment="Center"/>
+                                        </Border>
+                                        <ScrollViewer Grid.Column="1"
+                                                      HorizontalScrollBarVisibility="Hidden"
+                                                      VerticalScrollBarVisibility="Disabled"
+                                                      VerticalAlignment="Center"
+                                                      PreviewMouseWheel="ByteStrip_PreviewMouseWheel">
+                                            <StackPanel x:Name="WresTxBytes"
+                                                        Orientation="Horizontal"
+                                                        VerticalAlignment="Center"/>
+                                        </ScrollViewer>
+                                    </Grid>
+                                </StackPanel>
+                            </Border>
+                        </StackPanel>
+                    </Border>
+                </Grid>
+
+                <!-- ==================== Tab 2: 字段曲线（多通道实时物理量曲线） ==================== -->
+                <Grid x:Name="FieldPane" Grid.Row="1" Visibility="Collapsed">
+                    <Grid.RowDefinitions>
+                        <RowDefinition Height="Auto"/>
+                        <RowDefinition Height="*"/>
+                        <RowDefinition Height="Auto"/>
+                        <RowDefinition Height="142"/>
+                    </Grid.RowDefinitions>
+
+                    <!-- 字段曲线工具栏（.c-bar） -->
+                    <Border Grid.Row="0"
+                            BorderBrush="{DynamicResource SeparatorBrush}"
+                            BorderThickness="0,0,0,1"
+                            Padding="12,8"
+                            SnapsToDevicePixels="True">
+                        <DockPanel LastChildFill="True">
+                            <TextBlock DockPanel.Dock="Right"
+                                       Text="仅从解析成功的帧采样 · 滚轮缩放 · 拖动平移 · 双击适应"
+                                       Foreground="{DynamicResource MutedBrush}"
+                                       FontSize="11.5"
+                                       VerticalAlignment="Center"
+                                       Margin="10,0,0,0"
+                                       TextTrimming="CharacterEllipsis"/>
+
+                            <WrapPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                <CheckBox Style="{StaticResource FollowChipStyle}"
+                                          IsChecked="{Binding WaveFollow, Mode=TwoWay}"
+                                          Margin="0,2,8,2"
+                                          ToolTip="锁定最近 60 秒；手动缩放 / 平移时自动取消">
+                                    <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                        <ctl:LineIcon Data="{StaticResource IcoFollow}" Size="13" Margin="0,0,5,0"/>
+                                        <TextBlock Text="跟随最新" VerticalAlignment="Center"/>
+                                    </StackPanel>
+                                </CheckBox>
+
+                                <Border CornerRadius="9"
+                                        Background="{DynamicResource SegBgBrush}"
+                                        BorderBrush="{DynamicResource SeparatorBrush}"
+                                        BorderThickness="0.5"
+                                        Padding="2"
+                                        Margin="0,2,8,2"
+                                        VerticalAlignment="Center"
+                                        SnapsToDevicePixels="True">
+                                    <StackPanel Orientation="Horizontal">
+                                        <Button Style="{StaticResource ZoomGroupButtonStyle}"
+                                                Width="26" Padding="0"
+                                                Click="FieldZoomOut_Click"
+                                                ToolTip="缩小">
+                                            <ctl:LineIcon Data="{StaticResource IcoZoomOut}" Size="13.5"/>
+                                        </Button>
+                                        <Button Style="{StaticResource ZoomGroupButtonStyle}"
+                                                Width="26" Padding="0" Margin="2,0,0,0"
+                                                Click="FieldZoomIn_Click"
+                                                ToolTip="放大">
+                                            <ctl:LineIcon Data="{StaticResource IcoZoomIn}" Size="13.5"/>
+                                        </Button>
+                                        <Button Style="{StaticResource ZoomGroupButtonStyle}"
+                                                Padding="8,0" Margin="2,0,0,0"
+                                                Click="FieldFit_Click"
+                                                ToolTip="显示全部历史（同双击画布）">
+                                            <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                                <ctl:LineIcon Data="{StaticResource IcoFit}" Size="12" Margin="0,0,4,0"/>
+                                                <TextBlock Text="适应全部" VerticalAlignment="Center"/>
+                                            </StackPanel>
+                                        </Button>
+                                    </StackPanel>
+                                </Border>
+
+                                <TextBlock x:Name="FieldInfoText"
+                                           Text="视窗 60 s"
+                                           Foreground="{DynamicResource MutedBrush}"
+                                           FontSize="11.5"
+                                           VerticalAlignment="Center"
+                                           Margin="0,2,0,2"/>
+
+                                <Border Width="1" Height="18"
+                                        Background="{DynamicResource SeparatorBrush}"
+                                        Margin="8,2"
+                                        VerticalAlignment="Center"/>
+
+                                <!-- 动态通道图例（颜色与曲线 ColorHex 实时同步） -->
+                                <ItemsControl ItemsSource="{Binding FieldPlots}" VerticalAlignment="Center" Margin="0,2,0,2">
+                                    <ItemsControl.ItemsPanel>
+                                        <ItemsPanelTemplate>
+                                            <WrapPanel Orientation="Horizontal"/>
+                                        </ItemsPanelTemplate>
+                                    </ItemsControl.ItemsPanel>
+                                    <ItemsControl.ItemTemplate>
+                                        <DataTemplate>
+                                            <StackPanel Orientation="Horizontal"
+                                                        VerticalAlignment="Center"
+                                                        Margin="0,0,12,0"
+                                                        Visibility="{Binding Enabled, Converter={StaticResource BoolToVis}}">
+                                                <Border Width="14" Height="3.5" CornerRadius="2"
+                                                        Background="{Binding ColorHex, Converter={StaticResource HexToBrush}}"
+                                                        VerticalAlignment="Center"
+                                                        Margin="0,0,5,0"/>
+                                                <TextBlock Text="{Binding Name}"
+                                                           FontSize="12"
+                                                           FontWeight="Medium"
+                                                           Foreground="{DynamicResource MutedBrush}"
+                                                           VerticalAlignment="Center"/>
+                                                <TextBlock FontSize="11.5"
+                                                           Foreground="{DynamicResource MutedBrush}"
+                                                           VerticalAlignment="Center"
+                                                           Visibility="{Binding Unit, Converter={StaticResource StringNotEmptyToVis}}">
+                                                    <Run Text=" ("/><Run Text="{Binding Unit, Mode=OneWay}"/><Run Text=")"/>
+                                                </TextBlock>
+                                            </StackPanel>
+                                        </DataTemplate>
+                                    </ItemsControl.ItemTemplate>
+                                </ItemsControl>
+                            </WrapPanel>
+                        </DockPanel>
+                    </Border>
+
+                    <!-- ScottPlot 字段曲线画布 -->
+                    <Grid Grid.Row="1" MinHeight="200" Background="Transparent" ClipToBounds="True">
+                        <sp:WpfPlot x:Name="FieldPlotCtl"
+                                    Background="Transparent"
+                                    PreviewMouseWheel="FieldPlot_PreviewMouseWheel"
+                                    PreviewMouseLeftButtonDown="FieldPlot_PreviewMouseLeftButtonDown"
+                                    PreviewMouseMove="FieldPlot_PreviewMouseMove"
+                                    PreviewMouseLeftButtonUp="FieldPlot_PreviewMouseUp"
+                                    PreviewMouseRightButtonDown="FieldPlot_PreviewMouseRightButtonDown"
+                                    PreviewMouseRightButtonUp="FieldPlot_PreviewMouseUp"/>
+                    </Grid>
+
+                    <!-- 曲线配置子工具条（.pane-bar） -->
+                    <Border Grid.Row="2"
+                            Height="38"
+                            BorderBrush="{DynamicResource SeparatorBrush}"
+                            BorderThickness="0,1,0,1"
+                            Padding="12,0"
+                            SnapsToDevicePixels="True">
+                        <Grid>
+                            <TextBlock Text="曲线配置"
+                                       FontWeight="Bold"
+                                       FontSize="13"
+                                       Foreground="{DynamicResource TextBrush}"
+                                       HorizontalAlignment="Left"
+                                       VerticalAlignment="Center"/>
+                            <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" VerticalAlignment="Center">
+                                <Button Style="{StaticResource AgyEmphasisButton}"
+                                        Height="26"
+                                        Command="{Binding AddPlotCommand}">
+                                    <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                        <ctl:LineIcon Data="{StaticResource IcoPlus}" Size="12" Margin="0,0,4,0"/>
+                                        <TextBlock Text="添加" VerticalAlignment="Center"/>
+                                    </StackPanel>
+                                </Button>
+                                <Button Style="{StaticResource AgyPillButton}"
+                                        Height="26"
+                                        Margin="6,0,0,0"
+                                        Content="删除选中"
+                                        Command="{Binding RemoveSelectedPlotCommand}"/>
+                                <Button Style="{StaticResource GhostButton}"
+                                        Height="26"
+                                        Margin="6,0,0,0"
+                                        FontSize="12"
+                                        Content="清空"
+                                        Command="{Binding ClearPlotsCommand}"/>
+                            </StackPanel>
+                        </Grid>
+                    </Border>
+
+                    <!-- 曲线配置表格（Height=136 + 底边距） -->
+                    <Border Grid.Row="3" Padding="8,2,8,6">
+                        <DataGrid ItemsSource="{Binding FieldPlots}"
+                                  SelectedItem="{Binding SelectedPlot}"
+                                  Height="136"
+                                  VerticalScrollBarVisibility="Auto"
+                                  HorizontalScrollBarVisibility="Auto"
+                                  HeadersVisibility="Column"
+                                  RowHeaderWidth="0">
+                            <DataGrid.Columns>
+                                <DataGridTemplateColumn Header="启用" Width="48" CanUserResize="False">
+                                    <DataGridTemplateColumn.CellTemplate>
+                                        <DataTemplate>
+                                            <CheckBox Style="{StaticResource ToggleSwitchXsStyle}"
+                                                      IsChecked="{Binding Enabled, UpdateSourceTrigger=PropertyChanged}"
+                                                      HorizontalAlignment="Center"
+                                                      VerticalAlignment="Center"/>
+                                        </DataTemplate>
+                                    </DataGridTemplateColumn.CellTemplate>
+                                </DataGridTemplateColumn>
+
+                                <DataGridTemplateColumn Header="色" Width="38" CanUserResize="False">
+                                    <DataGridTemplateColumn.CellTemplate>
+                                        <DataTemplate>
+                                            <Button Style="{StaticResource CurveSwatchButtonStyle}"
+                                                    Background="{Binding ColorHex, Converter={StaticResource HexToBrush}}"
+                                                    HorizontalAlignment="Center"
+                                                    VerticalAlignment="Center"
+                                                    Click="CurveSwatch_Click"
+                                                    ToolTip="点击自定义曲线颜色"/>
+                                        </DataTemplate>
+                                    </DataGridTemplateColumn.CellTemplate>
+                                </DataGridTemplateColumn>
+
+                                <DataGridTemplateColumn Header="名称" Width="*" MinWidth="78">
+                                    <DataGridTemplateColumn.CellTemplate>
+                                        <DataTemplate>
+                                            <TextBox Style="{StaticResource CompactTextBox}"
+                                                     Text="{Binding Name, UpdateSourceTrigger=PropertyChanged}"
+                                                     Margin="3,3"
+                                                     ctl:UiProps.Placeholder="curve"/>
+                                        </DataTemplate>
+                                    </DataGridTemplateColumn.CellTemplate>
+                                </DataGridTemplateColumn>
+
+                                <DataGridTemplateColumn Header="模板" Width="*" MinWidth="96">
+                                    <DataGridTemplateColumn.CellTemplate>
+                                        <DataTemplate>
+                                            <TextBox Style="{StaticResource CompactTextBox}"
+                                                     Text="{Binding Template, UpdateSourceTrigger=PropertyChanged}"
+                                                     Foreground="{DynamicResource MutedBrush}"
+                                                     Margin="3,3"
+                                                     ctl:UiProps.Placeholder="任意模板"
+                                                     ToolTip="限定来源模板名，留空 = 任意模板"/>
+                                        </DataTemplate>
+                                    </DataGridTemplateColumn.CellTemplate>
+                                </DataGridTemplateColumn>
+
+                                <DataGridTemplateColumn Header="命令 HEX" Width="78" CanUserResize="False">
+                                    <DataGridTemplateColumn.CellTemplate>
+                                        <DataTemplate>
+                                            <TextBox Style="{StaticResource CompactTextBox}"
+                                                     FontFamily="{DynamicResource MonoFont}"
+                                                     Text="{Binding CommandHex, UpdateSourceTrigger=PropertyChanged}"
+                                                     Margin="3,3"
+                                                     ctl:UiProps.Placeholder="全部"
+                                                     ToolTip="命令域前缀过滤，留空 = 不过滤"/>
+                                        </DataTemplate>
+                                    </DataGridTemplateColumn.CellTemplate>
+                                </DataGridTemplateColumn>
+
+                                <DataGridTemplateColumn Header="偏移" Width="56" CanUserResize="False">
+                                    <DataGridTemplateColumn.CellTemplate>
+                                        <DataTemplate>
+                                            <TextBox Style="{StaticResource CompactTextBox}"
+                                                     FontFamily="{DynamicResource MonoFont}"
+                                                     Text="{Binding Offset, UpdateSourceTrigger=PropertyChanged}"
+                                                     Margin="3,3"/>
+                                        </DataTemplate>
+                                    </DataGridTemplateColumn.CellTemplate>
+                                </DataGridTemplateColumn>
+
+                                <DataGridTemplateColumn Header="宽度" Width="64" CanUserResize="False">
+                                    <DataGridTemplateColumn.CellTemplate>
+                                        <DataTemplate>
+                                            <ComboBox ItemsSource="{Binding WidthChoices}"
+                                                      SelectedItem="{Binding Width, UpdateSourceTrigger=PropertyChanged}"
+                                                      MinWidth="0"
+                                                      MinHeight="26"
+                                                      ctl:UiProps.CornerRadius="8"
+                                                      Margin="3,3"
+                                                      VerticalAlignment="Center"/>
+                                        </DataTemplate>
+                                    </DataGridTemplateColumn.CellTemplate>
+                                </DataGridTemplateColumn>
+
+                                <DataGridTemplateColumn Header="大端" Width="44" CanUserResize="False">
+                                    <DataGridTemplateColumn.CellTemplate>
+                                        <DataTemplate>
+                                            <CheckBox Style="{StaticResource RoundedCheckBoxStyle}"
+                                                      IsChecked="{Binding BigEndian, UpdateSourceTrigger=PropertyChanged}"
+                                                      HorizontalAlignment="Center"
+                                                      VerticalAlignment="Center"/>
+                                        </DataTemplate>
+                                    </DataGridTemplateColumn.CellTemplate>
+                                </DataGridTemplateColumn>
+
+                                <DataGridTemplateColumn Header="符号" Width="44" CanUserResize="False">
+                                    <DataGridTemplateColumn.CellTemplate>
+                                        <DataTemplate>
+                                            <CheckBox Style="{StaticResource RoundedCheckBoxStyle}"
+                                                      IsChecked="{Binding Signed, UpdateSourceTrigger=PropertyChanged}"
+                                                      HorizontalAlignment="Center"
+                                                      VerticalAlignment="Center"/>
+                                        </DataTemplate>
+                                    </DataGridTemplateColumn.CellTemplate>
+                                </DataGridTemplateColumn>
+
+                                <DataGridTemplateColumn Header="缩放" Width="66" CanUserResize="False">
+                                    <DataGridTemplateColumn.CellTemplate>
+                                        <DataTemplate>
+                                            <TextBox Style="{StaticResource CompactTextBox}"
+                                                     FontFamily="{DynamicResource MonoFont}"
+                                                     Text="{Binding Scale, UpdateSourceTrigger=PropertyChanged}"
+                                                     Margin="3,3"/>
+                                        </DataTemplate>
+                                    </DataGridTemplateColumn.CellTemplate>
+                                </DataGridTemplateColumn>
+
+                                <DataGridTemplateColumn Header="单位" Width="60" CanUserResize="False">
+                                    <DataGridTemplateColumn.CellTemplate>
+                                        <DataTemplate>
+                                            <TextBox Style="{StaticResource CompactTextBox}"
+                                                     Text="{Binding Unit, UpdateSourceTrigger=PropertyChanged}"
+                                                     Margin="3,3"/>
+                                        </DataTemplate>
+                                    </DataGridTemplateColumn.CellTemplate>
+                                </DataGridTemplateColumn>
+                            </DataGrid.Columns>
+                        </DataGrid>
+                    </Border>
+                </Grid>
+            </Grid>
+        </Border>
+
+        <!-- ==================== 右对齐上下文「使用说明」浮层（挂根 Grid，永不挤占画布） ==================== -->
+        <Popup x:Name="HelpPopup"
+               PlacementTarget="{Binding ElementName=HelpBtn}"
+               Placement="Bottom"
+               VerticalOffset="6"
+               StaysOpen="False"
+               AllowsTransparency="True"
+               PopupAnimation="Fade"
+               Opened="HelpPopup_Opened"
+               Closed="HelpPopup_Closed">
+            <Border Width="396"
+                    CornerRadius="14"
+                    Background="{DynamicResource PopBgBrush}"
+                    BorderBrush="{DynamicResource ControlBorderBrush}"
+                    BorderThickness="1"
+                    Margin="8,2,10,14"
+                    TextElement.FontSize="13"
+                    SnapsToDevicePixels="True">
+                <Border.Effect>
+                    <DropShadowEffect Color="#000000" Opacity="0.20" BlurRadius="24" ShadowDepth="6"/>
+                </Border.Effect>
+                <StackPanel>
+                    <!-- 顶栏 -->
+                    <Border BorderBrush="{DynamicResource SeparatorBrush}"
+                            BorderThickness="0,0,0,1"
+                            Padding="12,9,10,9">
+                        <Grid>
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="Auto"/>
+                                <ColumnDefinition Width="*"/>
+                                <ColumnDefinition Width="Auto"/>
+                            </Grid.ColumnDefinitions>
+                            <ctl:LineIcon Grid.Column="0" Data="{StaticResource IcoInfo}" Size="15"
+                                          Foreground="{DynamicResource TintTextBrush}" Margin="0,0,7,0"/>
+                            <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
+                                <TextBlock x:Name="HelpTitleText" Text="时序图 · 使用说明"
+                                           FontWeight="SemiBold" FontSize="13"
+                                           Foreground="{DynamicResource TextBrush}" VerticalAlignment="Center"/>
+                                <Border Style="{StaticResource PillBadge}" Margin="8,0,0,0">
+                                    <TextBlock x:Name="HelpTagText" Text="UART 波形"
+                                               FontSize="11" FontWeight="SemiBold"
+                                               Foreground="{DynamicResource MutedBrush}"/>
+                                </Border>
+                            </StackPanel>
+                            <Button Grid.Column="2" Style="{StaticResource BorderlessIconButton}"
+                                    Width="26" Height="26"
+                                    ctl:UiProps.IconData="{StaticResource IcoXmark}"
+                                    ctl:UiProps.IconSize="12.5"
+                                    ToolTip="关闭说明"
+                                    Click="HelpClose_Click"/>
+                        </Grid>
+                    </Border>
+                    <!-- 4 条编号说明体 -->
+                    <StackPanel x:Name="HelpBodyStack" Margin="13,11,13,13"/>
+                </StackPanel>
+            </Border>
+        </Popup>
+
+        <!-- 曲线颜色自定义 HSV 取色浮层 -->
+        <ctl:QuickColorPopover x:Name="CurveColorPop"/>
+    </Grid>
+</UserControl>

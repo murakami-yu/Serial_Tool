@@ -3,92 +3,109 @@
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         xmlns:s="clr-namespace:SerialTool.App.Services"
         Title="新建 RTT 会话" SizeToContent="WidthAndHeight"
-        Background="{Binding Source={x:Static s:Appearance.Instance}, Path=MainBgHex, Converter={StaticResource HexToBrush}}" WindowStartupLocation="CenterOwner"
+        Background="{Binding Source={x:Static s:Appearance.Instance}, Path=MainBgHex, Converter={StaticResource HexToBrush}}"
+        WindowStartupLocation="CenterOwner"
         FontFamily="{DynamicResource UiFontFamily}" FontSize="{DynamicResource UiFontSize}"
-        ResizeMode="NoResize" ShowInTaskbar="False">
+        Foreground="{DynamicResource TextBrush}"
+        ResizeMode="NoResize" ShowInTaskbar="False"
+        UseLayoutRounding="True" SnapsToDevicePixels="True">
 
     <!-- 终端窗「+ RTT」入口：经 J-Link 探针读写目标机 RAM 中的 SEGGER RTT 环形缓冲。
          需本机安装 SEGGER J-Link 软件（DLL 运行时定位，不随应用分发）+ 固件已集成 SEGGER RTT。
          「保存到会话列表」仅存连接参数（器件/接口/速度/通道/控制块地址），无凭据概念 -->
 
-    <StackPanel Margin="16" Width="380">
-        <TextBlock x:Name="ProbeStatus" Foreground="{DynamicResource MutedBrush}" Margin="0,0,0,8" TextWrapping="Wrap"
-                   Text="正在检测 J-Link 探针…"/>
+    <StackPanel Margin="14" Width="412">
+        <Border Style="{StaticResource SubCardBorder}" Padding="10,7" Margin="0,0,0,10">
+            <TextBlock x:Name="ProbeStatus" Foreground="{DynamicResource MutedBrush}" FontSize="12"
+                       TextWrapping="Wrap" Text="正在检测 J-Link 探针…"/>
+        </Border>
 
-        <Grid>
-            <Grid.ColumnDefinitions>
-                <ColumnDefinition Width="Auto"/>
-                <ColumnDefinition Width="*"/>
-            </Grid.ColumnDefinitions>
-            <Grid.RowDefinitions>
-                <RowDefinition Height="Auto"/>
-                <RowDefinition Height="Auto"/>
-                <RowDefinition Height="Auto"/>
-                <RowDefinition Height="Auto"/>
-                <RowDefinition Height="Auto"/>
-            </Grid.RowDefinitions>
+        <Border Style="{StaticResource CardBorder}" Padding="14,12">
+            <StackPanel>
+                <Grid>
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="62"/>
+                        <ColumnDefinition Width="*"/>
+                    </Grid.ColumnDefinitions>
+                    <Grid.RowDefinitions>
+                        <RowDefinition Height="Auto"/>
+                        <RowDefinition Height="Auto"/>
+                        <RowDefinition Height="Auto"/>
+                        <RowDefinition Height="Auto"/>
+                        <RowDefinition Height="Auto"/>
+                    </Grid.RowDefinitions>
 
-            <TextBlock Grid.Row="0" Grid.Column="0" Text="名称" VerticalAlignment="Center"
-                       Foreground="{DynamicResource MutedBrush}"/>
-            <TextBox x:Name="NameBox" Grid.Row="0" Grid.Column="1" Margin="12,4,0,4" VerticalAlignment="Center"
-                     ToolTip="保存到会话列表时使用的显示名（留空则用 器件·RTT通道）"/>
-
-            <TextBlock Grid.Row="1" Grid.Column="0" Text="器件" VerticalAlignment="Center"
-                       Foreground="{DynamicResource MutedBrush}"/>
-            <DockPanel Grid.Row="1" Grid.Column="1" Margin="12,4,0,4">
-                <ComboBox x:Name="IfaceBox" DockPanel.Dock="Right" Width="70" VerticalAlignment="Center"
-                          ToolTip="调试接口（目标板 SWD/JTAG 接线需一致）">
-                    <ComboBoxItem Content="SWD"/>
-                    <ComboBoxItem Content="JTAG"/>
-                </ComboBox>
-                <!-- 纯 TextBox（可编辑 ComboBox 内部编辑框受全局样式影响不渲染文本，真机+开发机双实证）。
-                     常用型号提示放 ToolTip，自动回填由上次使用记忆完成（RTT-T 同款体验） -->
-                <TextBox x:Name="DeviceBox" VerticalAlignment="Center" MinWidth="160"
-                         ToolTip="J-Link 器件名。小众/国产芯片（如国民技术 N32WB031）不在 J-Link 器件库属正常，选用近似型号即可——实测 N32WB031 配 nRF52840_xxAA 正常 RTT。常用：nRF52840_xxAA、nRF52832_xxAA、STM32F103C8、STM32F407VG、GD32F103C8、CH32F103C8"/>
-            </DockPanel>
-
-            <TextBlock Grid.Row="2" Grid.Column="0" Text="探针 S/N" VerticalAlignment="Center"
-                       Foreground="{DynamicResource MutedBrush}"/>
-            <TextBox x:Name="SnBox" Grid.Row="2" Grid.Column="1" Margin="12,4,0,4" VerticalAlignment="Center"
-                     ToolTip="J-Link 探针序列号（留空 = 默认 USB 探针；检测到探针时自动填入，多探针可改）"/>
-
-            <TextBlock Grid.Row="3" Grid.Column="0" Text="速度" VerticalAlignment="Center"
-                       Foreground="{DynamicResource MutedBrush}"/>
-            <DockPanel Grid.Row="3" Grid.Column="1" Margin="12,4,0,4">
-                <StackPanel DockPanel.Dock="Right" Orientation="Horizontal">
-                    <TextBlock Text="通道" VerticalAlignment="Center" Margin="14,0,6,0"
+                    <TextBlock Grid.Row="0" Grid.Column="0" Text="名称" VerticalAlignment="Center"
                                Foreground="{DynamicResource MutedBrush}"/>
-                    <ComboBox x:Name="ChannelBox" Width="56" VerticalAlignment="Center"
-                              ToolTip="RTT 通道号（0 = 终端/打印惯例通道）">
-                        <ComboBoxItem Content="0" IsSelected="True"/>
-                        <ComboBoxItem Content="1"/>
-                        <ComboBoxItem Content="2"/>
-                        <ComboBoxItem Content="3"/>
-                    </ComboBox>
-                </StackPanel>
-                <TextBox x:Name="SpeedBox" VerticalAlignment="Center" Width="86"
-                         ToolTip="接口速度 kHz（J-Link 自动协商到可行值），默认 4000"/>
-                <TextBlock Text="kHz" VerticalAlignment="Center" Margin="6,0,0,0"
-                           Foreground="{DynamicResource MutedBrush}"/>
-            </DockPanel>
+                    <TextBox x:Name="NameBox" Grid.Row="0" Grid.Column="1" Height="30" Margin="8,4,0,4"
+                             Style="{StaticResource LeftTextBox}" VerticalAlignment="Center"
+                             ToolTip="保存到会话列表时使用的显示名（留空则用 器件·RTT通道）"/>
 
-            <TextBlock Grid.Row="4" Grid.Column="0" Text="控制块" VerticalAlignment="Center"
-                       Foreground="{DynamicResource MutedBrush}"
-                       ToolTip="_SEGGER_RTT 控制块地址；固件含符号表或未裁剪时自动搜索即可命中"/>
-            <TextBox x:Name="AddrBox" Grid.Row="4" Grid.Column="1" Margin="12,4,0,4" VerticalAlignment="Center"
-                     ToolTip="RTT 控制块地址（hex，可带 0x）。留空 = 自动搜索 RAM（固件用 --gc-sections/LTO 裁掉控制块时须手填）"/>
-        </Grid>
+                    <TextBlock Grid.Row="1" Grid.Column="0" Text="器件" VerticalAlignment="Center"
+                               Foreground="{DynamicResource MutedBrush}"/>
+                    <DockPanel Grid.Row="1" Grid.Column="1" Margin="8,4,0,4">
+                        <ComboBox x:Name="IfaceBox" DockPanel.Dock="Right" Width="78" Height="30" MinWidth="0"
+                                  Margin="8,0,0,0" VerticalAlignment="Center"
+                                  ToolTip="调试接口（目标板 SWD/JTAG 接线需一致）">
+                            <ComboBoxItem Content="SWD"/>
+                            <ComboBoxItem Content="JTAG"/>
+                        </ComboBox>
+                        <TextBox x:Name="DeviceBox" Height="30" Style="{StaticResource LeftTextBox}"
+                                 FontFamily="{DynamicResource MonoFont}" VerticalAlignment="Center" MinWidth="160"
+                                 ToolTip="J-Link 器件名。小众/国产芯片（如国民技术 N32WB031）不在 J-Link 器件库属正常，选用近似型号即可——实测 N32WB031 配 nRF52840_xxAA 正常 RTT。常用：nRF52840_xxAA、nRF52832_xxAA、STM32F103C8、STM32F407VG、GD32F103C8、CH32F103C8"/>
+                    </DockPanel>
 
-        <CheckBox x:Name="ResetBox" Content="连接后复位目标并运行（推荐：目标 halt 状态自愈，固件重新初始化 RTT）"
-                  IsChecked="True" Margin="0,12,0,0"
-                  ToolTip="RTT-T 同款行为：调试连接常使目标停机，复位+运行保证固件跑起来、RTT 控制块被初始化"/>
-        <CheckBox x:Name="SaveBox" Content="保存到会话列表" Margin="0,8,0,0"/>
+                    <TextBlock Grid.Row="2" Grid.Column="0" Text="探针 S/N" VerticalAlignment="Center"
+                               Foreground="{DynamicResource MutedBrush}"/>
+                    <TextBox x:Name="SnBox" Grid.Row="2" Grid.Column="1" Height="30" Margin="8,4,0,4"
+                             Style="{StaticResource Mono}" VerticalAlignment="Center"
+                             ToolTip="J-Link 探针序列号（留空 = 默认 USB 探针；检测到探针时自动填入，多探针可改）"/>
 
-        <TextBlock x:Name="Err" Foreground="#C00000" Margin="0,8,0,0" Visibility="Collapsed" TextWrapping="Wrap"/>
+                    <TextBlock Grid.Row="3" Grid.Column="0" Text="速度" VerticalAlignment="Center"
+                               Foreground="{DynamicResource MutedBrush}"/>
+                    <DockPanel Grid.Row="3" Grid.Column="1" Margin="8,4,0,4">
+                        <StackPanel DockPanel.Dock="Right" Orientation="Horizontal">
+                            <TextBlock Text="通道" VerticalAlignment="Center" Margin="14,0,6,0"
+                                       Foreground="{DynamicResource MutedBrush}"/>
+                            <ComboBox x:Name="ChannelBox" Width="64" Height="30" MinWidth="0" VerticalAlignment="Center"
+                                      ToolTip="RTT 通道号（0 = 终端/打印惯例通道）">
+                                <ComboBoxItem Content="0" IsSelected="True"/>
+                                <ComboBoxItem Content="1"/>
+                                <ComboBoxItem Content="2"/>
+                                <ComboBoxItem Content="3"/>
+                            </ComboBox>
+                        </StackPanel>
+                        <TextBox x:Name="SpeedBox" Height="30" Style="{StaticResource Mono}"
+                                 VerticalAlignment="Center" Width="88"
+                                 ToolTip="接口速度 kHz（J-Link 自动协商到可行值），默认 4000"/>
+                        <TextBlock Text="kHz" VerticalAlignment="Center" Margin="6,0,0,0"
+                                   Foreground="{DynamicResource MutedBrush}"/>
+                    </DockPanel>
+
+                    <TextBlock Grid.Row="4" Grid.Column="0" Text="控制块" VerticalAlignment="Center"
+                               Foreground="{DynamicResource MutedBrush}"
+                               ToolTip="_SEGGER_RTT 控制块地址；固件含符号表或未裁剪时自动搜索即可命中"/>
+                    <TextBox x:Name="AddrBox" Grid.Row="4" Grid.Column="1" Height="30" Margin="8,4,0,4"
+                             Style="{StaticResource Mono}" VerticalAlignment="Center"
+                             ToolTip="RTT 控制块地址（hex，可带 0x）。留空 = 自动搜索 RAM（固件用 --gc-sections/LTO 裁掉控制块时须手填）"/>
+                </Grid>
+
+                <CheckBox x:Name="ResetBox" Style="{StaticResource RoundedCheckBoxStyle}"
+                          Content="连接后复位目标并运行（推荐：目标停机自愈）"
+                          IsChecked="True" Margin="0,12,0,0"
+                          ToolTip="RTT-T 同款行为：调试连接常使目标停机，复位+运行保证固件跑起来、RTT 控制块被初始化"/>
+                <CheckBox x:Name="SaveBox" Style="{StaticResource RoundedCheckBoxStyle}"
+                          Content="保存到会话列表" Margin="0,8,0,0"/>
+            </StackPanel>
+        </Border>
+
+        <TextBlock x:Name="Err" Foreground="{DynamicResource DangerBrush}" FontSize="12"
+                   Margin="4,8,4,0" Visibility="Collapsed" TextWrapping="Wrap"/>
 
         <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,12,0,0">
-            <Button Content="连接" IsDefault="True" Click="OnConnect" Width="76"/>
-            <Button Content="取消" IsCancel="True" Margin="8,0,0,0" Width="70"/>
+            <Button Content="取消" Style="{StaticResource GhostButton}" IsCancel="True" Height="32" MinWidth="74"/>
+            <Button Content="连接" Style="{StaticResource PrimaryButton}" IsDefault="True" Click="OnConnect"
+                    Height="32" MinWidth="84" Margin="8,0,0,0"/>
         </StackPanel>
     </StackPanel>
 </Window>

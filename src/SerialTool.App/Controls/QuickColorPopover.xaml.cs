@@ -1,0 +1,334 @@
+using System.Windows;
+using System.Windows.Controls;
+using System.Windows.Controls.Primitives;
+using System.Windows.Input;
+using System.Windows.Media;
+using SerialTool.App.Services;
+
+namespace SerialTool.App.Controls;
+
+/// <summary>毛玻璃快捷 HSV 取色浮层：用于接收设置 TX/RX 配色等场景，支持屏幕边界防裁切与双向实时同步。</summary>
+public partial class QuickColorPopover : UserControl
+{
+    private double _h;
+    private double _s = 1;
+    private double _v = 1;
+    private bool _syncing;
+    private bool _draggingSv;
+    private bool _draggingHue;
+    private string _defaultHex = "#007AFF";
+    private Action<string>? _onColorChanged;
+    private Action? _onClosed;
+    private FrameworkElement? _alignRightOf;
+
+    public bool IsOpen => HostPopup.IsOpen;
+
+    public QuickColorPopover()
+    {
+        InitializeComponent();
+        HostPopup.CustomPopupPlacementCallback = ComputePlacement;
+        BuildQuickSwatches();
+        SvArea.SizeChanged += (_, _) => UpdateHsvThumbs();
+        HueArea.SizeChanged += (_, _) => UpdateHsvThumbs();
+    }
+
+    /// <summary>打开快捷取色浮层；若传入 alignRightOf（如左侧栏容器），自动在其右侧 10px 处贴边防裁切展开。</summary>
+    public void Open(
+        FrameworkElement anchor,
+        string title,
+        string currentHex,
+        string defaultHex,
+        Action<string> onColorChanged,
+        Action? onClosed = null,
+        FrameworkElement? alignRightOf = null)
+    {
+        TitleText.Text = title;
+        _defaultHex = defaultHex;
+        _onColorChanged = onColorChanged;
+        _onClosed = onClosed;
+        _alignRightOf = alignRightOf;
+
+        var c = Appearance.Instance.ResolveOpaqueColor(currentHex);
+        LoadColorIntoUi(c, emit: false);
+
+        HostPopup.PlacementTarget = anchor;
+        HostPopup.IsOpen = true;
+        Dispatcher.BeginInvoke(UpdateHsvThumbs, System.Windows.Threading.DispatcherPriority.Loaded);
+    }
+
+    public void Close() => HostPopup.IsOpen = false;
+
+    private CustomPopupPlacement[] ComputePlacement(Size popupSize, Size targetSize, Point offset)
+    {
+        var anchor = HostPopup.PlacementTarget as FrameworkElement;
+        if (anchor is null)
+            return new[] { new CustomPopupPlacement(new Point(0, targetSize.Height + 6), PopupPrimaryAxis.Horizontal) };
+
+        double desiredX = targetSize.Width + 10;
+        if (_alignRightOf is not null && _alignRightOf.IsLoaded)
+        {
+            try
+            {
+                var rightEdgeInAnchor = _alignRightOf.TranslatePoint(new Point(_alignRightOf.ActualWidth, 0), anchor);
+                desiredX = rightEdgeInAnchor.X + 10;
+            }
+            catch { }
+        }
+
+        double desiredY = -20;
+
+        // 钳制在屏幕工作区内（四周保留 10px 安全边距）
+        try
+        {
+            var anchorScreen = anchor.PointToScreen(new Point(0, 0));
+            var src = PresentationSource.FromVisual(anchor);
+            double dpiX = src?.CompositionTarget?.TransformToDevice.M11 ?? 1.0;
+            double dpiY = src?.CompositionTarget?.TransformToDevice.M22 ?? 1.0;
+            double ax = anchorScreen.X / dpiX;
+            double ay = anchorScreen.Y / dpiY;
+
+            var work = SystemParameters.WorkArea;
+            double popX = ax + desiredX;
+            double popY = ay + desiredY;
+
+            if (popX + popupSize.Width > work.Right - 10)
+                popX = Math.Max(work.Left + 10, ax - popupSize.Width - 10);
+            if (popY + popupSize.Height > work.Bottom - 10)
+                popY = work.Bottom - 10 - popupSize.Height;
+            if (popY < work.Top + 10)
+                popY = work.Top + 10;
+
+            desiredX = popX - ax;
+            desiredY = popY - ay;
+        }
+        catch { }
+
+        return new[]
+        {
+            new CustomPopupPlacement(new Point(desiredX, desiredY), PopupPrimaryAxis.Vertical),
+            new CustomPopupPlacement(new Point(0, targetSize.Height + 6), PopupPrimaryAxis.Horizontal)
+        };
+    }
+
+    private void BuildQuickSwatches()
+    {
+        QuickSwatchesGrid.Children.Clear();
+        foreach (var (name, hex) in Appearance.QuickSwatches)
+        {
+            var h = hex;
+            var ring = new Border
+            {
+                Width = 22,
+                Height = 22,
+                CornerRadius = new CornerRadius(11),
+                Margin = new Thickness(2),
+                Padding = new Thickness(2),
+                BorderThickness = new Thickness(1.5),
+                BorderBrush = Brushes.Transparent,
+                Cursor = Cursors.Hand,
+                ToolTip = $"{name} ({h})",
+                Tag = h,
+                Child = new Border
+                {
+                    CornerRadius = new CornerRadius(9),
+                    Background = new SolidColorBrush(Appearance.ParseColorOrDefault(h, Colors.Blue)),
+                    BorderBrush = new SolidColorBrush(Color.FromArgb(48, 128, 128, 128)),
+                    BorderThickness = new Thickness(0.75)
+                }
+            };
+            ring.MouseLeftButtonDown += (_, e) =>
+            {
+                e.Handled = true;
+                var c = Appearance.ParseColorOrDefault(h, Colors.Blue);
+                LoadColorIntoUi(c, emit: true);
+            };
+            QuickSwatchesGrid.Children.Add(ring);
+        }
+    }
+
+    private void LoadColorIntoUi(Color c, bool emit)
+    {
+        (var h, var s, var v) = RgbToHsv(c);
+        if (s > 0.001) _h = h;
+        _s = s;
+        _v = v;
+        SyncControlsFromHsv(emit);
+    }
+
+    private void SyncControlsFromHsv(bool emit)
+    {
+        var c = HsvToRgb(_h, _s, _v);
+        var hex = Appearance.FormatRgb(c);
+        var pureHue = HsvToRgb(_h, 1, 1);
+
+        _syncing = true;
+        try
+        {
+            HueStop.Color = pureHue;
+            PreviewDot.Background = new SolidColorBrush(c);
+            SvThumb.Fill = new SolidColorBrush(c);
+            HueThumb.Fill = new SolidColorBrush(pureHue);
+            HexBox.Text = hex;
+            RBox.Text = c.R.ToString();
+            GBox.Text = c.G.ToString();
+            BBox.Text = c.B.ToString();
+            UpdateQuickSwatchRing(hex);
+            UpdateHsvThumbs();
+        }
+        finally
+        {
+            _syncing = false;
+        }
+
+        if (emit)
+            _onColorChanged?.Invoke(hex);
+    }
+
+    private void UpdateQuickSwatchRing(string activeHex)
+    {
+        foreach (var child in QuickSwatchesGrid.Children)
+        {
+            if (child is not Border ring || ring.Tag is not string h) continue;
+            if (string.Equals(h, activeHex, StringComparison.OrdinalIgnoreCase))
+                ring.SetResourceReference(Border.BorderBrushProperty, "AccentBrush");
+            else
+                ring.BorderBrush = Brushes.Transparent;
+        }
+    }
+
+    private void UpdateHsvThumbs()
+    {
+        if (SvArea.ActualWidth > 1 && SvArea.ActualHeight > 1)
+        {
+            Canvas.SetLeft(SvThumb, _s * SvArea.ActualWidth - SvThumb.Width / 2);
+            Canvas.SetTop(SvThumb, (1 - _v) * SvArea.ActualHeight - SvThumb.Height / 2);
+        }
+        if (HueArea.ActualWidth > 1)
+        {
+            Canvas.SetLeft(HueThumb, (_h / 360.0) * HueArea.ActualWidth - HueThumb.Width / 2);
+            Canvas.SetTop(HueThumb, (HueArea.ActualHeight - HueThumb.Height) / 2);
+        }
+    }
+
+    private void UpdateSvFromPoint(Point pt)
+    {
+        if (SvArea.ActualWidth <= 1 || SvArea.ActualHeight <= 1) return;
+        _s = Math.Clamp(pt.X / SvArea.ActualWidth, 0, 1);
+        _v = Math.Clamp(1 - pt.Y / SvArea.ActualHeight, 0, 1);
+        SyncControlsFromHsv(emit: true);
+    }
+
+    private void UpdateHueFromPoint(Point pt)
+    {
+        if (HueArea.ActualWidth <= 1) return;
+        _h = Math.Clamp(pt.X / HueArea.ActualWidth, 0, 1) * 359.99;
+        SyncControlsFromHsv(emit: true);
+    }
+
+    private void Sv_MouseDown(object sender, MouseButtonEventArgs e)
+    {
+        _draggingSv = true;
+        SvStage.CaptureMouse();
+        UpdateSvFromPoint(e.GetPosition(SvArea));
+    }
+
+    private void Sv_MouseMove(object sender, MouseEventArgs e)
+    {
+        if (_draggingSv) UpdateSvFromPoint(e.GetPosition(SvArea));
+    }
+
+    private void Sv_MouseUp(object sender, MouseButtonEventArgs e)
+    {
+        if (!_draggingSv) return;
+        _draggingSv = false;
+        SvStage.ReleaseMouseCapture();
+    }
+
+    private void Hue_MouseDown(object sender, MouseButtonEventArgs e)
+    {
+        _draggingHue = true;
+        HueStage.CaptureMouse();
+        UpdateHueFromPoint(e.GetPosition(HueArea));
+    }
+
+    private void Hue_MouseMove(object sender, MouseEventArgs e)
+    {
+        if (_draggingHue) UpdateHueFromPoint(e.GetPosition(HueArea));
+    }
+
+    private void Hue_MouseUp(object sender, MouseButtonEventArgs e)
+    {
+        if (!_draggingHue) return;
+        _draggingHue = false;
+        HueStage.ReleaseMouseCapture();
+    }
+
+    private void HexBox_TextChanged(object sender, TextChangedEventArgs e)
+    {
+        if (_syncing) return;
+        var raw = HexBox.Text.Trim();
+        if (!raw.StartsWith('#')) raw = "#" + raw;
+        if (raw.Length == 7 && Appearance.TryParseColor(raw, out var c))
+            LoadColorIntoUi(c, emit: true);
+    }
+
+    private void RgbBox_TextChanged(object sender, TextChangedEventArgs e)
+    {
+        if (_syncing) return;
+        if (byte.TryParse(RBox.Text.Trim(), out var r) &&
+            byte.TryParse(GBox.Text.Trim(), out var g) &&
+            byte.TryParse(BBox.Text.Trim(), out var b))
+        {
+            LoadColorIntoUi(Color.FromRgb(r, g, b), emit: true);
+        }
+    }
+
+    private void Reset_Click(object sender, RoutedEventArgs e)
+    {
+        var c = Appearance.Instance.ResolveOpaqueColor(_defaultHex);
+        LoadColorIntoUi(c, emit: true);
+    }
+
+    private void Close_Click(object sender, RoutedEventArgs e) => HostPopup.IsOpen = false;
+
+    private void HostPopup_Closed(object? sender, EventArgs e) => _onClosed?.Invoke();
+
+    internal static (double H, double S, double V) RgbToHsv(Color c)
+    {
+        double r = c.R / 255.0, g = c.G / 255.0, b = c.B / 255.0;
+        double max = Math.Max(r, Math.Max(g, b));
+        double min = Math.Min(r, Math.Min(g, b));
+        double d = max - min;
+        double h = 0;
+        if (d > 1e-6)
+        {
+            if (Math.Abs(max - r) < 1e-6) h = 60 * (((g - b) / d) % 6);
+            else if (Math.Abs(max - g) < 1e-6) h = 60 * (((b - r) / d) + 2);
+            else h = 60 * (((r - g) / d) + 4);
+        }
+        if (h < 0) h += 360;
+        double s = max <= 1e-6 ? 0 : d / max;
+        return (h, s, max);
+    }
+
+    internal static Color HsvToRgb(double h, double s, double v)
+    {
+        h = ((h % 360) + 360) % 360;
+        double c = v * s;
+        double x = c * (1 - Math.Abs((h / 60.0) % 2 - 1));
+        double m = v - c;
+        (double r, double g, double b) = h switch
+        {
+            < 60 => (c, x, 0.0),
+            < 120 => (x, c, 0.0),
+            < 180 => (0.0, c, x),
+            < 240 => (0.0, x, c),
+            < 300 => (x, 0.0, c),
+            _ => (c, 0.0, x)
+        };
+        return Color.FromRgb(
+            (byte)Math.Clamp(Math.Round((r + m) * 255), 0, 255),
+            (byte)Math.Clamp(Math.Round((g + m) * 255), 0, 255),
+            (byte)Math.Clamp(Math.Round((b + m) * 255), 0, 255));
+    }
+}

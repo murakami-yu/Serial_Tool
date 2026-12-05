@@ -15,6 +15,7 @@ public partial class SshConnectDialog : Window
     public SshConnectDialog(ViewModels.MainViewModel vm)
     {
         InitializeComponent();
+        Services.WindowChromeHelper.EnableRoundedCorners(this);
         HostBox.Text = vm.SshHost;
         PortBox.Text = vm.SshPort.ToString();
         UserBox.Text = vm.SshUser;

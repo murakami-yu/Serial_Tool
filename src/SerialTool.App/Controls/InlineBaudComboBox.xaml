@@ -1,0 +1,100 @@
+<UserControl x:Class="SerialTool.App.Controls.InlineBaudComboBox"
+             xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:ctl="clr-namespace:SerialTool.App.Controls"
+             Focusable="False">
+    <!-- Style A 波特率自定义下拉框：仅 6 档常用预设 + 下拉底部内联自定义输入（零弹窗） -->
+    <Grid>
+        <Border x:Name="TriggerBd"
+                MinHeight="30"
+                CornerRadius="9"
+                Background="{DynamicResource SelBgBrush}"
+                BorderBrush="{DynamicResource ControlBorderBrush}"
+                BorderThickness="1"
+                Cursor="Hand"
+                SnapsToDevicePixels="True"
+                MouseEnter="Trigger_MouseEnter"
+                MouseLeave="Trigger_MouseLeave"
+                MouseLeftButtonDown="Trigger_Click">
+            <Grid>
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="*"/>
+                    <ColumnDefinition Width="Auto"/>
+                </Grid.ColumnDefinitions>
+                <!-- 扣除右侧箭头后的剩余区域严格居中 -->
+                <TextBlock x:Name="DisplayText" Grid.Column="0"
+                           Text="115200"
+                           Foreground="{DynamicResource TextBrush}"
+                           FontFamily="{DynamicResource MonoFont}"
+                           HorizontalAlignment="Center"
+                           VerticalAlignment="Center"
+                           Margin="8,3,2,3"
+                           TextTrimming="CharacterEllipsis"/>
+                <ctl:LineIcon x:Name="Chevron" Grid.Column="1"
+                              Data="{StaticResource IcoChevronDown}"
+                              Size="12" StrokeThickness="1.8"
+                              Foreground="{DynamicResource MutedBrush}"
+                              Margin="0,0,7,0"
+                              RenderTransformOrigin="0.5,0.5">
+                    <ctl:LineIcon.RenderTransform>
+                        <RotateTransform x:Name="ChevRot" Angle="0"/>
+                    </ctl:LineIcon.RenderTransform>
+                </ctl:LineIcon>
+            </Grid>
+        </Border>
+
+        <Popup x:Name="MenuPopup"
+               PlacementTarget="{Binding ElementName=TriggerBd}"
+               Placement="Bottom"
+               StaysOpen="False"
+               AllowsTransparency="True"
+               PopupAnimation="Fade"
+               Focusable="True"
+               Opened="MenuPopup_Opened"
+               Closed="MenuPopup_Closed">
+            <Border CornerRadius="12"
+                    Background="{DynamicResource PopBgBrush}"
+                    BorderBrush="{DynamicResource BorderBrush}"
+                    BorderThickness="1"
+                    TextElement.FontSize="{DynamicResource UiFontSize}"
+                    Margin="4,4,4,8"
+                    Padding="5"
+                    MinWidth="168"
+                    SnapsToDevicePixels="True">
+                <Border.Effect>
+                    <DropShadowEffect Color="#000000" Opacity="0.16" BlurRadius="16" ShadowDepth="4"/>
+                </Border.Effect>
+                <StackPanel>
+                    <StackPanel x:Name="PresetList"/>
+                    <Border Height="1" Background="{DynamicResource SeparatorBrush}" Margin="4,5"/>
+                    <Grid Margin="2,2,2,1">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*"/>
+                            <ColumnDefinition Width="6"/>
+                            <ColumnDefinition Width="Auto"/>
+                        </Grid.ColumnDefinitions>
+                        <TextBox x:Name="CustomInput" Grid.Column="0"
+                                 Style="{StaticResource CompactTextBox}"
+                                 FontFamily="{DynamicResource MonoFont}"
+                                 ctl:UiProps.Placeholder="自定义波特率…"
+                                 InputMethod.IsInputMethodEnabled="False"
+                                 PreviewKeyDown="CustomInput_PreviewKeyDown"
+                                 TextChanged="CustomInput_TextChanged"/>
+                        <Button Grid.Column="2"
+                                Content="应用"
+                                Style="{StaticResource PrimaryButton}"
+                                MinHeight="26" MinWidth="46"
+                                Padding="10,2"
+                                ctl:UiProps.CornerRadius="8"
+                                Click="ApplyCustom_Click"/>
+                    </Grid>
+                    <TextBlock x:Name="ErrorHint"
+                               Foreground="{DynamicResource DangerBrush}"
+                               FontSize="11"
+                               Margin="4,4,4,1"
+                               Visibility="Collapsed"/>
+                </StackPanel>
+            </Border>
+        </Popup>
+    </Grid>
+</UserControl>

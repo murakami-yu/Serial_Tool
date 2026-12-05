@@ -11,6 +11,7 @@ public partial class TelnetConnectDialog : Window
     public TelnetConnectDialog()
     {
         InitializeComponent();
+        Services.WindowChromeHelper.EnableRoundedCorners(this);
         PortBox.Text = "23";
     }
 

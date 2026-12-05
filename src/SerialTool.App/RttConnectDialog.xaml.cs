@@ -18,6 +18,7 @@ public partial class RttConnectDialog : Window
     public RttConnectDialog()
     {
         InitializeComponent();
+        Services.WindowChromeHelper.EnableRoundedCorners(this);
         // 默认值 + 上次使用记忆（RTT-T config.json 同款「自动选择」）：代码显式赋值——
         // IsEditable ComboBox 依赖 XAML IsSelected/Text 会在部分系统清空编辑框（真机截图实证），代码赋值才可靠。
         // 器件名按「探针 S/N 绑定记忆」回填：同一探针 = 同一块板子 = 同一芯片，在 DetectProbes 里匹配。

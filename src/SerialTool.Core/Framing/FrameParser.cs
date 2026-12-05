@@ -30,7 +30,7 @@ internal enum ParseStatus
     /// <summary>结构可匹配但字节不足，等待更多数据。</summary>
     NeedMore,
 
-    /// <summary>结构不匹配（无帧头/长度超限），本模板放弃。</summary>
+    /// <summary>结构不匹配（无帧头/长度超限/固定字段不匹配），本模板放弃。</summary>
     Mismatch,
 }
 
@@ -50,7 +50,7 @@ internal readonly record struct TryResult(
 
 /// <summary>
 /// 单模板流式解析器：字节流喂入，自动处理粘包/半包/前导杂波/假帧头/校验失败重同步。
-/// v2 字段链模型：长度域可在帧中任意位置、数据域支持定长与帧尾扫描、校验字节序可配。
+/// v2 字段链模型：支持 addr/cmd/fixed/length/data、LengthScope+LengthOffset、ChecksumScope、帧尾扫描与校验字节序可配。
 /// </summary>
 public sealed class FrameParser
 {
@@ -113,7 +113,7 @@ public sealed class FrameParser
                         DroppedBytes += idx;
                         _buf.RemoveRange(0, idx);
                     }
-                    // 帧头在 0 但结构 Mismatch（长度超限等）→ 假帧头回退 1 字节
+                    // 帧头在 0 但结构 Mismatch（长度超限/固定匹配失败等）→ 假帧头回退 1 字节
                     DroppedBytes++;
                     _buf.RemoveAt(0);
                     break;
@@ -147,18 +147,31 @@ public sealed class FrameParser
         var payLen = -1;
         var hasLength = false;
 
+        var cmdBytesTotal = 0;
+        var nonDataBytesTotal = 0;
+        foreach (var f in t.Fields)
+        {
+            if (f.Kind != "data")
+                nonDataBytesTotal += f.Size;
+            if (f.Kind == "cmd")
+                cmdBytesTotal += f.Size;
+        }
+
         foreach (var f in t.Fields)
         {
             switch (f.Kind)
             {
                 case "cmd":
                     if (buf.Count < offset + f.Size) return TryResult.NeedMore;
+                    if (!MatchFieldBytes(buf, offset, f.Size, f.MatchHex)) return TryResult.Mismatch;
                     if (cmdOffset < 0) cmdOffset = offset - start;
                     offset += f.Size;
                     break;
 
+                case "addr":
                 case "fixed":
                     if (buf.Count < offset + f.Size) return TryResult.NeedMore;
+                    if (!MatchFieldBytes(buf, offset, f.Size, f.MatchHex)) return TryResult.Mismatch;
                     offset += f.Size;
                     break;
 
@@ -170,20 +183,34 @@ public sealed class FrameParser
                     var v = 0L;
                     for (var i = 0; i < f.Size; i++)
                         v = f.BigEndian ? (v << 8) | buf[offset + i] : v | ((long)buf[offset + i] << (8 * i));
-                    if (v > t.MaxFrameLength) return TryResult.Mismatch; // 假帧头
-                    payLen = (int)v;
+
+                    var maxReasonable = (long)t.MaxFrameLength + Math.Abs((long)f.LengthOffset) + 4096L;
+                    if (v > maxReasonable) return TryResult.Mismatch; // 假帧头
+
+                    var scopeLen = v + f.LengthOffset;
+                    var computedPayLen = NormalizeLengthScope(f.LengthScope) switch
+                    {
+                        "cmdAndPayload" => scopeLen - cmdBytesTotal,
+                        "total" => scopeLen - (header.Length + nonDataBytesTotal + ckSize + footer.Length),
+                        _ => scopeLen,
+                    };
+
+                    if (computedPayLen < 0 || computedPayLen > t.MaxFrameLength)
+                        return TryResult.Mismatch; // 假帧头
+
+                    payLen = (int)computedPayLen;
                     hasLength = true;
                     offset += f.Size;
                     break;
                 }
 
                 case "data" when f.ScanToFooter:
-                    return TryScanToFooter(t, buf, start, offset, footer, ckSize, cmdOffset);
+                    return TryScanToFooter(t, buf, start, offset, header.Length, footer, ckSize, cmdOffset, out raw);
 
                 case "data":
                     payLen = hasLength ? payLen : f.DataFixedSize;
                     payOffset = offset - start;
-                    if (payLen > t.MaxFrameLength) return TryResult.Mismatch;
+                    if (payLen < 0 || payLen > t.MaxFrameLength) return TryResult.Mismatch;
                     offset += payLen;
                     break;
             }
@@ -200,14 +227,15 @@ public sealed class FrameParser
         if (buf.Count < start + totalRel) return TryResult.NeedMore;
 
         raw = buf.GetRange(start, totalRel).ToArray();
-        var r = Verify(t, raw, footer, ckSize, cmdOffset, payOffset, payLen);
+        var r = Verify(t, raw, header.Length, footer, ckSize, cmdOffset, payOffset, payLen);
         return r with { TotalLen = start + totalRel, GarbageLen = start };
     }
 
     /// <summary>帧尾扫描模式：数据域长度由帧尾位置界定。帧尾可能出现在数据内 → 逐位置校验。</summary>
     private static TryResult TryScanToFooter(FrameTemplate t, List<byte> buf,
-        int start, int dataStart, byte[] footer, int ckSize, int cmdOffset)
+        int start, int dataStart, int headerLen, byte[] footer, int ckSize, int cmdOffset, out byte[] raw)
     {
+        raw = Array.Empty<byte>();
         var searchFrom = dataStart;
         while (true)
         {
@@ -223,16 +251,19 @@ public sealed class FrameParser
             if (totalRel > t.MaxFrameLength) return TryResult.Mismatch;
             if (buf.Count < fPos + footer.Length) return TryResult.NeedMore;
 
-            var raw = buf.GetRange(start, totalRel).ToArray();
-            var r = Verify(t, raw, footer, ckSize, cmdOffset, dataStart - start, ckStart - dataStart);
+            var candidate = buf.GetRange(start, totalRel).ToArray();
+            var r = Verify(t, candidate, headerLen, footer, ckSize, cmdOffset, dataStart - start, ckStart - dataStart);
             if (r.CheckOk)
+            {
+                raw = candidate;
                 return r with { TotalLen = start + totalRel, GarbageLen = start };
+            }
             searchFrom = fPos + 1; // 数据域内出现帧尾字节 → 尝试下一位置
         }
     }
 
     /// <summary>帧尾与校验域校验（TotalLen 由调用方填充）。</summary>
-    private static TryResult Verify(FrameTemplate t, byte[] raw, byte[] footer,
+    private static TryResult Verify(FrameTemplate t, byte[] raw, int headerLen, byte[] footer,
         int ckSize, int cmdOffset, int payOffset, int payLen)
     {
         if (footer.Length > 0 && !raw.AsSpan(raw.Length - footer.Length).SequenceEqual(footer))
@@ -240,9 +271,8 @@ public sealed class FrameParser
 
         if (ckSize > 0)
         {
-            var calc = Checksums.Compute(t.ChecksumAlg, raw.AsSpan(0, raw.Length - ckSize - footer.Length));
-            if (t.ChecksumBigEndian != Checksums.WireIsBigEndian(t.ChecksumAlg))
-                calc = calc.Reverse().ToArray();
+            var ckInput = GetChecksumInput(t, raw, headerLen, ckSize, footer.Length, payOffset, payLen);
+            var calc = ComputeWireChecksum(t, ckInput);
             var actual = raw.AsSpan(raw.Length - ckSize - footer.Length, ckSize);
             if (!calc.AsSpan().SequenceEqual(actual))
                 return new TryResult(ParseStatus.Frame, 0, false,
@@ -250,6 +280,63 @@ public sealed class FrameParser
                     cmdOffset, payOffset, payLen);
         }
         return new TryResult(ParseStatus.Frame, 0, true, string.Empty, cmdOffset, payOffset, payLen);
+    }
+
+    internal static ReadOnlySpan<byte> GetChecksumInput(
+        FrameTemplate t, ReadOnlySpan<byte> raw, int headerLen, int ckSize, int footerLen, int payOffset, int payLen)
+    {
+        var bodyEnd = raw.Length - ckSize - footerLen;
+        if (bodyEnd < 0) return ReadOnlySpan<byte>.Empty;
+
+        return NormalizeChecksumScope(t.ChecksumScope) switch
+        {
+            "afterHeader" => headerLen >= 0 && headerLen <= bodyEnd
+                ? raw.Slice(headerLen, bodyEnd - headerLen)
+                : ReadOnlySpan<byte>.Empty,
+            "payload" => payOffset >= 0 && payLen >= 0 && payOffset + payLen <= bodyEnd
+                ? raw.Slice(payOffset, payLen)
+                : ReadOnlySpan<byte>.Empty,
+            _ => raw.Slice(0, bodyEnd),
+        };
+    }
+
+    internal static byte[] ComputeWireChecksum(FrameTemplate t, ReadOnlySpan<byte> input)
+    {
+        var calc = Checksums.Compute(t.ChecksumAlg, input);
+        if (calc.Length > 1 && t.ChecksumBigEndian != Checksums.WireIsBigEndian(t.ChecksumAlg))
+            Array.Reverse(calc);
+        return calc;
+    }
+
+    internal static string NormalizeLengthScope(string? scope) => scope switch
+    {
+        "cmdAndPayload" or "cmdPayload" => "cmdAndPayload",
+        "total" or "full" => "total",
+        _ => "payload",
+    };
+
+    internal static string NormalizeChecksumScope(string? scope) => scope switch
+    {
+        "afterHeader" => "afterHeader",
+        "payload" or "payloadOnly" => "payload",
+        _ => "all",
+    };
+
+    private static bool MatchFieldBytes(List<byte> buf, int offset, int size, string? matchHex)
+    {
+        if (string.IsNullOrWhiteSpace(matchHex))
+            return true;
+        var expected = ParseHex(matchHex);
+        if (expected.Length == 0)
+            return true;
+        if (expected.Length > size)
+            return false;
+        for (var i = 0; i < expected.Length; i++)
+        {
+            if (buf[offset + i] != expected[i])
+                return false;
+        }
+        return true;
     }
 
     internal static int Find(List<byte> buf, byte[] pattern, int from = 0)
