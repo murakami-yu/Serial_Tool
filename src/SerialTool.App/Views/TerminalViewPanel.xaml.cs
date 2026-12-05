@@ -914,12 +914,24 @@ public partial class TerminalViewPanel : UserControl, IDisposable
             RefreshSavedCombo();
     }
 
+    private void SavedCombo_SelectionChanged(object sender, SelectionChangedEventArgs e)
+        => SyncSavedSessionControls();
+
+    private void SyncSavedSessionControls()
+    {
+        var hasSelection = SavedCombo.SelectedItem is SavedSession;
+        SavedComboPlaceholder.Visibility = hasSelection ? Visibility.Collapsed : Visibility.Visible;
+        ConnectSavedBtn.IsEnabled = hasSelection;
+        DeleteSavedBtn.IsEnabled = hasSelection;
+    }
+
     private void RefreshSavedCombo()
     {
         SavedCombo.ItemsSource = null;
         SavedCombo.ItemsSource = _saved.Items;
         if (SavedCombo.SelectedIndex < 0 && _saved.Items.Count > 0)
             SavedCombo.SelectedIndex = 0;
+        SyncSavedSessionControls();
     }
 
     private async void OpenSshDialog(SavedSession? prefill)
