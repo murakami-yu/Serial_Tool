@@ -46,8 +46,9 @@ public interface ISshBackend : IBusBackend
 /// </summary>
 public sealed class SshBackend : ISshBackend
 {
-    private SshClient? _client;
-    private ShellStream? _shell;
+    private readonly object _sync = new();
+    private volatile SshClient? _client;
+    private volatile ShellStream? _shell;
     private Thread? _readThread;
     private volatile bool _running;
     private bool _hostKeyRejected;
@@ -57,6 +58,7 @@ public sealed class SshBackend : ISshBackend
 
     private const int ConnectTimeoutMs = 10_000;
     private const int ShellBufferSize = 4096;
+    private static readonly TimeSpan KeepAlivePeriod = TimeSpan.FromSeconds(20);
 
     public string Name => "SSH";
     public bool IsOpen => _running;
@@ -77,7 +79,10 @@ public sealed class SshBackend : ISshBackend
         {
             Timeout = TimeSpan.FromMilliseconds(ConnectTimeoutMs),
         };
-        var client = new SshClient(info);
+        var client = new SshClient(info)
+        {
+            KeepAliveInterval = KeepAlivePeriod,
+        };
         try
         {
             _hostKeyRejected = false;
@@ -97,26 +102,33 @@ public sealed class SshBackend : ISshBackend
             throw; // 认证失败(SshAuthenticationException)/网络超时等原样上抛，UI 展示 Message
         }
 
-        _client = client;
+        ShellStream shell;
         try
         {
-            _shell = client.CreateShellStream("xterm-256color",
+            shell = client.CreateShellStream("xterm-256color",
                 (uint)Math.Max(10, cfg.Cols), (uint)Math.Max(2, cfg.Rows), 0, 0, ShellBufferSize);
         }
         catch (Exception ex)
         {
+            try { client.Disconnect(); } catch { }
             client.Dispose();
-            _client = null;
             throw new InvalidOperationException($"打开 shell 通道失败: {ex.Message}", ex);
         }
 
-        _running = true;
-        _readThread = new Thread(ReadLoop)
+        Thread readThread;
+        lock (_sync)
         {
-            IsBackground = true,
-            Name = $"SshRead:{cfg.Host}",
-        };
-        _readThread.Start();
+            _client = client;
+            _shell = shell;
+            _running = true;
+            readThread = new Thread(() => ReadLoop(client, shell))
+            {
+                IsBackground = true,
+                Name = $"SshRead:{cfg.Host}",
+            };
+            _readThread = readThread;
+        }
+        readThread.Start();
     }
 
     private static AuthenticationMethod BuildAuth(SshConfig cfg)
@@ -155,8 +167,19 @@ public sealed class SshBackend : ISshBackend
     }
 
     public void ResizeTerminal(int cols, int rows)
-        => _shell?.ChangeWindowSize((uint)Math.Max(10, cols), (uint)Math.Max(2, rows),
-            (uint)(cols * 10), (uint)(rows * 20)); // 像素提示按标称 10×20 字格
+    {
+        var shell = _shell;
+        if (!_running || shell is null) return;
+        try
+        {
+            shell.ChangeWindowSize((uint)Math.Max(10, cols), (uint)Math.Max(2, rows),
+                (uint)(cols * 10), (uint)(rows * 20)); // 像素提示按标称 10×20 字格
+        }
+        catch
+        {
+            // 断线竞态下的窗口变更静默忽略，绝不向 UI 抛未捕获异常
+        }
+    }
 
     public void Write(ReadOnlySpan<byte> data)
     {
@@ -170,43 +193,70 @@ public sealed class SshBackend : ISshBackend
         shell.Flush();
     }
 
-    public void Close()
-    {
-        _running = false;
-        var client = _client;
-        if (client is null) return;
-
-        try { client.Disconnect(); } catch { /* 关闭异常不影响状态复位 */ }
-        try { client.Dispose(); } catch { }
-        _shell = null;
-        _client = null;
-        _readThread?.Join(500);
-        _readThread = null;
-    }
+    public void Close() => CloseCore(expected: null);
 
     public void Dispose() => Close();
 
-    private void ReadLoop()
+    private void CloseCore(SshClient? expected)
     {
-        var shell = _shell!;
+        SshClient? client;
+        ShellStream? shell;
+        Thread? readThread;
+        lock (_sync)
+        {
+            if (expected is not null && !ReferenceEquals(_client, expected))
+                return;
+            _running = false;
+            client = _client;
+            shell = _shell;
+            readThread = _readThread;
+            _shell = null;
+            _client = null;
+            _readThread = null;
+        }
+
+        if (shell is not null)
+        {
+            try { shell.Dispose(); } catch { /* ignore */ }
+        }
+        if (client is not null)
+        {
+            try { client.Disconnect(); } catch { /* 关闭异常不影响状态复位 */ }
+            try { client.Dispose(); } catch { /* ignore */ }
+        }
+        if (readThread is not null && !ReferenceEquals(readThread, Thread.CurrentThread))
+            readThread.Join(500);
+    }
+
+    private void ReadLoop(SshClient client, ShellStream shell)
+    {
         var buf = new byte[8192];
+        string? closeReason = null;
         while (_running)
         {
             try
             {
                 var n = shell.Read(buf, 0, buf.Length);
-                if (n <= 0) break; // 通道正常关闭
+                if (n <= 0)
+                {
+                    if (_running && ReferenceEquals(_client, client))
+                        closeReason = "SSH 会话已关闭";
+                    break;
+                }
                 var data = new byte[n];
                 Array.Copy(buf, data, n);
                 DataReceived?.Invoke(this, new TimedData(DateTime.Now, data));
             }
             catch (Exception)
             {
-                if (_running)
-                    ErrorOccurred?.Invoke(this, "SSH 连接断开（网络中断或服务器关闭）");
+                if (_running && ReferenceEquals(_client, client))
+                    closeReason = "SSH 连接断开（网络中断或服务器关闭）";
                 break;
             }
         }
-        _running = false;
+
+        CloseCore(client);
+        if (closeReason is not null)
+            ErrorOccurred?.Invoke(this, closeReason);
     }
 }

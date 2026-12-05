@@ -211,7 +211,10 @@ public sealed class ConPtySession : SerialTool.Backends.IBusBackend
 
     /// <summary>终端网格尺寸变化 → ConPTY resize。</summary>
     public void Resize(int cols, int rows)
-        => ResizePseudoConsole(_hPC, new COORD { X = (short)Math.Max(10, cols), Y = (short)Math.Max(2, rows) });
+    {
+        if (!_running || _hPC == IntPtr.Zero) return;
+        ResizePseudoConsole(_hPC, new COORD { X = (short)Math.Max(10, cols), Y = (short)Math.Max(2, rows) });
+    }
 
     public void Write(ReadOnlySpan<byte> data)
     {
@@ -231,24 +234,29 @@ public sealed class ConPtySession : SerialTool.Backends.IBusBackend
     {
         _readTid = GetCurrentThreadId();   // 供 Teardown 取消阻塞读
         var buf = new byte[8192];
+        var notifyExit = false;
         while (_running)
         {
             try
             {
                 if (!ReadFile(_hOutRead, buf, (uint)buf.Length, out var n, IntPtr.Zero) || n == 0)
-                    break; // ConPTY 关闭 / EOF
+                {
+                    notifyExit = _running; // 仅非主动 Teardown 时的自然 EOF/退出才通知上层
+                    break;
+                }
                 var data = new byte[n];
                 Array.Copy(buf, data, n);
                 DataReceived?.Invoke(this, new SerialTool.Backends.TimedData(DateTime.Now, data));
             }
             catch (Exception)
             {
-                if (_running)
-                    ErrorOccurred?.Invoke(this, "本地终端已退出");
+                notifyExit = _running;
                 break;
             }
         }
         _running = false;
+        if (notifyExit)
+            ErrorOccurred?.Invoke(this, "本地终端已退出");
     }
 
     private void Teardown()

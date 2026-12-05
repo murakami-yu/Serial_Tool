@@ -57,4 +57,23 @@ public class RxFilterTests
         Assert.Equal("AA5501", RxFilter.NormalizeHex("aa 55,01"));
         Assert.Equal("", RxFilter.NormalizeHex(" - : "));
     }
+
+    [Theory]
+    [InlineData("A5")]        // 跨字节半字节：AA 的低半字节 A + 55 的高半字节 5
+    [InlineData("50")]        // 跨字节半字节：55 的低半字节 5 + 01 的高半字节 0
+    [InlineData("A5 50")]     // 连续跨字节半字节序列
+    [InlineData("10")]        // 01 的低半字节 1 + 02 的高半字节 0
+    public void HexCrossByteNibble_DoesNotFalseMatch(string needle)
+        => Assert.False(RxFilter.IsMatch(needle, Hay));
+
+    [Fact]
+    public void SeparatorOnlyNeedle_FallsBackToTextMatch()
+    {
+        Assert.True(RxFilter.IsMatch("-", System.Text.Encoding.ASCII.GetBytes("A-B")));
+        Assert.False(RxFilter.IsMatch("-", System.Text.Encoding.ASCII.GetBytes("AB")));
+    }
+
+    [Fact]
+    public void HexLikeAsciiWord_MatchesCaseInsensitiveText()
+        => Assert.True(RxFilter.IsMatch("dead", System.Text.Encoding.ASCII.GetBytes("DeadBeef")));
 }

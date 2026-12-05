@@ -11,6 +11,9 @@ public sealed partial class Appearance : ObservableObject
 {
     public static Appearance Instance { get; } = new();
 
+    /// <summary>兼容别名（与 <see cref="Instance"/> 指向同一全局单例）。</summary>
+    public static Appearance Current => Instance;
+
     // ---------- 默认色常量（与 iOS 浅色预设保持单一事实源，兼容旧版 MainViewModel 引用） ----------
 
     public const string DefaultMainBg = "#F2F2F7";
@@ -120,6 +123,29 @@ public sealed partial class Appearance : ObservableObject
 
     private bool _batchUpdating;
     private AppearancePreset? _basePreset;
+
+    /// <summary>是否处于批量应用主题预设 / 强调色阶段（供持久化订阅方合并单次落盘）。</summary>
+    public bool IsBatchUpdating => _batchUpdating;
+
+    /// <summary>是否处于 HSV 拖动实时预览阶段（仅实时预览画刷，暂停落盘与高频日志）。</summary>
+    public bool IsLivePreviewing { get; private set; }
+
+    /// <summary>批量主题 / 强调色更新完成后触发（合并为一次落盘与重绘）。</summary>
+    public event Action? BatchCommitted;
+
+    /// <summary>HSV 实时拖动预览结束后触发（提交一次落盘）。</summary>
+    public event Action? LivePreviewCommitted;
+
+    /// <summary>开始 HSV 拖动实时预览，暂停持久化写盘与高频日志。</summary>
+    public void BeginLivePreview() => IsLivePreviewing = true;
+
+    /// <summary>结束 HSV 拖动实时预览，若此前处于预览态则触发单次持久化提交。</summary>
+    public void EndLivePreview()
+    {
+        if (!IsLivePreviewing) return;
+        IsLivePreviewing = false;
+        LivePreviewCommitted?.Invoke();
+    }
 
     /// <summary>当前作为「单项默认 / 恢复默认」基准的预设。</summary>
     public AppearancePreset BasePreset => _basePreset ??= Presets[0];
@@ -370,6 +396,8 @@ public sealed partial class Appearance : ObservableObject
 
         if (Application.Current is not null)
             ApplyAllToApplication(Application.Current);
+
+        BatchCommitted?.Invoke();
     }
 
     /// <summary>按预设名查找并应用（忽略旧版后缀差异）。</summary>
@@ -409,6 +437,8 @@ public sealed partial class Appearance : ObservableObject
 
         if (Application.Current is not null)
             ApplyAllToApplication(Application.Current);
+
+        BatchCommitted?.Invoke();
     }
 
     /// <summary>单项恢复为当前基准预设的默认色。</summary>

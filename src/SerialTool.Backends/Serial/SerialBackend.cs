@@ -49,6 +49,7 @@ public sealed class SerialBackend : ISerialBackend
     {
         public readonly SerialPortStream Port;
         public volatile bool Running = true;
+        public int Closed;
         public Thread? ReadThread;
 
         public PortSession(SerialPortStream port) => Port = port;
@@ -68,14 +69,24 @@ public sealed class SerialBackend : ISerialBackend
     /// <summary>枚举系统串口（COMx），附带 WMI 友好设备名（如 "USB-SERIAL CH340"）。</summary>
     public IReadOnlyList<DeviceInfo> Scan()
     {
-        var names = new SerialPortStream().GetPortNames();
+        using var probe = new SerialPortStream();
+        var names = probe.GetPortNames();
         var friendly = LoadFriendlyNames();
         return names
-            .OrderBy(p => p, StringComparer.OrdinalIgnoreCase)
+            .OrderBy(ParseComOrder)
+            .ThenBy(p => p, StringComparer.OrdinalIgnoreCase)
             .Select(p => friendly.TryGetValue(p, out var desc)
                 ? new DeviceInfo(p, $"{p} · {desc}")
                 : new DeviceInfo(p, p))
             .ToList();
+    }
+
+    private static int ParseComOrder(string portName)
+    {
+        if (portName.StartsWith("COM", StringComparison.OrdinalIgnoreCase) &&
+            int.TryParse(portName.AsSpan(3), out var num))
+            return num;
+        return int.MaxValue;
     }
 
     /// <summary>WMI 查询 PnP 设备名，提取 COM 口 → 设备描述映射（如 "USB-SERIAL CH340 (COM3)"）。
@@ -87,14 +98,18 @@ public sealed class SerialBackend : ISerialBackend
         {
             using var searcher = new ManagementObjectSearcher(
                 "SELECT Name FROM Win32_PnPEntity WHERE Name LIKE '%(COM%'");
-            foreach (var obj in searcher.Get())
+            using var results = searcher.Get();
+            foreach (var obj in results)
             {
-                var name = obj["Name"] as string;
-                if (string.IsNullOrEmpty(name)) continue;
-                var m = Regex.Match(name, @"\((COM\d+)\)");
-                if (!m.Success) continue;
-                var desc = name.Replace(m.Value, "").Trim();
-                map[m.Groups[1].Value] = desc.Length > 0 ? desc : name;
+                using (obj)
+                {
+                    var name = obj["Name"] as string;
+                    if (string.IsNullOrEmpty(name)) continue;
+                    var m = Regex.Match(name, @"\((COM\d+)\)");
+                    if (!m.Success) continue;
+                    var desc = name.Replace(m.Value, "").Trim();
+                    map[m.Groups[1].Value] = desc.Length > 0 ? desc : name;
+                }
             }
         }
         catch
@@ -272,25 +287,47 @@ public sealed class SerialBackend : ISerialBackend
 
     // ---------- 控制引脚（RJCP：RtsEnable/DtrEnable 可写，CtsHolding/DsrHolding 只读；无 CD/RI） ----------
 
-    /// <summary>RTS 输出电平。端口未打开时读取返回 false、写入静默忽略。</summary>
+    /// <summary>RTS 输出电平。端口未打开或拔线失效时读取返回 false、写入静默忽略。</summary>
     public bool RtsEnabled
     {
-        get => _session is { Port.IsOpen: true } s && s.Port.RtsEnable;
+        get
+        {
+            if (_session is { Port.IsOpen: true } s)
+            {
+                try { return s.Port.RtsEnable; }
+                catch { /* 拔线/关闭瞬间的 IO 异常按低电平处理 */ }
+            }
+            return false;
+        }
         set
         {
             if (_session is { Port.IsOpen: true } s)
-                s.Port.RtsEnable = value;
+            {
+                try { s.Port.RtsEnable = value; }
+                catch { /* 拔线/关闭瞬间的 IO 异常静默忽略，绝不向 UI 抛未捕获异常 */ }
+            }
         }
     }
 
-    /// <summary>DTR 输出电平。端口未打开时读取返回 false、写入静默忽略。</summary>
+    /// <summary>DTR 输出电平。端口未打开或拔线失效时读取返回 false、写入静默忽略。</summary>
     public bool DtrEnabled
     {
-        get => _session is { Port.IsOpen: true } s && s.Port.DtrEnable;
+        get
+        {
+            if (_session is { Port.IsOpen: true } s)
+            {
+                try { return s.Port.DtrEnable; }
+                catch { /* 拔线/关闭瞬间的 IO 异常按低电平处理 */ }
+            }
+            return false;
+        }
         set
         {
             if (_session is { Port.IsOpen: true } s)
-                s.Port.DtrEnable = value;
+            {
+                try { s.Port.DtrEnable = value; }
+                catch { /* 拔线/关闭瞬间的 IO 异常静默忽略，绝不向 UI 抛未捕获异常 */ }
+            }
         }
     }
 
@@ -355,18 +392,22 @@ public sealed class SerialBackend : ISerialBackend
     {
         if (session is null) return;
         session.Running = false;
-        try { session.Port.Close(); } catch { /* 关闭异常不影响状态复位 */ }
-        try { session.Port.Dispose(); } catch { /* ignore */ }
+        if (Interlocked.Exchange(ref session.Closed, 1) == 0)
+        {
+            try { session.Port.Close(); } catch { /* 关闭异常不影响状态复位 */ }
+            try { session.Port.Dispose(); } catch { /* ignore */ }
+        }
         var t = session.ReadThread;
         if (t is not null && t != Thread.CurrentThread)
             t.Join(500);
         session.ReadThread = null;
     }
 
-    /// <summary>阻塞读 + 200ms 超时轮询；端口关闭/拔出时退出。</summary>
+    /// <summary>阻塞读 + 200ms 超时轮询；端口关闭/拔出时主动释放句柄并通知。</summary>
     private void ReadLoop(PortSession session)
     {
         var port = session.Port;
+        var portName = port.PortName;
         var buf = new byte[8192];
         while (session.Running)
         {
@@ -384,8 +425,23 @@ public sealed class SerialBackend : ISerialBackend
             }
             catch (Exception)
             {
-                if (session.Running && ReferenceEquals(_session, session))
-                    ErrorOccurred?.Invoke(this, $"串口读取中断（{port.PortName} 被占用或设备已拔出）");
+                var shouldNotify = false;
+                lock (_sync)
+                {
+                    if (session.Running && ReferenceEquals(_session, session))
+                    {
+                        shouldNotify = true;
+                        session.Running = false;
+                        _session = null;
+                        _currentConfig = null;
+                    }
+                }
+                if (shouldNotify)
+                {
+                    // 先释放失效的 SerialPortStream 内核句柄，防止 Windows 残留僵尸 COM 口及后续重连/复位引脚撞锁
+                    StopAndCloseSession(session);
+                    ErrorOccurred?.Invoke(this, $"串口读取中断（{portName} 被占用或设备已拔出）");
+                }
                 break;
             }
         }

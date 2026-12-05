@@ -53,4 +53,46 @@ public class HexTests
         Assert.Equal("A..z", Hex.ToAscii(new byte[] { 0x41, 0x01, 0x7F, 0x7A }));
         Assert.Equal(string.Empty, Hex.ToAscii(Array.Empty<byte>()));
     }
+
+    [Fact]
+    public void TryParseDetailed_ValidAndEmpty_ReturnsNullError()
+    {
+        Assert.True(Hex.TryParse("AA 55,01-0F:a0", out var bytes, out var err));
+        Assert.Null(err);
+        Assert.Equal(new byte[] { 0xAA, 0x55, 0x01, 0x0F, 0xA0 }, bytes);
+
+        Assert.True(Hex.TryParse("  ,-: ", out var empty, out var emptyErr));
+        Assert.Null(emptyErr);
+        Assert.Empty(empty);
+
+        Assert.True(Hex.TryParse(null, out var nullBytes, out var nullErr));
+        Assert.Null(nullErr);
+        Assert.Empty(nullBytes);
+    }
+
+    [Theory]
+    [InlineData("AA 0G", "第 5 个字符", "'G'")]
+    [InlineData("AA G", "第 4 个字符", "'G'")]
+    [InlineData("0x55", "第 2 个字符", "'x'")]
+    public void TryParseDetailed_InvalidChar_ReportsPositionAndChar(string input, string expectedPos, string expectedChar)
+    {
+        Assert.False(Hex.TryParse(input, out var bytes, out var err));
+        Assert.Empty(bytes);
+        Assert.NotNull(err);
+        Assert.Contains(expectedPos, err);
+        Assert.Contains(expectedChar, err);
+    }
+
+    [Theory]
+    [InlineData("AA5", "第 3 个字符")]
+    [InlineData("AA 5", "第 4 个字符")]
+    [InlineData("F", "第 1 个字符")]
+    public void TryParseDetailed_OddDigits_ReportsPositionAndOddHint(string input, string expectedPos)
+    {
+        Assert.False(Hex.TryParse(input, out var bytes, out var err));
+        Assert.Empty(bytes);
+        Assert.NotNull(err);
+        Assert.Contains(expectedPos, err);
+        Assert.Contains("奇数", err);
+    }
 }

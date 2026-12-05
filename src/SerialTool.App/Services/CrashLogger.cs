@@ -18,13 +18,17 @@ namespace SerialTool.App.Services;
 /// </summary>
 public static class CrashLogger
 {
-    private const int HangThresholdSeconds = 15;
+    private const int WatchdogPollMs = 5000;
+    private const int SleepJumpThresholdMs = 8000;
+    private const int ConsecutiveMissedThreshold = 3;
+    private const int MaxDumpFiles = 5;
 
     private static string? _crashDir;
     private static int _dumpInFlight;                 // 防多事件并发写转储
     private static bool _fatalReported;               // 致命崩溃只报第一份（Dispatcher 未处理后运行时还会再抛 AppDomain，同一崩溃两份报告冗余）
     private static long _lastPongTicks = DateTime.UtcNow.Ticks;
     private static bool _hangDumped;                  // 每次运行挂起只转储一次（恢复后记一行）
+    private static bool _hangRecoveredLogged;         // 恢复响应只追记一次
 
     /// <summary>安装全部处理器 + 启动看门狗；在 App.OnStartup 最前调用。</summary>
     public static void Install()
@@ -54,29 +58,68 @@ public static class CrashLogger
         if (dispatcher is null) return;
         var t = new Thread(() =>
         {
-            while (true)
+            long pingSeq = 0;
+            long pongSeq = 0;
+            int missedCycles = 0;
+            var lastTickUtc = DateTime.UtcNow;
+
+            void SendHeartbeatIfIdle()
             {
-                Thread.Sleep(2000);
+                if (Volatile.Read(ref pongSeq) < pingSeq) return;
                 try
                 {
-                    if (dispatcher.HasShutdownStarted) return;
-                    // 心跳：UI 线程空闲即执行回写；UI 卡死则该委托永远排不上
-                    dispatcher.BeginInvoke(() => Volatile.Write(ref _lastPongTicks, DateTime.UtcNow.Ticks));
+                    var seq = ++pingSeq;
+                    dispatcher.BeginInvoke(() =>
+                    {
+                        Volatile.Write(ref pongSeq, seq);
+                        Volatile.Write(ref _lastPongTicks, DateTime.UtcNow.Ticks);
+                    });
                 }
                 catch { /* 关闭竞态忽略 */ }
+            }
 
-                var silence = (DateTime.UtcNow.Ticks - Volatile.Read(ref _lastPongTicks)) / TimeSpan.TicksPerSecond;
-                if (silence >= HangThresholdSeconds && !_hangDumped && !Debugger.IsAttached)
+            while (true)
+            {
+                if (dispatcher.HasShutdownStarted) return;
+                SendHeartbeatIfIdle();
+
+                Thread.Sleep(WatchdogPollMs);
+                var nowUtc = DateTime.UtcNow;
+                var wallElapsedMs = (nowUtc - lastTickUtc).TotalMilliseconds;
+                lastTickUtc = nowUtc;
+
+                if (dispatcher.HasShutdownStarted) return;
+
+                // 单次 5s 睡眠实际流逝超 8s（或时钟回拨）：判定系统休眠/合盖唤醒，重置挂起计数防误写 Dump
+                if (wallElapsedMs > SleepJumpThresholdMs || wallElapsedMs < 0)
                 {
-                    _hangDumped = true;
-                    WriteReport($"UI 线程挂起（{silence}s 无响应）",
-                        new Exception("看门狗检出 UI 线程长时间无响应，转储中含全部线程栈，查 UI 线程（主线程）等待点即死锁位置"),
-                        withDump: true);
+                    missedCycles = 0;
+                    Volatile.Write(ref _lastPongTicks, nowUtc.Ticks);
+                    continue;
                 }
-                else if (silence < 2 && _hangDumped)
+
+                if (Volatile.Read(ref pongSeq) >= pingSeq)
                 {
-                    // 挂起后恢复：补记一行（同一份挂起日志追写，时间线完整）
-                    AppendLine(LastReportPath, $"[{Now()}] UI 线程恢复响应");
+                    missedCycles = 0;
+                    if (_hangDumped && !_hangRecoveredLogged)
+                    {
+                        _hangRecoveredLogged = true;
+                        // 挂起后恢复：补记一行（同一份挂起日志追写，时间线完整）
+                        AppendLine(LastReportPath, $"[{Now()}] UI 线程恢复响应");
+                    }
+                }
+                else
+                {
+                    missedCycles++;
+                    if (missedCycles >= ConsecutiveMissedThreshold && !_hangDumped && !Debugger.IsAttached)
+                    {
+                        _hangDumped = true;
+                        _hangRecoveredLogged = false;
+                        var approxSeconds = missedCycles * (WatchdogPollMs / 1000);
+                        WriteReport($"UI 线程挂起（连续 {missedCycles} 周期 / ~{approxSeconds}s 无响应）",
+                            new Exception("看门狗检出 UI 线程长时间无响应，转储中含全部线程栈，查 UI 线程（主线程）等待点即死锁位置"),
+                            withDump: true);
+                    }
                 }
             }
         })
@@ -146,13 +189,28 @@ public static class CrashLogger
             var ok = MiniDumpWriteDump(Process.GetCurrentProcess().Handle, (uint)Environment.ProcessId,
                 fs.SafeFileHandle, dumpType, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero);
             AppendLine(LastReportPath, $"[{Now()}] 转储写入{(ok ? "成功" : $"失败（Win32 错误 {Marshal.GetLastWin32Error()}）")}: {dmpPath}");
-            if (!ok) TryDelete(dmpPath);
+            if (ok) CleanupOldDumps();
+            else TryDelete(dmpPath);
         }
         catch (Exception ex)
         {
             AppendLine(LastReportPath, $"[{Now()}] 转储写入异常：{ex.GetType().Name}: {ex.Message}");
             TryDelete(dmpPath);
         }
+    }
+
+    private static void CleanupOldDumps()
+    {
+        try
+        {
+            var stale = new DirectoryInfo(CrashDir())
+                .EnumerateFiles("*.dmp")
+                .OrderByDescending(f => f.LastWriteTimeUtc)
+                .Skip(MaxDumpFiles);
+            foreach (var f in stale)
+                TryDelete(f.FullName);
+        }
+        catch { }
     }
 
     private static void WriteSessionMarker(string text)

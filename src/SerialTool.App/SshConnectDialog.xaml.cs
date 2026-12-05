@@ -11,6 +11,7 @@ public sealed record SshConnectRequest(
 public partial class SshConnectDialog : Window
 {
     public SshConnectRequest? Request { get; private set; }
+    private bool _prefilled;
 
     public SshConnectDialog(ViewModels.MainViewModel vm)
     {
@@ -22,25 +23,58 @@ public partial class SshConnectDialog : Window
         AuthBox.SelectedIndex = vm.SshAuthIndex;
         if (vm.SshAuthIndex == 1)
             KeyBox.Text = vm.SshKeyPath;
+        SyncAuthLayout();
+        Loaded += OnLoaded;
     }
 
     /// <summary>按已保存会话预填（快速连接）。</summary>
     public void Prefill(Services.SavedSession s)
     {
+        _prefilled = true;
         NameBox.Text = s.Name;
         HostBox.Text = s.Host;
         PortBox.Text = s.Port.ToString();
         UserBox.Text = s.User;
         AuthBox.SelectedIndex = s.AuthIndex is 0 or 1 ? s.AuthIndex : 0;
         KeyBox.Text = s.KeyPath ?? "";
+        SyncAuthLayout();
+    }
+
+    private void OnLoaded(object sender, RoutedEventArgs e)
+    {
+        if (_prefilled)
+        {
+            if (AuthBox.SelectedIndex == 1)
+            {
+                if (string.IsNullOrWhiteSpace(KeyBox.Text))
+                    KeyBox.Focus();
+                else
+                    KeyPassBox.Focus();
+            }
+            else
+            {
+                PasswordBox.Focus();
+            }
+            return;
+        }
+
+        HostBox.Focus();
+        HostBox.SelectAll();
     }
 
     private void AuthBox_SelectionChanged(object sender, SelectionChangedEventArgs e)
+        => SyncAuthLayout();
+
+    private void SyncAuthLayout()
     {
-        if (KeyPanel is null) return; // XAML 初始化期
+        if (KeyPanel is null || KeyLabel is null) return; // XAML 初始化期
         var isKey = AuthBox.SelectedIndex == 1;
+        KeyLabel.Visibility = isKey ? Visibility.Visible : Visibility.Collapsed;
         KeyPanel.Visibility = isKey ? Visibility.Visible : Visibility.Collapsed;
         PasswordBox.Visibility = isKey ? Visibility.Collapsed : Visibility.Visible;
+        Grid.SetColumn(AuthBox, isKey ? 0 : 1);
+        AuthBox.HorizontalAlignment = isKey ? HorizontalAlignment.Left : HorizontalAlignment.Stretch;
+        AuthBox.Margin = isKey ? new Thickness(0) : new Thickness(8, 0, 0, 0);
     }
 
     private void BrowseKey_Click(object sender, RoutedEventArgs e)

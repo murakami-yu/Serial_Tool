@@ -18,8 +18,8 @@ public sealed class SessionLogger : IDisposable
     /// <summary>当前日志文件路径（未开启时为 null）。</summary>
     public string? FilePath { get; private set; }
 
-    /// <summary>打开（或切换）日志文件，追加模式。</summary>
-    public void Open(string path)
+    /// <summary>打开（或切换）日志文件；<paramref name="append"/> 默认 true 兼容终端追加模式，主调试会话传 false 保证独立新文件。</summary>
+    public void Open(string path, bool append = true)
     {
         Close();
         var dir = System.IO.Path.GetDirectoryName(path);
@@ -27,11 +27,21 @@ public sealed class SessionLogger : IDisposable
             Directory.CreateDirectory(dir);
         lock (_gate)
         {
-            _writer = new StreamWriter(path, append: true, System.Text.Encoding.UTF8)
+            _writer = new StreamWriter(path, append: append, new System.Text.UTF8Encoding(encoderShouldEmitUTF8Identifier: false))
             {
                 AutoFlush = true,
             };
             FilePath = path;
+        }
+    }
+
+    /// <summary>立即刷新缓冲到磁盘。</summary>
+    public void Flush()
+    {
+        lock (_gate)
+        {
+            try { _writer?.Flush(); }
+            catch { /* 忽略退出期 I/O 异常 */ }
         }
     }
 
@@ -41,12 +51,14 @@ public sealed class SessionLogger : IDisposable
     /// <summary>写入原始文本（不追加换行；终端字节流按解码结果原样落盘）。</summary>
     public void Write(string text) { lock (_gate) _writer?.Write(text); }
 
-    /// <summary>关闭日志文件，幂等。</summary>
+    /// <summary>关闭日志文件，幂等，关闭前确保刷盘。</summary>
     public void Close()
     {
         lock (_gate)
         {
-            _writer?.Dispose();
+            if (_writer is null) return;
+            try { _writer.Flush(); } catch { /* 忽略 */ }
+            try { _writer.Dispose(); } catch { /* 忽略 */ }
             _writer = null;
         }
     }

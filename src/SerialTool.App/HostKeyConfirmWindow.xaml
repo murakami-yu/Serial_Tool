@@ -1,6 +1,7 @@
 <Window x:Class="SerialTool.App.HostKeyConfirmWindow"
         xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:ctl="clr-namespace:SerialTool.App.Controls"
         xmlns:s="clr-namespace:SerialTool.App.Services"
         Title="主机指纹确认" SizeToContent="WidthAndHeight"
         Background="{Binding Source={x:Static s:Appearance.Instance}, Path=MainBgHex, Converter={StaticResource HexToBrush}}"
@@ -11,8 +12,34 @@
         UseLayoutRounding="True" SnapsToDevicePixels="True">
 
     <!-- SSH 首次连接 TOFU / 指纹变更警告（同步模态：连接挂起等待用户裁决） -->
+    <Window.Resources>
+        <!-- 只读可选中无边框文本样式（与 TextBlock 视觉一致，支持框选与 Ctrl+C 复制指纹） -->
+        <Style x:Key="SelectableReadOnlyBox" TargetType="TextBox">
+            <Setter Property="IsReadOnly" Value="True"/>
+            <Setter Property="IsTabStop" Value="True"/>
+            <Setter Property="Background" Value="Transparent"/>
+            <Setter Property="BorderThickness" Value="0"/>
+            <Setter Property="Padding" Value="0"/>
+            <Setter Property="MinHeight" Value="0"/>
+            <Setter Property="Foreground" Value="{DynamicResource TextBrush}"/>
+            <Setter Property="SelectionBrush" Value="{DynamicResource SelectedBrush}"/>
+            <Setter Property="TextWrapping" Value="Wrap"/>
+            <Setter Property="Cursor" Value="IBeam"/>
+            <Setter Property="HorizontalContentAlignment" Value="Left"/>
+            <Setter Property="VerticalContentAlignment" Value="Center"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="TextBox">
+                        <ScrollViewer x:Name="PART_ContentHost" Focusable="False"
+                                      VerticalScrollBarVisibility="Disabled"
+                                      HorizontalScrollBarVisibility="Disabled"/>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+    </Window.Resources>
 
-    <StackPanel Margin="14" Width="448" MaxWidth="500">
+    <StackPanel Margin="14" MinWidth="460" MaxWidth="540">
         <Border Style="{StaticResource CardBorder}" Padding="16,14">
             <StackPanel>
                 <TextBlock x:Name="Headline" Text="首次连接到该服务器" FontWeight="Bold" FontSize="14.5"
@@ -22,32 +49,49 @@
                            Foreground="{DynamicResource DangerBrush}" FontWeight="SemiBold" FontSize="12.5"/>
 
                 <Border Style="{StaticResource SubCardBorder}" Padding="11,9" Margin="0,11,0,0">
-                    <StackPanel>
-                        <Grid>
-                            <Grid.ColumnDefinitions>
-                                <ColumnDefinition Width="48"/>
-                                <ColumnDefinition Width="*"/>
-                            </Grid.ColumnDefinitions>
-                            <Grid.RowDefinitions>
-                                <RowDefinition Height="Auto"/>
-                                <RowDefinition Height="Auto"/>
-                                <RowDefinition Height="Auto"/>
-                            </Grid.RowDefinitions>
-                            <TextBlock Grid.Row="0" Grid.Column="0" Text="主机" Foreground="{DynamicResource MutedBrush}" Margin="0,3"/>
-                            <TextBlock x:Name="HostText" Grid.Row="0" Grid.Column="1" Margin="8,3,0,3"
-                                       FontWeight="SemiBold" Foreground="{DynamicResource TextBrush}" TextTrimming="CharacterEllipsis"/>
-                            <TextBlock Grid.Row="1" Grid.Column="0" Text="算法" Foreground="{DynamicResource MutedBrush}" Margin="0,3"/>
-                            <TextBlock x:Name="AlgoText" Grid.Row="1" Grid.Column="1" Margin="8,3,0,3"
-                                       Foreground="{DynamicResource TextBrush}"/>
-                            <TextBlock Grid.Row="2" Grid.Column="0" Text="指纹" Foreground="{DynamicResource MutedBrush}" Margin="0,3"/>
-                            <TextBlock x:Name="FpText" Grid.Row="2" Grid.Column="1" Margin="8,3,0,3"
-                                       FontFamily="{DynamicResource MonoFont}" Foreground="{DynamicResource TextBrush}"
-                                       TextWrapping="Wrap"/>
-                        </Grid>
+                    <Grid>
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="Auto" MinWidth="48"/>
+                            <ColumnDefinition Width="*"/>
+                            <ColumnDefinition Width="Auto"/>
+                        </Grid.ColumnDefinitions>
+                        <Grid.RowDefinitions>
+                            <RowDefinition Height="Auto"/>
+                            <RowDefinition Height="Auto"/>
+                            <RowDefinition Height="Auto"/>
+                            <RowDefinition Height="Auto"/>
+                        </Grid.RowDefinitions>
 
-                        <TextBlock x:Name="Md5Text" Foreground="{DynamicResource MutedBrush}" Margin="56,3,0,0"
-                                   FontFamily="{DynamicResource MonoFont}" TextWrapping="Wrap" FontSize="11"/>
-                    </StackPanel>
+                        <TextBlock Grid.Row="0" Grid.Column="0" Text="主机" Foreground="{DynamicResource MutedBrush}" Margin="0,3" VerticalAlignment="Center"/>
+                        <TextBlock x:Name="HostText" Grid.Row="0" Grid.Column="1" Grid.ColumnSpan="2" Margin="8,3,0,3"
+                                   FontWeight="SemiBold" Foreground="{DynamicResource TextBrush}" TextTrimming="CharacterEllipsis" VerticalAlignment="Center"/>
+
+                        <TextBlock Grid.Row="1" Grid.Column="0" Text="算法" Foreground="{DynamicResource MutedBrush}" Margin="0,3" VerticalAlignment="Center"/>
+                        <TextBlock x:Name="AlgoText" Grid.Row="1" Grid.Column="1" Grid.ColumnSpan="2" Margin="8,3,0,3"
+                                   Foreground="{DynamicResource TextBrush}" VerticalAlignment="Center"/>
+
+                        <TextBlock Grid.Row="2" Grid.Column="0" Text="指纹" Foreground="{DynamicResource MutedBrush}" Margin="0,3" VerticalAlignment="Top"/>
+                        <TextBox x:Name="FpText" Grid.Row="2" Grid.Column="1" Margin="8,3,8,2"
+                                 Style="{StaticResource SelectableReadOnlyBox}"
+                                 FontFamily="{DynamicResource MonoFont}"/>
+                        <Button x:Name="CopyFpBtn" Grid.Row="2" Grid.Column="2" Grid.RowSpan="2"
+                                Style="{StaticResource GhostButton}"
+                                VerticalAlignment="Top" MinHeight="26" Padding="8,2" Margin="0,1,0,0"
+                                ToolTip="复制 SHA256 与 MD5 指纹到剪贴板"
+                                Click="OnCopyFingerprint">
+                            <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                <ctl:LineIcon Data="{StaticResource IcoCopy}" Size="13"
+                                              Foreground="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}"
+                                              Margin="0,0,4,0"/>
+                                <TextBlock x:Name="CopyFpLabel" Text="复制指纹" FontSize="11.5" VerticalAlignment="Center"/>
+                            </StackPanel>
+                        </Button>
+
+                        <TextBox x:Name="Md5Text" Grid.Row="3" Grid.Column="1" Margin="8,1,8,0"
+                                 Style="{StaticResource SelectableReadOnlyBox}"
+                                 Foreground="{DynamicResource MutedBrush}"
+                                 FontFamily="{DynamicResource MonoFont}" FontSize="11"/>
+                    </Grid>
                 </Border>
 
                 <TextBlock Text="接受后指纹将保存到 Config/known_hosts.json，之后连接不再询问。"
@@ -57,12 +101,13 @@
         </Border>
 
         <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,12,0,0">
-            <Button Content="拒绝" Style="{StaticResource GhostButton}" IsCancel="True"
-                    Height="32" MinWidth="74" Click="OnReject"/>
-            <Button x:Name="AcceptBtn" Content="信任并连接" IsDefault="True" Click="OnAccept"
-                    Height="32" MinWidth="104" Padding="14,0" Margin="8,0,0,0">
+            <Button x:Name="RejectBtn" Content="拒绝" Style="{StaticResource GhostButton}" IsCancel="True"
+                    MinHeight="32" MinWidth="74" Click="OnReject"/>
+            <Button x:Name="AcceptBtn" IsDefault="True" Click="OnAccept"
+                    MinHeight="32" MinWidth="104" Padding="14,0" Margin="8,0,0,0">
                 <Button.Style>
                     <Style TargetType="Button" BasedOn="{StaticResource PrimaryButton}">
+                        <Setter Property="Content" Value="信任并连接"/>
                         <Style.Triggers>
                             <DataTrigger Binding="{Binding Changed}" Value="True">
                                 <Setter Property="Content" Value="仍要信任（覆盖旧指纹）"/>

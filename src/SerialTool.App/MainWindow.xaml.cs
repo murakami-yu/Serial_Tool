@@ -48,6 +48,17 @@ public partial class MainWindow : Window
 
     private int _rxChars;
     private ScrollViewer? _rxScroll;
+    private bool _rxPinnedToBottom = true;
+    private bool _rxSuppressScrollCheck;
+    private long _historyPopupClosedTick;
+
+    // WM_DEVICECHANGE 串口热插拔监听与 300ms 防抖
+    private const int WM_DEVICECHANGE = 0x0219;
+    private const int DBT_DEVNODES_CHANGED = 0x0007;
+    private const int DBT_DEVICEARRIVAL = 0x8000;
+    private const int DBT_DEVICEREMOVECOMPLETE = 0x8004;
+    private HwndSource? _wndHwndSource;
+    private DispatcherTimer? _deviceChangeTimer;
 
     // 单窗内置子视图实例（首次访问懒加载，切换时常驻后台保活，关闭主窗时统一 Dispose）
     private TerminalViewPanel? _terminalPanel;
@@ -218,14 +229,35 @@ public partial class MainWindow : Window
                 UpdateMultiFramesMaxHeight();
         };
 
-        // 清掉 RichTextBox 初始空段落
+        // 清掉 RichTextBox 初始空段落并挂载现代圆角右键菜单
         RxOutput.Document.Blocks.Clear();
+        RxOutput.ContextMenu = BuildRxContextMenu();
         RxOutput.Loaded += (_, _) =>
         {
             if (_rxScroll is null && RxOutput.Template?.FindName("PART_ContentHost", RxOutput) is ScrollViewer sv)
             {
                 _rxScroll = sv;
                 sv.ScrollChanged += RxScroll_Changed;
+            }
+        };
+
+        // 注册 WM_DEVICECHANGE 热插拔钩子（300ms 防抖静默刷新串口与可选自动重连）
+        _deviceChangeTimer = new DispatcherTimer(DispatcherPriority.Background)
+        {
+            Interval = TimeSpan.FromMilliseconds(300),
+        };
+        _deviceChangeTimer.Tick += (_, _) =>
+        {
+            _deviceChangeTimer.Stop();
+            if (DataContext is MainViewModel vmDev)
+                _ = vmDev.HandleDeviceChangeAsync();
+        };
+        SourceInitialized += (_, _) =>
+        {
+            if (PresentationSource.FromVisual(this) is HwndSource src)
+            {
+                _wndHwndSource = src;
+                src.AddHook(WndProcHook);
             }
         };
 
@@ -244,6 +276,13 @@ public partial class MainWindow : Window
 
         Closed += (_, _) =>
         {
+            _deviceChangeTimer?.Stop();
+            if (_wndHwndSource is not null)
+            {
+                _wndHwndSource.RemoveHook(WndProcHook);
+                _wndHwndSource = null;
+            }
+            TxHistoryPopup.IsOpen = false;
             StopToolsResizeLoop(finalize: false);
             WindowCoordinator.Instance.ActiveViewChanged -= OnActiveViewChanged;
             Appearance.Instance.PropertyChanged -= OnAppearancePropertyChanged;
@@ -333,6 +372,7 @@ public partial class MainWindow : Window
         if (view != AppWindowKind.Debug)
         {
             RxColorPop.Close();
+            TxHistoryPopup.IsOpen = false;
             if (_isDraggingToolsResize || _isToolsResizeLoopActive || _isAnimatingToolsResize)
             {
                 _isDraggingToolsResize = false;
@@ -1639,7 +1679,35 @@ public partial class MainWindow : Window
     private void ClearFilter_Click(object sender, RoutedEventArgs e)
     {
         if (DataContext is MainViewModel vm)
-            vm.RxFilterText = string.Empty;
+            vm.ClearFilter();
+    }
+
+    private void ClearRepliesBtn_Click(object sender, RoutedEventArgs e)
+    {
+        if (DataContext is not MainViewModel vm || vm.AutoReplies.Count == 0) return;
+        var res = MessageBox.Show(
+            this,
+            $"确定清空全部 {vm.AutoReplies.Count} 条自动应答规则？此操作不可撤销。",
+            "清空自动应答规则",
+            MessageBoxButton.OKCancel,
+            MessageBoxImage.Warning,
+            MessageBoxResult.Cancel);
+        if (res == MessageBoxResult.OK)
+            vm.ClearRepliesCommand.Execute(null);
+    }
+
+    private IntPtr WndProcHook(IntPtr hwnd, int msg, IntPtr wParam, IntPtr lParam, ref bool handled)
+    {
+        if (msg == WM_DEVICECHANGE)
+        {
+            var evt = wParam.ToInt32();
+            if (evt is DBT_DEVNODES_CHANGED or DBT_DEVICEARRIVAL or DBT_DEVICEREMOVECOMPLETE)
+            {
+                _deviceChangeTimer?.Stop();
+                _deviceChangeTimer?.Start();
+            }
+        }
+        return IntPtr.Zero;
     }
 
     private void RxFilterSlot_SizeChanged(object sender, SizeChangedEventArgs e)
@@ -2107,20 +2175,74 @@ public partial class MainWindow : Window
         }
     }
 
-    // ==================== 接收框精细语义着色渲染 + 跟随滚动 ====================
+    // ==================== 接收框精细语义着色渲染 + 滚底锁定 + 现代右键菜单 ====================
 
     private bool FollowLatest()
-        => DataContext is MainViewModel { AutoScroll: true } && !RxOutput.IsMouseOver;
+        => DataContext is MainViewModel { AutoScroll: true } && _rxPinnedToBottom;
+
+    private void UpdateRxJumpBottomVisibility(ScrollViewer? sv)
+    {
+        if (RxJumpBottomBtn is null) return;
+        var show = !_rxPinnedToBottom && sv is { ScrollableHeight: > 16.0 };
+        RxJumpBottomBtn.Visibility = show ? Visibility.Visible : Visibility.Collapsed;
+    }
 
     private void RxScroll_Changed(object sender, ScrollChangedEventArgs e)
     {
-        if (e.ExtentHeightChange != 0 && FollowLatest())
-            ((ScrollViewer)sender).ScrollToBottom();
+        var sv = (ScrollViewer)sender;
+        if (e.ExtentHeightChange != 0)
+        {
+            if (FollowLatest())
+            {
+                _rxSuppressScrollCheck = true;
+                try { sv.ScrollToBottom(); }
+                finally { _rxSuppressScrollCheck = false; }
+            }
+            if (sv.ScrollableHeight <= 1.0)
+                _rxPinnedToBottom = true;
+            UpdateRxJumpBottomVisibility(sv);
+            return;
+        }
+
+        if (_rxSuppressScrollCheck) return;
+
+        var dist = sv.ExtentHeight - (sv.VerticalOffset + sv.ViewportHeight);
+        _rxPinnedToBottom = sv.ScrollableHeight <= 1.0 || dist <= 16.0;
+        UpdateRxJumpBottomVisibility(sv);
     }
 
     private void ScrollRxToEnd()
-        => Dispatcher.BeginInvoke(DispatcherPriority.Loaded,
-            new Action(() => { if (FollowLatest()) RxOutput.ScrollToEnd(); }));
+        => Dispatcher.BeginInvoke(DispatcherPriority.Loaded, new Action(() =>
+        {
+            if (!FollowLatest()) return;
+            _rxSuppressScrollCheck = true;
+            try
+            {
+                _rxScroll?.ScrollToBottom();
+                RxOutput.ScrollToEnd();
+            }
+            finally { _rxSuppressScrollCheck = false; }
+            UpdateRxJumpBottomVisibility(_rxScroll);
+        }));
+
+    private void JumpRxToBottom()
+    {
+        _rxPinnedToBottom = true;
+        RxJumpBottomBtn.Visibility = Visibility.Collapsed;
+        if (DataContext is MainViewModel vm && !vm.AutoScroll)
+            vm.AutoScroll = true;
+
+        _rxSuppressScrollCheck = true;
+        try
+        {
+            _rxScroll?.ScrollToBottom();
+            RxOutput.ScrollToEnd();
+        }
+        finally { _rxSuppressScrollCheck = false; }
+        UpdateRxJumpBottomVisibility(_rxScroll);
+    }
+
+    private void RxJumpBottomBtn_Click(object sender, RoutedEventArgs e) => JumpRxToBottom();
 
     private void OnRxRendered(object? sender, RxRender r)
     {
@@ -2129,6 +2251,8 @@ public partial class MainWindow : Window
             case RxRenderKind.Clear:
                 RxOutput.Document.Blocks.Clear();
                 _rxChars = 0;
+                _rxPinnedToBottom = true;
+                RxJumpBottomBtn.Visibility = Visibility.Collapsed;
                 break;
 
             case RxRenderKind.Append:
@@ -2137,13 +2261,130 @@ public partial class MainWindow : Window
                 break;
 
             case RxRenderKind.Full:
+                var wasPinned = _rxPinnedToBottom;
                 var offset = RxOutput.VerticalOffset;
-                RxOutput.Document.Blocks.Clear();
-                _rxChars = 0;
-                AppendSegments(r.Segments);
-                RxOutput.ScrollToVerticalOffset(offset);
+                _rxSuppressScrollCheck = true;
+                try
+                {
+                    RxOutput.Document.Blocks.Clear();
+                    _rxChars = 0;
+                    AppendSegments(r.Segments);
+                    if (wasPinned && DataContext is MainViewModel { AutoScroll: true })
+                    {
+                        _rxScroll?.ScrollToBottom();
+                        RxOutput.ScrollToEnd();
+                    }
+                    else
+                    {
+                        RxOutput.ScrollToVerticalOffset(offset);
+                    }
+                }
+                finally { _rxSuppressScrollCheck = false; }
+                UpdateRxJumpBottomVisibility(_rxScroll);
                 break;
         }
+    }
+
+    private LineIcon MakeRxMenuIcon(string resourceKey)
+    {
+        var icon = new LineIcon
+        {
+            Size = 14.5,
+            StrokeThickness = 1.65,
+        };
+        icon.SetResourceReference(LineIcon.DataProperty, resourceKey);
+        return icon;
+    }
+
+    private void CopyRxSelectionSafe()
+    {
+        var text = RxOutput.Selection?.Text;
+        if (string.IsNullOrEmpty(text)) return;
+        for (var attempt = 0; attempt < 3; attempt++)
+        {
+            try
+            {
+                Clipboard.SetText(text);
+                return;
+            }
+            catch
+            {
+                if (attempt < 2)
+                    Thread.Sleep(20);
+            }
+        }
+        AppLog.Warn("接收区复制失败：剪贴板被其他进程占用");
+    }
+
+    private ContextMenu BuildRxContextMenu()
+    {
+        var menu = new ContextMenu();
+
+        var copyItem = new MenuItem
+        {
+            Icon = MakeRxMenuIcon("IcoCopy"),
+            Header = "复制",
+            InputGestureText = "Ctrl+C",
+        };
+        copyItem.Click += (_, _) => CopyRxSelectionSafe();
+
+        var selectAllItem = new MenuItem
+        {
+            Icon = MakeRxMenuIcon("IcoSelectAll"),
+            Header = "全选",
+            InputGestureText = "Ctrl+A",
+        };
+        selectAllItem.Click += (_, _) => RxOutput.SelectAll();
+
+        var toggleFmtItem = new MenuItem
+        {
+            Icon = MakeRxMenuIcon("IcoSwap"),
+            Header = "切换为文本显示",
+        };
+        toggleFmtItem.Click += (_, _) =>
+        {
+            if (DataContext is MainViewModel vm)
+                vm.ShowHex = !vm.ShowHex;
+        };
+
+        var bottomItem = new MenuItem
+        {
+            Icon = MakeRxMenuIcon("IcoFollow"),
+            Header = "回到底部",
+        };
+        bottomItem.Click += (_, _) => JumpRxToBottom();
+
+        var clearItem = new MenuItem
+        {
+            Icon = MakeRxMenuIcon("IcoTrash"),
+            Header = "清空接收",
+        };
+        clearItem.Click += (_, _) =>
+        {
+            if (DataContext is MainViewModel vm)
+                vm.ClearRxCommand.Execute(null);
+        };
+
+        menu.Items.Add(copyItem);
+        menu.Items.Add(selectAllItem);
+        menu.Items.Add(new Separator());
+        menu.Items.Add(toggleFmtItem);
+        menu.Items.Add(bottomItem);
+        menu.Items.Add(new Separator());
+        menu.Items.Add(clearItem);
+
+        menu.Opened += (_, _) =>
+        {
+            var vm = DataContext as MainViewModel;
+            copyItem.IsEnabled = RxOutput.Selection is not null && !RxOutput.Selection.IsEmpty;
+            selectAllItem.IsEnabled = vm is { HasRxLines: true };
+            if (vm is not null)
+                toggleFmtItem.Header = vm.ShowHex ? "切换为文本显示" : "切换为 HEX 显示";
+            bottomItem.IsEnabled = !_rxPinnedToBottom && _rxScroll is { ScrollableHeight: > 1.0 };
+            clearItem.IsEnabled = vm is { HasRxLines: true };
+        };
+
+        return menu;
     }
 
     private Brush ResBrush(string key, Brush fallback)
@@ -2302,16 +2543,11 @@ public partial class MainWindow : Window
         _rxChars -= removed;
     }
 
-    private void RxOutput_MouseLeave(object sender, MouseEventArgs e)
-    {
-        if (DataContext is MainViewModel { AutoScroll: true })
-            ScrollRxToEnd();
-    }
-
     private void AutoScroll_OnChecked(object sender, RoutedEventArgs e)
     {
-        if (RxOutput is null || RxOutput.IsMouseOver)
-            return;
+        if (RxOutput is null) return;
+        _rxPinnedToBottom = true;
+        RxJumpBottomBtn.Visibility = Visibility.Collapsed;
         ScrollRxToEnd();
     }
 
@@ -2350,15 +2586,65 @@ public partial class MainWindow : Window
         win.ShowDialog();
     }
 
-    // ==================== 发送区 Enter 发送 / Shift+Enter 换行 & 崩溃自检快捷键 ====================
+    // ==================== 发送区 Enter 发送 / Shift+Enter 换行 / 发送历史回溯 & 崩溃自检快捷键 ====================
+
+    private void TxHistoryBtn_Click(object sender, RoutedEventArgs e)
+    {
+        if (TxHistoryPopup.IsOpen)
+        {
+            TxHistoryPopup.IsOpen = false;
+            return;
+        }
+        if (Environment.TickCount64 - _historyPopupClosedTick < 180)
+            return;
+
+        TxHistoryPopup.HorizontalOffset = TxHistoryBtn.ActualWidth - 340;
+        TxHistoryPopup.IsOpen = true;
+    }
+
+    private void TxHistoryPopup_Closed(object? sender, EventArgs e)
+        => _historyPopupClosedTick = Environment.TickCount64;
+
+    private void TxHistoryItem_Click(object sender, RoutedEventArgs e)
+    {
+        if (sender is FrameworkElement { DataContext: SendHistoryItem item } && DataContext is MainViewModel vm)
+        {
+            vm.ApplyHistoryItemCommand.Execute(item);
+            TxHistoryPopup.IsOpen = false;
+            TxInputBox.Focus();
+            TxInputBox.CaretIndex = TxInputBox.Text.Length;
+        }
+    }
 
     private void TxInput_KeyDown(object sender, KeyEventArgs e)
     {
-        if (e.Key is Key.Enter or Key.Return && Keyboard.Modifiers != ModifierKeys.Shift)
+        var key = e.Key == Key.System ? e.SystemKey : e.Key;
+        var mods = Keyboard.Modifiers;
+
+        if (key is Key.Enter or Key.Return && mods != ModifierKeys.Shift)
         {
             e.Handled = true;
             if (DataContext is MainViewModel vm && vm.SendCommand.CanExecute(null))
                 vm.SendCommand.Execute(null);
+            return;
+        }
+
+        if (DataContext is MainViewModel vmHist && key is Key.Up or Key.Down)
+        {
+            var isAltNav = mods == ModifierKeys.Alt;
+            var isPlainSingleLine = mods == ModifierKeys.None
+                && !TxInputBox.Text.Contains('\n')
+                && (string.IsNullOrEmpty(TxInputBox.Text) || vmHist.IsBrowsingHistory);
+
+            if (isAltNav || isPlainSingleLine)
+            {
+                var delta = key == Key.Up ? +1 : -1;
+                if (vmHist.NavigateHistory(delta))
+                {
+                    e.Handled = true;
+                    TxInputBox.CaretIndex = TxInputBox.Text.Length;
+                }
+            }
         }
     }
 

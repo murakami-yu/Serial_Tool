@@ -78,6 +78,21 @@ public sealed record RxRender(RxRenderKind Kind, IReadOnlyList<RxSeg> Segments);
 /// <summary>波形跳变点：时刻 + 新电平（逻辑分析仪式逐位重建）。</summary>
 public sealed record WavePt(double T, double Y);
 
+/// <summary>主发送区历史记录条目（去重并置顶，保留文本/HEX 模式）。</summary>
+public sealed record SendHistoryItem(string Content, bool IsHex)
+{
+    public string ModeBadge => IsHex ? "HEX" : "TXT";
+
+    public string Preview
+    {
+        get
+        {
+            var single = Content.Replace("\r\n", "↵ ").Replace("\n", "↵ ").Replace("\r", "↵ ");
+            return single.Length > 120 ? single[..120] + "…" : single;
+        }
+    }
+}
+
 /// <summary>主窗口视图模型：端口管理 + 全配置热切换 + SSCOM 超时分帧 + 波形物理重解码 + 26 令牌外观持久化。</summary>
 public partial class MainViewModel : ObservableObject, IDisposable
 {
@@ -87,6 +102,7 @@ public partial class MainViewModel : ObservableObject, IDisposable
     private const int CyclicTickMs = 50;          // 循环发送调度粒度（也是最小周期）
     private const int MaxWavePoints = 60_000;     // 波形物理边沿上限（超出丢最旧一半）
     private const int WaveTrimKeep = 30_000;
+    private const int MaxSendHistory = 50;        // 发送历史条数上限
     private const int TcpNominalBaud = 115200;    // TCP/SSH 无物理波特率，按标称值编码位宽
     private const int MinCustomBaud = 50;
     private const int MaxCustomBaud = 12_000_000;
@@ -121,18 +137,21 @@ public partial class MainViewModel : ObservableObject, IDisposable
     private readonly TcpBackend _tcpBackend = new();
     private readonly SshBackend _sshBackend = new();
 
-    /// <summary>SSH 已知主机库（TOFU）：Config/known_hosts.json。</summary>
+    /// <summary>SSH 已知主机库（TOFU）：Config/known_hosts.json（只读目录自动回落 LocalAppData）。</summary>
     private readonly KnownHostsStore _knownHosts =
-        new(System.IO.Path.Combine(AppContext.BaseDirectory, "Config", "known_hosts.json"));
+        new(ConfigStorage.GetPath("known_hosts.json"));
 
     // 终端网格最近尺寸（SSH 初始 PTY 与 resize 通知用；未开过终端按 80×24）
     private int _termCols = 80, _termRows = 24;
 
     /// <summary>当前活动连接（串口 / TCP / SSH），未连接为 null。</summary>
-    private IBusBackend? _active;
+    private volatile IBusBackend? _active;
 
     /// <summary>当前连接的人类可读描述（如 "COM3 @ 115200 8N1"），运行日志与热切换分隔行引用。</summary>
     private string _activeDesc = string.Empty;
+
+    // 记录当前活跃串口端口 ID（volatile 供 ReadLoop 线程在 OnBackendError 时无竞态读取）
+    private volatile string? _activeSerialPortId;
 
     // 记录当前活跃 TCP/SSH 端点快照，避免失焦未改参数时误触发重连
     private (string Host, int Port, int TimeoutMs)? _activeTcpEndpoint;
@@ -146,9 +165,20 @@ public partial class MainViewModel : ObservableObject, IDisposable
 
     // 重入与初始化保护标记
     private bool _loadingSettings;
+    private bool _loadingFrames;
     private bool _suppressHotSwitch;
     private bool _syncingBaud;
     private bool _syncingColors;
+    private bool _clearingFilter;
+    private bool _filterAutoEnabled;
+    private bool _applyingHistory;
+    private bool _customLogPathPending;
+    private string? _savedPortName;
+    private string? _pendingReconnectPortId;
+    private string? _startupConfigWarning;
+    private int _historyCursor = -1;
+    private string _historyDraft = string.Empty;
+    private bool _historyDraftHex = true;
 
     // 状态栏统计：近 5 秒 RX 速率滑动窗口 + 连接起始时刻（UI 线程访问）
     private const int RateWindowSec = 5;
@@ -234,6 +264,10 @@ public partial class MainViewModel : ObservableObject, IDisposable
     [ObservableProperty]
     private int _selectedParityIndex;
 
+    /// <summary>串口异常拔线/复位后，端口重现时自动重连（默认关闭；用户手动断开绝不触发）。</summary>
+    [ObservableProperty]
+    private bool _autoReconnect;
+
     // ---------- 连接状态与热切换提示 ----------
 
     [ObservableProperty]
@@ -297,6 +331,14 @@ public partial class MainViewModel : ObservableObject, IDisposable
     [ObservableProperty]
     private bool _hasRxLines;
 
+    /// <summary>当前过滤后的可见行数。</summary>
+    [ObservableProperty]
+    private int _filteredRxCount;
+
+    /// <summary>存在历史数据但过滤无命中结果（用于显示「无匹配过滤结果」空态与清除按钮）。</summary>
+    [ObservableProperty]
+    private bool _isFilterNoMatch;
+
     // ---------- 接收区 TX/RX 行颜色（与 Appearance.Instance.TxHex/RxHex 双向同步） ----------
 
     public const string DefaultTxColor = Services.Appearance.DefaultTx;
@@ -326,7 +368,7 @@ public partial class MainViewModel : ObservableObject, IDisposable
             try { Services.Appearance.Instance.TxHex = value; }
             finally { _syncingColors = false; }
         }
-        if (!_loadingSettings)
+        if (!_loadingSettings && !Services.Appearance.Instance.IsBatchUpdating && !Services.Appearance.Instance.IsLivePreviewing)
         {
             AppLog.Info($"发送行颜色变更：{value}");
             SaveUiSettings();
@@ -343,7 +385,7 @@ public partial class MainViewModel : ObservableObject, IDisposable
             try { Services.Appearance.Instance.RxHex = value; }
             finally { _syncingColors = false; }
         }
-        if (!_loadingSettings)
+        if (!_loadingSettings && !Services.Appearance.Instance.IsBatchUpdating && !Services.Appearance.Instance.IsLivePreviewing)
         {
             AppLog.Info($"接收行颜色变更：{value}");
             SaveUiSettings();
@@ -435,6 +477,20 @@ public partial class MainViewModel : ObservableObject, IDisposable
 
     [ObservableProperty]
     private bool _txHexMode = true;
+
+    /// <summary>文本发送自动追加行尾：0=无, 1=LF (\n), 2=CR (\r), 3=CRLF (\r\n)（持久化）。</summary>
+    [ObservableProperty]
+    private int _txLineEndingIndex;
+
+    public IReadOnlyList<string> LineEndingOptions { get; } = new[] { "无", "LF", "CR", "CRLF" };
+
+    /// <summary>最近 50 条主发送历史（去重置顶，区分文本/HEX）。</summary>
+    public ObservableCollection<SendHistoryItem> SendHistory { get; } = new();
+
+    public bool HasSendHistory => SendHistory.Count > 0;
+
+    /// <summary>当前是否处于通过快捷键浏览历史报文的状态。</summary>
+    public bool IsBrowsingHistory => _historyCursor >= 0;
 
     /// <summary>发送栏字节数/格式校验提示（如 "6 字节 (HEX)" / "HEX 格式错误"）。</summary>
     [ObservableProperty]
@@ -613,8 +669,10 @@ public partial class MainViewModel : ObservableObject, IDisposable
 
         LoadUiSettings();
 
-        // 外观单例变化：同步 TX/RX 配色、刷新接收区帧色并即时持久化
+        // 外观单例变化：同步 TX/RX 配色、刷新接收区帧色并按批次/实时预览合并持久化
         Services.Appearance.Instance.PropertyChanged += OnAppearancePropertyChanged;
+        Services.Appearance.Instance.BatchCommitted += OnAppearanceCommitted;
+        Services.Appearance.Instance.LivePreviewCommitted += OnAppearanceCommitted;
 
         SyncBaudSelection();
         UpdateWaveBaudHint();
@@ -625,12 +683,14 @@ public partial class MainViewModel : ObservableObject, IDisposable
         LoadFrames();
         LoadPlots();
         LoadReplies();
+        if (!string.IsNullOrWhiteSpace(_startupConfigWarning))
+            StatusText = _startupConfigWarning;
     }
 
     private void OnAppearancePropertyChanged(object? sender, System.ComponentModel.PropertyChangedEventArgs a)
     {
-        if (_loadingSettings) return;
         var ap = Services.Appearance.Instance;
+        if (_loadingSettings || ap.IsBatchUpdating) return;
 
         if (a.PropertyName == nameof(Services.Appearance.TxHex) && !_syncingColors)
         {
@@ -654,10 +714,40 @@ public partial class MainViewModel : ObservableObject, IDisposable
             RxRendered?.Invoke(this, new RxRender(RxRenderKind.Full, BuildFullSegs()));
         }
 
+        if (ap.IsLivePreviewing) return;
+
         SaveUiSettings();
         var v = a.PropertyName is null ? null
             : ap.GetType().GetProperty(a.PropertyName)?.GetValue(ap)?.ToString();
         AppLog.Info($"外观变更：{a.PropertyName} = {v}");
+    }
+
+    private void OnAppearanceCommitted()
+    {
+        var ap = Services.Appearance.Instance;
+        if (_loadingSettings || ap.IsBatchUpdating || ap.IsLivePreviewing) return;
+
+        _syncingColors = true;
+        try
+        {
+            TxColorHex = ap.TxHex;
+            RxColorHex = ap.RxHex;
+        }
+        finally { _syncingColors = false; }
+
+        RxRendered?.Invoke(this, new RxRender(RxRenderKind.Full, BuildFullSegs()));
+        SaveUiSettings();
+        AppLog.Info($"外观配置已保存（预设：{ap.ActivePresetName}）");
+    }
+
+    private void ReportCorruptConfig(string displayName, string? backupPath)
+    {
+        var bakHint = string.IsNullOrEmpty(backupPath)
+            ? string.Empty
+            : $"（已备份为 {System.IO.Path.GetFileName(backupPath)}）";
+        var msg = $"{displayName}配置损坏，已恢复默认值{bakHint}";
+        _startupConfigWarning = msg;
+        StatusText = msg;
     }
 
     // ---------- 帧解析联动 ----------
@@ -794,16 +884,16 @@ public partial class MainViewModel : ObservableObject, IDisposable
 
     // ---------- 模板持久化 ----------
 
-    private static string TemplatesPath
-        => System.IO.Path.Combine(AppContext.BaseDirectory, "Config", "frame_templates.json");
+    private static string TemplatesPath => ConfigStorage.GetPath("frame_templates.json");
 
     private void LoadTemplates()
     {
+        var readPath = ConfigStorage.ResolveReadPath("frame_templates.json");
         try
         {
-            if (File.Exists(TemplatesPath))
+            if (File.Exists(readPath))
             {
-                using var doc = JsonDocument.Parse(File.ReadAllText(TemplatesPath));
+                using var doc = JsonDocument.Parse(File.ReadAllText(readPath));
                 if (doc.RootElement.ValueKind == JsonValueKind.Array)
                 {
                     foreach (var el in doc.RootElement.EnumerateArray())
@@ -822,11 +912,19 @@ public partial class MainViewModel : ObservableObject, IDisposable
                         Templates.Add(t);
                     }
                 }
+                else
+                {
+                    var bak = ConfigStorage.BackupCorrupt(readPath);
+                    AppLog.Warn($"模板配置格式非法，已备份至 {bak ?? "（未备份）"}：{readPath}");
+                    ReportCorruptConfig("协议模板", bak);
+                }
             }
         }
         catch (Exception ex)
         {
-            AppLog.Warn($"模板配置加载失败，使用默认模板：{TemplatesPath}", ex);
+            var bak = ConfigStorage.BackupCorrupt(readPath);
+            AppLog.Warn($"模板配置加载失败，已备份至 {bak ?? "（未备份）"} 并使用默认模板：{readPath}", ex);
+            ReportCorruptConfig("协议模板", bak);
         }
         if (Templates.Count == 0)
         {
@@ -843,9 +941,7 @@ public partial class MainViewModel : ObservableObject, IDisposable
     {
         try
         {
-            Directory.CreateDirectory(System.IO.Path.GetDirectoryName(TemplatesPath)!);
-            File.WriteAllText(TemplatesPath,
-                JsonSerializer.Serialize(Templates.ToList(), new JsonSerializerOptions { WriteIndented = true }));
+            ConfigStorage.WriteJsonAtomic(TemplatesPath, Templates.ToList());
         }
         catch (Exception ex)
         {
@@ -891,6 +987,18 @@ public partial class MainViewModel : ObservableObject, IDisposable
         if (!_loadingSettings) SaveUiSettings();
     }
 
+    partial void OnTcpHostChanged(string value)
+    {
+        if (!_loadingSettings) SaveUiSettings();
+        TogglePortCommand.NotifyCanExecuteChanged();
+    }
+
+    partial void OnTcpPortChanged(int value)
+    {
+        if (!_loadingSettings) SaveUiSettings();
+        TogglePortCommand.NotifyCanExecuteChanged();
+    }
+
     partial void OnTcpTimeoutMsChanged(int value)
     {
         if (value is < 200 or > 30000)
@@ -899,6 +1007,17 @@ public partial class MainViewModel : ObservableObject, IDisposable
             return;
         }
         if (!_loadingSettings) SaveUiSettings();
+    }
+
+    partial void OnAutoReconnectChanged(bool value)
+    {
+        if (!value)
+            _pendingReconnectPortId = null;
+        if (!_loadingSettings)
+        {
+            AppLog.Info($"串口断线自动重连：{(value ? "开启" : "关闭")}");
+            SaveUiSettings();
+        }
     }
 
     partial void OnConnTypeIndexChanged(int oldValue, int newValue)
@@ -911,6 +1030,7 @@ public partial class MainViewModel : ObservableObject, IDisposable
         OnPropertyChanged(nameof(IsSshKeyAuth));
         OnPropertyChanged(nameof(CanControlPins));
         TogglePortCommand.NotifyCanExecuteChanged();
+        if (!_loadingSettings) SaveUiSettings();
 
         if (!_loadingSettings && !_suppressHotSwitch && IsPortOpen)
             _ = HotSwitchModeAsync(oldValue, newValue);
@@ -919,6 +1039,10 @@ public partial class MainViewModel : ObservableObject, IDisposable
     partial void OnSelectedDeviceChanged(DeviceInfo? oldValue, DeviceInfo? newValue)
     {
         TogglePortCommand.NotifyCanExecuteChanged();
+        if (newValue is not null)
+            _savedPortName = newValue.Id;
+        if (!_loadingSettings && !_suppressHotSwitch && newValue is not null)
+            SaveUiSettings();
         if (_loadingSettings || _suppressHotSwitch || !IsPortOpen || !IsSerial || newValue is null)
             return;
 
@@ -931,18 +1055,21 @@ public partial class MainViewModel : ObservableObject, IDisposable
 
     partial void OnSelectedDataBitsChanged(int oldValue, int newValue)
     {
+        if (!_loadingSettings) SaveUiSettings();
         if (!_loadingSettings && !_suppressHotSwitch && IsPortOpen && IsSerial)
             ApplySerialParamsLive(revert: () => SelectedDataBits = oldValue);
     }
 
     partial void OnSelectedStopBitsIndexChanged(int oldValue, int newValue)
     {
+        if (!_loadingSettings) SaveUiSettings();
         if (!_loadingSettings && !_suppressHotSwitch && IsPortOpen && IsSerial)
             ApplySerialParamsLive(revert: () => SelectedStopBitsIndex = oldValue);
     }
 
     partial void OnSelectedParityIndexChanged(int oldValue, int newValue)
     {
+        if (!_loadingSettings) SaveUiSettings();
         if (!_loadingSettings && !_suppressHotSwitch && IsPortOpen && IsSerial)
             ApplySerialParamsLive(revert: () => SelectedParityIndex = oldValue);
     }
@@ -987,6 +1114,7 @@ public partial class MainViewModel : ObservableObject, IDisposable
     private async Task HotSwitchModeAsync(int oldMode, int newMode)
     {
         if (IsBusyConnecting) return;
+        _pendingReconnectPortId = null;
         var fromDesc = string.IsNullOrEmpty(_activeDesc) ? ModeName(oldMode) : _activeDesc;
 
         IsBusyConnecting = true;
@@ -996,6 +1124,7 @@ public partial class MainViewModel : ObservableObject, IDisposable
         FlushAssemblerIntoQueue();
         var oldBackend = _active;
         _active = null;
+        _activeSerialPortId = null;
         _activeTcpEndpoint = null;
         _activeSshEndpoint = null;
         if (oldBackend is not null)
@@ -1029,6 +1158,9 @@ public partial class MainViewModel : ObservableObject, IDisposable
         catch (Exception ex)
         {
             _active = null;
+            _activeSerialPortId = null;
+            _activeTcpEndpoint = null;
+            _activeSshEndpoint = null;
             IsPortOpen = false;
             OnLinkClosed();
             AppLog.Warn($"连接方式热切换失败：{fromDesc} → {targetDesc}", ex);
@@ -1047,6 +1179,7 @@ public partial class MainViewModel : ObservableObject, IDisposable
     private async Task HotSwitchSerialPortAsync(DeviceInfo? prevDevice, DeviceInfo nextDevice)
     {
         if (IsBusyConnecting) return;
+        _pendingReconnectPortId = null;
 
         var oldCfg = _serialBackend.CurrentConfig;
         var fromPort = oldCfg?.PortName ?? prevDevice?.Id ?? "原端口";
@@ -1071,7 +1204,11 @@ public partial class MainViewModel : ObservableObject, IDisposable
         try
         {
             FlushAssemblerIntoQueue();
-            await Task.Run(() => _serialBackend.SwitchPort(cfg));
+            await Task.Run(() =>
+            {
+                _serialBackend.SwitchPort(cfg);
+                _activeSerialPortId = cfg.PortName;
+            });
             _active = _serialBackend;
             _activeDesc = $"串口 {nextDevice.Id} @ {paramStr}";
             IsPortOpen = true;
@@ -1206,6 +1343,7 @@ public partial class MainViewModel : ObservableObject, IDisposable
         catch (Exception ex)
         {
             _active = null;
+            _activeSerialPortId = null;
             _activeTcpEndpoint = null;
             _activeSshEndpoint = null;
             IsPortOpen = false;
@@ -1245,6 +1383,7 @@ public partial class MainViewModel : ObservableObject, IDisposable
                 (SerialParity)SelectedParityIndex,
                 (SerialStopBits)SelectedStopBitsIndex);
             await Task.Run(() => _serialBackend.Open(cfg));
+            _activeSerialPortId = cfg.PortName;
             _activeTcpEndpoint = null;
             _activeSshEndpoint = null;
             return _serialBackend;
@@ -1254,8 +1393,9 @@ public partial class MainViewModel : ObservableObject, IDisposable
             var host = TcpHost.Trim();
             if (string.IsNullOrWhiteSpace(host) || TcpPort is <= 0 or > 65535)
                 throw new InvalidOperationException("TCP 地址或端口非法");
-            var cfg = new TcpConfig(host, TcpPort);
+            var cfg = new TcpConfig(host, TcpPort, TcpTimeoutMs);
             await Task.Run(() => _tcpBackend.Open(cfg));
+            _activeSerialPortId = null;
             _activeTcpEndpoint = (host, TcpPort, TcpTimeoutMs);
             _activeSshEndpoint = null;
             return _tcpBackend;
@@ -1272,6 +1412,7 @@ public partial class MainViewModel : ObservableObject, IDisposable
                 SshAuthIndex == 1 ? SshKeyPassphrase : null,
                 _termCols, _termRows);
             await Task.Run(() => _sshBackend.Open(cfg));
+            _activeSerialPortId = null;
             _activeTcpEndpoint = null;
             _activeSshEndpoint = (host, SshPort, user, SshAuthIndex, SshKeyPath, SshPassword, SshKeyPassphrase);
             return _sshBackend;
@@ -1306,13 +1447,53 @@ public partial class MainViewModel : ObservableObject, IDisposable
     }
 
     private static string DefaultLogPath()
-        => System.IO.Path.Combine(AppContext.BaseDirectory, "Logs",
-            $"serial_{DateTime.Now:yyyyMMdd_HHmmss}.txt");
+        => System.IO.Path.Combine(ConfigStorage.DefaultLogsDir,
+            $"serial_{DateTime.Now:yyyyMMdd_HHmmss}.log");
+
+    private string BuildLogTargetToken()
+    {
+        var raw = IsSerial
+            ? (SelectedDevice?.Id ?? "serial")
+            : IsTcp
+                ? $"tcp_{TcpHost.Trim()}_{TcpPort}"
+                : $"ssh_{SshHost.Trim()}_{SshPort}";
+        var invalid = System.IO.Path.GetInvalidFileNameChars();
+        var sb = new StringBuilder(raw.Length);
+        foreach (var ch in raw)
+        {
+            if (Array.IndexOf(invalid, ch) >= 0 || char.IsWhiteSpace(ch) || ch == ':')
+                sb.Append('_');
+            else
+                sb.Append(ch);
+        }
+        var token = sb.ToString().Trim('_');
+        return string.IsNullOrEmpty(token) ? "session" : token;
+    }
+
+    private string BuildFreshLogPath(string? preferredDir = null)
+    {
+        var dir = !string.IsNullOrWhiteSpace(preferredDir)
+            ? preferredDir
+            : ConfigStorage.DefaultLogsDir;
+        var stamp = DateTime.Now.ToString("yyyyMMdd_HHmmss");
+        var target = BuildLogTargetToken();
+        var path = System.IO.Path.Combine(dir, $"{target}_{stamp}.log");
+        if (File.Exists(path))
+            path = System.IO.Path.Combine(dir, $"{target}_{stamp}_{DateTime.Now:fff}.log");
+        return path;
+    }
 
     // ---------- 命令 ----------
 
     [RelayCommand]
-    private async Task RefreshPorts()
+    private async Task RefreshPorts() => await RefreshPortsCoreAsync(silent: false, isStartup: false);
+
+    private async Task LoadPortsAsync() => await RefreshPortsCoreAsync(silent: false, isStartup: true);
+
+    /// <summary>响应 Windows WM_DEVICECHANGE 热插拔事件：静默刷新串口列表，并在满足条件时触发串口自动重连。</summary>
+    public async Task HandleDeviceChangeAsync() => await RefreshPortsCoreAsync(silent: true, isStartup: false);
+
+    private async Task RefreshPortsCoreAsync(bool silent, bool isStartup)
     {
         IReadOnlyList<DeviceInfo> items;
         try
@@ -1322,42 +1503,133 @@ public partial class MainViewModel : ObservableObject, IDisposable
         catch (Exception ex)
         {
             AppLog.Warn("串口扫描失败", ex);
-            StatusText = $"串口扫描失败: {ex.Message}";
+            if (!silent)
+                StatusText = $"串口扫描失败: {ex.Message}";
             return;
         }
-        var prevId = SelectedDevice?.Id ?? _serialBackend.CurrentConfig?.PortName;
+
+        var prevId = _activeSerialPortId ?? SelectedDevice?.Id ?? _serialBackend.CurrentConfig?.PortName ?? _pendingReconnectPortId ?? _savedPortName;
+        var listChanged = items.Count != PortItems.Count ||
+                          !items.Select(d => (d.Id, d.DisplayName))
+                                .SequenceEqual(PortItems.Select(d => (d.Id, d.DisplayName)));
+
+        if (listChanged || PortItems.Count == 0)
+        {
+            _suppressHotSwitch = true;
+            try
+            {
+                PortItems = new ObservableCollection<DeviceInfo>(items);
+                var matched = prevId is not null
+                    ? items.FirstOrDefault(d => string.Equals(d.Id, prevId, StringComparison.OrdinalIgnoreCase))
+                    : null;
+                SelectedDevice = matched ?? items.FirstOrDefault();
+            }
+            finally
+            {
+                _suppressHotSwitch = false;
+            }
+        }
+
+        if (!silent)
+        {
+            AppLog.Info(items.Count > 0
+                ? $"串口扫描：发现 {items.Count} 个（{string.Join(", ", items.Select(d => d.Id))}）"
+                : "串口扫描：未发现串口");
+            if (!(isStartup && !string.IsNullOrWhiteSpace(_startupConfigWarning)))
+            {
+                StatusText = items.Count > 0
+                    ? $"发现 {items.Count} 个串口"
+                    : "未发现串口（插入设备后将自动刷新）";
+            }
+        }
+        else if (listChanged)
+        {
+            AppLog.Info(items.Count > 0
+                ? $"热插拔刷新：当前 {items.Count} 个串口（{string.Join(", ", items.Select(d => d.Id))}）"
+                : "热插拔刷新：当前无可用串口");
+        }
+
+        // 串口异常拔线后端口重现：仅当开启「断线自动重连」且存在待重连目标时自动重连
+        if (!IsPortOpen && !IsBusyConnecting && IsSerial && AutoReconnect && !string.IsNullOrWhiteSpace(_pendingReconnectPortId))
+        {
+            var reconnectTarget = items.FirstOrDefault(d =>
+                string.Equals(d.Id, _pendingReconnectPortId, StringComparison.OrdinalIgnoreCase));
+            if (reconnectTarget is not null)
+                await AutoReconnectSerialAsync(reconnectTarget);
+        }
+    }
+
+    private async Task AutoReconnectSerialAsync(DeviceInfo target)
+    {
+        if (IsPortOpen || IsBusyConnecting || !IsSerial || !AutoReconnect)
+            return;
+
+        var portId = target.Id;
+        _pendingReconnectPortId = null;
         _suppressHotSwitch = true;
+        try { SelectedDevice = target; }
+        finally { _suppressHotSwitch = false; }
+
+        var targetDesc = BuildCurrentTargetDesc();
+        IsBusyConnecting = true;
+        ConnPillText = "连接中";
+        ShowHotHint($"检测到 {portId} 重现，正在自动重连…", isBusy: true, autoClearMs: 0);
+        StatusText = $"检测到 {portId} 重现，正在自动重连…";
+
         try
         {
-            PortItems = new ObservableCollection<DeviceInfo>(items);
-            var matched = prevId is not null
-                ? items.FirstOrDefault(d => string.Equals(d.Id, prevId, StringComparison.OrdinalIgnoreCase))
-                : null;
-            SelectedDevice = matched ?? items.FirstOrDefault();
+            IBusBackend opened;
+            try
+            {
+                opened = await OpenCurrentModeBackendAsync();
+            }
+            catch
+            {
+                // USB-CDC 刚枚举就绪时驱动可能短暂占用，等待 600ms 兜底重试一次
+                await Task.Delay(600);
+                if (!AutoReconnect || !IsSerial) return;
+                opened = await OpenCurrentModeBackendAsync();
+            }
+
+            _active = opened;
+            _activeDesc = targetDesc;
+            IsPortOpen = true;
+            _connectedSince = DateTime.Now;
+            RtsOn = _serialBackend.RtsEnabled;
+            DtrOn = _serialBackend.DtrEnabled;
+            AppLog.Info($"串口自动重连成功：{targetDesc}");
+            EmitSystemLine($"检测到 {portId} 重现，已自动重连（{FormatSerialParams(SelectedBaud, SelectedDataBits, SelectedParityIndex, SelectedStopBitsIndex)}）");
+            ShowHotHint($"已自动重连 {portId}");
+            StatusText = $"已自动重连 {portId} @ {SelectedBaud}";
+        }
+        catch (Exception ex)
+        {
+            AppLog.Warn($"串口自动重连失败：{targetDesc}", ex);
+            if (AutoReconnect)
+                _pendingReconnectPortId = portId;
+            ShowHotHint($"自动重连 {portId} 失败：{ex.Message}", isError: true);
+            StatusText = $"自动重连失败: {ex.Message}";
         }
         finally
         {
-            _suppressHotSwitch = false;
+            IsBusyConnecting = false;
+            UpdateConnPill();
         }
-        AppLog.Info(items.Count > 0
-            ? $"串口扫描：发现 {items.Count} 个（{string.Join(", ", items.Select(d => d.Id))}）"
-            : "串口扫描：未发现串口");
-        StatusText = items.Count > 0
-            ? $"发现 {items.Count} 个串口"
-            : "未发现串口（插入设备后点刷新）";
     }
-
-    private async Task LoadPortsAsync() => await RefreshPorts();
 
     [RelayCommand(CanExecute = nameof(CanTogglePort))]
     private async Task TogglePortAsync()
     {
+        // 手动连接或手动断开一律清除待自动重连目标（用户手动断开绝不触发自动重连）
+        _pendingReconnectPortId = null;
+
         if (IsPortOpen)
         {
             AppLog.Info($"用户断开 {_activeDesc}");
             FlushAssemblerIntoQueue();
             var closing = _active;
             _active = null;
+            _activeSerialPortId = null;
             _activeTcpEndpoint = null;
             _activeSshEndpoint = null;
             if (closing is not null)
@@ -1435,7 +1707,139 @@ public partial class MainViewModel : ObservableObject, IDisposable
                    : !string.IsNullOrWhiteSpace(SshHost) && SshPort is > 0 and <= 65535
                      && !string.IsNullOrWhiteSpace(SshUser)));
 
-    // ---------- 发送与校验 ----------
+    // ---------- 发送、行尾、转义与发送历史 ----------
+
+    private string CurrentLineEndingString() => TxLineEndingIndex switch
+    {
+        1 => "\n",
+        2 => "\r",
+        3 => "\r\n",
+        _ => string.Empty,
+    };
+
+    private string CurrentLineEndingLabel() => TxLineEndingIndex switch
+    {
+        1 => "+LF",
+        2 => "+CR",
+        3 => "+CRLF",
+        _ => string.Empty,
+    };
+
+    /// <summary>单遍解析多帧文本模式常用转义序列：\r、\n、\t、\\。</summary>
+    public static string UnescapeText(string text)
+    {
+        if (string.IsNullOrEmpty(text) || !text.Contains('\\'))
+            return text;
+        var sb = new StringBuilder(text.Length);
+        for (var i = 0; i < text.Length; i++)
+        {
+            if (text[i] == '\\' && i + 1 < text.Length)
+            {
+                switch (text[i + 1])
+                {
+                    case 'r': sb.Append('\r'); i++; continue;
+                    case 'n': sb.Append('\n'); i++; continue;
+                    case 't': sb.Append('\t'); i++; continue;
+                    case '\\': sb.Append('\\'); i++; continue;
+                }
+            }
+            sb.Append(text[i]);
+        }
+        return sb.ToString();
+    }
+
+    partial void OnTxLineEndingIndexChanged(int value)
+    {
+        if (value is < 0 or > 3)
+        {
+            TxLineEndingIndex = Math.Clamp(value, 0, 3);
+            return;
+        }
+        UpdateTxValidation();
+        if (!_loadingSettings)
+            SaveUiSettings();
+    }
+
+    private void RecordSendHistory(string content, bool isHex)
+    {
+        if (string.IsNullOrEmpty(content)) return;
+        for (var i = SendHistory.Count - 1; i >= 0; i--)
+        {
+            if (SendHistory[i].IsHex == isHex && string.Equals(SendHistory[i].Content, content, StringComparison.Ordinal))
+                SendHistory.RemoveAt(i);
+        }
+        SendHistory.Insert(0, new SendHistoryItem(content, isHex));
+        while (SendHistory.Count > MaxSendHistory)
+            SendHistory.RemoveAt(SendHistory.Count - 1);
+        _historyCursor = -1;
+        OnPropertyChanged(nameof(HasSendHistory));
+        SaveUiSettings();
+    }
+
+    /// <summary>主发送框历史导航：delta &gt; 0 向上（更早），delta &lt; 0 向下（更新/回到草稿）。</summary>
+    public bool NavigateHistory(int delta)
+    {
+        if (SendHistory.Count == 0) return false;
+        if (delta > 0)
+        {
+            if (_historyCursor < 0)
+            {
+                _historyDraft = TxInput;
+                _historyDraftHex = TxHexMode;
+                _historyCursor = 0;
+            }
+            else if (_historyCursor + 1 < SendHistory.Count)
+            {
+                _historyCursor++;
+            }
+            ApplyHistoryCore(SendHistory[_historyCursor].Content, SendHistory[_historyCursor].IsHex);
+            return true;
+        }
+
+        if (delta < 0)
+        {
+            if (_historyCursor < 0) return false;
+            _historyCursor--;
+            if (_historyCursor < 0)
+                ApplyHistoryCore(_historyDraft, _historyDraftHex);
+            else
+                ApplyHistoryCore(SendHistory[_historyCursor].Content, SendHistory[_historyCursor].IsHex);
+            return true;
+        }
+        return false;
+    }
+
+    private void ApplyHistoryCore(string content, bool isHex)
+    {
+        _applyingHistory = true;
+        try
+        {
+            TxHexMode = isHex;
+            TxInput = content;
+        }
+        finally
+        {
+            _applyingHistory = false;
+        }
+    }
+
+    [RelayCommand]
+    private void ApplyHistoryItem(SendHistoryItem? item)
+    {
+        if (item is null) return;
+        _historyCursor = -1;
+        ApplyHistoryCore(item.Content, item.IsHex);
+    }
+
+    [RelayCommand]
+    private void ClearSendHistory()
+    {
+        if (SendHistory.Count == 0) return;
+        SendHistory.Clear();
+        _historyCursor = -1;
+        OnPropertyChanged(nameof(HasSendHistory));
+        SaveUiSettings();
+    }
 
     private void UpdateTxValidation()
     {
@@ -1448,7 +1852,7 @@ public partial class MainViewModel : ObservableObject, IDisposable
                 IsTxValid = false;
                 IsTxInvalidHex = false;
             }
-            else if (Hex.TryParse(text, out var bytes))
+            else if (Hex.TryParse(text, out var bytes, out var err))
             {
                 TxInfoText = $"{bytes.Length} 字节 (HEX)";
                 IsTxValid = bytes.Length > 0;
@@ -1456,16 +1860,19 @@ public partial class MainViewModel : ObservableObject, IDisposable
             }
             else
             {
-                TxInfoText = "HEX 格式错误";
+                TxInfoText = string.IsNullOrWhiteSpace(err) ? "HEX 格式错误" : err;
                 IsTxValid = false;
                 IsTxInvalidHex = true;
             }
         }
         else
         {
-            var count = Encoding.UTF8.GetByteCount(text);
-            TxInfoText = count > 0 ? $"{count} 字节 (UTF-8)" : "0 字节";
-            IsTxValid = count > 0;
+            var textCount = Encoding.UTF8.GetByteCount(text);
+            var le = CurrentLineEndingString();
+            var total = textCount > 0 ? textCount + le.Length : 0;
+            var leHint = le.Length > 0 ? $" ({CurrentLineEndingLabel()})" : string.Empty;
+            TxInfoText = textCount > 0 ? $"{total} 字节 (UTF-8){leHint}" : "0 字节";
+            IsTxValid = textCount > 0;
             IsTxInvalidHex = false;
         }
         OnPropertyChanged(nameof(CanSendNow));
@@ -1480,19 +1887,23 @@ public partial class MainViewModel : ObservableObject, IDisposable
         var text = TxInput;
         if (TxHexMode)
         {
-            if (!Hex.TryParse(text, out var bytes))
+            if (!Hex.TryParse(text, out var bytes, out var err))
             {
-                if (!silent) StatusText = "HEX 格式错误：需要偶数个合法十六进制字符";
+                if (!silent) StatusText = string.IsNullOrWhiteSpace(err) ? "HEX 格式错误：需要偶数个合法十六进制字符" : err;
                 return false;
             }
             if (bytes.Length == 0) return false;
-            WriteBytes(bytes, silent: silent);
+            if (!WriteBytes(bytes, silent: silent)) return false;
+            if (!silent) RecordSendHistory(text, isHex: true);
         }
         else
         {
-            var bytes = Encoding.UTF8.GetBytes(text);
+            if (string.IsNullOrEmpty(text)) return false;
+            var payload = text + CurrentLineEndingString();
+            var bytes = Encoding.UTF8.GetBytes(payload);
             if (bytes.Length == 0) return false;
-            WriteBytes(bytes, silent: silent);
+            if (!WriteBytes(bytes, silent: silent)) return false;
+            if (!silent) RecordSendHistory(text, isHex: false);
         }
         return true;
     }
@@ -1559,13 +1970,13 @@ public partial class MainViewModel : ObservableObject, IDisposable
         TxCount += bytes.Length;
     }
 
-    private void WriteBytes(byte[] bytes, string? label = null, bool silent = false, string? tag = null)
+    private bool WriteBytes(byte[] bytes, string? label = null, bool silent = false, string? tag = null)
     {
-        if (bytes.Length == 0) return;
+        if (bytes.Length == 0) return false;
         if (_active is null)
         {
             StatusText = "连接未打开";
-            return;
+            return false;
         }
         try
         {
@@ -1575,7 +1986,7 @@ public partial class MainViewModel : ObservableObject, IDisposable
         {
             AppLog.Warn($"发送失败（{bytes.Length} 字节{(label is null ? "" : $"，{label}")}）", ex);
             StatusText = $"发送失败: {ex.Message}";
-            return;
+            return false;
         }
         _rxQueue.Enqueue(new RxItem(DateTime.Now, bytes, IsTx: true, Tag: tag));
         AppendWaveEdges(_txEdges, bytes, DateTime.Now, ref _txPrevLevel, ref _txLastEndSec);
@@ -1585,6 +1996,7 @@ public partial class MainViewModel : ObservableObject, IDisposable
             AppLog.Info(label is null ? $"手动发送 {bytes.Length} 字节" : $"发送{label}（{bytes.Length} 字节）");
             StatusText = label is null ? $"已发送 {bytes.Length} 字节" : $"已发送 {label}（{bytes.Length} 字节）";
         }
+        return true;
     }
 
     // ---------- 多帧发送 ----------
@@ -1593,21 +2005,24 @@ public partial class MainViewModel : ObservableObject, IDisposable
     {
         if (!IsPortOpen)
         {
-            StatusText = "请先打开串口";
+            StatusText = "请先打开连接";
             return;
         }
         if (frame.IsHex)
         {
-            if (!Hex.TryParse(frame.Content, out var bytes))
+            if (!Hex.TryParse(frame.Content, out var bytes, out var err))
             {
-                StatusText = $"帧 #{frame.Index} HEX 格式错误";
+                StatusText = $"帧 #{frame.Index} {(string.IsNullOrWhiteSpace(err) ? "HEX 格式错误" : err)}";
                 return;
             }
+            if (bytes.Length == 0) return;
             WriteBytes(bytes, $"帧 #{frame.Index}");
         }
         else
         {
-            WriteBytes(Encoding.UTF8.GetBytes(frame.Content), $"帧 #{frame.Index}");
+            if (string.IsNullOrEmpty(frame.Content)) return;
+            var payload = UnescapeText(frame.Content) + CurrentLineEndingString();
+            WriteBytes(Encoding.UTF8.GetBytes(payload), $"帧 #{frame.Index}");
         }
     }
 
@@ -1635,7 +2050,9 @@ public partial class MainViewModel : ObservableObject, IDisposable
             }
             else
             {
-                var bytes = Encoding.UTF8.GetBytes(f.Content);
+                if (string.IsNullOrEmpty(f.Content)) continue;
+                var payload = UnescapeText(f.Content) + CurrentLineEndingString();
+                var bytes = Encoding.UTF8.GetBytes(payload);
                 if (bytes.Length > 0) WriteBytes(bytes, $"帧 #{f.Index}", silent: true);
             }
         }
@@ -1681,6 +2098,7 @@ public partial class MainViewModel : ObservableObject, IDisposable
 
     private void OnSendFramesChanged(object? sender, NotifyCollectionChangedEventArgs e)
     {
+        if (_loadingFrames) return;
         for (var i = 0; i < SendFrames.Count; i++)
             SendFrames[i].Index = i + 1;
         SaveFrames();
@@ -1688,6 +2106,7 @@ public partial class MainViewModel : ObservableObject, IDisposable
 
     private void OnFramePropertyChanged(object? sender, System.ComponentModel.PropertyChangedEventArgs e)
     {
+        if (_loadingFrames) return;
         if (e.PropertyName is nameof(SendFrameViewModel.Content)
             or nameof(SendFrameViewModel.Note)
             or nameof(SendFrameViewModel.IsHex)
@@ -1700,22 +2119,25 @@ public partial class MainViewModel : ObservableObject, IDisposable
 
     private sealed record FrameDto(string Content, string Note, bool IsHex, int PeriodMs, bool IsCyclic);
 
-    private static string FramesConfigPath
-        => System.IO.Path.Combine(AppContext.BaseDirectory, "Config", "send_frames.json");
+    private static string FramesConfigPath => ConfigStorage.GetPath("send_frames.json");
 
     private void LoadFrames()
     {
+        var readPath = ConfigStorage.ResolveReadPath("send_frames.json");
+        _loadingFrames = true;
+        var needSaveSeed = false;
         try
         {
-            if (File.Exists(FramesConfigPath))
+            if (File.Exists(readPath))
             {
-                var dto = JsonSerializer.Deserialize<List<FrameDto>>(File.ReadAllText(FramesConfigPath));
+                var dto = JsonSerializer.Deserialize<List<FrameDto>>(File.ReadAllText(readPath));
                 if (dto is not null)
+                {
                     foreach (var d in dto)
                     {
                         var frame = new SendFrameViewModel(this)
                         {
-                            Content = d.Content,
+                            Content = d.Content ?? string.Empty,
                             Note = d.Note ?? string.Empty,
                             IsHex = d.IsHex,
                             PeriodMs = d.PeriodMs,
@@ -1724,28 +2146,46 @@ public partial class MainViewModel : ObservableObject, IDisposable
                         frame.PropertyChanged += OnFramePropertyChanged;
                         SendFrames.Add(frame);
                     }
+                }
+                else
+                {
+                    var bak = ConfigStorage.BackupCorrupt(readPath);
+                    AppLog.Warn($"帧配置为空对象，已备份至 {bak ?? "（未备份）"}：{readPath}");
+                    ReportCorruptConfig("多帧发送", bak);
+                }
             }
         }
         catch (Exception ex)
         {
-            AppLog.Warn($"帧配置加载失败，回退默认空帧：{FramesConfigPath}", ex);
+            var bak = ConfigStorage.BackupCorrupt(readPath);
+            AppLog.Warn($"帧配置加载失败，已备份至 {bak ?? "（未备份）"} 并回退默认空帧：{readPath}", ex);
+            ReportCorruptConfig("多帧发送", bak);
         }
-        if (SendFrames.Count == 0)
+        finally
         {
-            _seeding = true;
-            for (var i = 0; i < 8; i++)
-                AddFrame();
-            _seeding = false;
+            if (SendFrames.Count == 0)
+            {
+                _seeding = true;
+                for (var i = 0; i < 8; i++)
+                    AddFrame();
+                _seeding = false;
+                needSaveSeed = true;
+            }
+            for (var i = 0; i < SendFrames.Count; i++)
+                SendFrames[i].Index = i + 1;
+            _loadingFrames = false;
         }
+        if (needSaveSeed)
+            SaveFrames();
     }
 
     private void SaveFrames()
     {
+        if (_loadingFrames) return;
         try
         {
-            Directory.CreateDirectory(System.IO.Path.GetDirectoryName(FramesConfigPath)!);
             var dto = SendFrames.Select(f => new FrameDto(f.Content, f.Note, f.IsHex, f.PeriodMs, f.IsCyclic)).ToList();
-            File.WriteAllText(FramesConfigPath, JsonSerializer.Serialize(dto, new JsonSerializerOptions { WriteIndented = true }));
+            ConfigStorage.WriteJsonAtomic(FramesConfigPath, dto);
         }
         catch (Exception ex)
         {
@@ -1761,26 +2201,34 @@ public partial class MainViewModel : ObservableObject, IDisposable
         int Offset, int Width, bool BigEndian, bool Signed, double Scale, string Unit,
         string? ColorHex = null);
 
-    private static string PlotsConfigPath
-        => System.IO.Path.Combine(AppContext.BaseDirectory, "Config", "field_plots.json");
+    private static string PlotsConfigPath => ConfigStorage.GetPath("field_plots.json");
 
     private void LoadPlots()
     {
+        var readPath = ConfigStorage.ResolveReadPath("field_plots.json");
         try
         {
-            if (File.Exists(PlotsConfigPath))
+            if (File.Exists(readPath))
             {
-                var dto = JsonSerializer.Deserialize<List<PlotDto>>(File.ReadAllText(PlotsConfigPath));
+                var dto = JsonSerializer.Deserialize<List<PlotDto>>(File.ReadAllText(readPath));
                 if (dto is not null)
                 {
                     for (var i = 0; i < dto.Count; i++)
                         AddPlotCore(MapPlot(dto[i], i));
                 }
+                else
+                {
+                    var bak = ConfigStorage.BackupCorrupt(readPath);
+                    AppLog.Warn($"曲线配置格式非法，已备份至 {bak ?? "（未备份）"}：{readPath}");
+                    ReportCorruptConfig("字段曲线", bak);
+                }
             }
         }
         catch (Exception ex)
         {
-            AppLog.Warn($"曲线配置加载失败，回退默认样例：{PlotsConfigPath}", ex);
+            var bak = ConfigStorage.BackupCorrupt(readPath);
+            AppLog.Warn($"曲线配置加载失败，已备份至 {bak ?? "（未备份）"} 并回退默认样例：{readPath}", ex);
+            ReportCorruptConfig("字段曲线", bak);
         }
         if (FieldPlots.Count == 0)
         {
@@ -1792,7 +2240,7 @@ public partial class MainViewModel : ObservableObject, IDisposable
     private static FieldPlotViewModel MapPlot(PlotDto d, int idx) => new()
     {
         Enabled = d.Enabled,
-        Name = d.Name,
+        Name = d.Name ?? $"curve{idx + 1}",
         ColorHex = IsValidHex(d.ColorHex)
             ? d.ColorHex!
             : FieldPlotViewModel.DefaultPalette[idx % FieldPlotViewModel.DefaultPalette.Length],
@@ -1810,11 +2258,10 @@ public partial class MainViewModel : ObservableObject, IDisposable
     {
         try
         {
-            Directory.CreateDirectory(System.IO.Path.GetDirectoryName(PlotsConfigPath)!);
             var dto = FieldPlots.Select(p => new PlotDto(
                 p.Enabled, p.Name, p.Template, p.CommandHex,
                 p.Offset, p.Width, p.BigEndian, p.Signed, p.Scale, p.Unit, p.ColorHex)).ToList();
-            File.WriteAllText(PlotsConfigPath, JsonSerializer.Serialize(dto, new JsonSerializerOptions { WriteIndented = true }));
+            ConfigStorage.WriteJsonAtomic(PlotsConfigPath, dto);
         }
         catch (Exception ex)
         {
@@ -1910,23 +2357,24 @@ public partial class MainViewModel : ObservableObject, IDisposable
         bool Enabled, string Name, string Template, string CommandHex,
         string MatchHex, string ReplyHex, int DelayMs, bool Once);
 
-    private static string RepliesConfigPath
-        => System.IO.Path.Combine(AppContext.BaseDirectory, "Config", "auto_reply.json");
+    private static string RepliesConfigPath => ConfigStorage.GetPath("auto_reply.json");
 
     private void LoadReplies()
     {
+        var readPath = ConfigStorage.ResolveReadPath("auto_reply.json");
         try
         {
-            if (File.Exists(RepliesConfigPath))
+            if (File.Exists(readPath))
             {
-                var dto = JsonSerializer.Deserialize<List<ReplyDto>>(File.ReadAllText(RepliesConfigPath));
+                var dto = JsonSerializer.Deserialize<List<ReplyDto>>(File.ReadAllText(readPath));
                 if (dto is not null)
+                {
                     foreach (var d in dto)
                     {
                         var r = new AutoReplyViewModel
                         {
                             Enabled = d.Enabled,
-                            Name = d.Name,
+                            Name = d.Name ?? "reply",
                             Template = d.Template ?? string.Empty,
                             CommandHex = d.CommandHex ?? string.Empty,
                             MatchHex = d.MatchHex ?? string.Empty,
@@ -1937,11 +2385,20 @@ public partial class MainViewModel : ObservableObject, IDisposable
                         AddReplyCore(r);
                         AutoReplies.Add(r);
                     }
+                }
+                else
+                {
+                    var bak = ConfigStorage.BackupCorrupt(readPath);
+                    AppLog.Warn($"应答配置格式非法，已备份至 {bak ?? "（未备份）"}：{readPath}");
+                    ReportCorruptConfig("自动应答", bak);
+                }
             }
         }
         catch (Exception ex)
         {
-            AppLog.Warn($"应答配置加载失败，回退空规则：{RepliesConfigPath}", ex);
+            var bak = ConfigStorage.BackupCorrupt(readPath);
+            AppLog.Warn($"应答配置加载失败，已备份至 {bak ?? "（未备份）"} 并回退空规则：{readPath}", ex);
+            ReportCorruptConfig("自动应答", bak);
         }
         if (AutoReplies.Count == 0)
         {
@@ -1960,12 +2417,10 @@ public partial class MainViewModel : ObservableObject, IDisposable
     {
         try
         {
-            Directory.CreateDirectory(System.IO.Path.GetDirectoryName(RepliesConfigPath)!);
             var dto = AutoReplies.Select(r => new ReplyDto(
                 r.Enabled, r.Name, r.Template, r.CommandHex,
                 r.MatchHex, r.ReplyHex, r.DelayMs, r.Once)).ToList();
-            File.WriteAllText(RepliesConfigPath,
-                JsonSerializer.Serialize(dto, new JsonSerializerOptions { WriteIndented = true }));
+            ConfigStorage.WriteJsonAtomic(RepliesConfigPath, dto);
         }
         catch (Exception ex)
         {
@@ -2034,10 +2489,25 @@ public partial class MainViewModel : ObservableObject, IDisposable
             StatusText = $"应答规则[{r.Name}] HEX 非法或回复为空，该规则不生效";
     }
 
-    // ---------- UI 设置持久化（兼容旧版 ui_settings.json + 全量 26 令牌 + 侧栏排序 + 超时分帧） ----------
+    // ---------- UI 设置持久化（兼容旧版 ui_settings.json + 全量 28 令牌 + 连接/显示/历史完整恢复） ----------
+
+    private sealed record SendHistoryDto(string Content, bool IsHex);
 
     private sealed class UiSettings
     {
+        public int? ConnTypeIndex { get; set; }
+        public string? SelectedPortName { get; set; }
+        public int? DataBits { get; set; }
+        public int? StopBitsIndex { get; set; }
+        public int? ParityIndex { get; set; }
+        public string? TcpHost { get; set; }
+        public int? TcpPort { get; set; }
+        public bool? ShowHex { get; set; }
+        public bool? TxHexMode { get; set; }
+        public int? TxLineEndingIndex { get; set; }
+        public bool? AutoReconnect { get; set; }
+        public List<SendHistoryDto>? SendHistory { get; set; }
+
         public bool ShowFramesPanel { get; set; } = true;
         public bool ShowWavePanel { get; set; }
         public bool WaveFollow { get; set; } = true;
@@ -2104,19 +2574,53 @@ public partial class MainViewModel : ObservableObject, IDisposable
         public string? UiFontSize { get; set; }
     }
 
-    private static string UiSettingsPath
-        => System.IO.Path.Combine(AppContext.BaseDirectory, "Config", "ui_settings.json");
+    private static string UiSettingsPath => ConfigStorage.GetPath("ui_settings.json");
 
     private void LoadUiSettings()
     {
+        var readPath = ConfigStorage.ResolveReadPath("ui_settings.json");
         _loadingSettings = true;
         try
         {
-            if (File.Exists(UiSettingsPath))
+            if (File.Exists(readPath))
             {
-                var s = JsonSerializer.Deserialize<UiSettings>(File.ReadAllText(UiSettingsPath));
+                var s = JsonSerializer.Deserialize<UiSettings>(File.ReadAllText(readPath));
                 if (s is not null)
                 {
+                    if (s.ConnTypeIndex is >= 0 and <= 2)
+                        ConnTypeIndex = s.ConnTypeIndex.Value;
+                    if (!string.IsNullOrWhiteSpace(s.SelectedPortName))
+                        _savedPortName = s.SelectedPortName.Trim();
+                    if (s.DataBits is >= 5 and <= 8)
+                        SelectedDataBits = s.DataBits.Value;
+                    if (s.StopBitsIndex is >= 0 and <= 2)
+                        SelectedStopBitsIndex = s.StopBitsIndex.Value;
+                    if (s.ParityIndex is >= 0 and <= 4)
+                        SelectedParityIndex = s.ParityIndex.Value;
+                    if (!string.IsNullOrWhiteSpace(s.TcpHost))
+                        TcpHost = s.TcpHost.Trim();
+                    if (s.TcpPort is > 0 and <= 65535)
+                        TcpPort = s.TcpPort.Value;
+                    if (s.ShowHex.HasValue)
+                        ShowHex = s.ShowHex.Value;
+                    if (s.TxHexMode.HasValue)
+                        TxHexMode = s.TxHexMode.Value;
+                    if (s.TxLineEndingIndex is >= 0 and <= 3)
+                        TxLineEndingIndex = s.TxLineEndingIndex.Value;
+                    if (s.AutoReconnect.HasValue)
+                        AutoReconnect = s.AutoReconnect.Value;
+
+                    if (s.SendHistory is { Count: > 0 })
+                    {
+                        SendHistory.Clear();
+                        foreach (var item in s.SendHistory.Take(MaxSendHistory))
+                        {
+                            if (!string.IsNullOrEmpty(item.Content))
+                                SendHistory.Add(new SendHistoryItem(item.Content, item.IsHex));
+                        }
+                        OnPropertyChanged(nameof(HasSendHistory));
+                    }
+
                     ShowFramesPanel = s.ShowFramesPanel;
                     ShowWavePanel = s.ShowWavePanel;
                     ShowTerminalPanel = s.ShowTerminalPanel;
@@ -2156,7 +2660,7 @@ public partial class MainViewModel : ObservableObject, IDisposable
                     if (s.SshAuthIndex is 0 or 1) SshAuthIndex = s.SshAuthIndex;
                     SshKeyPath = s.SshKeyPath ?? "";
 
-                    // 26 令牌外观加载：先按 ActivePresetName 设定基准预设，再叠加逐项自定义色（兼容旧版配置）
+                    // 28 令牌外观加载：先按 ActivePresetName 设定基准预设，再叠加逐项自定义色（兼容旧版配置）
                     var ap = Services.Appearance.Instance;
                     if (!string.IsNullOrWhiteSpace(s.ActivePresetName))
                         ap.ApplyPresetByName(s.ActivePresetName);
@@ -2223,11 +2727,19 @@ public partial class MainViewModel : ObservableObject, IDisposable
                     if (Application.Current is not null)
                         ap.ApplyAllToApplication(Application.Current);
                 }
+                else
+                {
+                    var bak = ConfigStorage.BackupCorrupt(readPath);
+                    AppLog.Warn($"UI 设置格式非法，已备份至 {bak ?? "（未备份）"}：{readPath}");
+                    ReportCorruptConfig("界面与连接设置", bak);
+                }
             }
         }
         catch (Exception ex)
         {
-            AppLog.Warn($"UI 设置加载失败，使用默认值：{UiSettingsPath}", ex);
+            var bak = ConfigStorage.BackupCorrupt(readPath);
+            AppLog.Warn($"UI 设置加载失败，已备份至 {bak ?? "（未备份）"} 并使用默认值：{readPath}", ex);
+            ReportCorruptConfig("界面与连接设置", bak);
         }
         finally
         {
@@ -2240,10 +2752,22 @@ public partial class MainViewModel : ObservableObject, IDisposable
         if (_loadingSettings) return;
         try
         {
-            Directory.CreateDirectory(System.IO.Path.GetDirectoryName(UiSettingsPath)!);
             var ap = Services.Appearance.Instance;
             var payload = new UiSettings
             {
+                ConnTypeIndex = ConnTypeIndex,
+                SelectedPortName = SelectedDevice?.Id ?? _savedPortName,
+                DataBits = SelectedDataBits,
+                StopBitsIndex = SelectedStopBitsIndex,
+                ParityIndex = SelectedParityIndex,
+                TcpHost = TcpHost,
+                TcpPort = TcpPort,
+                ShowHex = ShowHex,
+                TxHexMode = TxHexMode,
+                TxLineEndingIndex = TxLineEndingIndex,
+                AutoReconnect = AutoReconnect,
+                SendHistory = SendHistory.Take(MaxSendHistory).Select(h => new SendHistoryDto(h.Content, h.IsHex)).ToList(),
+
                 ShowFramesPanel = ShowFramesPanel,
                 ShowWavePanel = ShowWavePanel,
                 WaveFollow = WaveFollow,
@@ -2308,8 +2832,7 @@ public partial class MainViewModel : ObservableObject, IDisposable
                 UiFontFamily = ap.UiFontFamily,
                 UiFontSize = ap.UiFontSize,
             };
-            File.WriteAllText(UiSettingsPath,
-                JsonSerializer.Serialize(payload, new JsonSerializerOptions { WriteIndented = true }));
+            ConfigStorage.WriteJsonAtomic(UiSettingsPath, payload);
         }
         catch (Exception ex)
         {
@@ -2581,6 +3104,31 @@ public partial class MainViewModel : ObservableObject, IDisposable
         FieldPlotsRendered?.Invoke(this, EventArgs.Empty);
     }
 
+    /// <summary>仅清空图表采样数据（时序图物理边沿 + 字段曲线点集），保留全部曲线配置与调试接收区。</summary>
+    [RelayCommand]
+    private void ClearChartData()
+    {
+        AppLog.Info("清空图表采样数据（保留曲线配置）");
+        lock (_plotLock)
+        {
+            foreach (var p in FieldPlots)
+                p.Pts.Clear();
+        }
+        lock (_waveLock)
+        {
+            _rxEdges.Clear();
+            _txEdges.Clear();
+            _rxPrevLevel = 1;
+            _txPrevLevel = 1;
+            _rxLastEndSec = 0;
+            _txLastEndSec = 0;
+        }
+        _waveStart = DateTime.Now;
+        StatusText = "已清空图表采样数据（曲线配置已保留）";
+        WaveRendered?.Invoke(this, EventArgs.Empty);
+        FieldPlotsRendered?.Invoke(this, EventArgs.Empty);
+    }
+
     // ---------- 日志 ----------
 
     [RelayCommand]
@@ -2589,15 +3137,17 @@ public partial class MainViewModel : ObservableObject, IDisposable
         var dlg = new Microsoft.Win32.SaveFileDialog
         {
             Title = "选择日志保存位置",
-            Filter = "文本文件 (*.txt)|*.txt|所有文件 (*.*)|*.*",
+            Filter = "日志文件 (*.log)|*.log|文本文件 (*.txt)|*.txt|所有文件 (*.*)|*.*",
             FileName = System.IO.Path.GetFileName(LogFilePath),
         };
         if (dlg.ShowDialog() != true) return;
 
         LogFilePath = dlg.FileName;
+        _customLogPathPending = true;
         AppLog.Info($"会话数据日志路径变更：{LogFilePath}");
         if (LogEnabled)
         {
+            _customLogPathPending = false;
             StartLogging();
             StatusText = $"日志写入中: {LogFilePath}";
         }
@@ -2635,14 +3185,11 @@ public partial class MainViewModel : ObservableObject, IDisposable
     {
         try
         {
-            _logger.Open(LogFilePath);
-            _logger.WriteLine($"===== Serial Tool 会话 {DateTime.Now:yyyy-MM-dd HH:mm:ss} =====");
-            var existing = CaptureRxText?.Invoke();
-            if (!string.IsNullOrEmpty(existing))
-            {
-                _logger.Write(existing.Replace("\r\n", Environment.NewLine));
-                if (!existing.EndsWith("\n")) _logger.WriteLine("");
-            }
+            _logger.Open(LogFilePath, append: false);
+            _logger.WriteLine($"===== Serial Tool 会话 {DateTime.Now:yyyy-MM-dd HH:mm:ss} | {BuildCurrentTargetDesc()} =====");
+            // 始终从全量未过滤缓冲 _lines 倾倒历史，确保与视图过滤状态彻底解耦
+            foreach (var item in _lines)
+                _logger.WriteLine(FormatLine(item));
             AppLog.Info($"会话数据日志开启：{LogFilePath}");
         }
         catch (Exception ex)
@@ -2761,6 +3308,35 @@ public partial class MainViewModel : ObservableObject, IDisposable
         FieldPlotsRendered?.Invoke(this, EventArgs.Empty);
     }
 
+    partial void OnRxFilterTextChanged(string value)
+    {
+        if (!_clearingFilter && !string.IsNullOrWhiteSpace(value) && !FilterEnabled)
+        {
+            _filterAutoEnabled = true;
+            FilterEnabled = true;
+        }
+    }
+
+    /// <summary>清空过滤词并复位过滤开关（仅触发一次全量恢复渲染）。</summary>
+    [RelayCommand]
+    public void ClearFilter()
+    {
+        var wasFiltering = FilterEnabled;
+        _clearingFilter = true;
+        try
+        {
+            FilterEnabled = false;
+            RxFilterText = string.Empty;
+        }
+        finally
+        {
+            _clearingFilter = false;
+            _filterAutoEnabled = false;
+        }
+        if (!wasFiltering)
+            UpdateRxLineStats();
+    }
+
     private void UpdateRxLineStats()
     {
         var total = _lines.Count;
@@ -2771,10 +3347,14 @@ public partial class MainViewModel : ObservableObject, IDisposable
             var vis = 0;
             foreach (var it in _lines)
                 if (PassFilter(it)) vis++;
+            FilteredRxCount = vis;
+            IsFilterNoMatch = total > 0 && vis == 0;
             RxLineCountText = $"{vis} / {total} 行";
         }
         else
         {
+            FilteredRxCount = total;
+            IsFilterNoMatch = false;
             RxLineCountText = $"{total} 行";
         }
     }
@@ -3054,19 +3634,42 @@ public partial class MainViewModel : ObservableObject, IDisposable
     {
         // 热切换过程中旧后端若产生残余异常事件，忽略非当前活跃后端
         if (!ReferenceEquals(sender, _active)) return;
-        AppLog.Error($"后端错误中断（{(sender as IBusBackend)?.Name ?? "未知"}，{_activeDesc}）：{msg}");
+        var failed = sender as IBusBackend;
+        var wasSerial = ReferenceEquals(sender, _serialBackend);
+        var lostPort = wasSerial
+            ? (_activeSerialPortId ?? _serialBackend.CurrentConfig?.PortName ?? SelectedDevice?.Id)
+            : null;
+
+        AppLog.Error($"后端错误中断（{failed?.Name ?? "未知"}，{_activeDesc}）：{msg}");
+
+        // 后台安全释放已失效连接句柄（规避拔线后 Windows 残留僵尸 COM 口）
+        if (failed is not null)
+            _ = Task.Run(() => { try { failed.Close(); } catch { /* 忽略已断句柄关闭异常 */ } });
+
         Dispatch(() =>
         {
             if (!ReferenceEquals(sender, _active)) return;
             FlushAssemblerIntoQueue();
             _active = null;
+            _activeSerialPortId = null;
             _activeTcpEndpoint = null;
             _activeSshEndpoint = null;
             IsPortOpen = false;
             OnLinkClosed();
             UpdateConnPill();
             EmitSystemLine(msg, isError: true);
-            StatusText = msg;
+
+            if (wasSerial && AutoReconnect && !string.IsNullOrWhiteSpace(lostPort))
+            {
+                _pendingReconnectPortId = lostPort;
+                ShowHotHint($"等待 {lostPort} 重现自动重连…", isBusy: true, autoClearMs: 0);
+                StatusText = $"{msg}（等待 {lostPort} 重现后自动重连…）";
+            }
+            else
+            {
+                _pendingReconnectPortId = null;
+                StatusText = msg;
+            }
         });
     }
 
@@ -3090,8 +3693,14 @@ public partial class MainViewModel : ObservableObject, IDisposable
             case nameof(SelectedDevice) or nameof(TcpHost) or nameof(TcpPort):
                 TogglePortCommand.NotifyCanExecuteChanged();
                 break;
-            case nameof(TxInput) or nameof(TxHexMode):
+            case nameof(TxInput):
+                if (!_applyingHistory)
+                    _historyCursor = -1;
                 UpdateTxValidation();
+                break;
+            case nameof(TxHexMode):
+                UpdateTxValidation();
+                if (!_loadingSettings) SaveUiSettings();
                 break;
             case nameof(SelectedFrame):
                 RemoveSelectedFrameCommand.NotifyCanExecuteChanged();
@@ -3102,14 +3711,31 @@ public partial class MainViewModel : ObservableObject, IDisposable
             case nameof(SelectedReply):
                 RemoveSelectedReplyCommand.NotifyCanExecuteChanged();
                 break;
-            case nameof(ShowHex) or nameof(ShowTimestamp) or nameof(RxFilterText) or nameof(FilterEnabled)
-                or nameof(TxColorHex) or nameof(RxColorHex):
+            case nameof(RxFilterText):
+                if (_filterAutoEnabled)
+                {
+                    _filterAutoEnabled = false;
+                    break;
+                }
+                if (!FilterEnabled) break;
+                UpdateRxLineStats();
+                RxRendered?.Invoke(this, new RxRender(RxRenderKind.Full, BuildFullSegs()));
+                break;
+            case nameof(ShowHex):
+                if (!_loadingSettings) SaveUiSettings();
+                UpdateRxLineStats();
+                RxRendered?.Invoke(this, new RxRender(RxRenderKind.Full, BuildFullSegs()));
+                break;
+            case nameof(ShowTimestamp) or nameof(FilterEnabled) or nameof(TxColorHex) or nameof(RxColorHex):
                 UpdateRxLineStats();
                 RxRendered?.Invoke(this, new RxRender(RxRenderKind.Full, BuildFullSegs()));
                 break;
             case nameof(LogEnabled):
                 if (LogEnabled)
                 {
+                    if (!_customLogPathPending)
+                        LogFilePath = BuildFreshLogPath(System.IO.Path.GetDirectoryName(LogFilePath));
+                    _customLogPathPending = false;
                     StartLogging();
                     if (LogEnabled)
                         StatusText = $"日志写入中: {LogFilePath}";
@@ -3127,9 +3753,15 @@ public partial class MainViewModel : ObservableObject, IDisposable
     public void Dispose()
     {
         Services.Appearance.Instance.PropertyChanged -= OnAppearancePropertyChanged;
+        Services.Appearance.Instance.BatchCommitted -= OnAppearanceCommitted;
+        Services.Appearance.Instance.LivePreviewCommitted -= OnAppearanceCommitted;
         _flushTimer.Stop();
         _cyclicTimer.Stop();
         _hotHintTimer.Stop();
+        var active = _active;
+        _active = null;
+        _activeSerialPortId = null;
+        try { active?.Close(); } catch { /* 退出期忽略 */ }
         _serialBackend.Dispose();
         _tcpBackend.Dispose();
         _sshBackend.Dispose();

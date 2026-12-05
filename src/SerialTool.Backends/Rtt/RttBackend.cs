@@ -1,3 +1,5 @@
+using System.Threading.Channels;
+
 namespace SerialTool.Backends.Rtt;
 
 /// <summary>RTT 连接参数。Interface：0=SWD，1=JTAG；SerialNumber=null 取默认 USB 探针；
@@ -28,15 +30,21 @@ public sealed class RttBackend : IRttBackend
     private static readonly object ActiveLock = new();
     private static RttBackend? _active;
 
-    private JLinkNative? _jlink;
+    private volatile JLinkNative? _jlink;
     private Thread? _readThread;
+    private Thread? _writeThread;
+    private volatile Channel<byte[]>? _writeChannel;
+    private CancellationTokenSource? _writeCts;
     private volatile bool _running;
     private int _closed; // Interlocked 幂等位：UI 关标签与读线程自关闭可能并发调 Close
+    private int _writeWarned;     // 目标不读下行缓冲/写错误时每段仅告警一次
+    private int _writeDropWarned; // 发送队列满丢弃时每段仅告警一次
     private int _channel;
 
     private const int ReadBufSize = 4096;
     private const int IdlePollMs = 10;        // 空闲轮询：RTT 目标通常毫秒级打印，10ms 聚合够低延迟也不空转
-    private const int WriteTimeoutMs = 2000;  // 目标持续不读下行缓冲的判定窗口
+    private const int WriteQueueCapacity = 64; // 有界异步发送队列容量：防止目标不消费下行缓冲时内存无限增长
+    private const int WriteTimeoutMs = 2000;  // 后台写线程判定目标持续不读下行缓冲的窗口（绝不阻塞调用线程）
     private const int WriteRetrySleepMs = 10;
     private const int JoinTimeoutMs = 1500;
 
@@ -146,10 +154,30 @@ public sealed class RttBackend : IRttBackend
             throw;
         }
 
+        var writeChannel = Channel.CreateBounded<byte[]>(new BoundedChannelOptions(WriteQueueCapacity)
+        {
+            SingleReader = true,
+            SingleWriter = false,
+            FullMode = BoundedChannelFullMode.Wait,
+        });
+        var writeCts = new CancellationTokenSource();
+
         _jlink = jlink;
         _channel = cfg.Channel;
+        _writeChannel = writeChannel;
+        _writeCts = writeCts;
+        _writeWarned = 0;
+        _writeDropWarned = 0;
         _closed = 0;
         _running = true;
+
+        _writeThread = new Thread(() => WriteLoop(jlink, writeChannel.Reader, writeCts.Token))
+        {
+            IsBackground = true,
+            Name = $"RttWrite:{cfg.Device}",
+        };
+        _writeThread.Start();
+
         _readThread = new Thread(ReadLoop)
         {
             IsBackground = true,
@@ -160,32 +188,19 @@ public sealed class RttBackend : IRttBackend
 
     public void Write(ReadOnlySpan<byte> data)
     {
-        var jlink = _jlink;
-        if (!_running || jlink is null)
+        var ch = _writeChannel;
+        if (!_running || _jlink is null || ch is null)
             throw new InvalidOperationException("RTT 未连接");
+        if (data.IsEmpty)
+            return;
+
+        // 非阻塞入队：绝不在调用线程（含 WPF UI 线程）执行 Thread.Sleep 退避；
+        // 目标固件长期不消费 RTT 下行缓冲时由后台写线程异步退避与丢弃，队列满则快速丢弃并温和告警一次。
         var arr = data.ToArray();
-        var deadline = Environment.TickCount64 + WriteTimeoutMs;
-        var sent = 0;
-        while (sent < arr.Length)
+        if (!ch.Writer.TryWrite(arr))
         {
-            int n;
-            lock (jlink.Gate)
-            {
-                if (!_running)
-                    throw new IOException("RTT 已断开");
-                unsafe { fixed (byte* p = &arr[sent]) n = jlink.RttWrite(_channel, p, arr.Length - sent); }
-            }
-            if (n < 0)
-                throw new IOException($"RTT 写入失败（{Describe(n)}）");
-            if (n > 0)
-            {
-                sent += n;
-                continue; // 部分写：推进后立即续写
-            }
-            // n == 0：目标机下行缓冲满（目标不读输入是常态故障而非偶发）——锁外退避重试
-            if (Environment.TickCount64 > deadline)
-                throw new IOException("RTT 写入超时：目标机持续未读取下行缓冲（固件未消费 RTT 输入？）");
-            Thread.Sleep(WriteRetrySleepMs);
+            if (Interlocked.Exchange(ref _writeDropWarned, 1) == 0)
+                JLinkLog?.Invoke("RTT 发送队列已满（目标机持续未读取下行缓冲），已丢弃溢出数据");
         }
     }
 
@@ -194,9 +209,33 @@ public sealed class RttBackend : IRttBackend
         if (Interlocked.Exchange(ref _closed, 1) == 1)
             return; // 幂等：UI 关标签 / 读线程自关闭 / Dispose 可能并发
         _running = false;
+
+        var ch = _writeChannel;
+        _writeChannel = null;
+        ch?.Writer.TryComplete();
+
+        var cts = _writeCts;
+        _writeCts = null;
+        if (cts is not null)
+        {
+            try { cts.Cancel(); } catch { }
+        }
+
+        var wt = _writeThread;
+        if (wt is not null && !ReferenceEquals(wt, Thread.CurrentThread))
+            wt.Join(JoinTimeoutMs);
+        _writeThread = null;
+
+        if (cts is not null && (wt is null || !wt.IsAlive))
+        {
+            try { cts.Dispose(); } catch { }
+        }
+
         var t = _readThread;
         if (t is not null && !ReferenceEquals(t, Thread.CurrentThread))
             t.Join(JoinTimeoutMs); // 读线程自己调 Close（探针拔出自恢复）时跳过 Join
+        _readThread = null;
+
         lock (ActiveLock)
         {
             if (ReferenceEquals(_active, this))
@@ -214,10 +253,87 @@ public sealed class RttBackend : IRttBackend
             }
         }
         _jlink = null;
-        _readThread = null;
     }
 
     public void Dispose() => Close();
+
+    private void WriteLoop(JLinkNative jlink, ChannelReader<byte[]> reader, CancellationToken ct)
+    {
+        try
+        {
+            while (!ct.IsCancellationRequested && _running)
+            {
+                if (!reader.WaitToReadAsync(ct).AsTask().GetAwaiter().GetResult())
+                    break;
+
+                while (reader.TryRead(out var arr))
+                {
+                    if (ct.IsCancellationRequested || !_running)
+                        return;
+
+                    if (!WriteChunkWithTimeout(jlink, arr, ct))
+                    {
+                        // 目标持续未消费下行缓冲：排空积压队列，避免后台连续重复超时
+                        while (reader.TryRead(out _)) { }
+                        break;
+                    }
+                }
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            // Close() 正常取消退出
+        }
+        catch (Exception ex)
+        {
+            if (_running && Interlocked.Exchange(ref _writeWarned, 1) == 0)
+                JLinkLog?.Invoke($"RTT 后台发送异常：{ex.Message}");
+        }
+    }
+
+    private bool WriteChunkWithTimeout(JLinkNative jlink, byte[] arr, CancellationToken ct)
+    {
+        var deadline = Environment.TickCount64 + WriteTimeoutMs;
+        var sent = 0;
+        while (sent < arr.Length)
+        {
+            if (ct.IsCancellationRequested || !_running)
+                return false;
+
+            int n;
+            lock (jlink.Gate)
+            {
+                if (!_running)
+                    return false;
+                unsafe { fixed (byte* p = &arr[sent]) n = jlink.RttWrite(_channel, p, arr.Length - sent); }
+            }
+
+            if (n < 0)
+            {
+                if (_running && Interlocked.Exchange(ref _writeWarned, 1) == 0)
+                    JLinkLog?.Invoke($"RTT 写入失败（{Describe(n)}）");
+                return false;
+            }
+            if (n > 0)
+            {
+                sent += n;
+                Volatile.Write(ref _writeWarned, 0);
+                Volatile.Write(ref _writeDropWarned, 0);
+                continue; // 部分写：推进后立即续写
+            }
+
+            // n == 0：目标机下行缓冲满（目标不读输入是常态故障而非偶发）——在后台线程可取消退避重试
+            if (Environment.TickCount64 > deadline)
+            {
+                if (Interlocked.Exchange(ref _writeWarned, 1) == 0)
+                    JLinkLog?.Invoke("RTT 写入超时：目标机持续未读取下行缓冲（固件未消费 RTT 输入？），已丢弃本次待发数据");
+                return false;
+            }
+            if (ct.WaitHandle.WaitOne(WriteRetrySleepMs))
+                return false; // Close() 已取消
+        }
+        return true;
+    }
 
     private void ReadLoop()
     {
@@ -241,10 +357,11 @@ public sealed class RttBackend : IRttBackend
             }
             if (n < 0)
             {
-                // 探针拔出/目标断电：报中断并自关闭（Close 的 ReferenceEquals 分支跳过 Join）
-                if (_running)
-                    ErrorOccurred?.Invoke(this, $"J-Link 连接中断（{Describe(n)}）");
+                // 探针拔出/目标断电：先自关闭释放槽位与写线程，再报中断（Close 的 ReferenceEquals 分支跳过读线程 Join）
+                var notify = _running;
                 Close();
+                if (notify)
+                    ErrorOccurred?.Invoke(this, $"J-Link 连接中断（{Describe(n)}）");
                 return;
             }
             Thread.Sleep(IdlePollMs);

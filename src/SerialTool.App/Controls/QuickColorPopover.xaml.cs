@@ -16,6 +16,7 @@ public partial class QuickColorPopover : UserControl
     private bool _syncing;
     private bool _draggingSv;
     private bool _draggingHue;
+    private bool _inLivePreview;
     private string _defaultHex = "#007AFF";
     private Action<string>? _onColorChanged;
     private Action? _onClosed;
@@ -225,9 +226,24 @@ public partial class QuickColorPopover : UserControl
         SyncControlsFromHsv(emit: true);
     }
 
+    private void StartLivePreview()
+    {
+        if (_inLivePreview) return;
+        _inLivePreview = true;
+        Appearance.Instance.BeginLivePreview();
+    }
+
+    private void FinishLivePreview()
+    {
+        if (!_inLivePreview) return;
+        _inLivePreview = false;
+        Appearance.Instance.EndLivePreview();
+    }
+
     private void Sv_MouseDown(object sender, MouseButtonEventArgs e)
     {
         _draggingSv = true;
+        StartLivePreview();
         SvStage.CaptureMouse();
         UpdateSvFromPoint(e.GetPosition(SvArea));
     }
@@ -242,11 +258,20 @@ public partial class QuickColorPopover : UserControl
         if (!_draggingSv) return;
         _draggingSv = false;
         SvStage.ReleaseMouseCapture();
+        FinishLivePreview();
+    }
+
+    private void Sv_LostMouseCapture(object sender, MouseEventArgs e)
+    {
+        if (!_draggingSv) return;
+        _draggingSv = false;
+        FinishLivePreview();
     }
 
     private void Hue_MouseDown(object sender, MouseButtonEventArgs e)
     {
         _draggingHue = true;
+        StartLivePreview();
         HueStage.CaptureMouse();
         UpdateHueFromPoint(e.GetPosition(HueArea));
     }
@@ -261,6 +286,14 @@ public partial class QuickColorPopover : UserControl
         if (!_draggingHue) return;
         _draggingHue = false;
         HueStage.ReleaseMouseCapture();
+        FinishLivePreview();
+    }
+
+    private void Hue_LostMouseCapture(object sender, MouseEventArgs e)
+    {
+        if (!_draggingHue) return;
+        _draggingHue = false;
+        FinishLivePreview();
     }
 
     private void HexBox_TextChanged(object sender, TextChangedEventArgs e)
@@ -291,7 +324,13 @@ public partial class QuickColorPopover : UserControl
 
     private void Close_Click(object sender, RoutedEventArgs e) => HostPopup.IsOpen = false;
 
-    private void HostPopup_Closed(object? sender, EventArgs e) => _onClosed?.Invoke();
+    private void HostPopup_Closed(object? sender, EventArgs e)
+    {
+        _draggingSv = false;
+        _draggingHue = false;
+        FinishLivePreview();
+        _onClosed?.Invoke();
+    }
 
     internal static (double H, double S, double V) RgbToHsv(Color c)
     {

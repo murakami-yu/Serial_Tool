@@ -1103,7 +1103,24 @@ public class TerminalView : Grid
     {
         var text = _terminal.Selection.GetSelectionText();
         if (!string.IsNullOrEmpty(text))
-            Clipboard.SetText(text);
+        {
+            for (var attempt = 0; attempt < 3; attempt++)
+            {
+                try
+                {
+                    Clipboard.SetText(text);
+                    break;
+                }
+                catch (Exception) when (attempt < 2)
+                {
+                    System.Threading.Thread.Sleep(20);
+                }
+                catch (Exception ex)
+                {
+                    AppLog.Warn("终端复制写入剪贴板失败（剪贴板被其他进程占用）", ex);
+                }
+            }
+        }
         // 复制后清除选区（Windows Terminal / xterm.js 惯例）：引擎不会因新输出自动清选区，
         // 留着会让后续 Ctrl+C 永远进复制分支、再也发不出 ^C（实测 GetSelectionText 对零宽
         // 选区也返回非空字符，光靠"空文本"判断挡不住）

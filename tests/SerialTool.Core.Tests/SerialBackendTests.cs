@@ -32,6 +32,15 @@ public class SerialBackendTests
 
         // 未打开时 Write 抛 InvalidOperationException
         Assert.Throws<InvalidOperationException>(() => backend.Write(new byte[] { 0x01 }));
+
+        // 未打开时重复写控制引脚与多次 Close/Dispose 均幂等安全
+        backend.RtsEnabled = true;
+        backend.DtrEnabled = true;
+        Assert.False(backend.RtsEnabled);
+        Assert.False(backend.DtrEnabled);
+        backend.Close();
+        backend.Dispose();
+        backend.Close();
     }
 
     [Fact]

@@ -959,6 +959,19 @@ public partial class ChartViewPanel : UserControl, IDisposable
         }), DispatcherPriority.Background);
     }
 
+    /// <summary>清空全部曲线配置规则（需二次确认，防止误把「清配置」当「清数据」）。</summary>
+    private void ClearPlotConfigs_Click(object sender, RoutedEventArgs e)
+    {
+        if (_vm.FieldPlots.Count == 0) return;
+        var owner = Window.GetWindow(this);
+        var msg = $"确定清空全部 {_vm.FieldPlots.Count} 条曲线配置规则？此操作不可撤销。";
+        var res = owner is not null
+            ? MessageBox.Show(owner, msg, "清空曲线配置", MessageBoxButton.OKCancel, MessageBoxImage.Warning, MessageBoxResult.Cancel)
+            : MessageBox.Show(msg, "清空曲线配置", MessageBoxButton.OKCancel, MessageBoxImage.Warning, MessageBoxResult.Cancel);
+        if (res == MessageBoxResult.OK)
+            _vm.ClearPlotsCommand.Execute(null);
+    }
+
     /// <summary>曲线颜色圆点点击：打开 HSV 取色浮层实时编辑曲线颜色（不清空历史点集）。</summary>
     private void CurveSwatch_Click(object sender, RoutedEventArgs e)
     {

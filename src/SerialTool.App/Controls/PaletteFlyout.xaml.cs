@@ -1,4 +1,5 @@
 using System.ComponentModel;
+using System.Diagnostics;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
@@ -23,6 +24,8 @@ public partial class PaletteFlyout : UserControl
     private bool _syncing;
     private bool _draggingSv;
     private bool _draggingHue;
+    private bool _inLivePreview;
+    private long _closedTick;
 
     public bool IsOpen => HostPopup.IsOpen;
 
@@ -84,6 +87,9 @@ public partial class PaletteFlyout : UserControl
             HostPopup.IsOpen = false;
             return;
         }
+        // StaysOpen=False 在点击触发按钮按下瞬间刚收起浮层时，避免 Click 紧接着重新弹开
+        if (Environment.TickCount64 - _closedTick < 180)
+            return;
         HostPopup.PlacementTarget = anchor;
         HostPopup.HorizontalOffset = anchor.ActualWidth - 404;
         HostPopup.IsOpen = true;
@@ -104,8 +110,26 @@ public partial class PaletteFlyout : UserControl
 
     private void HostPopup_Closed(object? sender, EventArgs e)
     {
+        _closedTick = Environment.TickCount64;
+        _draggingSv = false;
+        _draggingHue = false;
+        FinishLivePreview();
         FontMenuPopup.IsOpen = false;
         OpenStateChanged?.Invoke(this, false);
+    }
+
+    private void StartLivePreview()
+    {
+        if (_inLivePreview) return;
+        _inLivePreview = true;
+        Appearance.Instance.BeginLivePreview();
+    }
+
+    private void FinishLivePreview()
+    {
+        if (!_inLivePreview) return;
+        _inLivePreview = false;
+        Appearance.Instance.EndLivePreview();
     }
 
     private void OnAppearancePropertyChanged(object? sender, PropertyChangedEventArgs e)
@@ -627,6 +651,7 @@ public partial class PaletteFlyout : UserControl
     private void Sv_MouseDown(object sender, MouseButtonEventArgs e)
     {
         _draggingSv = true;
+        StartLivePreview();
         SvStage.CaptureMouse();
         UpdateSvFromPoint(e.GetPosition(SvArea));
     }
@@ -641,11 +666,20 @@ public partial class PaletteFlyout : UserControl
         if (!_draggingSv) return;
         _draggingSv = false;
         SvStage.ReleaseMouseCapture();
+        FinishLivePreview();
+    }
+
+    private void Sv_LostMouseCapture(object sender, MouseEventArgs e)
+    {
+        if (!_draggingSv) return;
+        _draggingSv = false;
+        FinishLivePreview();
     }
 
     private void Hue_MouseDown(object sender, MouseButtonEventArgs e)
     {
         _draggingHue = true;
+        StartLivePreview();
         HueStage.CaptureMouse();
         UpdateHueFromPoint(e.GetPosition(HueArea));
     }
@@ -660,6 +694,14 @@ public partial class PaletteFlyout : UserControl
         if (!_draggingHue) return;
         _draggingHue = false;
         HueStage.ReleaseMouseCapture();
+        FinishLivePreview();
+    }
+
+    private void Hue_LostMouseCapture(object sender, MouseEventArgs e)
+    {
+        if (!_draggingHue) return;
+        _draggingHue = false;
+        FinishLivePreview();
     }
 
     private void HexBox_TextChanged(object sender, TextChangedEventArgs e)
@@ -688,6 +730,19 @@ public partial class PaletteFlyout : UserControl
         RefreshTokenChipSwatches();
         RefreshPresetAndRingHighlights();
         LoadActiveTokenToPicker();
+    }
+
+    private void OpenLogsDir_Click(object sender, RoutedEventArgs e)
+    {
+        try
+        {
+            Process.Start(new ProcessStartInfo(AppLog.Dir) { UseShellExecute = true });
+            Close();
+        }
+        catch (Exception ex)
+        {
+            AppLog.Warn("打开日志目录失败", ex);
+        }
     }
 
     private void ResetAll_Click(object sender, RoutedEventArgs e)

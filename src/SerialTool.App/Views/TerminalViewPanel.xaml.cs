@@ -58,6 +58,7 @@ public partial class TerminalViewPanel : UserControl, IDisposable
     private TextBlock? _mainOverlayHint;
 
     private bool _disposed;
+    private bool _telnetConnecting;
     private UIElement? _popupTarget;
     private long _popupClosedTick;
     private long _savePopupClosedTick;
@@ -230,7 +231,7 @@ public partial class TerminalViewPanel : UserControl, IDisposable
 
         var live = s.IsMain
             ? _vm.IsPortOpen
-            : s.Backend is { IsOpen: true } && string.IsNullOrEmpty(s.Status);
+            : !s.IsDisconnected && s.Backend is { IsOpen: true } && string.IsNullOrEmpty(s.Status);
 
         StatusLedGlow.Visibility = live ? Visibility.Visible : Visibility.Collapsed;
         StatusLedDot.SetResourceReference(Shape.FillProperty, live ? "OkBrush" : "MutedBrush");
@@ -618,8 +619,11 @@ public partial class TerminalViewPanel : UserControl, IDisposable
                 StatusSizeText.Text = $"{cols}×{rows}";
         };
 
-        if (session.Backend is { } backend)
-            backend.ErrorOccurred += (_, _) => Dispatcher.BeginInvoke(UpdateToolbarAndStatus);
+        session.StatusChanged += () =>
+        {
+            if (!_disposed)
+                Dispatcher.BeginInvoke(UpdateToolbarAndStatus);
+        };
 
         var contentRoot = new Grid
         {
@@ -1273,14 +1277,15 @@ public partial class TerminalViewPanel : UserControl, IDisposable
         catch (Exception ex)
         {
             AppLog.Warn($"独立 SSH 会话连接失败：{req.User}@{req.Host}:{req.Port}", ex);
-            session.Dispose();
-            ShowMessage($"连接失败：{ex.Message}", "新建 SSH 会话", MessageBoxImage.Warning);
+            DisposeSessionAsync(session);
+            if (!_disposed)
+                ShowMessage($"连接失败：{ex.Message}", "新建 SSH 会话", MessageBoxImage.Warning);
             return;
         }
 
         if (_disposed)
         {
-            session.Dispose();
+            DisposeSessionAsync(session);
             return;
         }
 
@@ -1291,8 +1296,14 @@ public partial class TerminalViewPanel : UserControl, IDisposable
         SelectTab(tab);
     }
 
-    private void OpenTelnetDialog(SavedSession? prefill)
+    private async void OpenTelnetDialog(SavedSession? prefill)
     {
+        if (_telnetConnecting)
+        {
+            ShowMessage("正在建立 Telnet 连接，请稍候完成后再试", "新建 Telnet 会话", MessageBoxImage.Information);
+            return;
+        }
+
         var dlg = new TelnetConnectDialog() { Owner = OwnerWindow };
         if (prefill is not null)
             dlg.Prefill(prefill);
@@ -1309,15 +1320,29 @@ public partial class TerminalViewPanel : UserControl, IDisposable
         var backend = new Backends.Telnet.TelnetBackend();
         var view = new TerminalView();
         var session = TerminalSession.Telnet(backend, view, $"telnet {req.Host}:{req.Port}");
+
+        _telnetConnecting = true;
         try
         {
-            backend.Open(new Backends.Telnet.TelnetConfig(req.Host, req.Port));
+            var cfg = new Backends.Telnet.TelnetConfig(req.Host, req.Port);
+            await Task.Run(() => backend.Open(cfg));
         }
         catch (Exception ex)
         {
             AppLog.Warn($"独立 Telnet 会话连接失败：{req.Host}:{req.Port}", ex);
-            session.Dispose();
-            ShowMessage($"连接失败：{ex.Message}", "新建 Telnet 会话", MessageBoxImage.Warning);
+            DisposeSessionAsync(session);
+            if (!_disposed)
+                ShowMessage($"连接失败：{ex.Message}", "新建 Telnet 会话", MessageBoxImage.Warning);
+            return;
+        }
+        finally
+        {
+            _telnetConnecting = false;
+        }
+
+        if (_disposed)
+        {
+            DisposeSessionAsync(session);
             return;
         }
 
@@ -1364,14 +1389,15 @@ public partial class TerminalViewPanel : UserControl, IDisposable
         catch (Exception ex)
         {
             AppLog.Warn($"独立 RTT 会话连接失败：{req.Device}", ex);
-            session.Dispose();
-            ShowMessage($"连接失败：{ex.Message}", "新建 RTT 会话", MessageBoxImage.Warning);
+            DisposeSessionAsync(session);
+            if (!_disposed)
+                ShowMessage($"连接失败：{ex.Message}", "新建 RTT 会话", MessageBoxImage.Warning);
             return;
         }
 
         if (_disposed)
         {
-            session.Dispose();
+            DisposeSessionAsync(session);
             return;
         }
 
@@ -1380,6 +1406,16 @@ public partial class TerminalViewPanel : UserControl, IDisposable
         var info = $"{snPart} · {ifaceName} {req.SpeedKhz} kHz · 通道 {req.Channel} · {cbDesc}";
         var tab = AddTab(session, SessionKind.Rtt, closable: true, () => info, saveTpl);
         SelectTab(tab);
+    }
+
+    private static void DisposeSessionAsync(TerminalSession session)
+    {
+        session.DisposeView();
+        _ = Task.Run(() =>
+        {
+            try { session.DisposeBackend(); }
+            catch { }
+        });
     }
 
     private void CloseTab(TerminalSession session)
@@ -1394,7 +1430,6 @@ public partial class TerminalViewPanel : UserControl, IDisposable
         _tabs.RemoveAt(idx);
         TabStrip.Children.Remove(tab.TabRoot);
         TermViewsHost.Children.Remove(tab.ContentRoot);
-        session.Dispose();
 
         if (wasActive)
         {
@@ -1414,6 +1449,9 @@ public partial class TerminalViewPanel : UserControl, IDisposable
             RefreshAllTabVisuals();
             UpdateToolbarAndStatus();
         }
+
+        // 先移除 UI 标签并在 UI 线程释放视图资源，再将后端断开与 Thread.Join 卸载至后台线程
+        DisposeSessionAsync(session);
     }
 
     // ---------- 生命周期回收 ----------

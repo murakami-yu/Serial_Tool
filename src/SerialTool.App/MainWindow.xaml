@@ -344,6 +344,81 @@
                 </Trigger>
             </Style.Triggers>
         </Style>
+
+        <!-- 接收区右下角浮动「回到底部」胶囊按钮 -->
+        <Style x:Key="RxJumpBottomBtnStyle" TargetType="Button">
+            <Setter Property="Height" Value="30"/>
+            <Setter Property="Padding" Value="12,0"/>
+            <Setter Property="Background" Value="{DynamicResource PopBgBrush}"/>
+            <Setter Property="Foreground" Value="{DynamicResource TextBrush}"/>
+            <Setter Property="BorderBrush" Value="{DynamicResource ControlBorderBrush}"/>
+            <Setter Property="BorderThickness" Value="1"/>
+            <Setter Property="FontSize" Value="12"/>
+            <Setter Property="FontWeight" Value="Medium"/>
+            <Setter Property="Cursor" Value="Hand"/>
+            <Setter Property="FocusVisualStyle" Value="{x:Null}"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="Button">
+                        <Border x:Name="Bd" CornerRadius="15"
+                                Background="{TemplateBinding Background}"
+                                BorderBrush="{TemplateBinding BorderBrush}"
+                                BorderThickness="{TemplateBinding BorderThickness}"
+                                Padding="{TemplateBinding Padding}"
+                                SnapsToDevicePixels="True">
+                            <Border.Effect>
+                                <DropShadowEffect Color="#000000" Opacity="0.16" BlurRadius="14" ShadowDepth="3"/>
+                            </Border.Effect>
+                            <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"
+                                              TextElement.Foreground="{TemplateBinding Foreground}"/>
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter TargetName="Bd" Property="Background" Value="{DynamicResource TintBgBrush}"/>
+                                <Setter TargetName="Bd" Property="BorderBrush" Value="{DynamicResource AccentBrush}"/>
+                                <Setter Property="Foreground" Value="{DynamicResource TintTextBrush}"/>
+                            </Trigger>
+                            <Trigger Property="IsPressed" Value="True">
+                                <Setter TargetName="Bd" Property="Opacity" Value="0.84"/>
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+
+        <!-- 发送历史浮层条目按钮 -->
+        <Style x:Key="TxHistoryItemStyle" TargetType="Button">
+            <Setter Property="Background" Value="Transparent"/>
+            <Setter Property="Foreground" Value="{DynamicResource TextBrush}"/>
+            <Setter Property="BorderThickness" Value="0"/>
+            <Setter Property="Padding" Value="8,6"/>
+            <Setter Property="MinWidth" Value="0"/>
+            <Setter Property="MinHeight" Value="0"/>
+            <Setter Property="HorizontalContentAlignment" Value="Stretch"/>
+            <Setter Property="Cursor" Value="Hand"/>
+            <Setter Property="FocusVisualStyle" Value="{x:Null}"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="Button">
+                        <Border x:Name="Bd" CornerRadius="8"
+                                Background="{TemplateBinding Background}"
+                                Padding="{TemplateBinding Padding}"
+                                SnapsToDevicePixels="True">
+                            <ContentPresenter HorizontalAlignment="Stretch" VerticalAlignment="Center"/>
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter TargetName="Bd" Property="Background" Value="{DynamicResource FillBrush}"/>
+                            </Trigger>
+                            <Trigger Property="IsPressed" Value="True">
+                                <Setter TargetName="Bd" Property="Background" Value="{DynamicResource Fill2Brush}"/>
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
     </Window.Resources>
 
     <Border Style="{StaticResource WindowFrameStyle}">
@@ -625,8 +700,8 @@
                                                                   IsLive="{Binding IsPortOpen}"
                                                                   Margin="0,0,0,9"/>
 
-                                            <!-- 固定等高表单区（MinHeight=178，保证 串口/TCP/SSH 三模式切换零弹动） -->
-                                            <Grid MinHeight="178">
+                                            <!-- 固定等高表单区（MinHeight=202，保证 串口/TCP/SSH 三模式切换零弹动） -->
+                                            <Grid MinHeight="202">
                                                 <!-- 串口表单 -->
                                                 <StackPanel Visibility="{Binding IsSerial, Converter={StaticResource BoolToVis}}">
                                                     <StackPanel Orientation="Horizontal" Margin="2,0,0,4">
@@ -715,6 +790,17 @@
                                                                       MinWidth="0"
                                                                       ctl:UiProps.IsLive="{Binding IsPortOpen}"/>
                                                         </StackPanel>
+                                                    </Grid>
+
+                                                    <!-- 断线自动重连（仅串口异常拔线/复位时触发，用户手动断开绝不重连） -->
+                                                    <Grid Margin="2,8,0,0">
+                                                        <TextBlock Text="断线自动重连" FontSize="11.5"
+                                                                   Foreground="{DynamicResource MutedBrush}"
+                                                                   VerticalAlignment="Center" HorizontalAlignment="Left"/>
+                                                        <CheckBox Style="{StaticResource ToggleSwitchXsStyle}"
+                                                                  IsChecked="{Binding AutoReconnect, Mode=TwoWay}"
+                                                                  HorizontalAlignment="Right" VerticalAlignment="Center"
+                                                                  ToolTip="仅串口异常拔线/复位断开时，检测到原端口重现后自动重连；手动断开不触发"/>
                                                     </Grid>
                                                 </StackPanel>
 
@@ -1078,7 +1164,7 @@
                                                     <CheckBox Style="{StaticResource ToggleSwitchXsStyle}"
                                                               IsChecked="{Binding AutoScroll, Mode=TwoWay}"
                                                               Checked="AutoScroll_OnChecked"
-                                                              HorizontalAlignment="Right" ToolTip="新数据自动滚到底部（鼠标悬停在接收区时暂停）"/>
+                                                              HorizontalAlignment="Right" ToolTip="新数据自动滚到底部（向上滚动查看历史时自动暂停）"/>
                                                 </Grid>
                                             </Grid>
 
@@ -1398,6 +1484,9 @@
                                                 <Style TargetType="Border">
                                                     <Setter Property="BorderBrush" Value="Transparent"/>
                                                     <Style.Triggers>
+                                                        <Trigger Property="IsKeyboardFocusWithin" Value="True">
+                                                            <Setter Property="BorderBrush" Value="{DynamicResource AccentBrush}"/>
+                                                        </Trigger>
                                                         <DataTrigger Binding="{Binding FilterEnabled}" Value="True">
                                                             <Setter Property="BorderBrush" Value="{DynamicResource AccentBrush}"/>
                                                         </DataTrigger>
@@ -1447,7 +1536,7 @@
                                 </Grid>
                             </Border>
 
-                            <!-- 接收流内容 + 空文件夹空态遮罩 -->
+                            <!-- 接收流内容 + 空态遮罩 + 过滤无命中空态 + 浮动「回到底部」胶囊 -->
                             <Grid Grid.Row="1">
                                 <RichTextBox x:Name="RxOutput"
                                              Style="{StaticResource MonoRich}"
@@ -1455,8 +1544,7 @@
                                              BorderThickness="0"
                                              Padding="12,8"
                                              VerticalScrollBarVisibility="Auto"
-                                             HorizontalScrollBarVisibility="Disabled"
-                                             MouseLeave="RxOutput_MouseLeave">
+                                             HorizontalScrollBarVisibility="Disabled">
                                     <RichTextBox.Resources>
                                         <Style TargetType="Paragraph">
                                             <Setter Property="Margin" Value="0,1.5,0,1.5"/>
@@ -1484,6 +1572,47 @@
                                                TextWrapping="Wrap" TextAlignment="Center" Margin="16,0"
                                                HorizontalAlignment="Center"/>
                                 </StackPanel>
+
+                                <!-- 过滤无匹配结果空态（带一键清除过滤） -->
+                                <StackPanel VerticalAlignment="Center" HorizontalAlignment="Center"
+                                            Visibility="{Binding IsFilterNoMatch, Converter={StaticResource BoolToVis}}">
+                                    <Border Width="52" Height="52" CornerRadius="15"
+                                            Background="{DynamicResource FillBrush}"
+                                            HorizontalAlignment="Center" Margin="0,0,0,10">
+                                        <ctl:LineIcon Data="{StaticResource IcoFilter}" Size="24"
+                                                      StrokeThickness="1.6"
+                                                      Foreground="{DynamicResource MutedBrush}"/>
+                                    </Border>
+                                    <TextBlock Text="无匹配过滤结果" FontSize="14" FontWeight="SemiBold"
+                                               Foreground="{DynamicResource TextBrush}"
+                                               HorizontalAlignment="Center" Margin="0,0,0,4"/>
+                                    <TextBlock Text="当前过滤词未命中任何收发记录（原始缓冲与日志完整保留）"
+                                               FontSize="12" Foreground="{DynamicResource MutedBrush}"
+                                               TextWrapping="Wrap" TextAlignment="Center" Margin="16,0,16,12"
+                                               HorizontalAlignment="Center"/>
+                                    <Button Content="清除过滤"
+                                            Style="{StaticResource TintedButton}"
+                                            Height="30" Padding="14,0"
+                                            HorizontalAlignment="Center"
+                                            Command="{Binding ClearFilterCommand}"/>
+                                </StackPanel>
+
+                                <!-- 向上回看历史时右下角浮现的「↓ 回到底部」胶囊 -->
+                                <Button x:Name="RxJumpBottomBtn"
+                                        Style="{StaticResource RxJumpBottomBtnStyle}"
+                                        HorizontalAlignment="Right"
+                                        VerticalAlignment="Bottom"
+                                        Margin="0,0,18,14"
+                                        Visibility="Collapsed"
+                                        ToolTip="滚到底部并恢复自动跟随"
+                                        Click="RxJumpBottomBtn_Click">
+                                    <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                        <ctl:LineIcon Data="{StaticResource IcoFollow}" Size="13"
+                                                      Foreground="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}"
+                                                      Margin="0,0,5,0"/>
+                                        <TextBlock Text="回到底部" VerticalAlignment="Center"/>
+                                    </StackPanel>
+                                </Button>
                             </Grid>
                         </Grid>
                     </Border>
@@ -1517,6 +1646,16 @@
                                         <ctl:SegmentedControl x:Name="TxFmtSeg" Compact="True" UniformWidth="False"
                                                               ItemPadding="10,0"
                                                               SelectedIndex="{Binding TxHexMode, Converter={StaticResource BoolToIndex}, Mode=TwoWay}"/>
+                                        <!-- 仅文本模式显示自动行尾选择（HEX 模式自动隐藏） -->
+                                        <ComboBox x:Name="TxLineEndingCombo"
+                                                  ItemsSource="{Binding LineEndingOptions}"
+                                                  SelectedIndex="{Binding TxLineEndingIndex, Mode=TwoWay}"
+                                                  Visibility="{Binding TxHexMode, Converter={StaticResource InverseBoolToVis}}"
+                                                  MinWidth="64" Height="26" MinHeight="26"
+                                                  Margin="6,0,0,0"
+                                                  ctl:UiProps.CornerRadius="8"
+                                                  VerticalAlignment="Center"
+                                                  ToolTip="文本模式发送自动追加行尾（多帧文本同步生效，支持 \r \n \t \\ 转义）"/>
                                         <Border Width="1" Height="16" Background="{DynamicResource SeparatorBrush}" Margin="8,0"/>
                                         <ToggleButton Style="{StaticResource AgyToggleChipStyle}"
                                                       IsChecked="{Binding TxCyclic, Mode=TwoWay}"
@@ -1599,6 +1738,102 @@
                                         </TextBlock>
 
                                         <StackPanel Grid.Column="1" Orientation="Horizontal" HorizontalAlignment="Right" VerticalAlignment="Center">
+                                            <Button x:Name="TxHistoryBtn"
+                                                    Style="{StaticResource AgyIconButton}"
+                                                    Width="32" Height="32" Margin="0,0,7,0"
+                                                    ctl:UiProps.IconData="{StaticResource IcoHistory}"
+                                                    ctl:UiProps.IconSize="14.5"
+                                                    ToolTip="发送历史（Alt+↑ / Alt+↓ 快速回溯）"
+                                                    Click="TxHistoryBtn_Click"/>
+                                            <Popup x:Name="TxHistoryPopup"
+                                                   PlacementTarget="{Binding ElementName=TxHistoryBtn}"
+                                                   Placement="Top"
+                                                   VerticalOffset="-6"
+                                                   StaysOpen="False"
+                                                   AllowsTransparency="True"
+                                                   PopupAnimation="Fade"
+                                                   Closed="TxHistoryPopup_Closed">
+                                                <Border Width="340"
+                                                        CornerRadius="12"
+                                                        Background="{DynamicResource PopBgBrush}"
+                                                        BorderBrush="{DynamicResource ControlBorderBrush}"
+                                                        BorderThickness="1"
+                                                        Margin="8,10,8,4"
+                                                        TextElement.FontSize="12.5"
+                                                        SnapsToDevicePixels="True">
+                                                    <Border.Effect>
+                                                        <DropShadowEffect Color="#000000" Opacity="0.20" BlurRadius="22" ShadowDepth="5"/>
+                                                    </Border.Effect>
+                                                    <StackPanel>
+                                                        <Border BorderBrush="{DynamicResource SeparatorBrush}"
+                                                                BorderThickness="0,0,0,1"
+                                                                Padding="11,7,8,7">
+                                                            <Grid>
+                                                                <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                                                    <ctl:LineIcon Data="{StaticResource IcoHistory}" Size="13.5"
+                                                                                  Foreground="{DynamicResource MutedBrush}" Margin="0,0,6,0"/>
+                                                                    <TextBlock Text="发送历史" FontWeight="SemiBold"
+                                                                               Foreground="{DynamicResource TextBrush}" VerticalAlignment="Center"/>
+                                                                    <TextBlock Text="Alt+↑/↓" FontSize="11"
+                                                                               FontFamily="{DynamicResource MonoFont}"
+                                                                               Foreground="{DynamicResource MutedBrush}"
+                                                                               Margin="7,0,0,0" VerticalAlignment="Center"/>
+                                                                </StackPanel>
+                                                                <Button Content="清空"
+                                                                        Style="{StaticResource GhostButton}"
+                                                                        Height="24" MinHeight="24" Padding="8,0" FontSize="11.5"
+                                                                        HorizontalAlignment="Right"
+                                                                        Visibility="{Binding HasSendHistory, Converter={StaticResource BoolToVis}}"
+                                                                        Command="{Binding ClearSendHistoryCommand}"/>
+                                                            </Grid>
+                                                        </Border>
+
+                                                        <TextBlock Text="暂无发送历史"
+                                                                   Foreground="{DynamicResource MutedBrush}"
+                                                                   FontSize="12"
+                                                                   HorizontalAlignment="Center"
+                                                                   Margin="0,18,0,18"
+                                                                   Visibility="{Binding HasSendHistory, Converter={StaticResource InverseBoolToVis}}"/>
+
+                                                        <ScrollViewer MaxHeight="226"
+                                                                      VerticalScrollBarVisibility="Auto"
+                                                                      HorizontalScrollBarVisibility="Disabled"
+                                                                      Padding="5"
+                                                                      Visibility="{Binding HasSendHistory, Converter={StaticResource BoolToVis}}">
+                                                            <ItemsControl ItemsSource="{Binding SendHistory}">
+                                                                <ItemsControl.ItemTemplate>
+                                                                    <DataTemplate>
+                                                                        <Button Style="{StaticResource TxHistoryItemStyle}"
+                                                                                Click="TxHistoryItem_Click"
+                                                                                ToolTip="{Binding Content}">
+                                                                            <Grid>
+                                                                                <Grid.ColumnDefinitions>
+                                                                                    <ColumnDefinition Width="Auto"/>
+                                                                                    <ColumnDefinition Width="*"/>
+                                                                                </Grid.ColumnDefinitions>
+                                                                                <Border Grid.Column="0" CornerRadius="5" Padding="5,1" Margin="0,0,8,0"
+                                                                                        VerticalAlignment="Center"
+                                                                                        Background="{DynamicResource FillBrush}">
+                                                                                    <TextBlock Text="{Binding ModeBadge}"
+                                                                                               FontSize="10" FontWeight="SemiBold"
+                                                                                               FontFamily="{DynamicResource MonoFont}"
+                                                                                               Foreground="{DynamicResource MutedBrush}"/>
+                                                                                </Border>
+                                                                                <TextBlock Grid.Column="1" Text="{Binding Preview}"
+                                                                                           FontFamily="{DynamicResource MonoFont}"
+                                                                                           FontSize="12"
+                                                                                           Foreground="{DynamicResource TextBrush}"
+                                                                                           TextTrimming="CharacterEllipsis"
+                                                                                           VerticalAlignment="Center"/>
+                                                                            </Grid>
+                                                                        </Button>
+                                                                    </DataTemplate>
+                                                                </ItemsControl.ItemTemplate>
+                                                            </ItemsControl>
+                                                        </ScrollViewer>
+                                                    </StackPanel>
+                                                </Border>
+                                            </Popup>
                                             <Button Style="{StaticResource AgyIconButton}"
                                                     Width="32" Height="32" Margin="0,0,7,0"
                                                     ctl:UiProps.IconData="{StaticResource IcoEraser}"
@@ -1905,7 +2140,7 @@
                                                 <TextBlock Text="添加规则" VerticalAlignment="Center"/>
                                             </StackPanel>
                                         </Button>
-                                        <Button Style="{StaticResource AgyPillButton}" Command="{Binding ClearRepliesCommand}">
+                                        <Button Style="{StaticResource AgyPillButton}" Click="ClearRepliesBtn_Click">
                                             <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
                                                 <ctl:LineIcon Data="{StaticResource IcoEraser}" Size="12.5"
                                                               Foreground="{DynamicResource MutedBrush}" Margin="0,0,4,0"/>

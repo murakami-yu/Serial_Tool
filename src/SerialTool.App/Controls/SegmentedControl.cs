@@ -1,6 +1,8 @@
 using System.Collections;
 using System.Collections.Specialized;
 using System.Windows;
+using System.Windows.Automation.Peers;
+using System.Windows.Automation.Provider;
 using System.Windows.Controls;
 using System.Windows.Data;
 using System.Windows.Input;
@@ -384,7 +386,17 @@ public sealed class SegmentedControl : ContentControl
             slotGrid.Children.Add(contentStack);
             slotGrid.Children.Add(dot);
 
-            var bd = new Border
+            SegmentSlotBorder? bd = null;
+            void ActivateSlot()
+            {
+                if (bd is null) return;
+                var clickArgs = new SegmentClickedEventArgs(idx, item, bd);
+                SegmentClicked?.Invoke(this, clickArgs);
+                if (!clickArgs.Handled && SelectedIndex != idx)
+                    SelectedIndex = idx;
+            }
+
+            bd = new SegmentSlotBorder(item.Label, ActivateSlot)
             {
                 Height = rowHeight,
                 MinWidth = ItemMinWidth,
@@ -406,10 +418,7 @@ public sealed class SegmentedControl : ContentControl
             bd.MouseLeftButtonDown += (_, args) =>
             {
                 args.Handled = true;
-                var clickArgs = new SegmentClickedEventArgs(idx, item, bd);
-                SegmentClicked?.Invoke(this, clickArgs);
-                if (!clickArgs.Handled && SelectedIndex != idx)
-                    SelectedIndex = idx;
+                ActivateSlot();
             };
 
             _itemsHost.Children.Add(bd);
@@ -500,6 +509,57 @@ public sealed class SegmentedControl : ContentControl
 
         _thumbTranslate.BeginAnimation(TranslateTransform.XProperty, animX);
         _thumb.BeginAnimation(WidthProperty, animW);
+    }
+
+    private sealed class SegmentSlotBorder : Border
+    {
+        private readonly string _label;
+        private readonly Action _onInvoke;
+
+        public SegmentSlotBorder(string label, Action onInvoke)
+        {
+            _label = label;
+            _onInvoke = onInvoke;
+        }
+
+        internal string Label => _label;
+
+        internal void InvokeFromAutomation()
+        {
+            if (Dispatcher.CheckAccess())
+                _onInvoke();
+            else
+                Dispatcher.Invoke(_onInvoke);
+        }
+
+        protected override AutomationPeer OnCreateAutomationPeer()
+            => new SegmentSlotAutomationPeer(this);
+    }
+
+    private sealed class SegmentSlotAutomationPeer : FrameworkElementAutomationPeer, IInvokeProvider
+    {
+        public SegmentSlotAutomationPeer(SegmentSlotBorder owner) : base(owner) { }
+
+        protected override AutomationControlType GetAutomationControlTypeCore()
+            => AutomationControlType.Button;
+
+        protected override string GetClassNameCore() => "SegmentButton";
+
+        protected override string GetNameCore()
+            => ((SegmentSlotBorder)Owner).Label;
+
+        protected override bool IsControlElementCore() => true;
+
+        protected override bool IsContentElementCore() => true;
+
+        public override object? GetPattern(PatternInterface patternInterface)
+            => patternInterface == PatternInterface.Invoke ? this : base.GetPattern(patternInterface);
+
+        public void Invoke()
+        {
+            if (!IsEnabled()) return;
+            ((SegmentSlotBorder)Owner).InvokeFromAutomation();
+        }
     }
 }
 

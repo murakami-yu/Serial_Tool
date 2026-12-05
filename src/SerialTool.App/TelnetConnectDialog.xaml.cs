@@ -13,6 +13,11 @@ public partial class TelnetConnectDialog : Window
         InitializeComponent();
         Services.WindowChromeHelper.EnableRoundedCorners(this);
         PortBox.Text = "23";
+        Loaded += (_, _) =>
+        {
+            HostBox.Focus();
+            HostBox.SelectAll();
+        };
     }
 
     public void Prefill(Services.SavedSession s)

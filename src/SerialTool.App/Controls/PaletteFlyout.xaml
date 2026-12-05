@@ -108,7 +108,8 @@
                                 Cursor="Cross"
                                 MouseLeftButtonDown="Sv_MouseDown"
                                 MouseMove="Sv_MouseMove"
-                                MouseLeftButtonUp="Sv_MouseUp">
+                                MouseLeftButtonUp="Sv_MouseUp"
+                                LostMouseCapture="Sv_LostMouseCapture">
                             <Grid x:Name="SvArea">
                                 <Border CornerRadius="8" ClipToBounds="True">
                                     <Grid>
@@ -147,7 +148,8 @@
                                 Cursor="Hand"
                                 MouseLeftButtonDown="Hue_MouseDown"
                                 MouseMove="Hue_MouseMove"
-                                MouseLeftButtonUp="Hue_MouseUp">
+                                MouseLeftButtonUp="Hue_MouseUp"
+                                LostMouseCapture="Hue_LostMouseCapture">
                             <Grid x:Name="HueArea">
                                 <Border Height="12" CornerRadius="6" VerticalAlignment="Center">
                                     <Border.Background>
@@ -218,11 +220,29 @@
                     <!-- 底栏 -->
                     <Border Height="1" Background="{DynamicResource SeparatorBrush}" Margin="0,12,0,8"/>
                     <Grid>
-                        <TextBlock Text="所有更改实时生效于全部 4 个窗口" FontSize="11"
-                                   Foreground="{DynamicResource MutedBrush}" VerticalAlignment="Center"/>
-                        <Button Content="恢复默认" Style="{StaticResource GhostButton}"
-                                Height="26" FontSize="12" HorizontalAlignment="Right"
-                                Click="ResetAll_Click"/>
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*"/>
+                            <ColumnDefinition Width="Auto"/>
+                        </Grid.ColumnDefinitions>
+                        <TextBlock Grid.Column="0" Text="所有更改实时生效" FontSize="11"
+                                   Foreground="{DynamicResource MutedBrush}" VerticalAlignment="Center"
+                                   TextTrimming="CharacterEllipsis" Margin="0,0,8,0"/>
+                        <StackPanel Grid.Column="1" Orientation="Horizontal" HorizontalAlignment="Right" VerticalAlignment="Center">
+                            <Button Style="{StaticResource GhostButton}"
+                                    Height="26" FontSize="11.5" Padding="8,0" Margin="0,0,4,0"
+                                    ToolTip="打开运行日志与崩溃诊断目录"
+                                    Click="OpenLogsDir_Click">
+                                <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                    <ctl:LineIcon Data="{StaticResource IcoFolder}" Size="12.5"
+                                                  Foreground="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}"
+                                                  Margin="0,0,4,0"/>
+                                    <TextBlock Text="打开日志目录" VerticalAlignment="Center"/>
+                                </StackPanel>
+                            </Button>
+                            <Button Content="恢复默认" Style="{StaticResource GhostButton}"
+                                    Height="26" FontSize="11.5" Padding="8,0"
+                                    Click="ResetAll_Click"/>
+                        </StackPanel>
                     </Grid>
                 </StackPanel>
             </Border>

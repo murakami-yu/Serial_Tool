@@ -8,30 +8,75 @@ public static class Hex
     /// 空文本解析为空数组；奇数位或非法字符返回 false。
     /// </summary>
     public static bool TryParse(string? text, out byte[] bytes)
+        => TryParse(text, out bytes, out _);
+
+    /// <summary>
+    /// 宽容解析 HEX 文本并返回详细中文诊断（含 1-based 出错字符位点）：
+    /// 容忍空格/换行/逗号/横线/冒号分隔；空文本或仅分隔符解析为空数组（error 为 null）。
+    /// </summary>
+    public static bool TryParse(string? input, out byte[] bytes, out string? error)
     {
         bytes = Array.Empty<byte>();
-        if (string.IsNullOrEmpty(text)) return true;
+        error = null;
+        if (string.IsNullOrEmpty(input)) return true;
 
-        var sb = new System.Text.StringBuilder(text.Length);
-        foreach (var c in text)
+        var hexCount = 0;
+        var lastHexPos = 0;
+        for (var i = 0; i < input.Length; i++)
         {
-            if (!char.IsWhiteSpace(c) && c is not ',' and not '-' and not ':')
-                sb.Append(c);
-        }
-        var s = sb.ToString();
-        if (s.Length == 0) return true;
-        if ((s.Length & 1) != 0) return false;
-
-        var result = new byte[s.Length / 2];
-        for (var i = 0; i < result.Length; i++)
-        {
-            if (!byte.TryParse(s.AsSpan(i * 2, 2),
-                    System.Globalization.NumberStyles.HexNumber, null, out result[i]))
+            var c = input[i];
+            if (IsSeparator(c)) continue;
+            if (HexVal(c) < 0)
+            {
+                var pos = i + 1;
+                var display = char.IsControl(c) ? $"U+{(int)c:X4}" : $"'{c}'";
+                error = $"第 {pos} 个字符 {display} 不是合法十六进制字符（0-9/A-F）";
                 return false;
+            }
+            hexCount++;
+            lastHexPos = i + 1;
         }
+
+        if (hexCount == 0) return true;
+        if ((hexCount & 1) != 0)
+        {
+            error = $"第 {lastHexPos} 个字符处为奇数个十六进制位（共 {hexCount} 位，需成对输入）";
+            return false;
+        }
+
+        var result = new byte[hexCount / 2];
+        var bi = 0;
+        var high = -1;
+        for (var i = 0; i < input.Length; i++)
+        {
+            var c = input[i];
+            if (IsSeparator(c)) continue;
+            var v = HexVal(c);
+            if (high < 0)
+            {
+                high = v;
+            }
+            else
+            {
+                result[bi++] = (byte)((high << 4) | v);
+                high = -1;
+            }
+        }
+
         bytes = result;
         return true;
     }
+
+    private static bool IsSeparator(char c)
+        => char.IsWhiteSpace(c) || c is ',' or '-' or ':';
+
+    private static int HexVal(char c) => c switch
+    {
+        >= '0' and <= '9' => c - '0',
+        >= 'a' and <= 'f' => c - 'a' + 10,
+        >= 'A' and <= 'F' => c - 'A' + 10,
+        _ => -1,
+    };
 
     /// <summary>编码为 "AA 55 01" 形式（大写、空格分隔）。</summary>
     public static string Encode(ReadOnlySpan<byte> data)

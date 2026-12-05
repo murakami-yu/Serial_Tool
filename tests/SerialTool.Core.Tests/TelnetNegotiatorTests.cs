@@ -108,4 +108,30 @@ public class TelnetNegotiatorTests
         Assert.Equal(B((byte)'l', (byte)'s', 10, (byte)'o', (byte)'k'), data);
         Assert.Equal(B(255, 252, 1), replies);
     }
+
+    [Fact]
+    public void Reset_清除未完成IAC与子协商残留状态()
+    {
+        var n = new TelnetNegotiator();
+        // 停留在 IAC 状态
+        Assert.Empty(n.Feed(B(255)).Data);
+        n.Reset();
+        var (d1, r1) = n.Feed(B((byte)'O', (byte)'K'));
+        Assert.Equal(B((byte)'O', (byte)'K'), d1);
+        Assert.Empty(r1);
+
+        // 停留在 Negotiate 状态（IAC WILL 后断线）
+        Assert.Empty(n.Feed(B(255, 251)).Data);
+        n.Reset();
+        var (d2, r2) = n.Feed(B(1, (byte)'A'));
+        Assert.Equal(B(1, (byte)'A'), d2);
+        Assert.Empty(r2);
+
+        // 停留在子协商 Sub 状态（IAC SB TTYPE 后断线）
+        Assert.Empty(n.Feed(B(255, 250, 24, 0)).Data);
+        n.Reset();
+        var (d3, r3) = n.Feed(B((byte)'h', (byte)'i'));
+        Assert.Equal(B((byte)'h', (byte)'i'), d3);
+        Assert.Empty(r3);
+    }
 }

@@ -369,6 +369,18 @@
                                     </StackPanel>
                                 </Border>
 
+                                <Button Style="{StaticResource AgySubtleButton}"
+                                        Height="28"
+                                        Margin="8,2,0,2"
+                                        Command="{Binding ClearChartDataCommand}"
+                                        ToolTip="清空时序图与字段曲线采样数据（保留曲线配置与调试接收区）">
+                                    <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                        <ctl:LineIcon Data="{StaticResource IcoEraser}" Size="12.5"
+                                                      Foreground="{DynamicResource MutedBrush}" Margin="0,0,5,0"/>
+                                        <TextBlock Text="清数据" VerticalAlignment="Center"/>
+                                    </StackPanel>
+                                </Button>
+
                                 <!-- 分隔线 -->
                                 <Border Width="1" Height="18"
                                         Background="{DynamicResource SeparatorBrush}"
@@ -756,12 +768,19 @@
                                         Margin="6,0,0,0"
                                         Content="删除选中"
                                         Command="{Binding RemoveSelectedPlotCommand}"/>
+                                <Button Style="{StaticResource AgyPillButton}"
+                                        Height="26"
+                                        Margin="6,0,0,0"
+                                        Content="清数据"
+                                        ToolTip="清空已采样的波形与曲线数据（保留全部曲线配置与调试接收区）"
+                                        Command="{Binding ClearChartDataCommand}"/>
                                 <Button Style="{StaticResource GhostButton}"
                                         Height="26"
                                         Margin="6,0,0,0"
                                         FontSize="12"
-                                        Content="清空"
-                                        Command="{Binding ClearPlotsCommand}"/>
+                                        Content="清配置"
+                                        ToolTip="清空全部曲线配置规则（需确认）"
+                                        Click="ClearPlotConfigs_Click"/>
                             </StackPanel>
                         </Grid>
                     </Border>

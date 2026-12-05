@@ -17,6 +17,13 @@ public sealed class TelnetNegotiator
     private State _state = State.Data;
     private byte _negCmd;
 
+    /// <summary>重置协商状态机（连接重开时清除上一次断线遗留的半截 IAC / 子协商状态）。</summary>
+    public void Reset()
+    {
+        _state = State.Data;
+        _negCmd = 0;
+    }
+
     /// <summary>喂入对端字节流：返回 (净数据, 需回写给对端的协商应答字节)。</summary>
     public (byte[] Data, byte[] Replies) Feed(ReadOnlySpan<byte> chunk)
     {

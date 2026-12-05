@@ -7,6 +7,7 @@ namespace SerialTool.App;
 public partial class HostKeyConfirmWindow : Window
 {
     private readonly SshHostKeyChallenge _challenge;
+    private int _copyHintVersion;
 
     public HostKeyConfirmWindow(SshHostKeyChallenge challenge)
     {
@@ -26,7 +27,40 @@ public partial class HostKeyConfirmWindow : Window
             Warn.Visibility = Visibility.Visible;
             Warn.Text = "该主机的指纹与已保存记录不一致！可能是服务器重装/更换密钥，也可能是中间人攻击。"
                        + "请确认网络环境可信后再决定是否继续。";
+            // 指纹变更警告时把默认回车安全切回「拒绝」，防止误按 Enter 覆盖旧指纹
+            AcceptBtn.IsDefault = false;
+            RejectBtn.IsDefault = true;
+            Loaded += (_, _) => RejectBtn.Focus();
         }
+    }
+
+    private async void OnCopyFingerprint(object sender, RoutedEventArgs e)
+    {
+        var text = $"SHA256: {_challenge.FingerprintSha256}{Environment.NewLine}MD5: {_challenge.FingerprintMd5}";
+        var copied = false;
+        for (var attempt = 0; attempt < 3; attempt++)
+        {
+            try
+            {
+                Clipboard.SetText(text);
+                copied = true;
+                break;
+            }
+            catch (Exception) when (attempt < 2)
+            {
+                Thread.Sleep(20);
+            }
+            catch (Exception ex)
+            {
+                Services.AppLog.Warn("复制主机指纹到剪贴板失败", ex);
+            }
+        }
+
+        var ver = ++_copyHintVersion;
+        CopyFpLabel.Text = copied ? "已复制" : "复制失败";
+        await Task.Delay(1600);
+        if (IsLoaded && ver == _copyHintVersion)
+            CopyFpLabel.Text = "复制指纹";
     }
 
     private void OnAccept(object sender, RoutedEventArgs e)
