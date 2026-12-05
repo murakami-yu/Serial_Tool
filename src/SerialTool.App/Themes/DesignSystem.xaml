@@ -61,6 +61,14 @@
     <SolidColorBrush x:Key="AgyBgBrush" Color="#0D767680"/>
     <SolidColorBrush x:Key="AgyHoverBrush" Color="#21767680"/>
 
+    <!-- Windows Terminal 风格一体式终端标签栏派生画刷（随 TermContentBgHex / TermTextHex 实时重算） -->
+    <SolidColorBrush x:Key="TermTabStripBgBrush" Color="#333337"/>
+    <SolidColorBrush x:Key="TermTabHoverBrush" Color="#18FFFFFF"/>
+    <SolidColorBrush x:Key="TermTabPressBrush" Color="#28FFFFFF"/>
+    <SolidColorBrush x:Key="TermTabMutedBrush" Color="#A8ABB1"/>
+    <SolidColorBrush x:Key="TermTabDividerBrush" Color="#28D6D9E0"/>
+    <SolidColorBrush x:Key="TermTabCloseHoverBrush" Color="#24FFFFFF"/>
+
     <!-- 字体资源 -->
     <FontFamily x:Key="MonoFont">Cascadia Mono, Consolas, Courier New</FontFamily>
     <sys:Double x:Key="UiFontSize">13</sys:Double>

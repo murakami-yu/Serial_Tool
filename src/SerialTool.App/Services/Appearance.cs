@@ -652,8 +652,8 @@ public sealed partial class Appearance : ObservableObject
             case nameof(SeparatorHex): SetBrush(res, "SeparatorBrush", SeparatorHex); break;
             case nameof(TextHex): SetBrush(res, "TextBrush", TextHex); break;
             case nameof(MutedHex): SetBrush(res, "MutedBrush", MutedHex); break;
-            case nameof(TermContentBgHex): SetBrush(res, "TermBgBrush", TermContentBgHex); break;
-            case nameof(TermTextHex): SetBrush(res, "TermTextBrush", TermTextHex); break;
+            case nameof(TermContentBgHex): SetBrush(res, "TermBgBrush", TermContentBgHex); ApplyDerivedBrushes(res); break;
+            case nameof(TermTextHex): SetBrush(res, "TermTextBrush", TermTextHex); ApplyDerivedBrushes(res); break;
             case nameof(TermMutedHex): SetBrush(res, "TermMutedBrush", TermMutedHex); break;
             case nameof(AccentHex): SetBrush(res, "AccentBrush", AccentHex); ApplyDerivedBrushes(res); break;
             case nameof(AccentFgHex): SetBrush(res, "AccentFgBrush", AccentFgHex); break;
@@ -741,6 +741,32 @@ public sealed partial class Appearance : ObservableObject
         res["AgyHoverBrush"] = CreateFrozenBrush(dark
             ? Color.FromArgb(0x24, 255, 255, 255)
             : Color.FromArgb(0x21, 118, 118, 128));
+
+        // Windows Terminal 风格一体式终端标签栏派生色（随终端内容底色与文字色自动适配深/浅底与高对比）
+        var termBg = ParseColorOrDefault(TermContentBgHex, Color.FromRgb(0x16, 0x16, 0x1A));
+        var termFg = ParseColorOrDefault(TermTextHex, Color.FromRgb(0xD6, 0xD9, 0xE0));
+        var termDark = (0.299 * termBg.R + 0.587 * termBg.G + 0.114 * termBg.B) < 128;
+        var stripBg = termDark ? Lighten(termBg, 0.125) : Darken(termBg, 0.085);
+        if (termDark && stripBg.R < 34 && stripBg.G < 34 && stripBg.B < 34)
+            stripBg = Color.FromRgb(0x24, 0x24, 0x24);
+
+        var tabMuted = Color.FromRgb(
+            (byte)Math.Clamp(Math.Round(termFg.R * 0.72 + stripBg.R * 0.28), 0, 255),
+            (byte)Math.Clamp(Math.Round(termFg.G * 0.72 + stripBg.G * 0.28), 0, 255),
+            (byte)Math.Clamp(Math.Round(termFg.B * 0.72 + stripBg.B * 0.28), 0, 255));
+
+        res["TermTabStripBgBrush"] = CreateFrozenBrush(stripBg);
+        res["TermTabHoverBrush"] = CreateFrozenBrush(termDark
+            ? Color.FromArgb(0x18, 255, 255, 255)
+            : Color.FromArgb(0x14, 0, 0, 0));
+        res["TermTabPressBrush"] = CreateFrozenBrush(termDark
+            ? Color.FromArgb(0x28, 255, 255, 255)
+            : Color.FromArgb(0x22, 0, 0, 0));
+        res["TermTabMutedBrush"] = CreateFrozenBrush(tabMuted);
+        res["TermTabDividerBrush"] = CreateFrozenBrush(Color.FromArgb(0x28, termFg.R, termFg.G, termFg.B));
+        res["TermTabCloseHoverBrush"] = CreateFrozenBrush(termDark
+            ? Color.FromArgb(0x24, 255, 255, 255)
+            : Color.FromArgb(0x1C, 0, 0, 0));
     }
 
     private static void SetBrush(ResourceDictionary res, string key, string hex)

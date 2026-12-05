@@ -20,9 +20,12 @@ namespace SerialTool.App.Views;
 
 /// <summary>终端主视图面板（嵌于单窗 MainWindow 内部原位切换）：
 /// 浮起圆角卡片工具栏（已保存会话 / 快速连接 / 保存会话 / 日志·时间戳·导出）
-/// + 独立柔圆角多会话标签栏（含唯一 + 新建会话浮层）+ 四角 12px 圆角终端主体卡片 + 30px 底部状态栏。</summary>
+/// + Windows Terminal 风格一体式终端容器（顶部一体标签栏与主体视口同底无缝融合，激活标签带外扩内凹底角）+ 30px 底部状态栏。</summary>
 public partial class TerminalViewPanel : UserControl, IDisposable
 {
+    private const double TabTopRadius = 8.0;
+    private const double TabBottomFlareRadius = 6.0;
+
     private enum SessionKind { Main, Ssh, Telnet, Local, Rtt }
 
     private sealed class SessionTab
@@ -30,7 +33,11 @@ public partial class TerminalViewPanel : UserControl, IDisposable
         public required TerminalSession Session { get; init; }
         public required SessionKind Kind { get; init; }
         public required Func<string> InfoProvider { get; init; }
-        public required Border TabPill { get; init; }
+        public required Grid TabRoot { get; init; }
+        public required System.Windows.Shapes.Path ActiveShape { get; init; }
+        public required Border HoverBg { get; init; }
+        public required Border LeftDivider { get; init; }
+        public required Border Badge { get; init; }
         public required TextBlock HeaderText { get; init; }
         public required Border RecBadge { get; init; }
         public required Grid ContentRoot { get; init; }
@@ -141,16 +148,30 @@ public partial class TerminalViewPanel : UserControl, IDisposable
         _popupTarget = anchor;
         NewSessPopup.PlacementTarget = anchor;
         NewSessPopup.IsOpen = true;
+        UiProps.SetIsLive(TabPlusBtn, true);
     }
 
     private void NewSessPopup_Closed(object? sender, EventArgs e)
-        => _popupClosedTick = Environment.TickCount64;
+    {
+        _popupClosedTick = Environment.TickCount64;
+        UiProps.SetIsLive(TabPlusBtn, false);
+    }
 
     private void TabsScroll_PreviewMouseWheel(object sender, MouseWheelEventArgs e)
     {
         if (TabsScroll.ScrollableWidth <= 0) return;
         TabsScroll.ScrollToHorizontalOffset(TabsScroll.HorizontalOffset - e.Delta * 0.6);
         e.Handled = true;
+    }
+
+    private void TabsScroll_ScrollChanged(object sender, ScrollChangedEventArgs e)
+        => RefreshTabPlusDivider();
+
+    private void TermTabBarHost_SizeChanged(object sender, SizeChangedEventArgs e)
+    {
+        // 为尾部「留白 + 分隔线 + 新建按钮」预留 50px，标签未溢出时紧贴末标签、溢出时按钮钉在右缘
+        TabsScroll.MaxWidth = Math.Max(60.0, e.NewSize.Width - 50.0);
+        RefreshTabPlusDivider();
     }
 
     // ---------- 会话日志 / 时间戳 / 导出 ----------
@@ -399,8 +420,8 @@ public partial class TerminalViewPanel : UserControl, IDisposable
 
         var badge = new Border
         {
-            CornerRadius = new CornerRadius(8),
-            Padding = new Thickness(6, 1, 6, 1),
+            CornerRadius = new CornerRadius(5),
+            Padding = new Thickness(5, 1, 5, 1),
             VerticalAlignment = VerticalAlignment.Center,
             Child = badgeTextBlock,
             SnapsToDevicePixels = true,
@@ -410,11 +431,11 @@ public partial class TerminalViewPanel : UserControl, IDisposable
         var headText = new TextBlock
         {
             Text = session.Title,
-            MaxWidth = 152,
+            MaxWidth = 172,
             TextTrimming = TextTrimming.CharacterEllipsis,
-            FontWeight = FontWeights.Medium,
+            FontWeight = FontWeights.Normal,
             VerticalAlignment = VerticalAlignment.Center,
-            Margin = new Thickness(7, 0, 0, 0),
+            Margin = new Thickness(7, 0, 6, 0),
         };
 
         var recText = new TextBlock
@@ -428,9 +449,9 @@ public partial class TerminalViewPanel : UserControl, IDisposable
 
         var recBadge = new Border
         {
-            CornerRadius = new CornerRadius(8),
-            Padding = new Thickness(6, 1, 6, 1),
-            Margin = new Thickness(6, 0, 0, 0),
+            CornerRadius = new CornerRadius(5),
+            Padding = new Thickness(5, 1, 5, 1),
+            Margin = new Thickness(0, 0, 5, 0),
             VerticalAlignment = VerticalAlignment.Center,
             Visibility = Visibility.Collapsed,
             Child = recText,
@@ -438,14 +459,22 @@ public partial class TerminalViewPanel : UserControl, IDisposable
         };
         recBadge.SetResourceReference(Border.BackgroundProperty, "DangerBgBrush");
 
-        var headerPanel = new StackPanel
+        var headerGrid = new Grid
         {
-            Orientation = Orientation.Horizontal,
+            Margin = new Thickness(11, 5, 7, 6),
             VerticalAlignment = VerticalAlignment.Center,
         };
-        headerPanel.Children.Add(badge);
-        headerPanel.Children.Add(headText);
-        headerPanel.Children.Add(recBadge);
+        headerGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        headerGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        headerGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        headerGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+        Grid.SetColumn(badge, 0);
+        Grid.SetColumn(headText, 1);
+        Grid.SetColumn(recBadge, 2);
+        headerGrid.Children.Add(badge);
+        headerGrid.Children.Add(headText);
+        headerGrid.Children.Add(recBadge);
 
         LineIcon? lockIcon = null;
         Button? closeButton = null;
@@ -455,7 +484,6 @@ public partial class TerminalViewPanel : UserControl, IDisposable
             closeButton = new Button
             {
                 Style = (Style)FindResource("TabCloseButtonStyle"),
-                Margin = new Thickness(6, 0, 0, 0),
                 VerticalAlignment = VerticalAlignment.Center,
                 ToolTip = "关闭并断开该会话",
             };
@@ -464,44 +492,93 @@ public partial class TerminalViewPanel : UserControl, IDisposable
                 e.Handled = true;
                 CloseTab(session);
             };
-            headerPanel.Children.Add(closeButton);
+            Grid.SetColumn(closeButton, 3);
+            headerGrid.Children.Add(closeButton);
         }
         else
         {
             lockIcon = new LineIcon
             {
                 Data = (Geometry)FindResource("IcoLock"),
-                Size = 12,
+                Size = 11.5,
                 StrokeThickness = 1.7,
                 Opacity = 0.65,
             };
             var lockWrap = new Border
             {
                 Background = Brushes.Transparent,
-                Margin = new Thickness(6, 0, 2, 0),
+                Width = 20,
+                Height = 22,
                 VerticalAlignment = VerticalAlignment.Center,
                 ToolTip = "主连接请回「调试」视图断开",
                 Child = lockIcon,
             };
-            headerPanel.Children.Add(lockWrap);
+            Grid.SetColumn(lockWrap, 3);
+            headerGrid.Children.Add(lockWrap);
         }
 
-        var tabPill = new Border
+        // 激活态单闭合路径（顶 8px 圆角 + 底左右 6px 外扩内凹弧 + 底缘下延 1px 与视口零缝合一）；
+        // 置于零度量 Canvas 内以免旧路径宽度反向钳制标签缩小
+        var activeShape = new System.Windows.Shapes.Path
         {
-            CornerRadius = new CornerRadius(9),
-            BorderThickness = new Thickness(1),
-            Padding = new Thickness(10, 0, 8, 0),
-            Height = 30,
-            Margin = new Thickness(0, 0, 5, 0),
-            VerticalAlignment = VerticalAlignment.Center,
-            Cursor = Cursors.Hand,
-            SnapsToDevicePixels = true,
-            Child = headerPanel,
+            Stretch = Stretch.None,
+            IsHitTestVisible = false,
+            SnapsToDevicePixels = false,
+            Visibility = Visibility.Collapsed,
         };
+        activeShape.SetResourceReference(System.Windows.Shapes.Path.FillProperty, "TermBgBrush");
+        Canvas.SetLeft(activeShape, -TabBottomFlareRadius);
+        Canvas.SetTop(activeShape, 0);
+        var activeShapeHost = new Canvas
+        {
+            IsHitTestVisible = false,
+            ClipToBounds = false,
+        };
+        activeShapeHost.Children.Add(activeShape);
 
-        // 终端画布 + 右缘叠加现代细滚动条（四周留足内边距避免首行贴近 12px 圆角）
+        // 非激活态悬停高亮块（Windows 11 Terminal 柔和浮起圆角芯片，与相邻激活标签内凹脚零碰撞）
+        var hoverBg = new Border
+        {
+            CornerRadius = new CornerRadius(6),
+            Margin = new Thickness(3, 3, 3, 5),
+            IsHitTestVisible = false,
+            SnapsToDevicePixels = true,
+            Visibility = Visibility.Collapsed,
+        };
+        hoverBg.SetResourceReference(Border.BackgroundProperty, "TermTabHoverBrush");
+
+        // 相邻非激活标签左侧竖向细分隔线（遇激活或悬停标签自动隐去）
+        var leftDivider = new Border
+        {
+            Width = 1,
+            Height = 15,
+            CornerRadius = new CornerRadius(0.5),
+            HorizontalAlignment = HorizontalAlignment.Left,
+            VerticalAlignment = VerticalAlignment.Center,
+            Margin = new Thickness(0, 0, 0, 1),
+            IsHitTestVisible = false,
+            SnapsToDevicePixels = true,
+            Visibility = Visibility.Collapsed,
+        };
+        leftDivider.SetResourceReference(Border.BackgroundProperty, "TermTabDividerBrush");
+
+        var tabRoot = new Grid
+        {
+            MinWidth = 120,
+            MinHeight = 33,
+            VerticalAlignment = VerticalAlignment.Bottom,
+            Background = Brushes.Transparent,
+            Cursor = Cursors.Hand,
+        };
+        tabRoot.Children.Add(activeShapeHost);
+        tabRoot.Children.Add(hoverBg);
+        tabRoot.Children.Add(leftDivider);
+        tabRoot.Children.Add(headerGrid);
+        tabRoot.SizeChanged += (_, e) => activeShape.Data = BuildActiveTabGeometry(e.NewSize.Width, e.NewSize.Height);
+
+        // 终端画布 + 右缘叠加现代细滚动条（四周留足内边距避免贴近顶接缝与底 12px 圆角）
         var view = session.View;
-        view.Margin = new Thickness(8, 6, 12, 6);
+        view.Margin = new Thickness(10, 8, 12, 8);
 
         var bar = new ScrollBar
         {
@@ -560,7 +637,11 @@ public partial class TerminalViewPanel : UserControl, IDisposable
             Session = session,
             Kind = kind,
             InfoProvider = infoProvider,
-            TabPill = tabPill,
+            TabRoot = tabRoot,
+            ActiveShape = activeShape,
+            HoverBg = hoverBg,
+            LeftDivider = leftDivider,
+            Badge = badge,
             HeaderText = headText,
             RecBadge = recBadge,
             ContentRoot = contentRoot,
@@ -569,14 +650,14 @@ public partial class TerminalViewPanel : UserControl, IDisposable
             SaveTemplate = saveTemplate,
         };
 
-        tabPill.MouseLeftButtonDown += (_, e) =>
+        tabRoot.MouseLeftButtonDown += (_, e) =>
         {
             e.Handled = true;
             SelectTab(tab);
         };
         if (closable)
         {
-            tabPill.MouseDown += (_, e) =>
+            tabRoot.MouseDown += (_, e) =>
             {
                 if (e.ChangedButton == MouseButton.Middle)
                 {
@@ -585,13 +666,13 @@ public partial class TerminalViewPanel : UserControl, IDisposable
                 }
             };
         }
-        tabPill.MouseEnter += (_, _) => { tab.IsHovered = true; ApplyTabVisual(tab); };
-        tabPill.MouseLeave += (_, _) => { tab.IsHovered = false; ApplyTabVisual(tab); };
+        tabRoot.MouseEnter += (_, _) => { tab.IsHovered = true; RefreshAllTabVisuals(); };
+        tabRoot.MouseLeave += (_, _) => { tab.IsHovered = false; RefreshAllTabVisuals(); };
 
         _tabs.Add(tab);
-        TabStrip.Children.Insert(Math.Max(0, TabStrip.Children.Count - 1), tabPill);
+        TabStrip.Children.Add(tabRoot);
         TermViewsHost.Children.Add(contentRoot);
-        ApplyTabVisual(tab);
+        RefreshAllTabVisuals();
 
         return tab;
     }
@@ -700,60 +781,172 @@ public partial class TerminalViewPanel : UserControl, IDisposable
         _activeTab = tab;
 
         if (prev is not null)
-        {
             prev.ContentRoot.Visibility = Visibility.Collapsed;
-            ApplyTabVisual(prev);
-        }
 
         tab.ContentRoot.Visibility = Visibility.Visible;
-        ApplyTabVisual(tab);
-        tab.TabPill.BringIntoView();
+        RefreshAllTabVisuals();
+        BringTabIntoView(tab);
 
         FocusActiveView();
         UpdateToolbarAndStatus();
     }
 
-    private void ApplyTabVisual(SessionTab tab)
+    private void BringTabIntoView(SessionTab tab)
     {
-        var active = ReferenceEquals(tab, _activeTab);
-        tab.TabPill.Height = 30;
-        tab.TabPill.Margin = new Thickness(0, 0, 5, 0);
-        if (active)
+        var w = tab.TabRoot.ActualWidth;
+        var h = tab.TabRoot.ActualHeight;
+        if (w > 0 && h > 0)
         {
-            tab.TabPill.SetResourceReference(Border.BackgroundProperty, "TermBgBrush");
-            tab.TabPill.SetResourceReference(Border.BorderBrushProperty, "BorderBrush");
-            tab.HeaderText.FontWeight = FontWeights.SemiBold;
-            tab.HeaderText.SetResourceReference(TextBlock.ForegroundProperty, "TermTextBrush");
-            tab.LockIcon?.SetResourceReference(Control.ForegroundProperty, "TermTextBrush");
-            tab.CloseButton?.SetResourceReference(Control.ForegroundProperty, "TermTextBrush");
+            if (_tabs.Count > 0 && ReferenceEquals(tab, _tabs[^1]) && TabsScroll.ScrollableWidth > 0)
+            {
+                // 末标签激活时滚到最右端，完整保留尾部 8px 留白与右侧内凹底角
+                TabsScroll.ScrollToRightEnd();
+                return;
+            }
+
+            tab.TabRoot.BringIntoView(new Rect(
+                -TabBottomFlareRadius - 4,
+                0,
+                w + (TabBottomFlareRadius + 4) * 2,
+                h));
         }
         else
         {
-            if (tab.IsHovered)
-                tab.TabPill.SetResourceReference(Border.BackgroundProperty, "FillBrush");
-            else
-                tab.TabPill.Background = Brushes.Transparent;
-            tab.TabPill.BorderBrush = Brushes.Transparent;
-
-            var fgKey = tab.IsHovered ? "TextBrush" : "MutedBrush";
-            tab.HeaderText.FontWeight = FontWeights.Medium;
-            tab.HeaderText.SetResourceReference(TextBlock.ForegroundProperty, fgKey);
-            tab.LockIcon?.SetResourceReference(Control.ForegroundProperty, fgKey);
-            tab.CloseButton?.SetResourceReference(Control.ForegroundProperty, fgKey);
+            // 新建标签首次尚未完成布局，延后到布局完成再滚动以完整露出左右内凹底角
+            Dispatcher.BeginInvoke(() =>
+            {
+                if (!_disposed && ReferenceEquals(_activeTab, tab))
+                    BringTabIntoView(tab);
+            }, DispatcherPriority.Loaded);
         }
     }
 
-    private void TermViewsHost_SizeChanged(object sender, SizeChangedEventArgs e)
+    private void RefreshAllTabVisuals()
+    {
+        for (int i = 0; i < _tabs.Count; i++)
+        {
+            var tab = _tabs[i];
+            var active = ReferenceEquals(tab, _activeTab);
+            var hovered = !active && tab.IsHovered;
+
+            Panel.SetZIndex(tab.TabRoot, active ? 10 : hovered ? 3 : 1);
+            tab.ActiveShape.Visibility = active ? Visibility.Visible : Visibility.Collapsed;
+            tab.HoverBg.Visibility = hovered ? Visibility.Visible : Visibility.Collapsed;
+            tab.Badge.Opacity = (active || hovered) ? 1.0 : 0.78;
+
+            var fgKey = (active || hovered) ? "TermTextBrush" : "TermTabMutedBrush";
+            tab.HeaderText.FontWeight = active ? FontWeights.SemiBold : FontWeights.Normal;
+            tab.HeaderText.SetResourceReference(TextBlock.ForegroundProperty, fgKey);
+            tab.LockIcon?.SetResourceReference(Control.ForegroundProperty, active ? "TermMutedBrush" : fgKey);
+            tab.CloseButton?.SetResourceReference(Control.ForegroundProperty, fgKey);
+
+            // 左侧分隔线：首标签不显示；当前或前一个标签处于激活/悬停态时隐去
+            var hideLeftDivider = i == 0
+                || active
+                || hovered
+                || ReferenceEquals(_tabs[i - 1], _activeTab)
+                || _tabs[i - 1].IsHovered;
+            tab.LeftDivider.Visibility = hideLeftDivider ? Visibility.Collapsed : Visibility.Visible;
+        }
+
+        RefreshTabPlusDivider();
+    }
+
+    private void RefreshTabPlusDivider()
+    {
+        if (_tabs.Count == 0)
+        {
+            TabPlusDivider.Visibility = Visibility.Collapsed;
+            return;
+        }
+
+        var last = _tabs[^1];
+        var lastHighlight = ReferenceEquals(last, _activeTab) || last.IsHovered;
+        if (TabsScroll.ScrollableWidth > 1.0)
+        {
+            var atRightEnd = TabsScroll.HorizontalOffset >= TabsScroll.ScrollableWidth - 2.0;
+            TabPlusDivider.Visibility = (atRightEnd && lastHighlight)
+                ? Visibility.Collapsed
+                : Visibility.Visible;
+            return;
+        }
+
+        TabPlusDivider.Visibility = lastHighlight ? Visibility.Collapsed : Visibility.Visible;
+    }
+
+    /// <summary>生成 Windows Terminal 风格激活标签单闭合轮廓：顶 8px 圆角 + 底左右 6px 外扩内凹弧 + 底缘下延 1px 密封接缝。</summary>
+    private static StreamGeometry BuildActiveTabGeometry(double width, double height)
+    {
+        var geo = new StreamGeometry();
+        if (width <= 2 || height <= 4)
+        {
+            geo.Freeze();
+            return geo;
+        }
+
+        var rb = TabBottomFlareRadius;
+        var seamY = Math.Max(2.0, height - 1.0);
+        var rt = Math.Min(TabTopRadius, Math.Min(width / 2.0, seamY / 2.0));
+        var flareR = Math.Min(rb, Math.Max(0.0, seamY - rt));
+        var xL = rb;
+        var xR = rb + width;
+
+        using (var ctx = geo.Open())
+        {
+            ctx.BeginFigure(new Point(0, height), isFilled: true, isClosed: true);
+            ctx.LineTo(new Point(0, seamY), isStroked: false, isSmoothJoin: false);
+
+            if (flareR > 0.1)
+            {
+                if (flareR < rb)
+                    ctx.LineTo(new Point(rb - flareR, seamY), isStroked: false, isSmoothJoin: false);
+                ctx.ArcTo(new Point(xL, seamY - flareR), new Size(flareR, flareR), 0,
+                    isLargeArc: false, SweepDirection.Counterclockwise, isStroked: false, isSmoothJoin: false);
+            }
+            else
+            {
+                ctx.LineTo(new Point(xL, seamY), isStroked: false, isSmoothJoin: false);
+            }
+
+            ctx.LineTo(new Point(xL, rt), isStroked: false, isSmoothJoin: false);
+            ctx.ArcTo(new Point(xL + rt, 0), new Size(rt, rt), 0,
+                isLargeArc: false, SweepDirection.Clockwise, isStroked: false, isSmoothJoin: false);
+
+            ctx.LineTo(new Point(xR - rt, 0), isStroked: false, isSmoothJoin: false);
+            ctx.ArcTo(new Point(xR, rt), new Size(rt, rt), 0,
+                isLargeArc: false, SweepDirection.Clockwise, isStroked: false, isSmoothJoin: false);
+
+            ctx.LineTo(new Point(xR, seamY - flareR), isStroked: false, isSmoothJoin: false);
+            if (flareR > 0.1)
+            {
+                ctx.ArcTo(new Point(xR + flareR, seamY), new Size(flareR, flareR), 0,
+                    isLargeArc: false, SweepDirection.Counterclockwise, isStroked: false, isSmoothJoin: false);
+                if (flareR < rb)
+                    ctx.LineTo(new Point(xR + rb, seamY), isStroked: false, isSmoothJoin: false);
+            }
+            else
+            {
+                ctx.LineTo(new Point(xR + rb, seamY), isStroked: false, isSmoothJoin: false);
+            }
+
+            ctx.LineTo(new Point(xR + rb, height), isStroked: false, isSmoothJoin: false);
+        }
+
+        geo.Freeze();
+        return geo;
+    }
+
+    private void TermWindowInner_SizeChanged(object sender, SizeChangedEventArgs e)
     {
         var w = e.NewSize.Width;
         var h = e.NewSize.Height;
         if (w <= 0 || h <= 0) return;
 
-        // 与 TermBodyCard 四角对称 CornerRadius="12" 精确贴合（扣除 1px 边框取 11px 内圆角）
+        // 与 TermWindowCard 外框 CornerRadius="12" 精确贴合（扣除 1px 边框取 11px 内圆角），同步裁切顶标签条与底视口四角
         var r = Math.Min(11.0, Math.Min(w / 2.0, h / 2.0));
         var geo = new RectangleGeometry(new Rect(0, 0, w, h), r, r);
         geo.Freeze();
-        TermViewsHost.Clip = geo;
+        TermWindowInner.Clip = geo;
     }
 
     public void FocusActiveView()
@@ -1199,7 +1392,7 @@ public partial class TerminalViewPanel : UserControl, IDisposable
         AppLog.Info($"终端会话关闭：{session.Title}");
 
         _tabs.RemoveAt(idx);
-        TabStrip.Children.Remove(tab.TabPill);
+        TabStrip.Children.Remove(tab.TabRoot);
         TermViewsHost.Children.Remove(tab.ContentRoot);
         session.Dispose();
 
@@ -1207,12 +1400,18 @@ public partial class TerminalViewPanel : UserControl, IDisposable
         {
             _activeTab = null;
             if (_tabs.Count > 0)
+            {
                 SelectTab(_tabs[Math.Min(idx, _tabs.Count - 1)]);
+            }
             else
+            {
+                RefreshAllTabVisuals();
                 UpdateToolbarAndStatus();
+            }
         }
         else
         {
+            RefreshAllTabVisuals();
             UpdateToolbarAndStatus();
         }
     }
