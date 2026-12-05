@@ -25,6 +25,8 @@ public partial class MainWindow : Window
 
     private const double SidebarExpandedWidth = 276;
     private const double SidebarCollapsedWidth = 54;
+    private const double SidebarBtnExpandedRight = 2;
+    private const double SidebarBtnCollapsedRight = 14;
     private const double SidebarGapWidth = 6;
     private const double SplitterWidth = 6;
     private const double CenterColumnMinWidth = 420;
@@ -96,6 +98,21 @@ public partial class MainWindow : Window
     private bool _isAnimatingToolsPanel;
     private int _toolsAnimVersion;
     private double _toolsAnimTargetW = 444;
+
+    // 左侧「会话配置」侧栏锁宽左缘挤出 / 挤入动画状态与宽度驱动依赖属性
+    private static readonly DependencyProperty SidebarAnimWidthProperty =
+        DependencyProperty.Register(nameof(SidebarAnimWidth), typeof(double), typeof(MainWindow),
+            new PropertyMetadata(SidebarExpandedWidth, OnSidebarAnimWidthChanged));
+
+    private double SidebarAnimWidth
+    {
+        get => (double)GetValue(SidebarAnimWidthProperty);
+        set => SetValue(SidebarAnimWidthProperty, value);
+    }
+
+    private bool _sidebarCollapsedState;
+    private bool _isAnimatingSidebar;
+    private int _sidebarAnimVersion;
 
     private readonly Dictionary<string, Border> _cardMap;
 
@@ -228,7 +245,7 @@ public partial class MainWindow : Window
 
         Dispatcher.BeginInvoke(() =>
         {
-            ApplySidebarCollapsedState();
+            ApplySidebarCollapsedStateImmediate();
             ApplySidebarCardOrder();
             RebuildParseChips();
             if (DataContext is MainViewModel vm)
@@ -257,6 +274,8 @@ public partial class MainWindow : Window
             RxColorPop.Close();
             if (_isAnimatingToolsPanel)
                 ApplyToolsPanelStateImmediate();
+            if (_isAnimatingSidebar)
+                ApplySidebarCollapsedStateImmediate();
         }
 
         switch (view)
@@ -344,7 +363,8 @@ public partial class MainWindow : Window
                     AnimateToolsPanel(vmTools.ShowFramesPanel);
                 break;
             case nameof(MainViewModel.SidebarCollapsed):
-                ApplySidebarCollapsedState();
+                if (DataContext is MainViewModel vmSide)
+                    AnimateSidebarCollapsed(vmSide.SidebarCollapsed);
                 break;
             case nameof(MainViewModel.SidebarCardOrder):
                 ApplySidebarCardOrder();
@@ -662,19 +682,251 @@ public partial class MainWindow : Window
             vm.SidebarCollapsed = false;
     }
 
-    private void ApplySidebarCollapsedState()
+    private static void OnSidebarAnimWidthChanged(DependencyObject d, DependencyPropertyChangedEventArgs e)
+    {
+        if (d is not MainWindow win || !win._isAnimatingSidebar) return;
+        var w = Math.Clamp((double)e.NewValue, SidebarCollapsedWidth, SidebarExpandedWidth);
+        win.SidebarColDef.Width = new GridLength(w);
+        Canvas.SetLeft(win.SidebarScroll, w - SidebarExpandedWidth);
+        var t = Math.Clamp((SidebarExpandedWidth - w) / (SidebarExpandedWidth - SidebarCollapsedWidth), 0, 1);
+        win.CollapseSidebarBtn.Margin = new Thickness(0, 0, SidebarBtnExpandedRight + (SidebarBtnCollapsedRight - SidebarBtnExpandedRight) * t, 0);
+    }
+
+    private void SidebarScrollClipHost_SizeChanged(object sender, SizeChangedEventArgs e)
+    {
+        if (SidebarScroll is null || SidebarScrollClipHost is null) return;
+        var h = e.NewSize.Height > 0 ? e.NewSize.Height : SidebarScrollClipHost.ActualHeight;
+        if (h > 0)
+            SidebarScroll.Height = h;
+        if (!_isAnimatingSidebar && !_sidebarCollapsedState)
+        {
+            var w = e.NewSize.Width > 0 ? e.NewSize.Width : SidebarScrollClipHost.ActualWidth;
+            if (w > 0)
+                SidebarScroll.Width = w;
+            Canvas.SetLeft(SidebarScroll, 0);
+        }
+    }
+
+    private void ClearSidebarAnimations()
+    {
+        BeginAnimation(SidebarAnimWidthProperty, null);
+        SidebarScroll.BeginAnimation(OpacityProperty, null);
+        SidebarCollapsedRail.BeginAnimation(OpacityProperty, null);
+        SidebarRailTranslate.BeginAnimation(TranslateTransform.XProperty, null);
+        SidebarTitleText.BeginAnimation(OpacityProperty, null);
+        SidebarTitleTranslate.BeginAnimation(TranslateTransform.XProperty, null);
+        CollapseSidebarChevronRotate.BeginAnimation(RotateTransform.AngleProperty, null);
+    }
+
+    private void ApplySidebarCollapsedStateImmediate()
     {
         RxColorPop.Close();
+        ClearCardDragGhost(resetTransforms: true);
         var collapsed = DataContext is MainViewModel { SidebarCollapsed: true };
-        SidebarColDef.Width = new GridLength(collapsed ? SidebarCollapsedWidth : SidebarExpandedWidth);
+        _sidebarAnimVersion++;
+        _isAnimatingSidebar = false;
+        _sidebarCollapsedState = collapsed;
+        ClearSidebarAnimations();
+
+        var w = collapsed ? SidebarCollapsedWidth : SidebarExpandedWidth;
+        SidebarAnimWidth = w;
+        SidebarColDef.Width = new GridLength(w);
+        CenterColDef.Width = new GridLength(1, GridUnitType.Star);
+
         SidebarTitleText.Visibility = collapsed ? Visibility.Collapsed : Visibility.Visible;
-        SidebarScroll.Visibility = collapsed ? Visibility.Collapsed : Visibility.Visible;
-        SidebarCollapsedRail.Visibility = collapsed ? Visibility.Visible : Visibility.Collapsed;
-        UiProps.SetIconData(CollapseSidebarBtn, TryFindResource(collapsed ? "IcoChevronRight" : "IcoChevronLeft") as Geometry);
+        SidebarTitleText.Opacity = collapsed ? 0 : 1;
+        SidebarTitleTranslate.X = collapsed ? -14.0 : 0.0;
+
         CollapseSidebarBtn.ToolTip = collapsed ? "展开左侧会话配置栏" : "折叠左侧会话配置栏";
-        CollapseSidebarBtn.HorizontalAlignment = collapsed ? HorizontalAlignment.Center : HorizontalAlignment.Right;
+        CollapseSidebarBtn.Margin = new Thickness(0, 0, collapsed ? SidebarBtnCollapsedRight : SidebarBtnExpandedRight, 0);
+        CollapseSidebarChevronRotate.Angle = collapsed ? 180.0 : 0.0;
+
+        SidebarCollapsedRail.Visibility = collapsed ? Visibility.Visible : Visibility.Collapsed;
+        SidebarCollapsedRail.IsHitTestVisible = collapsed;
+        SidebarCollapsedRail.Opacity = collapsed ? 1 : 0;
+        SidebarRailTranslate.X = collapsed ? 0.0 : -10.0;
+
+        SidebarScrollClipHost.Visibility = collapsed ? Visibility.Collapsed : Visibility.Visible;
+        SidebarScrollClipHost.IsHitTestVisible = !collapsed;
+        SidebarScroll.IsHitTestVisible = !collapsed;
+        SidebarScroll.Opacity = collapsed ? 0 : 1;
+        Canvas.SetLeft(SidebarScroll, collapsed ? SidebarCollapsedWidth - SidebarExpandedWidth : 0);
+        if (!collapsed)
+        {
+            var hostW = SidebarScrollClipHost.ActualWidth;
+            var hostH = SidebarScrollClipHost.ActualHeight;
+            SidebarScroll.Width = hostW > 1 ? hostW : SidebarExpandedWidth;
+            if (hostH > 1)
+                SidebarScroll.Height = hostH;
+        }
 
         ClampToolsColumnOnLayoutChange();
+    }
+
+    private void AnimateSidebarCollapsed(bool collapsed)
+    {
+        if (!IsLoaded || !DebugViewHost.IsVisible)
+        {
+            ApplySidebarCollapsedStateImmediate();
+            return;
+        }
+        if (_sidebarCollapsedState == collapsed && !_isAnimatingSidebar)
+            return;
+
+        RxColorPop.Close();
+        ClearCardDragGhost(resetTransforms: true);
+
+        var startW = Math.Clamp(
+            SidebarColDef.ActualWidth > 1 ? SidebarColDef.ActualWidth : (_sidebarCollapsedState ? SidebarCollapsedWidth : SidebarExpandedWidth),
+            SidebarCollapsedWidth, SidebarExpandedWidth);
+        var curScrollO = SidebarScrollClipHost.Visibility == Visibility.Visible ? SidebarScroll.Opacity : 0.0;
+        var curRailO = SidebarCollapsedRail.Visibility == Visibility.Visible ? SidebarCollapsedRail.Opacity : 0.0;
+        var curRailX = SidebarCollapsedRail.Visibility == Visibility.Visible ? SidebarRailTranslate.X : -10.0;
+        var curTitleO = SidebarTitleText.Visibility == Visibility.Visible ? SidebarTitleText.Opacity : 0.0;
+        var curTitleX = SidebarTitleText.Visibility == Visibility.Visible ? SidebarTitleTranslate.X : -14.0;
+        var curAngle = CollapseSidebarChevronRotate.Angle;
+
+        var version = ++_sidebarAnimVersion;
+        _isAnimatingSidebar = true;
+        _sidebarCollapsedState = collapsed;
+        CenterColDef.Width = new GridLength(1, GridUnitType.Star);
+
+        // 窄窗下展开左栏前先安全钳制右栏宽度，避免挤压中栏
+        if (!collapsed && !_isAnimatingToolsPanel && DataContext is MainViewModel { ShowFramesPanel: true } && ToolsColDef.Width.IsAbsolute)
+        {
+            var maxRight = MaxToolsWidth();
+            if (ToolsColDef.Width.Value > maxRight)
+                ToolsColDef.Width = new GridLength(SnapWidth(maxRight));
+        }
+
+        ClearSidebarAnimations();
+
+        var dur = TimeSpan.FromMilliseconds(260);
+        var easeOut = new CubicEase { EasingMode = EasingMode.EaseOut };
+        var targetW = collapsed ? SidebarCollapsedWidth : SidebarExpandedWidth;
+        var startT = Math.Clamp((SidebarExpandedWidth - startW) / (SidebarExpandedWidth - SidebarCollapsedWidth), 0, 1);
+
+        // 同步帧 0 起始态（零首帧闪跳）
+        SidebarAnimWidth = startW;
+        SidebarColDef.Width = new GridLength(startW);
+        CollapseSidebarBtn.Margin = new Thickness(0, 0, SidebarBtnExpandedRight + (SidebarBtnCollapsedRight - SidebarBtnExpandedRight) * startT, 0);
+        CollapseSidebarBtn.ToolTip = collapsed ? "展开左侧会话配置栏" : "折叠左侧会话配置栏";
+        CollapseSidebarChevronRotate.Angle = curAngle;
+
+        SidebarScrollClipHost.Visibility = Visibility.Visible;
+        SidebarScroll.Width = SidebarExpandedWidth;
+        if (SidebarScrollClipHost.ActualHeight > 1)
+            SidebarScroll.Height = SidebarScrollClipHost.ActualHeight;
+        Canvas.SetLeft(SidebarScroll, startW - SidebarExpandedWidth);
+        SidebarScroll.Opacity = curScrollO;
+
+        SidebarCollapsedRail.Visibility = Visibility.Visible;
+        SidebarCollapsedRail.Opacity = curRailO;
+        SidebarRailTranslate.X = curRailX;
+
+        SidebarTitleText.Visibility = Visibility.Visible;
+        SidebarTitleText.Opacity = curTitleO;
+        SidebarTitleTranslate.X = curTitleX;
+
+        if (collapsed)
+        {
+            // 收起（276 → 54）：锁宽卡片先于 140ms 左缘挤出淡出，54px 左贴齐窄轨错峰延迟 95ms 轻滑淡入（零叠影）+ 箭头 0° → 180°
+            SidebarScrollClipHost.IsHitTestVisible = false;
+            SidebarScroll.IsHitTestVisible = false;
+            SidebarCollapsedRail.IsHitTestVisible = true;
+
+            var railDelay = curRailO > 0.05 ? TimeSpan.Zero : TimeSpan.FromMilliseconds(95);
+            var animW = new DoubleAnimation(startW, targetW, dur) { EasingFunction = easeOut };
+            var animScrollO = new DoubleAnimation(curScrollO, 0.0, TimeSpan.FromMilliseconds(140)) { EasingFunction = easeOut };
+            var animRailO = new DoubleAnimation(curRailO, 1.0, TimeSpan.FromMilliseconds(165)) { BeginTime = railDelay, EasingFunction = easeOut };
+            var animRailX = new DoubleAnimation(curRailX, 0.0, TimeSpan.FromMilliseconds(165)) { BeginTime = railDelay, EasingFunction = easeOut };
+            var animTitleO = new DoubleAnimation(curTitleO, 0.0, TimeSpan.FromMilliseconds(140)) { EasingFunction = easeOut };
+            var animTitleX = new DoubleAnimation(curTitleX, -14.0, TimeSpan.FromMilliseconds(180)) { EasingFunction = easeOut };
+            var animAngle = new DoubleAnimation(curAngle, 180.0, dur) { EasingFunction = easeOut };
+
+            animW.Completed += (_, _) =>
+            {
+                if (version != _sidebarAnimVersion) return;
+                _isAnimatingSidebar = false;
+                ClearSidebarAnimations();
+                SidebarAnimWidth = SidebarCollapsedWidth;
+                SidebarColDef.Width = new GridLength(SidebarCollapsedWidth);
+                CollapseSidebarBtn.Margin = new Thickness(0, 0, SidebarBtnCollapsedRight, 0);
+                CollapseSidebarChevronRotate.Angle = 180.0;
+                SidebarScrollClipHost.Visibility = Visibility.Collapsed;
+                SidebarScrollClipHost.IsHitTestVisible = false;
+                SidebarScroll.Opacity = 0;
+                Canvas.SetLeft(SidebarScroll, SidebarCollapsedWidth - SidebarExpandedWidth);
+                SidebarTitleText.Visibility = Visibility.Collapsed;
+                SidebarTitleText.Opacity = 0;
+                SidebarTitleTranslate.X = -14.0;
+                SidebarCollapsedRail.Visibility = Visibility.Visible;
+                SidebarCollapsedRail.IsHitTestVisible = true;
+                SidebarCollapsedRail.Opacity = 1.0;
+                SidebarRailTranslate.X = 0.0;
+                ClampToolsColumnOnLayoutChange();
+            };
+
+            BeginAnimation(SidebarAnimWidthProperty, animW);
+            SidebarScroll.BeginAnimation(OpacityProperty, animScrollO);
+            SidebarCollapsedRail.BeginAnimation(OpacityProperty, animRailO);
+            SidebarRailTranslate.BeginAnimation(TranslateTransform.XProperty, animRailX);
+            SidebarTitleText.BeginAnimation(OpacityProperty, animTitleO);
+            SidebarTitleTranslate.BeginAnimation(TranslateTransform.XProperty, animTitleX);
+            CollapseSidebarChevronRotate.BeginAnimation(RotateTransform.AngleProperty, animAngle);
+        }
+        else
+        {
+            // 展开（54 → 276）：54px 窄轨 90ms 快速淡出，锁宽卡片略错峰（40ms）左缘挤入淡入 + 标题右移淡入 + 箭头 180° → 0°
+            SidebarScrollClipHost.IsHitTestVisible = true;
+            SidebarScroll.IsHitTestVisible = true;
+            SidebarCollapsedRail.IsHitTestVisible = false;
+
+            var scrollDelay = curScrollO < 0.05 ? TimeSpan.FromMilliseconds(40) : TimeSpan.Zero;
+            var animW = new DoubleAnimation(startW, targetW, dur) { EasingFunction = easeOut };
+            var animScrollO = new DoubleAnimation(curScrollO, 1.0, TimeSpan.FromMilliseconds(200)) { BeginTime = scrollDelay, EasingFunction = easeOut };
+            var animRailO = new DoubleAnimation(curRailO, 0.0, TimeSpan.FromMilliseconds(90)) { EasingFunction = easeOut };
+            var animRailX = new DoubleAnimation(curRailX, -10.0, TimeSpan.FromMilliseconds(120)) { EasingFunction = easeOut };
+            var animTitleO = new DoubleAnimation(curTitleO, 1.0, TimeSpan.FromMilliseconds(200)) { EasingFunction = easeOut };
+            var animTitleX = new DoubleAnimation(curTitleX, 0.0, dur) { EasingFunction = easeOut };
+            var animAngle = new DoubleAnimation(curAngle, 0.0, dur) { EasingFunction = easeOut };
+
+            animW.Completed += (_, _) =>
+            {
+                if (version != _sidebarAnimVersion) return;
+                _isAnimatingSidebar = false;
+                ClearSidebarAnimations();
+                SidebarAnimWidth = SidebarExpandedWidth;
+                SidebarColDef.Width = new GridLength(SidebarExpandedWidth);
+                CollapseSidebarBtn.Margin = new Thickness(0, 0, SidebarBtnExpandedRight, 0);
+                CollapseSidebarChevronRotate.Angle = 0.0;
+                SidebarCollapsedRail.Visibility = Visibility.Collapsed;
+                SidebarCollapsedRail.IsHitTestVisible = false;
+                SidebarCollapsedRail.Opacity = 0;
+                SidebarRailTranslate.X = -10.0;
+                SidebarScrollClipHost.Visibility = Visibility.Visible;
+                SidebarScrollClipHost.IsHitTestVisible = true;
+                SidebarScroll.IsHitTestVisible = true;
+                SidebarScroll.Opacity = 1.0;
+                Canvas.SetLeft(SidebarScroll, 0);
+                var hostW = SidebarScrollClipHost.ActualWidth;
+                SidebarScroll.Width = hostW > 1 ? hostW : SidebarExpandedWidth;
+                if (SidebarScrollClipHost.ActualHeight > 1)
+                    SidebarScroll.Height = SidebarScrollClipHost.ActualHeight;
+                SidebarTitleText.Visibility = Visibility.Visible;
+                SidebarTitleText.Opacity = 1.0;
+                SidebarTitleTranslate.X = 0.0;
+                ClampToolsColumnOnLayoutChange();
+            };
+
+            BeginAnimation(SidebarAnimWidthProperty, animW);
+            SidebarScroll.BeginAnimation(OpacityProperty, animScrollO);
+            SidebarCollapsedRail.BeginAnimation(OpacityProperty, animRailO);
+            SidebarRailTranslate.BeginAnimation(TranslateTransform.XProperty, animRailX);
+            SidebarTitleText.BeginAnimation(OpacityProperty, animTitleO);
+            SidebarTitleTranslate.BeginAnimation(TranslateTransform.XProperty, animTitleX);
+            CollapseSidebarChevronRotate.BeginAnimation(RotateTransform.AngleProperty, animAngle);
+        }
     }
 
     private void ApplySidebarCardOrder()
@@ -1334,7 +1586,7 @@ public partial class MainWindow : Window
 
     private void ClampToolsColumnOnLayoutChange()
     {
-        if (_isAnimatingToolsPanel || ToolsColDef is null || DataContext is not MainViewModel { ShowFramesPanel: true }) return;
+        if (_isAnimatingToolsPanel || _isAnimatingSidebar || ToolsColDef is null || DataContext is not MainViewModel { ShowFramesPanel: true }) return;
         var s = DeviceScale();
         var rootT = RootTargetWidth();
         var avail = Math.Max(CenterColumnMinWidth + SplitterWidth + ToolsPanelMinWidth, rootT - ActiveSidebarTotalWidth());

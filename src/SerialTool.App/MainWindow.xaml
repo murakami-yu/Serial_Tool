@@ -388,26 +388,40 @@
                         <RowDefinition Height="*"/>
                     </Grid.RowDefinitions>
 
-                    <!-- 侧栏抬头 -->
-                    <Grid Grid.Row="0" Margin="4,0,2,2">
+                    <!-- 侧栏抬头（右距 0 消除高 DPI 双重舍入误差；按钮单右边距 2 → 14，收起态 54 - 14 - 13 = 27.000 DIP 精确居中 54px 窄轨） -->
+                    <Grid Grid.Row="0" Margin="4,0,0,2">
                         <TextBlock x:Name="SidebarTitleText" Text="会话配置"
                                    FontSize="11.5" FontWeight="SemiBold"
                                    Foreground="{DynamicResource MutedBrush}"
-                                   VerticalAlignment="Center" HorizontalAlignment="Left"/>
+                                   VerticalAlignment="Center" HorizontalAlignment="Left">
+                            <TextBlock.RenderTransform>
+                                <TranslateTransform x:Name="SidebarTitleTranslate" X="0"/>
+                            </TextBlock.RenderTransform>
+                        </TextBlock>
                         <Button x:Name="CollapseSidebarBtn"
                                 Style="{StaticResource BorderlessIconButton}"
                                 Width="26" Height="26"
+                                Margin="0,0,2,0"
                                 HorizontalAlignment="Right"
+                                RenderTransformOrigin="0.5,0.5"
                                 ctl:UiProps.IconData="{StaticResource IcoChevronLeft}"
                                 ctl:UiProps.IconSize="14"
                                 ToolTip="折叠左侧会话配置栏"
-                                Click="CollapseSidebarBtn_Click"/>
+                                Click="CollapseSidebarBtn_Click">
+                            <Button.RenderTransform>
+                                <RotateTransform x:Name="CollapseSidebarChevronRotate" Angle="0"/>
+                            </Button.RenderTransform>
+                        </Button>
                     </Grid>
 
-                    <!-- 折叠态窄轨（54px 图标列，点击任意卡片图标即展开侧栏） -->
+                    <!-- 折叠态窄轨（锁宽 54px 左贴齐图标列，点击任意卡片图标即展开侧栏；动画期间错峰轻滑交错淡入/淡出） -->
                     <Border x:Name="SidebarCollapsedRail" Grid.Row="1"
+                            Width="54" HorizontalAlignment="Left"
                             Style="{StaticResource CardBorder}"
                             Padding="6,10" Visibility="Collapsed">
+                        <Border.RenderTransform>
+                            <TranslateTransform x:Name="SidebarRailTranslate" X="0"/>
+                        </Border.RenderTransform>
                         <StackPanel HorizontalAlignment="Center">
                             <Button Style="{StaticResource BorderlessIconButton}" Width="36" Height="36" Margin="0,0,0,6"
                                     ctl:UiProps.IconData="{StaticResource IcoPlug}" ctl:UiProps.IconSize="17"
@@ -428,12 +442,18 @@
                         </StackPanel>
                     </Border>
 
-                    <!-- 展开态滚动卡片栈（5 张可纵向拖拽重排卡片；右侧固定 8px 细长滚动条通道，启停展开/收起卡片时零横向跳动） -->
-                    <ScrollViewer x:Name="SidebarScroll" Grid.Row="1"
-                                  VerticalScrollBarVisibility="Auto"
-                                  HorizontalScrollBarVisibility="Disabled"
-                                  Padding="0,0,2,0"
-                                  ScrollChanged="SidebarScroll_ScrollChanged">
+                    <!-- 展开态滚动卡片栈裁切壳（Canvas 托管避免 WPF LayoutClip 提前截断，动画期间锁宽 276 左缘丝滑挤出/挤入） -->
+                    <Border x:Name="SidebarScrollClipHost" Grid.Row="1"
+                            ClipToBounds="True" Background="Transparent" BorderThickness="0" Padding="0"
+                            SizeChanged="SidebarScrollClipHost_SizeChanged">
+                        <Canvas>
+                            <ScrollViewer x:Name="SidebarScroll"
+                                          Canvas.Left="0" Canvas.Top="0"
+                                          Width="276"
+                                          VerticalScrollBarVisibility="Auto"
+                                          HorizontalScrollBarVisibility="Disabled"
+                                          Padding="0,0,2,0"
+                                          ScrollChanged="SidebarScroll_ScrollChanged">
                         <ScrollViewer.Template>
                             <ControlTemplate TargetType="ScrollViewer">
                                 <Grid Background="{TemplateBinding Background}">
@@ -1288,7 +1308,9 @@
                                 </Border>
                             </StackPanel>
                         </Grid>
-                    </ScrollViewer>
+                            </ScrollViewer>
+                        </Canvas>
+                    </Border>
 
                     <!-- 卡片拖拽悬浮透明预览层（完整卡片快照抬起跟手移动） -->
                     <Canvas x:Name="CardDragGhostCanvas" Grid.Row="1" Panel.ZIndex="20"

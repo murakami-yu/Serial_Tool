@@ -4,7 +4,7 @@ using CommunityToolkit.Mvvm.ComponentModel;
 
 namespace SerialTool.App.Services;
 
-/// <summary>外观设置单例：6 套主题预设 + 26 项实时可调配色令牌 + 全局字体/字号（默认 iOS 浅色，13px）。
+/// <summary>外观设置单例：6 套主题预设 + 28 项实时可调配色令牌 + 全局字体/字号（默认 iOS 浅色，13px）。
 /// 各窗口 DataContext 类型不同，通过静态单例 + Application.Resources 动态画刷整实例替换，
 /// 实现四窗（调试 / 终端 / 图表 / 模板）及全部弹窗 100% 实时级联换肤。</summary>
 public sealed partial class Appearance : ObservableObject
