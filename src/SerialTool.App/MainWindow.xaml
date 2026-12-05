@@ -1360,33 +1360,38 @@
                                 <RowDefinition Height="*"/>
                             </Grid.RowDefinitions>
 
-                            <!-- 单行 46px 极简接收顶栏（与右侧工具面板顶部齐平，大字号时自适应增高防裁切） -->
+                            <!-- 单行 46px 极简接收顶栏（宽屏过滤条 186px 贴右，窄屏弹性收缩保底露出「清空」，大字号自适应防裁切） -->
                             <Border Grid.Row="0" BorderBrush="{DynamicResource SeparatorBrush}" BorderThickness="0,0,0,1"
                                     Padding="12,5,10,5">
                                 <Grid>
                                     <Grid.ColumnDefinitions>
                                         <ColumnDefinition Width="Auto"/>
-                                        <ColumnDefinition Width="*"/>
+                                        <ColumnDefinition Width="*" MinWidth="68"/>
                                         <ColumnDefinition Width="Auto"/>
                                     </Grid.ColumnDefinitions>
 
                                     <StackPanel Grid.Column="0" Orientation="Horizontal" VerticalAlignment="Center">
                                         <TextBlock Text="接收" FontWeight="SemiBold" FontSize="13.5"
                                                    Foreground="{DynamicResource TextBrush}" VerticalAlignment="Center"/>
-                                        <Border Style="{StaticResource PillBadge}" Margin="8,0,0,0" Padding="8,2">
+                                        <Border Style="{StaticResource PillBadge}" Margin="7,0,0,0" Padding="7,2">
                                             <TextBlock Text="{Binding RxLineCountText}" FontSize="11.5"
                                                        FontFamily="{DynamicResource MonoFont}"
                                                        Foreground="{DynamicResource MutedBrush}"/>
                                         </Border>
-                                        <Border Width="1" Height="16" Background="{DynamicResource SeparatorBrush}" Margin="10,0"/>
+                                        <Border Width="1" Height="16" Background="{DynamicResource SeparatorBrush}" Margin="8,0"/>
                                         <ctl:SegmentedControl x:Name="RxFmtSeg" Compact="True" UniformWidth="False"
                                                               ItemPadding="10,0"
                                                               SelectedIndex="{Binding ShowHex, Converter={StaticResource BoolToIndex}, Mode=TwoWay}"/>
                                     </StackPanel>
 
-                                    <StackPanel Grid.Column="2" Orientation="Horizontal" VerticalAlignment="Center">
-                                        <!-- 过滤胶囊条 -->
-                                        <Border CornerRadius="14" MinHeight="28" Padding="4,1,5,1"
+                                    <!-- 弹性过滤胶囊条（宽屏封顶 186px 贴右，窄屏同步收缩永不挤出右侧「清空」） -->
+                                    <Grid x:Name="RxFilterSlot" Grid.Column="1" Margin="8,0,0,0"
+                                          VerticalAlignment="Center"
+                                          SizeChanged="RxFilterSlot_SizeChanged">
+                                        <Border x:Name="RxFilterPill"
+                                                HorizontalAlignment="Right"
+                                                Width="186" MaxWidth="186"
+                                                CornerRadius="14" MinHeight="28" Padding="4,1,5,1"
                                                 Background="{DynamicResource FillBrush}"
                                                 BorderThickness="1">
                                             <Border.Style>
@@ -1399,24 +1404,34 @@
                                                     </Style.Triggers>
                                                 </Style>
                                             </Border.Style>
-                                            <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
-                                                <ToggleButton Style="{StaticResource FilterToggleIconStyle}"
+                                            <Grid VerticalAlignment="Center">
+                                                <Grid.ColumnDefinitions>
+                                                    <ColumnDefinition Width="Auto"/>
+                                                    <ColumnDefinition Width="*"/>
+                                                    <ColumnDefinition Width="Auto"/>
+                                                </Grid.ColumnDefinitions>
+                                                <ToggleButton Grid.Column="0"
+                                                              Style="{StaticResource FilterToggleIconStyle}"
                                                               IsChecked="{Binding FilterEnabled, Mode=TwoWay}"
                                                               ToolTip="启用/关闭接收视图过滤（不影响日志与原始缓冲）"/>
-                                                <TextBox x:Name="RxFilterBox" Width="144" MinHeight="24"
+                                                <TextBox x:Name="RxFilterBox" Grid.Column="1"
+                                                         MinWidth="32" MinHeight="24"
                                                          Style="{StaticResource FilterPillTextBox}"
                                                          ctl:UiProps.Placeholder="过滤 HEX / 文本…"
                                                          Text="{Binding RxFilterText, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}"/>
-                                                <Button Style="{StaticResource BorderlessIconButton}"
+                                                <Button Grid.Column="2"
+                                                        Style="{StaticResource BorderlessIconButton}"
                                                         Width="20" Height="20"
                                                         ctl:UiProps.IconData="{StaticResource IcoXmarkCircle}"
                                                         ctl:UiProps.IconSize="13"
                                                         ToolTip="清空过滤词"
                                                         Visibility="{Binding RxFilterText, Converter={StaticResource StringNotEmptyToVis}}"
                                                         Click="ClearFilter_Click"/>
-                                            </StackPanel>
+                                            </Grid>
                                         </Border>
+                                    </Grid>
 
+                                    <StackPanel Grid.Column="2" Orientation="Horizontal" VerticalAlignment="Center">
                                         <Border Width="1" Height="16" Background="{DynamicResource SeparatorBrush}" Margin="8,0"/>
 
                                         <Button Style="{StaticResource GhostButton}" Height="28" Padding="8,0"
@@ -1466,6 +1481,7 @@
                                                HorizontalAlignment="Center" Margin="0,0,0,4"/>
                                     <TextBlock Text="打开连接后，收发报文与热切换事件将在此实时显示"
                                                FontSize="12" Foreground="{DynamicResource MutedBrush}"
+                                               TextWrapping="Wrap" TextAlignment="Center" Margin="16,0"
                                                HorizontalAlignment="Center"/>
                                 </StackPanel>
                             </Grid>
@@ -1484,17 +1500,24 @@
                                 <RowDefinition Height="*"/>
                             </Grid.RowDefinitions>
 
-                            <!-- 发送顶栏（40px 起步，大字号时自适应增高防裁切） -->
+                            <!-- 发送顶栏（两列隔离防窄栏文字重叠，快捷键提示按剩余宽度三级优雅退让） -->
                             <Border Grid.Row="0" BorderBrush="{DynamicResource SeparatorBrush}" BorderThickness="0,0,0,1"
                                     Padding="12,5">
-                                <Grid>
-                                    <StackPanel Orientation="Horizontal" VerticalAlignment="Center" HorizontalAlignment="Left">
+                                <Grid x:Name="SendHeaderGrid" SizeChanged="SendHeaderGrid_SizeChanged">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="Auto"/>
+                                        <ColumnDefinition Width="*"/>
+                                    </Grid.ColumnDefinitions>
+
+                                    <StackPanel x:Name="SendHeaderLeft" Grid.Column="0" Orientation="Horizontal"
+                                                VerticalAlignment="Center" HorizontalAlignment="Left"
+                                                SizeChanged="SendHeaderGrid_SizeChanged">
                                         <TextBlock Text="发送" FontWeight="SemiBold" FontSize="13.5"
-                                                   Foreground="{DynamicResource TextBrush}" VerticalAlignment="Center" Margin="0,0,10,0"/>
+                                                   Foreground="{DynamicResource TextBrush}" VerticalAlignment="Center" Margin="0,0,8,0"/>
                                         <ctl:SegmentedControl x:Name="TxFmtSeg" Compact="True" UniformWidth="False"
                                                               ItemPadding="10,0"
                                                               SelectedIndex="{Binding TxHexMode, Converter={StaticResource BoolToIndex}, Mode=TwoWay}"/>
-                                        <Border Width="1" Height="16" Background="{DynamicResource SeparatorBrush}" Margin="10,0"/>
+                                        <Border Width="1" Height="16" Background="{DynamicResource SeparatorBrush}" Margin="8,0"/>
                                         <ToggleButton Style="{StaticResource AgyToggleChipStyle}"
                                                       IsChecked="{Binding TxCyclic, Mode=TwoWay}"
                                                       ToolTip="勾选后按周期自动重发当前发送框内容">
@@ -1505,7 +1528,7 @@
                                                 <TextBlock Text="定时发送" VerticalAlignment="Center"/>
                                             </StackPanel>
                                         </ToggleButton>
-                                        <TextBox x:Name="TxPeriodBox" Style="{StaticResource CompactTextBox}" MinWidth="66" Margin="6,0,5,0"
+                                        <TextBox x:Name="TxPeriodBox" Style="{StaticResource CompactTextBox}" MinWidth="58" Margin="6,0,4,0"
                                                  Padding="6,2"
                                                  FontFamily="{DynamicResource MonoFont}"
                                                  InputMethod.IsInputMethodEnabled="False"
@@ -1514,9 +1537,12 @@
                                         <TextBlock Text="ms" FontSize="12" Foreground="{DynamicResource MutedBrush}" VerticalAlignment="Center"/>
                                     </StackPanel>
 
-                                    <TextBlock Text="Enter 发送 · Shift+Enter 换行" FontSize="11.5"
+                                    <TextBlock x:Name="TxShortcutHint" Grid.Column="1"
+                                               Text="Enter 发送 · Shift+Enter 换行" FontSize="11.5"
                                                Foreground="{DynamicResource MutedBrush}"
-                                               HorizontalAlignment="Right" VerticalAlignment="Center"/>
+                                               HorizontalAlignment="Right" VerticalAlignment="Center"
+                                               Margin="10,0,0,0"
+                                               TextTrimming="CharacterEllipsis"/>
                                 </Grid>
                             </Border>
 
@@ -1550,10 +1576,15 @@
                                              Text="{Binding TxInput, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}"
                                              PreviewKeyDown="TxInput_KeyDown"/>
 
-                                    <!-- 底部内嵌信息与 AGY 圆形操作条 -->
+                                    <!-- 底部内嵌信息与 AGY 圆形操作条（两列防长错误提示挤压操作按钮） -->
                                     <Grid Grid.Row="1" Margin="12,0,8,4">
-                                        <TextBlock Text="{Binding TxInfoText}" FontSize="11.5" VerticalAlignment="Center"
-                                                   HorizontalAlignment="Left">
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="*"/>
+                                            <ColumnDefinition Width="Auto"/>
+                                        </Grid.ColumnDefinitions>
+                                        <TextBlock Grid.Column="0" Text="{Binding TxInfoText}" FontSize="11.5" VerticalAlignment="Center"
+                                                   HorizontalAlignment="Left" Margin="0,0,8,0"
+                                                   TextTrimming="CharacterEllipsis">
                                             <TextBlock.Style>
                                                 <Style TargetType="TextBlock">
                                                     <Setter Property="Foreground" Value="{DynamicResource MutedBrush}"/>
@@ -1567,7 +1598,7 @@
                                             </TextBlock.Style>
                                         </TextBlock>
 
-                                        <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" VerticalAlignment="Center">
+                                        <StackPanel Grid.Column="1" Orientation="Horizontal" HorizontalAlignment="Right" VerticalAlignment="Center">
                                             <Button Style="{StaticResource AgyIconButton}"
                                                     Width="32" Height="32" Margin="0,0,7,0"
                                                     ctl:UiProps.IconData="{StaticResource IcoEraser}"

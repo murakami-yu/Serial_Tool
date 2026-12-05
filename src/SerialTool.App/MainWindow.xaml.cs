@@ -1583,6 +1583,38 @@ public partial class MainWindow : Window
             vm.RxFilterText = string.Empty;
     }
 
+    private void RxFilterSlot_SizeChanged(object sender, SizeChangedEventArgs e)
+    {
+        if (RxFilterPill is null) return;
+        var slotW = e.NewSize.Width;
+        if (slotW <= 0) return;
+        // 宽屏保持 186px 视觉舒适宽度，窄屏同步收缩确保右侧「清空」按钮始终 100% 可见
+        RxFilterPill.Width = Math.Max(60.0, Math.Min(186.0, Math.Floor(slotW)));
+    }
+
+    private void SendHeaderGrid_SizeChanged(object sender, SizeChangedEventArgs e)
+        => UpdateSendHeaderHint();
+
+    private void UpdateSendHeaderHint()
+    {
+        if (SendHeaderGrid is null || SendHeaderLeft is null || TxShortcutHint is null) return;
+        var avail = SendHeaderGrid.ActualWidth - SendHeaderLeft.ActualWidth - 10;
+        if (avail >= 164)
+        {
+            TxShortcutHint.Text = "Enter 发送 · Shift+Enter 换行";
+            TxShortcutHint.Visibility = Visibility.Visible;
+        }
+        else if (avail >= 64)
+        {
+            TxShortcutHint.Text = "Enter 发送";
+            TxShortcutHint.Visibility = Visibility.Visible;
+        }
+        else
+        {
+            TxShortcutHint.Visibility = Visibility.Collapsed;
+        }
+    }
+
     private double ActiveSidebarTotalWidth()
         => (DataContext is MainViewModel { SidebarCollapsed: true } ? SidebarCollapsedWidth : SidebarExpandedWidth) + SidebarGapWidth;
 
