@@ -1129,16 +1129,16 @@
                                         Background="{DynamicResource SwOnBrush}"
                                         Opacity="0" IsHitTestVisible="False"
                                         SnapsToDevicePixels="True"/>
-                                <Ellipse x:Name="Knob" Width="13" Height="13" Fill="#FFFFFF"
-                                         HorizontalAlignment="Left" VerticalAlignment="Center"
-                                         Margin="2,0,0,0">
-                                    <Ellipse.Effect>
-                                        <DropShadowEffect Color="#000000" Opacity="0.20" BlurRadius="3" ShadowDepth="1"/>
-                                    </Ellipse.Effect>
-                                    <Ellipse.RenderTransform>
+                                <Grid x:Name="Knob" Width="13" Height="13"
+                                      HorizontalAlignment="Left" VerticalAlignment="Center"
+                                      Margin="2,0,0,0">
+                                    <Grid.RenderTransform>
                                         <TranslateTransform x:Name="KnobSlide" X="0"/>
-                                    </Ellipse.RenderTransform>
-                                </Ellipse>
+                                    </Grid.RenderTransform>
+                                    <!-- 纯矢量柔和投影替代逐行 GPU DropShadowEffect，避免多帧列表拉伸时重复创建离屏着色器目标 -->
+                                    <Ellipse Width="13" Height="13" Fill="#1E000000" Margin="0,1,0,-1" IsHitTestVisible="False"/>
+                                    <Ellipse Width="13" Height="13" Fill="#FFFFFF" Stroke="#16000000" StrokeThickness="0.6" IsHitTestVisible="False"/>
+                                </Grid>
                             </Grid>
                         </Border>
                         <ContentPresenter x:Name="Lbl" Margin="6,0,0,0" VerticalAlignment="Center"/>

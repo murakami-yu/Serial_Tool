@@ -1675,155 +1675,159 @@
                             </Grid>
                         </Border>
 
-                        <!-- Tab 0: 多帧发送（去顶栏冗余按钮，行尾删除键，底部紧跟全宽「+ 添加」按钮） -->
+                        <!-- Tab 0: 多帧发送（单遍同步 Grid 表格彻底消除 WPF DataGrid 异步星列滞后导致的拖拽闪烁；底部紧跟全宽「+ 添加」按钮） -->
                         <Grid x:Name="MultiFrameView" Grid.Row="1">
                             <Grid.RowDefinitions>
+                                <RowDefinition Height="Auto"/>
                                 <RowDefinition Height="Auto"/>
                                 <RowDefinition Height="Auto"/>
                                 <RowDefinition Height="*"/>
                             </Grid.RowDefinitions>
 
-                            <!-- 多帧表格（支持列宽调整、内容自动换行、5px 圆角 HEX 复选框、蓝色纸飞机发送键 + 最右侧删除键） -->
-                            <DataGrid x:Name="MultiFramesGrid" Grid.Row="0" Margin="6,4,6,0"
-                                      ItemsSource="{Binding SendFrames}"
-                                      SelectedItem="{Binding SelectedFrame, Mode=TwoWay}"
-                                      CanUserResizeColumns="True"
-                                      HeadersVisibility="Column"
-                                      RowHeaderWidth="0"
-                                      VerticalScrollBarVisibility="Auto"
-                                      HorizontalScrollBarVisibility="Disabled">
-                                <DataGrid.Resources>
-                                    <!-- 紧凑表头：收紧左右边距 3px、尊重列水平对齐，确保窄列（HEX / 周期 ms / 循环）零裁切 -->
-                                    <Style x:Key="MultiFrameColHeaderStyle" TargetType="DataGridColumnHeader">
-                                        <Setter Property="Background" Value="Transparent"/>
-                                        <Setter Property="Foreground" Value="{DynamicResource MutedBrush}"/>
-                                        <Setter Property="FontWeight" Value="SemiBold"/>
-                                        <Setter Property="FontSize" Value="11.5"/>
-                                        <Setter Property="HorizontalContentAlignment" Value="Center"/>
-                                        <Setter Property="Template">
-                                            <Setter.Value>
-                                                <ControlTemplate TargetType="DataGridColumnHeader">
-                                                    <Grid MinHeight="28" Background="Transparent">
-                                                        <ContentPresenter Margin="3,5,3,7"
-                                                                          HorizontalAlignment="{TemplateBinding HorizontalContentAlignment}"
-                                                                          VerticalAlignment="Center"
-                                                                          TextElement.Foreground="{TemplateBinding Foreground}"
-                                                                          RecognizesAccessKey="True"/>
-                                                        <Border Height="1" Background="{DynamicResource SeparatorBrush}"
-                                                                VerticalAlignment="Bottom" Margin="2,0"/>
-                                                        <Thumb x:Name="PART_RightHeaderGripper" Width="5"
-                                                               HorizontalAlignment="Right" Cursor="SizeWE"
-                                                               Background="Transparent" BorderThickness="0">
-                                                            <Thumb.Template>
-                                                                <ControlTemplate TargetType="Thumb">
-                                                                    <Border Background="Transparent"/>
-                                                                </ControlTemplate>
-                                                            </Thumb.Template>
-                                                        </Thumb>
-                                                    </Grid>
+                            <!-- 固定表头（与内容行同源星列绑定，单遍同步重排零滞后；垂直滚动条显现时右侧 8px 自动齐平） -->
+                            <Grid x:Name="MultiFramesHeader" Grid.Row="0" Margin="6,4,6,0" MinHeight="28"
+                                  SizeChanged="MultiFramesChrome_SizeChanged">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="*"/>
+                                    <ColumnDefinition Width="Auto"/>
+                                </Grid.ColumnDefinitions>
+
+                                <Grid x:Name="MultiFramesHeaderCols" Grid.Column="0">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="24"/>
+                                        <ColumnDefinition x:Name="MultiFrameHeaderContentCol"
+                                                          Width="{Binding MultiFrameContentColWidth, RelativeSource={RelativeSource AncestorType=Window}}"
+                                                          MinWidth="90"/>
+                                        <ColumnDefinition x:Name="MultiFrameHeaderNoteCol"
+                                                          Width="{Binding MultiFrameNoteColWidth, RelativeSource={RelativeSource AncestorType=Window}}"
+                                                          MinWidth="54"/>
+                                        <ColumnDefinition Width="38"/>
+                                        <ColumnDefinition Width="66"/>
+                                        <ColumnDefinition Width="40"/>
+                                        <ColumnDefinition Width="32"/>
+                                        <ColumnDefinition Width="28"/>
+                                    </Grid.ColumnDefinitions>
+
+                                    <TextBlock Grid.Column="0" Text="#" Margin="3,5,3,7"
+                                               HorizontalAlignment="Center" VerticalAlignment="Center"
+                                               FontSize="11.5" FontWeight="SemiBold" Foreground="{DynamicResource MutedBrush}"/>
+
+                                    <Grid Grid.Column="1" Background="Transparent">
+                                        <TextBlock Text="内容" Margin="3,5,6,7"
+                                                   HorizontalAlignment="Left" VerticalAlignment="Center"
+                                                   FontSize="11.5" FontWeight="SemiBold" Foreground="{DynamicResource MutedBrush}"/>
+                                        <Thumb x:Name="MultiFrameColResizeThumb" Width="6" HorizontalAlignment="Right"
+                                               Cursor="SizeWE" Focusable="False" FocusVisualStyle="{x:Null}"
+                                               ToolTip="左右拖动调整「内容」与「备注」列宽比例 · 双击还原"
+                                               DragStarted="MultiFrameColResizeThumb_DragStarted"
+                                               DragDelta="MultiFrameColResizeThumb_DragDelta"
+                                               PreviewMouseLeftButtonDown="MultiFrameColResizeThumb_PreviewMouseLeftButtonDown">
+                                            <Thumb.Template>
+                                                <ControlTemplate TargetType="Thumb">
+                                                    <Border Background="Transparent"/>
                                                 </ControlTemplate>
-                                            </Setter.Value>
-                                        </Setter>
-                                    </Style>
-                                    <Style TargetType="DataGridColumnHeader" BasedOn="{StaticResource MultiFrameColHeaderStyle}"/>
-                                </DataGrid.Resources>
-                                <DataGrid.Columns>
-                                    <DataGridTextColumn Header="#" Binding="{Binding Index}" Width="24" IsReadOnly="True" CanUserResize="False">
-                                        <DataGridTextColumn.ElementStyle>
-                                            <Style TargetType="TextBlock">
-                                                <Setter Property="HorizontalAlignment" Value="Center"/>
-                                                <Setter Property="VerticalAlignment" Value="Center"/>
-                                                <Setter Property="FontSize" Value="11.5"/>
-                                                <Setter Property="Foreground" Value="{DynamicResource MutedBrush}"/>
-                                            </Style>
-                                        </DataGridTextColumn.ElementStyle>
-                                    </DataGridTextColumn>
+                                            </Thumb.Template>
+                                        </Thumb>
+                                    </Grid>
 
-                                    <DataGridTemplateColumn Header="内容" Width="1.6*" MinWidth="90">
-                                        <DataGridTemplateColumn.HeaderStyle>
-                                            <Style TargetType="DataGridColumnHeader" BasedOn="{StaticResource MultiFrameColHeaderStyle}">
-                                                <Setter Property="HorizontalContentAlignment" Value="Left"/>
-                                            </Style>
-                                        </DataGridTemplateColumn.HeaderStyle>
-                                        <DataGridTemplateColumn.CellTemplate>
-                                            <DataTemplate>
-                                                <TextBox Style="{StaticResource FrameCellContentBox}" Margin="2,3"
-                                                         Text="{Binding Content, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}"/>
-                                            </DataTemplate>
-                                        </DataGridTemplateColumn.CellTemplate>
-                                    </DataGridTemplateColumn>
+                                    <TextBlock Grid.Column="2" Text="备注" Margin="3,5,3,7"
+                                               HorizontalAlignment="Center" VerticalAlignment="Center"
+                                               FontSize="11.5" FontWeight="SemiBold" Foreground="{DynamicResource MutedBrush}"/>
+                                    <TextBlock Grid.Column="3" Text="HEX" Margin="3,5,3,7"
+                                               HorizontalAlignment="Center" VerticalAlignment="Center"
+                                               FontSize="11.5" FontWeight="SemiBold" Foreground="{DynamicResource MutedBrush}"/>
+                                    <TextBlock Grid.Column="4" Text="周期 ms" ToolTip="循环周期 ≥ 50 ms" Margin="3,5,3,7"
+                                               HorizontalAlignment="Center" VerticalAlignment="Center"
+                                               FontSize="11.5" FontWeight="SemiBold" Foreground="{DynamicResource MutedBrush}"/>
+                                    <TextBlock Grid.Column="5" Text="循环" Margin="3,5,3,7"
+                                               HorizontalAlignment="Center" VerticalAlignment="Center"
+                                               FontSize="11.5" FontWeight="SemiBold" Foreground="{DynamicResource MutedBrush}"/>
+                                </Grid>
 
-                                    <DataGridTemplateColumn Header="备注" Width="*" MinWidth="54">
-                                        <DataGridTemplateColumn.CellTemplate>
-                                            <DataTemplate>
-                                                <TextBox Style="{StaticResource FrameCellNoteBox}" Margin="2,3"
-                                                         Text="{Binding Note, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}"/>
-                                            </DataTemplate>
-                                        </DataGridTemplateColumn.CellTemplate>
-                                    </DataGridTemplateColumn>
+                                <Border x:Name="MultiFrameHeaderScrollSpacer" Grid.Column="1" IsHitTestVisible="False">
+                                    <Border.Style>
+                                        <Style TargetType="Border">
+                                            <Setter Property="Width" Value="0"/>
+                                            <Style.Triggers>
+                                                <DataTrigger Binding="{Binding ComputedVerticalScrollBarVisibility, ElementName=MultiFramesScroll}" Value="Visible">
+                                                    <Setter Property="Width" Value="8"/>
+                                                </DataTrigger>
+                                            </Style.Triggers>
+                                        </Style>
+                                    </Border.Style>
+                                </Border>
 
-                                    <DataGridTemplateColumn Header="HEX" Width="38" CanUserResize="False">
-                                        <DataGridTemplateColumn.CellTemplate>
-                                            <DataTemplate>
-                                                <CheckBox Style="{StaticResource RoundedCheckBoxStyle}"
-                                                          IsChecked="{Binding IsHex, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}"
-                                                          HorizontalAlignment="Center" VerticalAlignment="Center"/>
-                                            </DataTemplate>
-                                        </DataGridTemplateColumn.CellTemplate>
-                                    </DataGridTemplateColumn>
+                                <Border Grid.ColumnSpan="2" Height="1" Background="{DynamicResource SeparatorBrush}"
+                                        VerticalAlignment="Bottom" Margin="2,0" IsHitTestVisible="False"/>
+                            </Grid>
 
-                                    <DataGridTemplateColumn Width="66" CanUserResize="False">
-                                        <DataGridTemplateColumn.Header>
-                                            <TextBlock Text="周期 ms" ToolTip="循环周期 ≥ 50 ms"/>
-                                        </DataGridTemplateColumn.Header>
-                                        <DataGridTemplateColumn.CellTemplate>
-                                            <DataTemplate>
-                                                <TextBox Style="{StaticResource CompactTextBox}" Margin="2,3" Padding="3,2"
-                                                         FontFamily="{DynamicResource MonoFont}"
-                                                         InputMethod.IsInputMethodEnabled="False"
-                                                         ToolTip="循环周期 ≥ 50 ms"
-                                                         Text="{Binding PeriodMs, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}"/>
-                                            </DataTemplate>
-                                        </DataGridTemplateColumn.CellTemplate>
-                                    </DataGridTemplateColumn>
+                            <!-- 多帧内容列表（单遍同步 Grid 行模板：列宽调整、内容换行、5px 圆角 HEX 复选框、蓝色纸飞机发送键 + 行尾删除键） -->
+                            <ScrollViewer x:Name="MultiFramesScroll" Grid.Row="1" Margin="6,0,6,0"
+                                          VerticalScrollBarVisibility="Auto"
+                                          HorizontalScrollBarVisibility="Disabled"
+                                          CanContentScroll="False"
+                                          Focusable="False">
+                                <ItemsControl x:Name="MultiFramesList" ItemsSource="{Binding SendFrames}" Focusable="False">
+                                    <ItemsControl.ItemTemplate>
+                                        <DataTemplate>
+                                            <StackPanel>
+                                                <Grid>
+                                                    <Grid.ColumnDefinitions>
+                                                        <ColumnDefinition Width="24"/>
+                                                        <ColumnDefinition Width="{Binding MultiFrameContentColWidth, RelativeSource={RelativeSource AncestorType=Window}}" MinWidth="90"/>
+                                                        <ColumnDefinition Width="{Binding MultiFrameNoteColWidth, RelativeSource={RelativeSource AncestorType=Window}}" MinWidth="54"/>
+                                                        <ColumnDefinition Width="38"/>
+                                                        <ColumnDefinition Width="66"/>
+                                                        <ColumnDefinition Width="40"/>
+                                                        <ColumnDefinition Width="32"/>
+                                                        <ColumnDefinition Width="28"/>
+                                                    </Grid.ColumnDefinitions>
 
-                                    <DataGridTemplateColumn Header="循环" Width="40" CanUserResize="False">
-                                        <DataGridTemplateColumn.CellTemplate>
-                                            <DataTemplate>
-                                                <CheckBox Style="{StaticResource ToggleSwitchXsStyle}"
-                                                          IsChecked="{Binding IsCyclic, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}"
-                                                          HorizontalAlignment="Center" VerticalAlignment="Center"/>
-                                            </DataTemplate>
-                                        </DataGridTemplateColumn.CellTemplate>
-                                    </DataGridTemplateColumn>
+                                                    <TextBlock Grid.Column="0" Text="{Binding Index}"
+                                                               HorizontalAlignment="Center" VerticalAlignment="Center"
+                                                               FontSize="11.5" Foreground="{DynamicResource MutedBrush}"/>
 
-                                    <DataGridTemplateColumn Header="" Width="32" CanUserResize="False">
-                                        <DataGridTemplateColumn.CellTemplate>
-                                            <DataTemplate>
-                                                <Button Style="{StaticResource AgySendButtonSm}"
-                                                        Command="{Binding SendCommand}"
-                                                        HorizontalAlignment="Center" VerticalAlignment="Center"
-                                                        ToolTip="立即发送此帧"/>
-                                            </DataTemplate>
-                                        </DataGridTemplateColumn.CellTemplate>
-                                    </DataGridTemplateColumn>
+                                                    <TextBox Grid.Column="1" Style="{StaticResource FrameCellContentBox}" Margin="2,3"
+                                                             Text="{Binding Content, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}"/>
 
-                                    <DataGridTemplateColumn Header="" Width="28" CanUserResize="False">
-                                        <DataGridTemplateColumn.CellTemplate>
-                                            <DataTemplate>
-                                                <Button Style="{StaticResource RowDeleteIconButton}"
-                                                        Command="{Binding DataContext.RemoveFrameCommand, RelativeSource={RelativeSource AncestorType=Window}}"
-                                                        CommandParameter="{Binding}"
-                                                        HorizontalAlignment="Center" VerticalAlignment="Center"
-                                                        ToolTip="删除此行"/>
-                                            </DataTemplate>
-                                        </DataGridTemplateColumn.CellTemplate>
-                                    </DataGridTemplateColumn>
-                                </DataGrid.Columns>
-                            </DataGrid>
+                                                    <TextBox Grid.Column="2" Style="{StaticResource FrameCellNoteBox}" Margin="2,3"
+                                                             Text="{Binding Note, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}"/>
+
+                                                    <CheckBox Grid.Column="3" Style="{StaticResource RoundedCheckBoxStyle}"
+                                                              IsChecked="{Binding IsHex, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}"
+                                                              HorizontalAlignment="Center" VerticalAlignment="Center"/>
+
+                                                    <TextBox Grid.Column="4" Style="{StaticResource CompactTextBox}" Margin="2,3" Padding="3,2"
+                                                             FontFamily="{DynamicResource MonoFont}"
+                                                             InputMethod.IsInputMethodEnabled="False"
+                                                             ToolTip="循环周期 ≥ 50 ms"
+                                                             Text="{Binding PeriodMs, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}"/>
+
+                                                    <CheckBox Grid.Column="5" Style="{StaticResource ToggleSwitchXsStyle}"
+                                                              IsChecked="{Binding IsCyclic, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}"
+                                                              HorizontalAlignment="Center" VerticalAlignment="Center"/>
+
+                                                    <Button Grid.Column="6" Style="{StaticResource AgySendButtonSm}"
+                                                            Command="{Binding SendCommand}"
+                                                            HorizontalAlignment="Center" VerticalAlignment="Center"
+                                                            ToolTip="立即发送此帧"/>
+
+                                                    <Button Grid.Column="7" Style="{StaticResource RowDeleteIconButton}"
+                                                            Command="{Binding DataContext.RemoveFrameCommand, RelativeSource={RelativeSource AncestorType=Window}}"
+                                                            CommandParameter="{Binding}"
+                                                            HorizontalAlignment="Center" VerticalAlignment="Center"
+                                                            ToolTip="删除此行"/>
+                                                </Grid>
+                                                <Border Height="1" Background="{DynamicResource SeparatorBrush}" Margin="6,2,6,2"/>
+                                            </StackPanel>
+                                        </DataTemplate>
+                                    </ItemsControl.ItemTemplate>
+                                </ItemsControl>
+                            </ScrollViewer>
 
                             <!-- 列表底行全宽「+ 添加」按钮（紧贴末行，超长时固定于底部） -->
-                            <Border x:Name="MultiFrameAddBar" Grid.Row="1" Margin="8,6,8,8">
+                            <Border x:Name="MultiFrameAddBar" Grid.Row="2" Margin="8,6,8,8"
+                                    SizeChanged="MultiFramesChrome_SizeChanged">
                                 <Button x:Name="AddMultiFrameBtn"
                                         Style="{StaticResource BottomAddFrameButtonStyle}"
                                         Command="{Binding AddFrameCommand}"

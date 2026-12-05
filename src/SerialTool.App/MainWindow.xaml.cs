@@ -90,6 +90,30 @@ public partial class MainWindow : Window
     private readonly CollapsibleCardState _parseCardState = new() { LastNaturalHeight = 116 };
     private readonly CollapsibleCardState _logCardState = new() { LastNaturalHeight = 82 };
 
+    private double _colDragStartMouseX;
+    private double _colDragStartContentW;
+    private double _colDragStartTotalW;
+
+    public static readonly DependencyProperty MultiFrameContentColWidthProperty =
+        DependencyProperty.Register(nameof(MultiFrameContentColWidth), typeof(GridLength), typeof(MainWindow),
+            new PropertyMetadata(new GridLength(1.6, GridUnitType.Star)));
+
+    public GridLength MultiFrameContentColWidth
+    {
+        get => (GridLength)GetValue(MultiFrameContentColWidthProperty);
+        set => SetValue(MultiFrameContentColWidthProperty, value);
+    }
+
+    public static readonly DependencyProperty MultiFrameNoteColWidthProperty =
+        DependencyProperty.Register(nameof(MultiFrameNoteColWidth), typeof(GridLength), typeof(MainWindow),
+            new PropertyMetadata(new GridLength(1.0, GridUnitType.Star)));
+
+    public GridLength MultiFrameNoteColWidth
+    {
+        get => (GridLength)GetValue(MultiFrameNoteColWidthProperty);
+        set => SetValue(MultiFrameNoteColWidthProperty, value);
+    }
+
     // 右侧发送工具面板挤入 / 挤出动画状态与宽度驱动依赖属性
     private static readonly DependencyProperty ToolsAnimWidthProperty =
         DependencyProperty.Register(nameof(ToolsAnimWidth), typeof(double), typeof(MainWindow),
@@ -1546,29 +1570,64 @@ public partial class MainWindow : Window
     }
 
     private void FramesPanel_SizeChanged(object sender, SizeChangedEventArgs e)
-        => UpdateMultiFramesMaxHeight(e.NewSize.Height);
+    {
+        if (!e.HeightChanged) return;
+        UpdateMultiFramesMaxHeight(e.NewSize.Height);
+    }
+
+    private void MultiFramesChrome_SizeChanged(object sender, SizeChangedEventArgs e)
+    {
+        if (!e.HeightChanged) return;
+        UpdateMultiFramesMaxHeight();
+    }
 
     private void UpdateMultiFramesMaxHeight(double? panelHeight = null)
     {
-        if (MultiFramesGrid is null || FramesPanel is null) return;
+        if (MultiFramesScroll is null || FramesPanel is null) return;
         var panelH = panelHeight ?? FramesPanel.ActualHeight;
         if (panelH <= 1) return;
+        var headerH = MultiFramesHeader is not null && MultiFramesHeader.ActualHeight > 1
+            ? MultiFramesHeader.ActualHeight + MultiFramesHeader.Margin.Top + MultiFramesHeader.Margin.Bottom
+            : 32.0;
         var addBarH = MultiFrameAddBar is not null && MultiFrameAddBar.ActualHeight > 1
             ? MultiFrameAddBar.ActualHeight + MultiFrameAddBar.Margin.Top + MultiFrameAddBar.Margin.Bottom
             : 46.0;
-        // 46 (46px 顶栏) + 2 (外框上下边框) + 4 (表格顶边距) + addBarH (底部「+ 添加」区) + 2 (余量)
+        // 46 (46px 顶栏) + 2 (外框上下边框) + headerH (固定表头) + addBarH (底部「+ 添加」区) + 2 (余量)
         // 基于外部刚性受限的 FramesPanel 高度计算，彻底杜绝 MultiFrameView 自增长回路
-        MultiFramesGrid.MaxHeight = Math.Max(120, Math.Floor(panelH - (54 + addBarH)));
+        var nextMaxH = Math.Max(100, Math.Floor(panelH - (50 + headerH + addBarH)));
+        if (Math.Abs(MultiFramesScroll.MaxHeight - nextMaxH) >= 0.5)
+            MultiFramesScroll.MaxHeight = nextMaxH;
+    }
+
+    private void MultiFrameColResizeThumb_DragStarted(object sender, DragStartedEventArgs e)
+    {
+        if (MultiFramesHeaderCols is null || MultiFrameHeaderContentCol is null || MultiFrameHeaderNoteCol is null) return;
+        _colDragStartMouseX = Mouse.GetPosition(MultiFramesHeaderCols).X;
+        _colDragStartContentW = MultiFrameHeaderContentCol.ActualWidth;
+        _colDragStartTotalW = _colDragStartContentW + MultiFrameHeaderNoteCol.ActualWidth;
+    }
+
+    private void MultiFrameColResizeThumb_DragDelta(object sender, DragDeltaEventArgs e)
+    {
+        if (MultiFramesHeaderCols is null || _colDragStartTotalW <= 144) return;
+        var dx = Mouse.GetPosition(MultiFramesHeaderCols).X - _colDragStartMouseX;
+        var nextContentW = Math.Clamp(_colDragStartContentW + dx, 90, _colDragStartTotalW - 54);
+        var nextNoteW = Math.Max(54, _colDragStartTotalW - nextContentW);
+        MultiFrameContentColWidth = new GridLength(nextContentW, GridUnitType.Star);
+        MultiFrameNoteColWidth = new GridLength(nextNoteW, GridUnitType.Star);
+    }
+
+    private void MultiFrameColResizeThumb_PreviewMouseLeftButtonDown(object sender, MouseButtonEventArgs e)
+    {
+        if (e.ClickCount != 2) return;
+        e.Handled = true;
+        MultiFrameContentColWidth = new GridLength(1.6, GridUnitType.Star);
+        MultiFrameNoteColWidth = new GridLength(1.0, GridUnitType.Star);
     }
 
     private void AddMultiFrameBtn_Click(object sender, RoutedEventArgs e)
     {
-        if (DataContext is not MainViewModel vm) return;
-        Dispatcher.BeginInvoke(() =>
-        {
-            if (vm.SendFrames.Count > 0)
-                MultiFramesGrid.ScrollIntoView(vm.SendFrames[^1]);
-        }, DispatcherPriority.Loaded);
+        Dispatcher.BeginInvoke(() => MultiFramesScroll.ScrollToEnd(), DispatcherPriority.Loaded);
     }
 
     private void EnableParseFromReply_Click(object sender, RoutedEventArgs e)
@@ -1585,15 +1644,20 @@ public partial class MainWindow : Window
 
     private void RxFilterSlot_SizeChanged(object sender, SizeChangedEventArgs e)
     {
-        if (RxFilterPill is null) return;
+        if (!e.WidthChanged || RxFilterPill is null) return;
         var slotW = e.NewSize.Width;
         if (slotW <= 0) return;
         // 宽屏保持 186px 视觉舒适宽度，窄屏同步收缩确保右侧「清空」按钮始终 100% 可见
-        RxFilterPill.Width = Math.Max(60.0, Math.Min(186.0, Math.Floor(slotW)));
+        var nextW = Math.Max(60.0, Math.Min(186.0, Math.Floor(slotW)));
+        if (Math.Abs(RxFilterPill.Width - nextW) >= 0.5)
+            RxFilterPill.Width = nextW;
     }
 
     private void SendHeaderGrid_SizeChanged(object sender, SizeChangedEventArgs e)
-        => UpdateSendHeaderHint();
+    {
+        if (!e.WidthChanged) return;
+        UpdateSendHeaderHint();
+    }
 
     private void UpdateSendHeaderHint()
     {
@@ -1601,17 +1665,22 @@ public partial class MainWindow : Window
         var avail = SendHeaderGrid.ActualWidth - SendHeaderLeft.ActualWidth - 10;
         if (avail >= 164)
         {
-            TxShortcutHint.Text = "Enter 发送 · Shift+Enter 换行";
-            TxShortcutHint.Visibility = Visibility.Visible;
+            if (TxShortcutHint.Text != "Enter 发送 · Shift+Enter 换行")
+                TxShortcutHint.Text = "Enter 发送 · Shift+Enter 换行";
+            if (TxShortcutHint.Visibility != Visibility.Visible)
+                TxShortcutHint.Visibility = Visibility.Visible;
         }
         else if (avail >= 64)
         {
-            TxShortcutHint.Text = "Enter 发送";
-            TxShortcutHint.Visibility = Visibility.Visible;
+            if (TxShortcutHint.Text != "Enter 发送")
+                TxShortcutHint.Text = "Enter 发送";
+            if (TxShortcutHint.Visibility != Visibility.Visible)
+                TxShortcutHint.Visibility = Visibility.Visible;
         }
         else
         {
-            TxShortcutHint.Visibility = Visibility.Collapsed;
+            if (TxShortcutHint.Visibility != Visibility.Collapsed)
+                TxShortcutHint.Visibility = Visibility.Collapsed;
         }
     }
 
@@ -1787,11 +1856,15 @@ public partial class MainWindow : Window
     private void ApplyLiveToolsWidth(double width)
     {
         var snapped = SnapWidth(ClampToolsWidth(width));
-        if (!ToolsColDef.Width.IsAbsolute || Math.Abs(ToolsColDef.Width.Value - snapped) >= 0.25)
+        if (!ToolsColDef.Width.IsAbsolute || Math.Abs(ToolsColDef.Width.Value - snapped) >= 0.01)
             ToolsColDef.Width = new GridLength(snapped);
     }
 
-    private void MainWindow_SizeChanged(object sender, SizeChangedEventArgs e) => ClampToolsColumnOnLayoutChange();
+    private void MainWindow_SizeChanged(object sender, SizeChangedEventArgs e)
+    {
+        if (!e.WidthChanged) return;
+        ClampToolsColumnOnLayoutChange();
+    }
 
     private void ClampToolsColumnOnLayoutChange()
     {
@@ -1808,10 +1881,14 @@ public partial class MainWindow : Window
             var rightDev = Math.Round(right * s);
             var centerDev = Math.Max(Math.Round(CenterColumnMinWidth * s),
                 Math.Round(avail * s) - Math.Round(SplitterWidth * s) - rightDev);
-            CenterColDef.Width = new GridLength(centerDev / s);
+            var nextCenter = centerDev / s;
+            if (Math.Abs(CenterColDef.Width.Value - nextCenter) >= 0.01)
+                CenterColDef.Width = new GridLength(nextCenter);
             right = rightDev / s;
         }
-        ToolsColDef.Width = new GridLength(Math.Max(ToolsPanelMinWidth, right));
+        var nextRight = Math.Max(ToolsPanelMinWidth, right);
+        if (!ToolsColDef.Width.IsAbsolute || Math.Abs(ToolsColDef.Width.Value - nextRight) >= 0.01)
+            ToolsColDef.Width = new GridLength(nextRight);
     }
 
     private double RootTargetWidth()
