@@ -1586,10 +1586,12 @@
                     </Border>
                 </Grid>
 
-                <!-- 竖向分隔条 -->
-                <GridSplitter x:Name="FramesSplitter" Grid.Column="3"
-                              HorizontalAlignment="Stretch" VerticalAlignment="Stretch"
-                              ResizeDirection="Columns"/>
+                <!-- 竖向实时平滑拉伸把手（与左侧会话配置同源阻尼缓动，双击平滑还原默认宽度） -->
+                <Thumb x:Name="FramesSplitter" Grid.Column="3"
+                       Style="{StaticResource VerticalResizeThumbStyle}"
+                       HorizontalAlignment="Stretch" VerticalAlignment="Stretch"
+                       ToolTip="左右拖动平滑调整宽度 · 双击还原默认宽度"
+                       PreviewMouseLeftButtonDown="FramesSplitter_PreviewMouseLeftButtonDown"/>
 
                 <!-- ==================== 右栏：多帧发送 / 自动应答工具面板（右侧挤入 / 挤出动画裁切壳） ==================== -->
                 <Border x:Name="FramesPanelClipHost" Grid.Column="4"
@@ -1959,17 +1961,6 @@
                         </Grid>
                     </Border>
                 </Border>
-
-                <!-- 预览带式分隔条拖动指示层（保持拖动期间内容子树零失效零抖动） -->
-                <Grid x:Name="DragPreview" Grid.ColumnSpan="5" Visibility="Collapsed" IsHitTestVisible="False">
-                    <Border x:Name="PreviewBand" Background="{DynamicResource TintBgBrush}" HorizontalAlignment="Stretch"/>
-                    <Border x:Name="PreviewLine" Width="2" Background="{DynamicResource AccentBrush}" HorizontalAlignment="Left"/>
-                    <Border x:Name="PreviewLabel" CornerRadius="7" Background="{DynamicResource AccentBrush}"
-                            Padding="8,3" HorizontalAlignment="Left" VerticalAlignment="Center">
-                        <TextBlock x:Name="PreviewLabelText" FontSize="11.5" FontWeight="SemiBold"
-                                   Foreground="{DynamicResource AccentFgBrush}"/>
-                    </Border>
-                </Grid>
             </Grid>
 
             <!-- ==================== 底栏（30px 调试状态条） ==================== -->

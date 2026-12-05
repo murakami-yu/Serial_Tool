@@ -32,13 +32,19 @@ public partial class MainWindow : Window
     private const double SplitterWidth = 6;
     private const double CenterColumnMinWidth = 420;
     private const double ToolsPanelMinWidth = 404;
+    private const double DefaultToolsPanelWidth = 444;
     private const double ToolsColumnSafety = 2;
 
-    private double _toolsPanelWidth = 444;
-    private double _dragStartMouseX;
-    private double _dragStartCenterAct;
-    private GridLength _dragStartCenterLen;
-    private GridLength _dragStartToolsLen;
+    private double _toolsPanelWidth = DefaultToolsPanelWidth;
+    private bool _isDraggingToolsResize;
+    private bool _isToolsResizeLoopActive;
+    private bool _isAnimatingToolsResize;
+    private int _toolsResizeAnimVersion;
+    private double _dragGrabOffset;
+    private double _dragStartToolsW;
+    private double _dragTargetToolsW;
+    private double _dragDisplayToolsW;
+    private TimeSpan _lastResizeRenderTime = TimeSpan.MinValue;
 
     private int _rxChars;
     private ScrollViewer? _rxScroll;
@@ -93,6 +99,16 @@ public partial class MainWindow : Window
     {
         get => (double)GetValue(ToolsAnimWidthProperty);
         set => SetValue(ToolsAnimWidthProperty, value);
+    }
+
+    private static readonly DependencyProperty ToolsResizeAnimWidthProperty =
+        DependencyProperty.Register(nameof(ToolsResizeAnimWidth), typeof(double), typeof(MainWindow),
+            new PropertyMetadata(DefaultToolsPanelWidth, OnToolsResizeAnimWidthChanged));
+
+    private double ToolsResizeAnimWidth
+    {
+        get => (double)GetValue(ToolsResizeAnimWidthProperty);
+        set => SetValue(ToolsResizeAnimWidthProperty, value);
     }
 
     private bool _toolsShownState = true;
@@ -204,6 +220,7 @@ public partial class MainWindow : Window
 
         Closed += (_, _) =>
         {
+            StopToolsResizeLoop(finalize: false);
             WindowCoordinator.Instance.ActiveViewChanged -= OnActiveViewChanged;
             Appearance.Instance.PropertyChanged -= OnAppearancePropertyChanged;
 
@@ -225,33 +242,42 @@ public partial class MainWindow : Window
             }
         };
 
-        // 预览带式竖向分隔条拖动（零抖动 + 设备像素取整）
+        // 实时平滑阻尼拉伸右侧多帧发送面板（与左侧「会话配置」同源缓动风格，零静态蓝框与硬跳变）
         FramesSplitter.DragStarted += (_, _) =>
         {
-            _dragStartMouseX = Mouse.GetPosition(this).X;
-            _dragStartCenterAct = CenterColDef.ActualWidth;
-            _dragStartCenterLen = CenterColDef.Width;
-            _dragStartToolsLen = ToolsColDef.Width;
-            DragPreview.Visibility = Visibility.Visible;
-            UpdateDragPreview();
+            if (_isAnimatingToolsPanel) return;
+            StopToolsResizeLoop(finalize: false);
+            CenterColDef.Width = new GridLength(1, GridUnitType.Star);
+            var mouseInRoot = Mouse.GetPosition(RootGrid).X;
+            var splitterLeft = FramesSplitter.TranslatePoint(new Point(0, 0), RootGrid).X;
+            _dragGrabOffset = mouseInRoot - splitterLeft;
+            _dragStartToolsW = ToolsColDef.ActualWidth > 1 ? ToolsColDef.ActualWidth : _toolsPanelWidth;
+            _dragTargetToolsW = _dragStartToolsW;
+            _dragDisplayToolsW = _dragStartToolsW;
+            _isDraggingToolsResize = true;
+            StartToolsResizeLoop();
         };
         FramesSplitter.DragDelta += (_, _) =>
         {
-            CenterColDef.Width = _dragStartCenterLen;
-            ToolsColDef.Width = _dragStartToolsLen;
-            UpdateDragPreview();
+            if (!_isDraggingToolsResize) return;
+            UpdateLiveToolsResizeTarget();
         };
         FramesSplitter.DragCompleted += (_, e) =>
         {
-            DragPreview.Visibility = Visibility.Collapsed;
+            if (!_isDraggingToolsResize) return;
+            _isDraggingToolsResize = false;
+            StopToolsResizeLoop(finalize: false);
             if (e.Canceled)
             {
-                CenterColDef.Width = _dragStartCenterLen;
-                ToolsColDef.Width = _dragStartToolsLen;
-                return;
+                AnimateToolsResizeTo(_dragStartToolsW, durationMs: 220);
             }
-            ApplyDragWidths();
-            _toolsPanelWidth = ToolsColDef.Width.Value;
+            else
+            {
+                UpdateLiveToolsResizeTarget();
+                var targetW = SnapWidth(ClampToolsWidth(_dragTargetToolsW));
+                _toolsPanelWidth = targetW;
+                AnimateToolsResizeTo(targetW, durationMs: 160);
+            }
         };
 
         Dispatcher.BeginInvoke(() =>
@@ -283,6 +309,11 @@ public partial class MainWindow : Window
         if (view != AppWindowKind.Debug)
         {
             RxColorPop.Close();
+            if (_isDraggingToolsResize || _isToolsResizeLoopActive || _isAnimatingToolsResize)
+            {
+                _isDraggingToolsResize = false;
+                StopToolsResizeLoop(finalize: true);
+            }
             if (_isAnimatingToolsPanel)
                 ApplyToolsPanelStateImmediate();
             if (_isAnimatingSidebar)
@@ -1574,45 +1605,166 @@ public partial class MainWindow : Window
         return Math.Round(dip * s) / s;
     }
 
-    private void UpdateDragPreview()
+    private static void OnToolsResizeAnimWidthChanged(DependencyObject d, DependencyPropertyChangedEventArgs e)
     {
-        var rootW = RootGrid.ActualWidth;
-        var sideTotal = ActiveSidebarTotalWidth();
-        var minX = sideTotal + CenterColumnMinWidth;
-        var maxX = Math.Max(minX, rootW - SplitterWidth - ToolsPanelMinWidth);
-        var x = Math.Clamp(Mouse.GetPosition(RootGrid).X, minX, maxX);
-        PreviewLine.Margin = new Thickness(x - 1, 0, 0, 0);
-        PreviewBand.Margin = new Thickness(x + SplitterWidth - 1, 0, 0, 0);
-        PreviewLabel.Margin = new Thickness(Math.Min(x + 12, rootW - 76), 0, 0, 0);
-        PreviewLabelText.Text = $"{rootW - SplitterWidth - x:F0} px";
+        if (d is not MainWindow win || !win._isAnimatingToolsResize) return;
+        win.ApplyLiveToolsWidth((double)e.NewValue);
     }
 
-    private void ApplyDragWidths()
+    private void FramesSplitter_PreviewMouseLeftButtonDown(object sender, MouseButtonEventArgs e)
     {
-        var s = DeviceScale();
-        var sideTotal = ActiveSidebarTotalWidth();
-        var availW = Math.Max(CenterColumnMinWidth + SplitterWidth + ToolsPanelMinWidth, RootGrid.ActualWidth - sideTotal);
-        var availDev = Math.Round(availW * s);
-        var splitDev = Math.Round(SplitterWidth * s);
-        var minCenterDev = Math.Round(CenterColumnMinWidth * s);
-        var minToolsDev = Math.Round(ToolsPanelMinWidth * s);
-        var maxToolsDev = Math.Round(MaxToolsWidth() * s);
+        if (e.ClickCount != 2 || _isAnimatingToolsPanel) return;
+        e.Handled = true;
+        _isDraggingToolsResize = false;
+        StopToolsResizeLoop(finalize: false);
+        var targetW = SnapWidth(ClampToolsWidth(DefaultToolsPanelWidth));
+        _toolsPanelWidth = targetW;
+        AnimateToolsResizeTo(targetW, durationMs: 260);
+    }
 
-        var delta = Mouse.GetPosition(this).X - _dragStartMouseX;
-        var centerDev = Math.Round((_dragStartCenterAct + delta) * s);
-        centerDev = Math.Clamp(centerDev, availDev - splitDev - maxToolsDev, availDev - splitDev - minToolsDev);
-        centerDev = Math.Max(centerDev, minCenterDev);
-        var toolsDev = availDev - splitDev - centerDev;
+    private void UpdateLiveToolsResizeTarget()
+    {
+        var rootW = RootGrid.ActualWidth;
+        var minW = ToolsPanelMinWidth;
+        var maxW = Math.Max(minW, MaxToolsWidth());
+        var splitterLeft = Mouse.GetPosition(RootGrid).X - _dragGrabOffset;
+        _dragTargetToolsW = Math.Clamp(rootW - SplitterWidth - splitterLeft, minW, maxW);
+    }
 
-        CenterColDef.Width = new GridLength(centerDev / s);
-        ToolsColDef.Width = new GridLength(toolsDev / s);
+    private void StartToolsResizeLoop()
+    {
+        ClearToolsResizeAnimation();
+        _lastResizeRenderTime = TimeSpan.MinValue;
+        if (_isToolsResizeLoopActive) return;
+        _isToolsResizeLoopActive = true;
+        CompositionTarget.Rendering += OnToolsResizeRendering;
+    }
+
+    private void ClearToolsResizeAnimation()
+    {
+        _toolsResizeAnimVersion++;
+        _isAnimatingToolsResize = false;
+        BeginAnimation(ToolsResizeAnimWidthProperty, null);
+    }
+
+    private void StopToolsResizeLoop(bool finalize)
+    {
+        ClearToolsResizeAnimation();
+        if (_isToolsResizeLoopActive)
+        {
+            CompositionTarget.Rendering -= OnToolsResizeRendering;
+            _isToolsResizeLoopActive = false;
+        }
+        _lastResizeRenderTime = TimeSpan.MinValue;
+        if (finalize && !_isAnimatingToolsPanel && DataContext is MainViewModel { ShowFramesPanel: true })
+        {
+            var finalW = SnapWidth(ClampToolsWidth(_dragTargetToolsW));
+            _dragDisplayToolsW = finalW;
+            _dragTargetToolsW = finalW;
+            _toolsPanelWidth = finalW;
+            CenterColDef.Width = new GridLength(1, GridUnitType.Star);
+            ToolsColDef.Width = new GridLength(finalW);
+            UpdateMultiFramesMaxHeight();
+        }
+    }
+
+    private void AnimateToolsResizeTo(double targetWidth, int durationMs)
+    {
+        if (_isAnimatingToolsPanel || DataContext is not MainViewModel { ShowFramesPanel: true }) return;
+        var targetW = SnapWidth(ClampToolsWidth(targetWidth));
+        var curW = ToolsColDef.ActualWidth > 1 ? ToolsColDef.ActualWidth : _dragDisplayToolsW;
+        _dragTargetToolsW = targetW;
+
+        if (!IsLoaded || !DebugViewHost.IsVisible || Math.Abs(targetW - curW) < 0.5)
+        {
+            StopToolsResizeLoop(finalize: true);
+            return;
+        }
+
+        if (_isToolsResizeLoopActive)
+        {
+            CompositionTarget.Rendering -= OnToolsResizeRendering;
+            _isToolsResizeLoopActive = false;
+        }
+        _lastResizeRenderTime = TimeSpan.MinValue;
+
+        var version = ++_toolsResizeAnimVersion;
+        _isAnimatingToolsResize = true;
+        CenterColDef.Width = new GridLength(1, GridUnitType.Star);
+        BeginAnimation(ToolsResizeAnimWidthProperty, null);
+        ToolsResizeAnimWidth = curW;
+
+        var anim = new DoubleAnimation(curW, targetW, TimeSpan.FromMilliseconds(durationMs))
+        {
+            EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut }
+        };
+        anim.Completed += (_, _) =>
+        {
+            if (version != _toolsResizeAnimVersion) return;
+            _isAnimatingToolsResize = false;
+            BeginAnimation(ToolsResizeAnimWidthProperty, null);
+            ToolsResizeAnimWidth = targetW;
+            _dragDisplayToolsW = targetW;
+            _dragTargetToolsW = targetW;
+            _toolsPanelWidth = targetW;
+            ToolsColDef.Width = new GridLength(targetW);
+            UpdateMultiFramesMaxHeight();
+        };
+        BeginAnimation(ToolsResizeAnimWidthProperty, anim);
+    }
+
+    private void OnToolsResizeRendering(object? sender, EventArgs e)
+    {
+        if (!_isDraggingToolsResize || _isAnimatingToolsPanel || DataContext is not MainViewModel { ShowFramesPanel: true })
+        {
+            _isDraggingToolsResize = false;
+            StopToolsResizeLoop(finalize: false);
+            return;
+        }
+
+        // 去重同帧多次 Rendering 回调，以严格帧时间步进避免高刷/离屏加速
+        double dt;
+        if (e is RenderingEventArgs re)
+        {
+            if (re.RenderingTime == _lastResizeRenderTime) return;
+            dt = _lastResizeRenderTime == TimeSpan.MinValue
+                ? 1.0 / 60.0
+                : Math.Clamp((re.RenderingTime - _lastResizeRenderTime).TotalSeconds, 0.0, 0.05);
+            _lastResizeRenderTime = re.RenderingTime;
+            if (dt <= 0.0001) return;
+        }
+        else
+        {
+            dt = 1.0 / 60.0;
+        }
+
+        var diff = _dragTargetToolsW - _dragDisplayToolsW;
+        if (Math.Abs(diff) < 0.25)
+        {
+            _dragDisplayToolsW = _dragTargetToolsW;
+            ApplyLiveToolsWidth(_dragDisplayToolsW);
+            return;
+        }
+
+        // 帧率无关指数缓出（38ms 阻尼常数：跟手敏捷且平滑吸收鼠标阶梯抖动）
+        var alpha = 1.0 - Math.Exp(-dt / 0.038);
+        _dragDisplayToolsW += diff * alpha;
+        ApplyLiveToolsWidth(_dragDisplayToolsW);
+    }
+
+    private void ApplyLiveToolsWidth(double width)
+    {
+        var snapped = SnapWidth(ClampToolsWidth(width));
+        if (!ToolsColDef.Width.IsAbsolute || Math.Abs(ToolsColDef.Width.Value - snapped) >= 0.25)
+            ToolsColDef.Width = new GridLength(snapped);
     }
 
     private void MainWindow_SizeChanged(object sender, SizeChangedEventArgs e) => ClampToolsColumnOnLayoutChange();
 
     private void ClampToolsColumnOnLayoutChange()
     {
-        if (_isAnimatingToolsPanel || _isAnimatingSidebar || ToolsColDef is null || DataContext is not MainViewModel { ShowFramesPanel: true }) return;
+        if (_isAnimatingToolsPanel || _isAnimatingSidebar || _isDraggingToolsResize || _isToolsResizeLoopActive || _isAnimatingToolsResize ||
+            ToolsColDef is null || DataContext is not MainViewModel { ShowFramesPanel: true }) return;
         var s = DeviceScale();
         var rootT = RootTargetWidth();
         var avail = Math.Max(CenterColumnMinWidth + SplitterWidth + ToolsPanelMinWidth, rootT - ActiveSidebarTotalWidth());
@@ -1662,6 +1814,8 @@ public partial class MainWindow : Window
 
     private void ApplyToolsPanelStateImmediate()
     {
+        _isDraggingToolsResize = false;
+        StopToolsResizeLoop(finalize: false);
         var show = DataContext is MainViewModel { ShowFramesPanel: true };
         _toolsAnimVersion++;
         _isAnimatingToolsPanel = false;
@@ -1699,6 +1853,11 @@ public partial class MainWindow : Window
 
     private void AnimateToolsPanel(bool show)
     {
+        if (_isDraggingToolsResize || _isToolsResizeLoopActive || _isAnimatingToolsResize)
+        {
+            _isDraggingToolsResize = false;
+            StopToolsResizeLoop(finalize: false);
+        }
         if (!IsLoaded || !DebugViewHost.IsVisible)
         {
             ApplyToolsPanelStateImmediate();
