@@ -27,6 +27,7 @@ public partial class MainWindow : Window
     private const double SidebarCollapsedWidth = 54;
     private const double SidebarBtnExpandedRight = 2;
     private const double SidebarBtnCollapsedRight = 14;
+    private const double SidebarIconFillExpandedOpacity = 0.24;
     private const double SidebarGapWidth = 6;
     private const double SplitterWidth = 6;
     private const double CenterColumnMinWidth = 420;
@@ -715,7 +716,7 @@ public partial class MainWindow : Window
         SidebarRailTranslate.BeginAnimation(TranslateTransform.XProperty, null);
         SidebarTitleText.BeginAnimation(OpacityProperty, null);
         SidebarTitleTranslate.BeginAnimation(TranslateTransform.XProperty, null);
-        CollapseSidebarChevronRotate.BeginAnimation(RotateTransform.AngleProperty, null);
+        SidebarIconPaneFill.BeginAnimation(OpacityProperty, null);
     }
 
     private void ApplySidebarCollapsedStateImmediate()
@@ -739,7 +740,7 @@ public partial class MainWindow : Window
 
         CollapseSidebarBtn.ToolTip = collapsed ? "展开左侧会话配置栏" : "折叠左侧会话配置栏";
         CollapseSidebarBtn.Margin = new Thickness(0, 0, collapsed ? SidebarBtnCollapsedRight : SidebarBtnExpandedRight, 0);
-        CollapseSidebarChevronRotate.Angle = collapsed ? 180.0 : 0.0;
+        SidebarIconPaneFill.Opacity = collapsed ? 0.0 : SidebarIconFillExpandedOpacity;
 
         SidebarCollapsedRail.Visibility = collapsed ? Visibility.Visible : Visibility.Collapsed;
         SidebarCollapsedRail.IsHitTestVisible = collapsed;
@@ -784,7 +785,7 @@ public partial class MainWindow : Window
         var curRailX = SidebarCollapsedRail.Visibility == Visibility.Visible ? SidebarRailTranslate.X : -10.0;
         var curTitleO = SidebarTitleText.Visibility == Visibility.Visible ? SidebarTitleText.Opacity : 0.0;
         var curTitleX = SidebarTitleText.Visibility == Visibility.Visible ? SidebarTitleTranslate.X : -14.0;
-        var curAngle = CollapseSidebarChevronRotate.Angle;
+        var curIconFillO = SidebarIconPaneFill.Opacity;
 
         var version = ++_sidebarAnimVersion;
         _isAnimatingSidebar = true;
@@ -811,7 +812,7 @@ public partial class MainWindow : Window
         SidebarColDef.Width = new GridLength(startW);
         CollapseSidebarBtn.Margin = new Thickness(0, 0, SidebarBtnExpandedRight + (SidebarBtnCollapsedRight - SidebarBtnExpandedRight) * startT, 0);
         CollapseSidebarBtn.ToolTip = collapsed ? "展开左侧会话配置栏" : "折叠左侧会话配置栏";
-        CollapseSidebarChevronRotate.Angle = curAngle;
+        SidebarIconPaneFill.Opacity = curIconFillO;
 
         SidebarScrollClipHost.Visibility = Visibility.Visible;
         SidebarScroll.Width = SidebarExpandedWidth;
@@ -830,7 +831,7 @@ public partial class MainWindow : Window
 
         if (collapsed)
         {
-            // 收起（276 → 54）：锁宽卡片先于 140ms 左缘挤出淡出，54px 左贴齐窄轨错峰延迟 95ms 轻滑淡入（零叠影）+ 箭头 0° → 180°
+            // 收起（276 → 54）：锁宽卡片先于 140ms 左缘挤出淡出，54px 左贴齐窄轨错峰延迟 95ms 轻滑淡入（零叠影）+ AGY 左栏填充淡出至空心轮廓
             SidebarScrollClipHost.IsHitTestVisible = false;
             SidebarScroll.IsHitTestVisible = false;
             SidebarCollapsedRail.IsHitTestVisible = true;
@@ -842,7 +843,7 @@ public partial class MainWindow : Window
             var animRailX = new DoubleAnimation(curRailX, 0.0, TimeSpan.FromMilliseconds(165)) { BeginTime = railDelay, EasingFunction = easeOut };
             var animTitleO = new DoubleAnimation(curTitleO, 0.0, TimeSpan.FromMilliseconds(140)) { EasingFunction = easeOut };
             var animTitleX = new DoubleAnimation(curTitleX, -14.0, TimeSpan.FromMilliseconds(180)) { EasingFunction = easeOut };
-            var animAngle = new DoubleAnimation(curAngle, 180.0, dur) { EasingFunction = easeOut };
+            var animIconFillO = new DoubleAnimation(curIconFillO, 0.0, TimeSpan.FromMilliseconds(200)) { EasingFunction = easeOut };
 
             animW.Completed += (_, _) =>
             {
@@ -852,7 +853,7 @@ public partial class MainWindow : Window
                 SidebarAnimWidth = SidebarCollapsedWidth;
                 SidebarColDef.Width = new GridLength(SidebarCollapsedWidth);
                 CollapseSidebarBtn.Margin = new Thickness(0, 0, SidebarBtnCollapsedRight, 0);
-                CollapseSidebarChevronRotate.Angle = 180.0;
+                SidebarIconPaneFill.Opacity = 0.0;
                 SidebarScrollClipHost.Visibility = Visibility.Collapsed;
                 SidebarScrollClipHost.IsHitTestVisible = false;
                 SidebarScroll.Opacity = 0;
@@ -873,11 +874,11 @@ public partial class MainWindow : Window
             SidebarRailTranslate.BeginAnimation(TranslateTransform.XProperty, animRailX);
             SidebarTitleText.BeginAnimation(OpacityProperty, animTitleO);
             SidebarTitleTranslate.BeginAnimation(TranslateTransform.XProperty, animTitleX);
-            CollapseSidebarChevronRotate.BeginAnimation(RotateTransform.AngleProperty, animAngle);
+            SidebarIconPaneFill.BeginAnimation(OpacityProperty, animIconFillO);
         }
         else
         {
-            // 展开（54 → 276）：54px 窄轨 90ms 快速淡出，锁宽卡片略错峰（40ms）左缘挤入淡入 + 标题右移淡入 + 箭头 180° → 0°
+            // 展开（54 → 276）：54px 窄轨 90ms 快速淡出，锁宽卡片略错峰（40ms）左缘挤入淡入 + 标题右移淡入 + AGY 左栏微填充平滑淡入
             SidebarScrollClipHost.IsHitTestVisible = true;
             SidebarScroll.IsHitTestVisible = true;
             SidebarCollapsedRail.IsHitTestVisible = false;
@@ -889,7 +890,7 @@ public partial class MainWindow : Window
             var animRailX = new DoubleAnimation(curRailX, -10.0, TimeSpan.FromMilliseconds(120)) { EasingFunction = easeOut };
             var animTitleO = new DoubleAnimation(curTitleO, 1.0, TimeSpan.FromMilliseconds(200)) { EasingFunction = easeOut };
             var animTitleX = new DoubleAnimation(curTitleX, 0.0, dur) { EasingFunction = easeOut };
-            var animAngle = new DoubleAnimation(curAngle, 0.0, dur) { EasingFunction = easeOut };
+            var animIconFillO = new DoubleAnimation(curIconFillO, SidebarIconFillExpandedOpacity, TimeSpan.FromMilliseconds(200)) { EasingFunction = easeOut };
 
             animW.Completed += (_, _) =>
             {
@@ -899,7 +900,7 @@ public partial class MainWindow : Window
                 SidebarAnimWidth = SidebarExpandedWidth;
                 SidebarColDef.Width = new GridLength(SidebarExpandedWidth);
                 CollapseSidebarBtn.Margin = new Thickness(0, 0, SidebarBtnExpandedRight, 0);
-                CollapseSidebarChevronRotate.Angle = 0.0;
+                SidebarIconPaneFill.Opacity = SidebarIconFillExpandedOpacity;
                 SidebarCollapsedRail.Visibility = Visibility.Collapsed;
                 SidebarCollapsedRail.IsHitTestVisible = false;
                 SidebarCollapsedRail.Opacity = 0;
@@ -925,7 +926,7 @@ public partial class MainWindow : Window
             SidebarRailTranslate.BeginAnimation(TranslateTransform.XProperty, animRailX);
             SidebarTitleText.BeginAnimation(OpacityProperty, animTitleO);
             SidebarTitleTranslate.BeginAnimation(TranslateTransform.XProperty, animTitleX);
-            CollapseSidebarChevronRotate.BeginAnimation(RotateTransform.AngleProperty, animAngle);
+            SidebarIconPaneFill.BeginAnimation(OpacityProperty, animIconFillO);
         }
     }
 
