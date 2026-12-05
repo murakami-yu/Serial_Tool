@@ -547,12 +547,15 @@ button{cursor:pointer}
 .side-hd{display:flex;align-items:center;justify-content:space-between;padding:0 2px 0 6px;color:var(--muted);font-size:11.5px;font-weight:600;letter-spacing:.3px;height:20px}
 .side-cards{display:flex;flex-direction:column;gap:6px;position:relative}
 .drag-grip{
-  width:11px;height:16px;margin-left:-4px;margin-right:-3px;flex:none;
+  position:absolute;left:50%;top:50%;transform:translate(-50%,-50%);
+  padding:3px 8px;border-radius:6px;flex:none;
   display:inline-flex;align-items:center;justify-content:center;
-  color:var(--muted);opacity:.26;transition:opacity .14s,color .14s;
+  color:var(--muted);opacity:.52;background:transparent;
+  transition:opacity .14s,background .14s,color .14s;
 }
-#sideCards .card-hd{cursor:grab;user-select:none}
-#sideCards .card-hd:hover .drag-grip,#sideCards .card.card-dragging .drag-grip{opacity:.88;color:var(--text)}
+#sideCards .card-hd{position:relative;cursor:grab;user-select:none}
+#sideCards .card-hd .drag-grip:hover,#sideCards .card.card-dragging .drag-grip{opacity:.95;background:var(--fill)}
+#sideCards .card-hd:hover .drag-grip{opacity:.78}
 .sidebar.collapsed #sideCards .card-hd{cursor:pointer}
 .sidebar.collapsed .drag-grip{display:none}
 body.dragging-card{user-select:none;cursor:grabbing!important}
@@ -1416,7 +1419,7 @@ body.resizing-col{user-select:none;cursor:col-resize!important}
 
       <div class="side-cards" id="sideCards">
       <section class="card" id="connCard" data-anno="M2">
-        <div class="card-hd"><span class="drag-grip" title="上下拖动调整卡片顺序"><i class="ico xs" data-i="grip"></i></span><span class="card-ico"><i class="ico" data-i="plug"></i></span><span>连接</span><span class="pill hd-r" id="connPill">未连接</span></div>
+        <div class="card-hd"><span class="card-ico"><i class="ico" data-i="plug"></i></span><span>连接</span><span class="drag-grip" title="按住上下拖动可调整卡片顺序"><i class="ico" data-i="grip-h"></i></span><span class="pill hd-r" id="connPill">未连接</span></div>
         <div class="card-bd" id="connForm">
           <div class="seg" id="connSeg" title="已连接时点击其他方式可立即热切换"><button data-v="serial" class="on" title="选择或热切换到串口">串口</button><button data-v="tcp" title="选择或热切换到 TCP">TCP</button><button data-v="ssh" title="选择或热切换到 SSH">SSH</button></div>
 
@@ -1469,7 +1472,7 @@ body.resizing-col{user-select:none;cursor:col-resize!important}
       </section>
 
       <section class="card" id="pinsCard" data-anno="M3">
-        <div class="card-hd"><span class="drag-grip" title="上下拖动调整卡片顺序"><i class="ico xs" data-i="grip"></i></span><span class="card-ico"><i class="ico" data-i="cpu"></i></span><span>信号线</span><span class="muted small hd-r" id="pinsHint" style="font-weight:400">连接后可控</span></div>
+        <div class="card-hd"><span class="card-ico"><i class="ico" data-i="cpu"></i></span><span>信号线</span><span class="drag-grip" title="按住上下拖动可调整卡片顺序"><i class="ico" data-i="grip-h"></i></span><span class="muted small hd-r" id="pinsHint" style="font-weight:400">连接后可控</span></div>
         <div class="card-bd pins">
           <div class="pin-grid">
             <span class="pin-lbl">输出</span>
@@ -1487,7 +1490,7 @@ body.resizing-col{user-select:none;cursor:col-resize!important}
       </section>
 
       <section class="card" id="rxCfgCard" data-anno="M12">
-        <div class="card-hd"><span class="drag-grip" title="上下拖动调整卡片顺序"><i class="ico xs" data-i="grip"></i></span><span class="card-ico"><i class="ico" data-i="sliders"></i></span><span>接收设置</span></div>
+        <div class="card-hd"><span class="card-ico"><i class="ico" data-i="sliders"></i></span><span>接收设置</span><span class="drag-grip" title="按住上下拖动可调整卡片顺序"><i class="ico" data-i="grip-h"></i></span></div>
         <div class="card-bd rxcfg-bd">
           <div class="rxcfg-sw2">
             <div class="rxcfg-sw-item">
@@ -1517,7 +1520,7 @@ body.resizing-col{user-select:none;cursor:col-resize!important}
       </section>
 
       <section class="card collapsible" id="parseCard" data-anno="M4">
-        <div class="card-hd"><span class="drag-grip" title="上下拖动调整卡片顺序"><i class="ico xs" data-i="grip"></i></span><span class="card-ico"><i class="ico" data-i="layers"></i></span><span>帧解析</span><label class="sw hd-r" title="按模板解析接收字节流（粘包/半包自动处理；多模板并行仲裁）"><input type="checkbox" id="parseSw" checked><i></i></label></div>
+        <div class="card-hd"><span class="card-ico"><i class="ico" data-i="layers"></i></span><span>帧解析</span><span class="drag-grip" title="按住上下拖动可调整卡片顺序"><i class="ico" data-i="grip-h"></i></span><label class="sw hd-r" title="按模板解析接收字节流（粘包/半包自动处理；多模板并行仲裁）"><input type="checkbox" id="parseSw" checked><i></i></label></div>
         <div class="card-bd-clip"><div class="card-bd-inner"><div class="card-bd parse-bd">
           <div class="row parse-tpl-row">
             <select class="sel" id="tplSel" title="查看 / 切换当前协议模板"></select>
@@ -1532,7 +1535,7 @@ body.resizing-col{user-select:none;cursor:col-resize!important}
       </section>
 
       <section class="card collapsible is-folded" id="logCard" data-anno="M5">
-        <div class="card-hd"><span class="drag-grip" title="上下拖动调整卡片顺序"><i class="ico xs" data-i="grip"></i></span><span class="card-ico"><i class="ico" data-i="log"></i></span><span>会话日志</span><label class="sw hd-r"><input type="checkbox" id="logSw"><i></i></label></div>
+        <div class="card-hd"><span class="card-ico"><i class="ico" data-i="log"></i></span><span>会话日志</span><span class="drag-grip" title="按住上下拖动可调整卡片顺序"><i class="ico" data-i="grip-h"></i></span><label class="sw hd-r"><input type="checkbox" id="logSw"><i></i></label></div>
         <div class="card-bd-clip"><div class="card-bd-inner"><div class="card-bd">
           <div class="path mono" id="logPath" title="Logs\session_20261126_230512.log" style="margin-top:0">Logs\session_20261126_230512.log</div>
           <div class="log-actions"><button class="btn sm subtle"><i class="ico sm" data-i="edit"></i>更改位置</button><button class="btn sm tinted"><i class="ico sm" data-i="folder"></i>打开目录</button></div>
@@ -2073,6 +2076,7 @@ const ICONS = {
   'info': '<circle cx="12" cy="12" r="8.5"/><path d="M12 11v5M12 8h.01"/>',
   'help-circle': '<circle cx="12" cy="12" r="8.5"/><path d="M9.6 9.3a2.5 2.5 0 0 1 4.8.85c0 1.55-2.4 1.9-2.4 3.35M12 16.8h.01"/>',
   'grip': '<path d="M9.5 7h.01M14.5 7h.01M9.5 12h.01M14.5 12h.01M9.5 17h.01M14.5 17h.01" stroke-width="2.2"/>',
+  'grip-h': '<path d="M7 9.5h.01M12 9.5h.01M17 9.5h.01M7 14.5h.01M12 14.5h.01M17 14.5h.01" stroke-width="2.2"/>',
   'sliders': '<path d="M4 7.5h3.2M11.8 7.5H20M4 16.5h8.2M16.8 16.5H20"/><circle cx="9.5" cy="7.5" r="2.3"/><circle cx="14.5" cy="16.5" r="2.3"/>',
   'inbox': '<path d="M4 13.5l2.2-7.4A2 2 0 0 1 8.1 4.5h7.8a2 2 0 0 1 1.9 1.6L20 13.5v4a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2v-4z"/><path d="M4 13.5h4.5l1.5 2.5h4l1.5-2.5H20"/>',
   'folder-empty': '<path d="M11.6 9.4V4.6a1.1 1.1 0 0 1 1.1-1.1h2.8l2 2v3.9" stroke-dasharray="2.1 2.1" opacity="0.62"/><path d="M3 19.2V9.2A1.8 1.8 0 0 1 4.8 7.4h3.6l1.6 2h7.2a1.8 1.8 0 0 1 1.8 1.8v1.4"/><path d="M3.2 19.3l2-5.6a1.6 1.6 0 0 1 1.6-1.1h12.9a1.3 1.3 0 0 1 1.25 1.65l-1.65 5.25a1.8 1.8 0 0 1-1.7 1.3H4.8a1.7 1.7 0 0 1-1.6-1.5z"/>',

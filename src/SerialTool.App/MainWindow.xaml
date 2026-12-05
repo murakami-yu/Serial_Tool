@@ -325,6 +325,24 @@
                 </Setter.Value>
             </Setter>
         </Style>
+
+        <!-- 侧栏卡片顶栏居中横排六点拖拽把手（悬停轻盈底色高亮） -->
+        <Style x:Key="CardDragHandleStyle" TargetType="Border">
+            <Setter Property="CornerRadius" Value="6"/>
+            <Setter Property="Padding" Value="8,3"/>
+            <Setter Property="HorizontalAlignment" Value="Center"/>
+            <Setter Property="VerticalAlignment" Value="Center"/>
+            <Setter Property="Background" Value="Transparent"/>
+            <Setter Property="Opacity" Value="0.52"/>
+            <Setter Property="ToolTip" Value="按住上下拖动可调整卡片顺序"/>
+            <Setter Property="SnapsToDevicePixels" Value="True"/>
+            <Style.Triggers>
+                <Trigger Property="IsMouseOver" Value="True">
+                    <Setter Property="Background" Value="{DynamicResource FillBrush}"/>
+                    <Setter Property="Opacity" Value="0.95"/>
+                </Trigger>
+            </Style.Triggers>
+        </Style>
     </Window.Resources>
 
     <Border Style="{StaticResource WindowFrameStyle}">
@@ -487,16 +505,19 @@
                                 <!-- ============ Card 1: 连接（conn） ============ -->
                                 <Border x:Name="CardConn" Tag="conn" Style="{StaticResource CardBorder}" Margin="0,0,0,7">
                                     <StackPanel>
-                                        <Grid Height="34" Margin="8,2,10,0" Background="Transparent" Cursor="SizeNS"
+                                        <Grid Height="34" Margin="10,2,10,0" Background="Transparent" Cursor="SizeNS"
                                               PreviewMouseLeftButtonDown="CardHeader_MouseDown"
                                               PreviewMouseMove="CardHeader_MouseMove"
                                               PreviewMouseLeftButtonUp="CardHeader_MouseUp"
                                               LostMouseCapture="CardHeader_LostMouseCapture">
                                             <StackPanel Orientation="Horizontal" VerticalAlignment="Center" HorizontalAlignment="Left">
-                                                <ctl:LineIcon Data="{StaticResource IcoGrip}" Size="13" Foreground="{DynamicResource MutedBrush}" Opacity="0.55" Margin="0,0,3,0"/>
                                                 <ctl:LineIcon Data="{StaticResource IcoPlug}" Size="14.5" Foreground="{DynamicResource MutedBrush}" Margin="0,0,6,0"/>
                                                 <TextBlock Text="连接" FontWeight="SemiBold" FontSize="12.5" Foreground="{DynamicResource TextBrush}" VerticalAlignment="Center"/>
                                             </StackPanel>
+                                            <Border x:Name="DragGripConn" Style="{StaticResource CardDragHandleStyle}">
+                                                <ctl:LineIcon Data="{StaticResource IcoGripH}" Size="15.5" StrokeThickness="2.1"
+                                                              Foreground="{DynamicResource MutedBrush}"/>
+                                            </Border>
                                             <!-- 状态胶囊：未连接 / 连接中 / 切换中 / 已连接 -->
                                             <Border x:Name="ConnPillBadge" CornerRadius="10" Padding="8,2"
                                                     HorizontalAlignment="Right" VerticalAlignment="Center"
@@ -879,16 +900,19 @@
                                                 </TransformGroup>
                                             </Border.RenderTransform>
                                             <StackPanel>
-                                                <Grid Height="34" Margin="8,2,10,0" Background="Transparent" Cursor="SizeNS"
+                                                <Grid Height="34" Margin="10,2,10,0" Background="Transparent" Cursor="SizeNS"
                                                       PreviewMouseLeftButtonDown="CardHeader_MouseDown"
                                                       PreviewMouseMove="CardHeader_MouseMove"
                                                       PreviewMouseLeftButtonUp="CardHeader_MouseUp"
                                                       LostMouseCapture="CardHeader_LostMouseCapture">
                                                     <StackPanel Orientation="Horizontal" VerticalAlignment="Center" HorizontalAlignment="Left">
-                                                        <ctl:LineIcon Data="{StaticResource IcoGrip}" Size="13" Foreground="{DynamicResource MutedBrush}" Opacity="0.55" Margin="0,0,3,0"/>
                                                         <ctl:LineIcon Data="{StaticResource IcoCpu}" Size="14.5" Foreground="{DynamicResource MutedBrush}" Margin="0,0,6,0"/>
                                                         <TextBlock Text="信号线" FontWeight="SemiBold" FontSize="12.5" Foreground="{DynamicResource TextBrush}" VerticalAlignment="Center"/>
                                                     </StackPanel>
+                                                    <Border x:Name="DragGripPins" Style="{StaticResource CardDragHandleStyle}">
+                                                        <ctl:LineIcon Data="{StaticResource IcoGripH}" Size="15.5" StrokeThickness="2.1"
+                                                                      Foreground="{DynamicResource MutedBrush}"/>
+                                                    </Border>
                                                     <TextBlock FontSize="11" Foreground="{DynamicResource MutedBrush}"
                                                                HorizontalAlignment="Right" VerticalAlignment="Center">
                                                         <TextBlock.Style>
@@ -971,16 +995,19 @@
                                 <!-- ============ Card 3: 接收设置（rxcfg） ============ -->
                                 <Border x:Name="CardRxCfg" Tag="rxcfg" Style="{StaticResource CardBorder}" Margin="0,0,0,7">
                                     <StackPanel>
-                                        <Grid Height="34" Margin="8,2,10,0" Background="Transparent" Cursor="SizeNS"
+                                        <Grid Height="34" Margin="10,2,10,0" Background="Transparent" Cursor="SizeNS"
                                               PreviewMouseLeftButtonDown="CardHeader_MouseDown"
                                               PreviewMouseMove="CardHeader_MouseMove"
                                               PreviewMouseLeftButtonUp="CardHeader_MouseUp"
                                               LostMouseCapture="CardHeader_LostMouseCapture">
                                             <StackPanel Orientation="Horizontal" VerticalAlignment="Center" HorizontalAlignment="Left">
-                                                <ctl:LineIcon Data="{StaticResource IcoGrip}" Size="13" Foreground="{DynamicResource MutedBrush}" Opacity="0.55" Margin="0,0,3,0"/>
                                                 <ctl:LineIcon Data="{StaticResource IcoSliders}" Size="14.5" Foreground="{DynamicResource MutedBrush}" Margin="0,0,6,0"/>
                                                 <TextBlock Text="接收设置" FontWeight="SemiBold" FontSize="12.5" Foreground="{DynamicResource TextBrush}" VerticalAlignment="Center"/>
                                             </StackPanel>
+                                            <Border x:Name="DragGripRxCfg" Style="{StaticResource CardDragHandleStyle}">
+                                                <ctl:LineIcon Data="{StaticResource IcoGripH}" Size="15.5" StrokeThickness="2.1"
+                                                              Foreground="{DynamicResource MutedBrush}"/>
+                                            </Border>
                                         </Grid>
 
                                         <StackPanel Margin="11,2,11,10">
@@ -1094,16 +1121,19 @@
                                 <!-- ============ Card 4: 帧解析（parse；未启用仅保留顶栏，启停下拉展开/收起动效） ============ -->
                                 <Border x:Name="CardParse" Tag="parse" Style="{StaticResource CardBorder}" Margin="0,0,0,7">
                                     <StackPanel>
-                                        <Grid Height="38" Margin="8,0,10,0" Background="Transparent" Cursor="SizeNS"
+                                        <Grid Height="38" Margin="10,0,10,0" Background="Transparent" Cursor="SizeNS"
                                               PreviewMouseLeftButtonDown="CardHeader_MouseDown"
                                               PreviewMouseMove="CardHeader_MouseMove"
                                               PreviewMouseLeftButtonUp="CardHeader_MouseUp"
                                               LostMouseCapture="CardHeader_LostMouseCapture">
                                             <StackPanel Orientation="Horizontal" VerticalAlignment="Center" HorizontalAlignment="Left">
-                                                <ctl:LineIcon Data="{StaticResource IcoGrip}" Size="13" Foreground="{DynamicResource MutedBrush}" Opacity="0.55" Margin="0,0,3,0"/>
                                                 <ctl:LineIcon Data="{StaticResource IcoLayers}" Size="14.5" Foreground="{DynamicResource MutedBrush}" Margin="0,0,6,0"/>
                                                 <TextBlock Text="帧解析" FontWeight="SemiBold" FontSize="12.5" Foreground="{DynamicResource TextBrush}" VerticalAlignment="Center"/>
                                             </StackPanel>
+                                            <Border x:Name="DragGripParse" Style="{StaticResource CardDragHandleStyle}">
+                                                <ctl:LineIcon Data="{StaticResource IcoGripH}" Size="15.5" StrokeThickness="2.1"
+                                                              Foreground="{DynamicResource MutedBrush}"/>
+                                            </Border>
                                             <CheckBox Style="{StaticResource ToggleSwitchStyle}"
                                                       IsChecked="{Binding ParseEnabled, Mode=TwoWay}"
                                                       HorizontalAlignment="Right" VerticalAlignment="Center"/>
@@ -1169,16 +1199,19 @@
                                 <!-- ============ Card 5: 会话日志（log；未启用仅保留顶栏，启停下拉展开/收起 + 主题统一无框双按钮） ============ -->
                                 <Border x:Name="CardLog" Tag="log" Style="{StaticResource CardBorder}" Margin="0,0,0,4">
                                     <StackPanel>
-                                        <Grid Height="38" Margin="8,0,10,0" Background="Transparent" Cursor="SizeNS"
+                                        <Grid Height="38" Margin="10,0,10,0" Background="Transparent" Cursor="SizeNS"
                                               PreviewMouseLeftButtonDown="CardHeader_MouseDown"
                                               PreviewMouseMove="CardHeader_MouseMove"
                                               PreviewMouseLeftButtonUp="CardHeader_MouseUp"
                                               LostMouseCapture="CardHeader_LostMouseCapture">
                                             <StackPanel Orientation="Horizontal" VerticalAlignment="Center" HorizontalAlignment="Left">
-                                                <ctl:LineIcon Data="{StaticResource IcoGrip}" Size="13" Foreground="{DynamicResource MutedBrush}" Opacity="0.55" Margin="0,0,3,0"/>
                                                 <ctl:LineIcon Data="{StaticResource IcoLog}" Size="14.5" Foreground="{DynamicResource MutedBrush}" Margin="0,0,6,0"/>
                                                 <TextBlock Text="会话日志" FontWeight="SemiBold" FontSize="12.5" Foreground="{DynamicResource TextBrush}" VerticalAlignment="Center"/>
                                             </StackPanel>
+                                            <Border x:Name="DragGripLog" Style="{StaticResource CardDragHandleStyle}">
+                                                <ctl:LineIcon Data="{StaticResource IcoGripH}" Size="15.5" StrokeThickness="2.1"
+                                                              Foreground="{DynamicResource MutedBrush}"/>
+                                            </Border>
                                             <CheckBox Style="{StaticResource ToggleSwitchStyle}"
                                                       IsChecked="{Binding LogEnabled, Mode=TwoWay}"
                                                       HorizontalAlignment="Right" VerticalAlignment="Center"/>

@@ -28,6 +28,7 @@
     <StreamGeometry x:Key="IcoChevronRight">M9.5,6.5 L15,12 L9.5,17.5</StreamGeometry>
     <StreamGeometry x:Key="IcoCheck">M5.5,12.5 L9.7,16.7 L18.5,7.5</StreamGeometry>
     <StreamGeometry x:Key="IcoGrip">M9.5,7 H9.52 M14.5,7 H14.52 M9.5,12 H9.52 M14.5,12 H14.52 M9.5,17 H9.52 M14.5,17 H14.52</StreamGeometry>
+    <StreamGeometry x:Key="IcoGripH">M7,9.5 H7.02 M12,9.5 H12.02 M17,9.5 H17.02 M7,14.5 H7.02 M12,14.5 H12.02 M17,14.5 H17.02</StreamGeometry>
 
     <!-- 连接 / 硬件 / 接收设置 / 帧解析 / 日志 -->
     <StreamGeometry x:Key="IcoPlug">M9,4 V8 M15,4 V8 M6.5,8 H17.5 V11 A5.5,5.5 0 0 1 6.5,11 V8 Z M12,16.5 V20</StreamGeometry>
