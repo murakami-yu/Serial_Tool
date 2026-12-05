@@ -23,12 +23,12 @@ public partial class MainWindow : Window
     private const int RxTrimThreshold = 800_000;
     private const int RxTrimKeep = 400_000;
 
-    private const double SidebarExpandedWidth = 276;
-    private const double SidebarCollapsedWidth = 54;
-    private const double SidebarBtnExpandedRight = 2;
-    private const double SidebarBtnCollapsedRight = 14;
+    private const double SidebarExpandedWidth = 272;
+    private const double SidebarCollapsedWidth = 60;
+    private const double SidebarBtnExpandedRight = 10;
+    private const double SidebarBtnCollapsedRight = 20;
     private const double SidebarIconFillExpandedOpacity = 0.24;
-    private const double SidebarGapWidth = 6;
+    private const double SidebarGapWidth = 2;
     private const double SplitterWidth = 6;
     private const double CenterColumnMinWidth = 420;
     private const double ToolsPanelMinWidth = 404;
@@ -581,7 +581,7 @@ public partial class MainWindow : Window
         var version = ++state.AnimVersion;
         var innerW = card.ActualWidth > 10
             ? Math.Max(100, card.ActualWidth - card.BorderThickness.Left - card.BorderThickness.Right)
-            : Math.Max(100, (SideCards.ActualWidth > 10 ? SideCards.ActualWidth : SidebarExpandedWidth - 10) - 1.5);
+            : Math.Max(100, (SideCards.ActualWidth > 10 ? SideCards.ActualWidth : SidebarExpandedWidth - 6) - 1.5);
         var easeOut = new CubicEase { EasingMode = EasingMode.EaseOut };
 
         if (expanded)
