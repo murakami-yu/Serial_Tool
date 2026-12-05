@@ -264,11 +264,11 @@
             </Setter>
         </Style>
 
-        <!-- 标签栏尾部圆形 + 新建按钮 -->
+        <!-- 标签栏尾部 9px 圆角 + 新建按钮 -->
         <Style x:Key="TabPlusButtonStyle" TargetType="Button" BasedOn="{StaticResource BorderlessIconButton}">
-            <Setter Property="Width" Value="28"/>
-            <Setter Property="Height" Value="28"/>
-            <Setter Property="ctl:UiProps.CornerRadius" Value="14"/>
+            <Setter Property="Width" Value="30"/>
+            <Setter Property="Height" Value="30"/>
+            <Setter Property="ctl:UiProps.CornerRadius" Value="9"/>
             <Setter Property="ctl:UiProps.IconData" Value="{StaticResource IcoPlus}"/>
             <Setter Property="ctl:UiProps.IconSize" Value="14"/>
         </Style>
@@ -278,8 +278,8 @@
         <Grid.RowDefinitions>
             <!-- 0: 终端顶部工具栏浮起卡片（自适应大字号零裁切） -->
             <RowDefinition Height="Auto"/>
-            <!-- 1: 顶部贴合会话标签栏（36px 紧凑呼吸感） -->
-            <RowDefinition Height="36"/>
+            <!-- 1: 独立柔圆角会话标签栏（留出呼吸间距完整露出下方 4 个 12px 圆角） -->
+            <RowDefinition Height="Auto" MinHeight="38"/>
             <!-- 2: 终端内容卡片主体 -->
             <RowDefinition Height="*"/>
             <!-- 3: 底部终端状态栏（30px） -->
@@ -299,142 +299,8 @@
                     <ColumnDefinition Width="Auto"/>
                 </Grid.ColumnDefinitions>
 
-                <!-- 左侧：新建会话主按钮 + 已保存会话快捷组 -->
+                <!-- 左侧：已保存会话管理与快速连接组 -->
                 <StackPanel Grid.Column="0" Orientation="Horizontal" VerticalAlignment="Center">
-                    <Button x:Name="NewSessBtn"
-                            Style="{StaticResource PrimaryButton}"
-                            ctl:UiProps.CornerRadius="9"
-                            MinHeight="30"
-                            Padding="12,4"
-                            Click="NewSessBtn_Click"
-                            ToolTip="新建 SSH / Telnet / 本地终端 / RTT 会话">
-                        <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
-                            <ctl:LineIcon Data="{StaticResource IcoPlus}"
-                                          Size="13" StrokeThickness="1.95"
-                                          Foreground="{DynamicResource AccentFgBrush}"/>
-                            <TextBlock Text="新建会话"
-                                       Margin="5,0,5,0"
-                                       VerticalAlignment="Center"
-                                       Foreground="{DynamicResource AccentFgBrush}"/>
-                            <ctl:LineIcon x:Name="NewSessChevron"
-                                          Data="{StaticResource IcoChevronDown}"
-                                          Size="11" StrokeThickness="1.95"
-                                          Foreground="{DynamicResource AccentFgBrush}"
-                                          RenderTransformOrigin="0.5,0.5">
-                                <ctl:LineIcon.RenderTransform>
-                                    <RotateTransform x:Name="NewSessChevronRot" Angle="0"/>
-                                </ctl:LineIcon.RenderTransform>
-                            </ctl:LineIcon>
-                        </StackPanel>
-                    </Button>
-
-                    <!-- 新建会话圆角浮层菜单 -->
-                    <Popup x:Name="NewSessPopup"
-                           StaysOpen="False"
-                           AllowsTransparency="True"
-                           PopupAnimation="Fade"
-                           Placement="Bottom"
-                           VerticalOffset="6"
-                           Opened="NewSessPopup_Opened"
-                           Closed="NewSessPopup_Closed">
-                        <Border MinWidth="306"
-                                CornerRadius="12"
-                                Background="{DynamicResource PopBgBrush}"
-                                BorderBrush="{DynamicResource ControlBorderBrush}"
-                                BorderThickness="1"
-                                Padding="5"
-                                Margin="6,2,10,12"
-                                TextElement.FontSize="13"
-                                SnapsToDevicePixels="True">
-                            <Border.Effect>
-                                <DropShadowEffect Color="#000000" Opacity="0.18" BlurRadius="22" ShadowDepth="5"/>
-                            </Border.Effect>
-                            <StackPanel>
-                                <Button Style="{StaticResource NewSessMenuItemStyle}" Click="NewSsh_Click">
-                                    <Grid>
-                                        <Grid.ColumnDefinitions>
-                                            <ColumnDefinition Width="Auto"/>
-                                            <ColumnDefinition Width="*"/>
-                                        </Grid.ColumnDefinitions>
-                                        <Border Grid.Column="0" Style="{StaticResource MenuIconBoxStyle}">
-                                            <ctl:LineIcon Data="{StaticResource IcoGlobe}" Size="15"
-                                                          Foreground="{DynamicResource TextBrush}"/>
-                                        </Border>
-                                        <StackPanel Grid.Column="1" VerticalAlignment="Center">
-                                            <TextBlock Text="SSH 远程会话" FontWeight="SemiBold" FontSize="12.5"
-                                                       Foreground="{DynamicResource TextBrush}"/>
-                                            <TextBlock Text="密码 / 私钥 · Host key TOFU · resize 跟随" FontSize="11.5"
-                                                       Foreground="{DynamicResource MutedBrush}" Margin="0,1,0,0"/>
-                                        </StackPanel>
-                                    </Grid>
-                                </Button>
-
-                                <Button Style="{StaticResource NewSessMenuItemStyle}" Click="NewTelnet_Click">
-                                    <Grid>
-                                        <Grid.ColumnDefinitions>
-                                            <ColumnDefinition Width="Auto"/>
-                                            <ColumnDefinition Width="*"/>
-                                        </Grid.ColumnDefinitions>
-                                        <Border Grid.Column="0" Style="{StaticResource MenuIconBoxStyle}">
-                                            <ctl:LineIcon Data="{StaticResource IcoTelnet}" Size="15"
-                                                          Foreground="{DynamicResource TextBrush}"/>
-                                        </Border>
-                                        <StackPanel Grid.Column="1" VerticalAlignment="Center">
-                                            <TextBlock Text="Telnet" FontWeight="SemiBold" FontSize="12.5"
-                                                       Foreground="{DynamicResource TextBrush}"/>
-                                            <TextBlock Text="RFC 854 IAC 协商，自动接受服务器回显" FontSize="11.5"
-                                                       Foreground="{DynamicResource MutedBrush}" Margin="0,1,0,0"/>
-                                        </StackPanel>
-                                    </Grid>
-                                </Button>
-
-                                <Button Style="{StaticResource NewSessMenuItemStyle}" Click="NewLocal_Click">
-                                    <Grid>
-                                        <Grid.ColumnDefinitions>
-                                            <ColumnDefinition Width="Auto"/>
-                                            <ColumnDefinition Width="*"/>
-                                        </Grid.ColumnDefinitions>
-                                        <Border Grid.Column="0" Style="{StaticResource MenuIconBoxStyle}">
-                                            <ctl:LineIcon Data="{StaticResource IcoTerminal}" Size="15"
-                                                          Foreground="{DynamicResource TextBrush}"/>
-                                        </Border>
-                                        <StackPanel Grid.Column="1" VerticalAlignment="Center">
-                                            <TextBlock Text="本地终端" FontWeight="SemiBold" FontSize="12.5"
-                                                       Foreground="{DynamicResource TextBrush}"/>
-                                            <TextBlock Text="ConPTY 承载 PowerShell / cmd" FontSize="11.5"
-                                                       Foreground="{DynamicResource MutedBrush}" Margin="0,1,0,0"/>
-                                        </StackPanel>
-                                    </Grid>
-                                </Button>
-
-                                <Button Style="{StaticResource NewSessMenuItemStyle}" Click="NewRtt_Click">
-                                    <Grid>
-                                        <Grid.ColumnDefinitions>
-                                            <ColumnDefinition Width="Auto"/>
-                                            <ColumnDefinition Width="*"/>
-                                        </Grid.ColumnDefinitions>
-                                        <Border Grid.Column="0" Style="{StaticResource MenuIconBoxStyle}">
-                                            <ctl:LineIcon Data="{StaticResource IcoCpu}" Size="15"
-                                                          Foreground="{DynamicResource TextBrush}"/>
-                                        </Border>
-                                        <StackPanel Grid.Column="1" VerticalAlignment="Center">
-                                            <TextBlock Text="RTT（J-Link）" FontWeight="SemiBold" FontSize="12.5"
-                                                       Foreground="{DynamicResource TextBrush}"/>
-                                            <TextBlock Text="SEGGER Real-Time Transfer · 同时仅一个连接" FontSize="11.5"
-                                                       Foreground="{DynamicResource MutedBrush}" Margin="0,1,0,0"/>
-                                        </StackPanel>
-                                    </Grid>
-                                </Button>
-                            </StackPanel>
-                        </Border>
-                    </Popup>
-
-                    <!-- 分隔竖线 -->
-                    <Border Width="1" Height="18"
-                            Background="{DynamicResource SeparatorBrush}"
-                            Margin="10,0"
-                            VerticalAlignment="Center"/>
-
                     <TextBlock Text="已保存"
                                Foreground="{DynamicResource MutedBrush}"
                                FontSize="12"
@@ -444,7 +310,7 @@
                     <Grid VerticalAlignment="Center">
                         <ComboBox x:Name="SavedCombo"
                                   ctl:UiProps.AlignLeft="True"
-                                  Width="228"
+                                  Width="236"
                                   MinHeight="30"
                                   DisplayMemberPath="Name"
                                   SelectionChanged="SavedCombo_SelectionChanged"
@@ -467,7 +333,7 @@
                             Padding="11,4"
                             Margin="6,0,0,0"
                             Click="ConnectSaved_Click"
-                            ToolTip="按所选已保存会话参数打开连接对话框（凭据仍需输入）">
+                            ToolTip="按所选已保存会话参数快速打开或拉起连接（SSH 凭据仍需输入）">
                         <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
                             <ctl:LineIcon Data="{StaticResource IcoPlug}"
                                           Size="13.5"
@@ -476,6 +342,105 @@
                             <TextBlock Text="快速连接" VerticalAlignment="Center"/>
                         </StackPanel>
                     </Button>
+
+                    <Button x:Name="SaveCurrentBtn"
+                            Style="{StaticResource SubtleRoundedButton}"
+                            ctl:UiProps.CornerRadius="9"
+                            MinHeight="30"
+                            Padding="11,4"
+                            Margin="6,0,0,0"
+                            Click="SaveCurrentBtn_Click"
+                            ToolTip="将当前活动会话保存到已保存列表（便于下次一键快速连接，凭据不落盘）">
+                        <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                            <ctl:LineIcon Data="{StaticResource IcoSave}"
+                                          Size="13.5"
+                                          Foreground="{DynamicResource MutedBrush}"
+                                          Margin="0,0,5,0"/>
+                            <TextBlock Text="保存会话" VerticalAlignment="Center"/>
+                        </StackPanel>
+                    </Button>
+
+                    <!-- 保存当前会话轻量内联圆角浮层（与新建会话浮层同源） -->
+                    <Popup x:Name="SaveSessPopup"
+                           StaysOpen="False"
+                           AllowsTransparency="True"
+                           PopupAnimation="Fade"
+                           Placement="Bottom"
+                           VerticalOffset="6"
+                           Closed="SaveSessPopup_Closed">
+                        <Border Width="296"
+                                CornerRadius="12"
+                                Background="{DynamicResource PopBgBrush}"
+                                BorderBrush="{DynamicResource ControlBorderBrush}"
+                                BorderThickness="1"
+                                Padding="12"
+                                Margin="6,2,10,12"
+                                TextElement.FontSize="13"
+                                SnapsToDevicePixels="True">
+                            <Border.Effect>
+                                <DropShadowEffect Color="#000000" Opacity="0.18" BlurRadius="22" ShadowDepth="5"/>
+                            </Border.Effect>
+                            <StackPanel>
+                                <Grid Margin="0,0,0,6">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="*"/>
+                                        <ColumnDefinition Width="Auto"/>
+                                    </Grid.ColumnDefinitions>
+                                    <TextBlock Grid.Column="0"
+                                               Text="保存当前会话"
+                                               FontWeight="SemiBold"
+                                               FontSize="13"
+                                               Foreground="{DynamicResource TextBrush}"
+                                               VerticalAlignment="Center"/>
+                                    <Border x:Name="SaveSessKindBadge"
+                                            Grid.Column="1"
+                                            CornerRadius="8"
+                                            Padding="7,2"
+                                            Background="{DynamicResource AccentBrush}"
+                                            VerticalAlignment="Center"
+                                            SnapsToDevicePixels="True">
+                                        <TextBlock x:Name="SaveSessKindText"
+                                                   Text="PS"
+                                                   FontSize="10"
+                                                   FontWeight="Bold"
+                                                   Foreground="{DynamicResource AccentFgBrush}"/>
+                                    </Border>
+                                </Grid>
+
+                                <TextBlock x:Name="SaveSessDescText"
+                                           FontFamily="{DynamicResource MonoFont}"
+                                           FontSize="11.5"
+                                           Foreground="{DynamicResource MutedBrush}"
+                                           TextTrimming="CharacterEllipsis"
+                                           Margin="0,0,0,10"/>
+
+                                <TextBox x:Name="SaveSessNameBox"
+                                         Style="{StaticResource LeftTextBox}"
+                                         Height="30"
+                                         ctl:UiProps.Placeholder="输入会话名称…"
+                                         PreviewKeyDown="SaveSessNameBox_PreviewKeyDown"/>
+
+                                <StackPanel Orientation="Horizontal"
+                                            HorizontalAlignment="Right"
+                                            Margin="0,10,0,0">
+                                    <Button Style="{StaticResource GhostButton}"
+                                            Content="取消"
+                                            Height="28"
+                                            Padding="12,0"
+                                            Margin="0,0,6,0"
+                                            Click="CancelSaveSession_Click"/>
+                                    <Button x:Name="ConfirmSaveSessBtn"
+                                            Style="{StaticResource PrimaryButton}"
+                                            ctl:UiProps.CornerRadius="9"
+                                            Content="保存"
+                                            Height="28"
+                                            MinHeight="28"
+                                            Padding="14,0"
+                                            Click="ConfirmSaveSession_Click"/>
+                                </StackPanel>
+                            </StackPanel>
+                        </Border>
+                    </Popup>
 
                     <Button x:Name="DeleteSavedBtn"
                             Style="{StaticResource TermDangerIconButtonStyle}"
@@ -523,32 +488,132 @@
             </Grid>
         </Border>
 
-        <!-- ==================== Row 1: 顶部贴合会话标签栏 ==================== -->
-        <Grid Grid.Row="1" Margin="12,0,12,-1" Panel.ZIndex="2">
+        <!-- ==================== Row 1: 独立柔圆角会话标签栏（唯一 + 新建入口） ==================== -->
+        <Grid Grid.Row="1" Margin="12,4,12,5" Panel.ZIndex="2">
             <ScrollViewer x:Name="TabsScroll"
                           HorizontalScrollBarVisibility="Hidden"
                           VerticalScrollBarVisibility="Disabled"
                           PreviewMouseWheel="TabsScroll_PreviewMouseWheel">
                 <StackPanel x:Name="TabStrip"
                             Orientation="Horizontal"
-                            VerticalAlignment="Bottom">
-                    <!-- 代码动态插入会话标签；尾部固定圆形 + 按钮 -->
+                            VerticalAlignment="Center">
+                    <!-- 代码动态插入 9px 柔圆角会话标签；尾部固定 9px 圆角 + 新建按钮 -->
                     <Button x:Name="TabPlusBtn"
                             Style="{StaticResource TabPlusButtonStyle}"
                             VerticalAlignment="Center"
-                            Margin="4,0,0,3"
+                            Margin="2,0,0,0"
                             Click="TabPlusBtn_Click"
-                            ToolTip="新建会话"/>
+                            ToolTip="新建会话（SSH / Telnet / 本地终端 / RTT）"/>
                 </StackPanel>
             </ScrollViewer>
+
+            <!-- 新建会话圆角浮层菜单（专由标签栏 + 按钮触发） -->
+            <Popup x:Name="NewSessPopup"
+                   StaysOpen="False"
+                   AllowsTransparency="True"
+                   PopupAnimation="Fade"
+                   Placement="Bottom"
+                   VerticalOffset="6"
+                   Closed="NewSessPopup_Closed">
+                <Border MinWidth="306"
+                        CornerRadius="12"
+                        Background="{DynamicResource PopBgBrush}"
+                        BorderBrush="{DynamicResource ControlBorderBrush}"
+                        BorderThickness="1"
+                        Padding="5"
+                        Margin="6,2,10,12"
+                        TextElement.FontSize="13"
+                        SnapsToDevicePixels="True">
+                    <Border.Effect>
+                        <DropShadowEffect Color="#000000" Opacity="0.18" BlurRadius="22" ShadowDepth="5"/>
+                    </Border.Effect>
+                    <StackPanel>
+                        <Button Style="{StaticResource NewSessMenuItemStyle}" Click="NewSsh_Click">
+                            <Grid>
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="Auto"/>
+                                    <ColumnDefinition Width="*"/>
+                                </Grid.ColumnDefinitions>
+                                <Border Grid.Column="0" Style="{StaticResource MenuIconBoxStyle}">
+                                    <ctl:LineIcon Data="{StaticResource IcoGlobe}" Size="15"
+                                                  Foreground="{DynamicResource TextBrush}"/>
+                                </Border>
+                                <StackPanel Grid.Column="1" VerticalAlignment="Center">
+                                    <TextBlock Text="SSH 远程会话" FontWeight="SemiBold" FontSize="12.5"
+                                               Foreground="{DynamicResource TextBrush}"/>
+                                    <TextBlock Text="密码 / 私钥 · Host key TOFU · resize 跟随" FontSize="11.5"
+                                               Foreground="{DynamicResource MutedBrush}" Margin="0,1,0,0"/>
+                                </StackPanel>
+                            </Grid>
+                        </Button>
+
+                        <Button Style="{StaticResource NewSessMenuItemStyle}" Click="NewTelnet_Click">
+                            <Grid>
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="Auto"/>
+                                    <ColumnDefinition Width="*"/>
+                                </Grid.ColumnDefinitions>
+                                <Border Grid.Column="0" Style="{StaticResource MenuIconBoxStyle}">
+                                    <ctl:LineIcon Data="{StaticResource IcoTelnet}" Size="15"
+                                                  Foreground="{DynamicResource TextBrush}"/>
+                                </Border>
+                                <StackPanel Grid.Column="1" VerticalAlignment="Center">
+                                    <TextBlock Text="Telnet" FontWeight="SemiBold" FontSize="12.5"
+                                               Foreground="{DynamicResource TextBrush}"/>
+                                    <TextBlock Text="RFC 854 IAC 协商，自动接受服务器回显" FontSize="11.5"
+                                               Foreground="{DynamicResource MutedBrush}" Margin="0,1,0,0"/>
+                                </StackPanel>
+                            </Grid>
+                        </Button>
+
+                        <Button Style="{StaticResource NewSessMenuItemStyle}" Click="NewLocal_Click">
+                            <Grid>
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="Auto"/>
+                                    <ColumnDefinition Width="*"/>
+                                </Grid.ColumnDefinitions>
+                                <Border Grid.Column="0" Style="{StaticResource MenuIconBoxStyle}">
+                                    <ctl:LineIcon Data="{StaticResource IcoTerminal}" Size="15"
+                                                  Foreground="{DynamicResource TextBrush}"/>
+                                </Border>
+                                <StackPanel Grid.Column="1" VerticalAlignment="Center">
+                                    <TextBlock Text="本地终端" FontWeight="SemiBold" FontSize="12.5"
+                                               Foreground="{DynamicResource TextBrush}"/>
+                                    <TextBlock Text="ConPTY 承载 PowerShell / cmd" FontSize="11.5"
+                                               Foreground="{DynamicResource MutedBrush}" Margin="0,1,0,0"/>
+                                </StackPanel>
+                            </Grid>
+                        </Button>
+
+                        <Button Style="{StaticResource NewSessMenuItemStyle}" Click="NewRtt_Click">
+                            <Grid>
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="Auto"/>
+                                    <ColumnDefinition Width="*"/>
+                                </Grid.ColumnDefinitions>
+                                <Border Grid.Column="0" Style="{StaticResource MenuIconBoxStyle}">
+                                    <ctl:LineIcon Data="{StaticResource IcoCpu}" Size="15"
+                                                  Foreground="{DynamicResource TextBrush}"/>
+                                </Border>
+                                <StackPanel Grid.Column="1" VerticalAlignment="Center">
+                                    <TextBlock Text="RTT（J-Link）" FontWeight="SemiBold" FontSize="12.5"
+                                               Foreground="{DynamicResource TextBrush}"/>
+                                    <TextBlock Text="SEGGER Real-Time Transfer · 同时仅一个连接" FontSize="11.5"
+                                               Foreground="{DynamicResource MutedBrush}" Margin="0,1,0,0"/>
+                                </StackPanel>
+                            </Grid>
+                        </Button>
+                    </StackPanel>
+                </Border>
+            </Popup>
         </Grid>
 
-        <!-- ==================== Row 2: 终端内容主体卡片 ==================== -->
+        <!-- ==================== Row 2: 终端内容主体卡片（四角对称 12px 圆角） ==================== -->
         <Border x:Name="TermBodyCard"
                 Grid.Row="2"
                 Panel.ZIndex="1"
                 Margin="12,0,12,0"
-                CornerRadius="0,12,12,12"
+                CornerRadius="12"
                 Background="{DynamicResource TermBgBrush}"
                 BorderBrush="{DynamicResource BorderBrush}"
                 BorderThickness="1"

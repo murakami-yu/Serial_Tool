@@ -9,7 +9,6 @@ using System.Windows.Controls.Primitives;
 using System.Windows.Documents;
 using System.Windows.Input;
 using System.Windows.Media;
-using System.Windows.Media.Animation;
 using System.Windows.Shapes;
 using System.Windows.Threading;
 using SerialTool.App.Controls;
@@ -19,9 +18,9 @@ using SerialTool.Backends.Ssh;
 
 namespace SerialTool.App.Views;
 
-/// <summary>终端主视图面板（嵌于单窗 MainWindow 内部原位切换，匹配 v32 设计系统）：
-/// 50px 工具栏（新建会话浮层菜单 / 已保存会话 / 日志·时间戳·导出）
-/// + 40px 顶部贴合圆角多会话标签栏 + 终端主体卡片 + 30px 底部状态栏；全元素实时响应 26 项调色盘与字体字号。</summary>
+/// <summary>终端主视图面板（嵌于单窗 MainWindow 内部原位切换）：
+/// 浮起圆角卡片工具栏（已保存会话 / 快速连接 / 保存会话 / 日志·时间戳·导出）
+/// + 独立柔圆角多会话标签栏（含唯一 + 新建会话浮层）+ 四角 12px 圆角终端主体卡片 + 30px 底部状态栏。</summary>
 public partial class TerminalViewPanel : UserControl, IDisposable
 {
     private enum SessionKind { Main, Ssh, Telnet, Local, Rtt }
@@ -37,6 +36,7 @@ public partial class TerminalViewPanel : UserControl, IDisposable
         public required Grid ContentRoot { get; init; }
         public LineIcon? LockIcon { get; init; }
         public Button? CloseButton { get; init; }
+        public SavedSession? SaveTemplate { get; init; }
         public bool IsHovered { get; set; }
     }
 
@@ -53,6 +53,8 @@ public partial class TerminalViewPanel : UserControl, IDisposable
     private bool _disposed;
     private UIElement? _popupTarget;
     private long _popupClosedTick;
+    private long _savePopupClosedTick;
+    private SavedSession? _pendingSaveTemplate;
 
     private Window? OwnerWindow => Window.GetWindow(this);
 
@@ -101,6 +103,7 @@ public partial class TerminalViewPanel : UserControl, IDisposable
             else
             {
                 NewSessPopup.IsOpen = false;
+                SaveSessPopup.IsOpen = false;
             }
         };
 
@@ -118,10 +121,7 @@ public partial class TerminalViewPanel : UserControl, IDisposable
             MessageBox.Show(text, caption, MessageBoxButton.OK, icon);
     }
 
-    // ---------- 顶部工具栏：新建会话浮层菜单 ----------
-
-    private void NewSessBtn_Click(object sender, RoutedEventArgs e)
-        => ToggleNewSessionMenu(NewSessBtn);
+    // ---------- 标签栏 + 按钮：新建会话浮层菜单 ----------
 
     private void TabPlusBtn_Click(object sender, RoutedEventArgs e)
         => ToggleNewSessionMenu(TabPlusBtn);
@@ -137,28 +137,14 @@ public partial class TerminalViewPanel : UserControl, IDisposable
         if (ReferenceEquals(_popupTarget, anchor) && Environment.TickCount64 - _popupClosedTick < 180)
             return;
 
+        SaveSessPopup.IsOpen = false;
         _popupTarget = anchor;
         NewSessPopup.PlacementTarget = anchor;
         NewSessPopup.IsOpen = true;
     }
 
-    private void NewSessPopup_Opened(object? sender, EventArgs e)
-    {
-        if (ReferenceEquals(_popupTarget, NewSessBtn))
-            AnimateChevron(180);
-    }
-
     private void NewSessPopup_Closed(object? sender, EventArgs e)
-    {
-        _popupClosedTick = Environment.TickCount64;
-        AnimateChevron(0);
-    }
-
-    private void AnimateChevron(double toAngle)
-    {
-        NewSessChevronRot.BeginAnimation(RotateTransform.AngleProperty,
-            new DoubleAnimation(toAngle, TimeSpan.FromMilliseconds(150)));
-    }
+        => _popupClosedTick = Environment.TickCount64;
 
     private void TabsScroll_PreviewMouseWheel(object sender, MouseWheelEventArgs e)
     {
@@ -197,6 +183,12 @@ public partial class TerminalViewPanel : UserControl, IDisposable
                 : "开启时间戳：每行行首注入 [HH:mm:ss.fff]（显示/日志/导出一致）";
 
         ExportBtn.IsEnabled = s is not null;
+
+        var saveTpl = ResolveActiveSaveTemplate();
+        SaveCurrentBtn.IsEnabled = saveTpl is not null;
+        SaveCurrentBtn.ToolTip = saveTpl is not null
+            ? "将当前活动会话保存到已保存列表（便于下次一键快速连接，凭据不落盘）"
+            : "请切换到独立终端会话（SSH / Telnet / 本地终端 / RTT），或在调试视图配置 SSH 主连接后再保存";
 
         // 刷新所有标签上的 REC 红色徽章
         foreach (var item in _tabs)
@@ -337,6 +329,8 @@ public partial class TerminalViewPanel : UserControl, IDisposable
             or nameof(MainViewModel.SshHost)
             or nameof(MainViewModel.SshPort)
             or nameof(MainViewModel.SshUser)
+            or nameof(MainViewModel.SshAuthIndex)
+            or nameof(MainViewModel.SshKeyPath)
             or nameof(MainViewModel.SelectedDevice))
         {
             UpdateMainTitle();
@@ -385,7 +379,12 @@ public partial class TerminalViewPanel : UserControl, IDisposable
 
     // ---------- 会话标签构建与切换 ----------
 
-    private SessionTab AddTab(TerminalSession session, SessionKind kind, bool closable, Func<string> infoProvider)
+    private SessionTab AddTab(
+        TerminalSession session,
+        SessionKind kind,
+        bool closable,
+        Func<string> infoProvider,
+        SavedSession? saveTemplate = null)
     {
         var (badgeText, badgeBrushKey) = GetBadgeInfo(kind);
 
@@ -489,20 +488,20 @@ public partial class TerminalViewPanel : UserControl, IDisposable
 
         var tabPill = new Border
         {
-            CornerRadius = new CornerRadius(11, 11, 0, 0),
-            BorderThickness = new Thickness(1, 1, 1, 0),
-            Padding = new Thickness(11, 0, 8, 0),
-            Height = 33,
-            Margin = new Thickness(0, 0, 4, 1),
-            VerticalAlignment = VerticalAlignment.Bottom,
+            CornerRadius = new CornerRadius(9),
+            BorderThickness = new Thickness(1),
+            Padding = new Thickness(10, 0, 8, 0),
+            Height = 30,
+            Margin = new Thickness(0, 0, 5, 0),
+            VerticalAlignment = VerticalAlignment.Center,
             Cursor = Cursors.Hand,
             SnapsToDevicePixels = true,
             Child = headerPanel,
         };
 
-        // 终端画布 + 右缘叠加现代细滚动条
+        // 终端画布 + 右缘叠加现代细滚动条（四周留足内边距避免首行贴近 12px 圆角）
         var view = session.View;
-        view.Margin = new Thickness(4, 4, 10, 4);
+        view.Margin = new Thickness(8, 6, 12, 6);
 
         var bar = new ScrollBar
         {
@@ -567,6 +566,7 @@ public partial class TerminalViewPanel : UserControl, IDisposable
             ContentRoot = contentRoot,
             LockIcon = lockIcon,
             CloseButton = closeButton,
+            SaveTemplate = saveTemplate,
         };
 
         tabPill.MouseLeftButtonDown += (_, e) =>
@@ -716,10 +716,10 @@ public partial class TerminalViewPanel : UserControl, IDisposable
     private void ApplyTabVisual(SessionTab tab)
     {
         var active = ReferenceEquals(tab, _activeTab);
+        tab.TabPill.Height = 30;
+        tab.TabPill.Margin = new Thickness(0, 0, 5, 0);
         if (active)
         {
-            tab.TabPill.Height = 34;
-            tab.TabPill.Margin = new Thickness(0, 0, 4, 0);
             tab.TabPill.SetResourceReference(Border.BackgroundProperty, "TermBgBrush");
             tab.TabPill.SetResourceReference(Border.BorderBrushProperty, "BorderBrush");
             tab.HeaderText.FontWeight = FontWeights.SemiBold;
@@ -729,8 +729,6 @@ public partial class TerminalViewPanel : UserControl, IDisposable
         }
         else
         {
-            tab.TabPill.Height = 33;
-            tab.TabPill.Margin = new Thickness(0, 0, 4, 1);
             if (tab.IsHovered)
                 tab.TabPill.SetResourceReference(Border.BackgroundProperty, "FillBrush");
             else
@@ -751,20 +749,9 @@ public partial class TerminalViewPanel : UserControl, IDisposable
         var h = e.NewSize.Height;
         if (w <= 0 || h <= 0) return;
 
-        // 与 TermBodyCard CornerRadius="0,12,12,12" 精确贴合（扣除 1px 边框取 11px 内圆角）
+        // 与 TermBodyCard 四角对称 CornerRadius="12" 精确贴合（扣除 1px 边框取 11px 内圆角）
         var r = Math.Min(11.0, Math.Min(w / 2.0, h / 2.0));
-        var geo = new StreamGeometry();
-        using (var ctx = geo.Open())
-        {
-            ctx.BeginFigure(new Point(0, 0), true, true);
-            ctx.LineTo(new Point(w - r, 0), false, false);
-            ctx.ArcTo(new Point(w, r), new Size(r, r), 0, false, SweepDirection.Clockwise, false, false);
-            ctx.LineTo(new Point(w, h - r), false, false);
-            ctx.ArcTo(new Point(w - r, h), new Size(r, r), 0, false, SweepDirection.Clockwise, false, false);
-            ctx.LineTo(new Point(r, h), false, false);
-            ctx.ArcTo(new Point(0, h - r), new Size(r, r), 0, false, SweepDirection.Clockwise, false, false);
-            ctx.LineTo(new Point(0, 0), false, false);
-        }
+        var geo = new RectangleGeometry(new Rect(0, 0, w, h), r, r);
         geo.Freeze();
         TermViewsHost.Clip = geo;
     }
@@ -866,16 +853,21 @@ public partial class TerminalViewPanel : UserControl, IDisposable
         OpenRttDialog(prefill: null);
     }
 
-    /// <summary>新建本地终端会话（ConPTY 承载 pwsh → powershell 探测兜底）。</summary>
-    private void StartLocalSession()
+    /// <summary>新建本地终端会话（ConPTY 承载 pwsh → powershell 探测兜底，或按已保存命令行拉起）。</summary>
+    private void StartLocalSession(string? customTitle = null, string? commandLine = null)
     {
         var view = new TerminalView();
         ConPtySession con;
         var title = "本地终端";
         try
         {
-            con = new ConPtySession(view.Terminal.Cols, view.Terminal.Rows);
-            title = con.CommandLine.StartsWith("pwsh", StringComparison.OrdinalIgnoreCase) ? "PowerShell"
+            var cmd = string.IsNullOrWhiteSpace(commandLine) ? null : commandLine.Trim();
+            con = cmd is not null
+                ? new ConPtySession(cmd, view.Terminal.Cols, view.Terminal.Rows)
+                : new ConPtySession(view.Terminal.Cols, view.Terminal.Rows);
+            title = !string.IsNullOrWhiteSpace(customTitle)
+                ? customTitle.Trim()
+                : con.CommandLine.StartsWith("pwsh", StringComparison.OrdinalIgnoreCase) ? "PowerShell"
                 : con.CommandLine.StartsWith("powershell", StringComparison.OrdinalIgnoreCase) ? "PowerShell 5"
                 : "cmd";
         }
@@ -889,8 +881,117 @@ public partial class TerminalViewPanel : UserControl, IDisposable
         AppLog.Info($"本地终端会话开启：{con.CommandLine}");
         var session = TerminalSession.Local(con, view, title);
         var cmdDesc = $"本地 ConPTY · {con.CommandLine}";
-        var tab = AddTab(session, SessionKind.Local, closable: true, () => cmdDesc);
+        var saveTpl = new SavedSession(title, "local", con.CommandLine, 0, "", 0, "");
+        var tab = AddTab(session, SessionKind.Local, closable: true, () => cmdDesc, saveTpl);
         SelectTab(tab);
+    }
+
+    private SavedSession? ResolveActiveSaveTemplate()
+    {
+        if (_activeTab?.SaveTemplate is { } tpl)
+            return tpl;
+
+        // 主连接标签若当前在调试视图配置了有效 SSH 目标，也支持一键保存（凭据绝不落盘）
+        if (_activeTab?.Session.IsMain == true && _vm.IsSsh && !string.IsNullOrWhiteSpace(_vm.SshHost))
+        {
+            var host = _vm.SshHost.Trim();
+            var user = string.IsNullOrWhiteSpace(_vm.SshUser) ? "root" : _vm.SshUser.Trim();
+            var port = _vm.SshPort is > 0 and <= 65535 ? _vm.SshPort : 22;
+            var authIndex = _vm.SshAuthIndex == 1 ? 1 : 0;
+            var keyPath = authIndex == 1 ? (_vm.SshKeyPath ?? "").Trim() : "";
+            return new SavedSession($"{user}@{host}", "ssh", host, port, user, authIndex, keyPath);
+        }
+
+        return null;
+    }
+
+    private static (string badge, string brushKey, string desc) FormatSavedSessionMeta(SavedSession s) => s.Kind switch
+    {
+        "ssh" => ("SSH", "OkBrush", $"{s.User}@{s.Host}:{s.Port} · {(s.AuthIndex == 1 ? "私钥" : "密码")}"),
+        "telnet" => ("TELNET", "WarnBrush", $"{s.Host}:{s.Port}"),
+        "rtt" => ("RTT", "CmdBrush", $"{s.Host} · {(s.AuthIndex == 1 ? "JTAG" : "SWD")} {s.Port}kHz · ch{s.User}"),
+        "local" => ("PS", "AccentBrush", s.Host),
+        _ => ("TERM", "MutedBrush", s.Host),
+    };
+
+    private void SaveCurrentBtn_Click(object sender, RoutedEventArgs e)
+    {
+        if (SaveSessPopup.IsOpen)
+        {
+            SaveSessPopup.IsOpen = false;
+            return;
+        }
+        if (Environment.TickCount64 - _savePopupClosedTick < 180)
+            return;
+
+        var tpl = ResolveActiveSaveTemplate();
+        if (tpl is null) return;
+
+        NewSessPopup.IsOpen = false;
+        _pendingSaveTemplate = tpl;
+
+        var (badge, brushKey, desc) = FormatSavedSessionMeta(tpl);
+        SaveSessKindText.Text = badge;
+        SaveSessKindBadge.SetResourceReference(Border.BackgroundProperty, brushKey);
+        SaveSessDescText.Text = desc;
+        SaveSessNameBox.Text = tpl.Name;
+
+        SaveSessPopup.PlacementTarget = SaveCurrentBtn;
+        SaveSessPopup.IsOpen = true;
+        Dispatcher.BeginInvoke(() =>
+        {
+            SaveSessNameBox.Focus();
+            SaveSessNameBox.SelectAll();
+        }, DispatcherPriority.Input);
+    }
+
+    private void SaveSessPopup_Closed(object? sender, EventArgs e)
+    {
+        _savePopupClosedTick = Environment.TickCount64;
+        _pendingSaveTemplate = null;
+    }
+
+    private void CancelSaveSession_Click(object sender, RoutedEventArgs e)
+        => SaveSessPopup.IsOpen = false;
+
+    private void ConfirmSaveSession_Click(object sender, RoutedEventArgs e)
+        => ConfirmSaveSession();
+
+    private void SaveSessNameBox_PreviewKeyDown(object sender, KeyEventArgs e)
+    {
+        if (e.Key == Key.Enter)
+        {
+            e.Handled = true;
+            ConfirmSaveSession();
+        }
+        else if (e.Key == Key.Escape)
+        {
+            e.Handled = true;
+            SaveSessPopup.IsOpen = false;
+        }
+    }
+
+    private void ConfirmSaveSession()
+    {
+        var tpl = _pendingSaveTemplate ?? ResolveActiveSaveTemplate();
+        if (tpl is null)
+        {
+            SaveSessPopup.IsOpen = false;
+            return;
+        }
+
+        var name = SaveSessNameBox.Text.Trim();
+        if (string.IsNullOrEmpty(name))
+        {
+            SaveSessNameBox.Focus();
+            return;
+        }
+
+        var toSave = tpl with { Name = name };
+        _saved.AddOrUpdate(toSave);
+        AppLog.Info($"终端会话已保存：{toSave.Name}（{toSave.Kind} · {toSave.Host}）");
+        RefreshSavedCombo(selectName: toSave.Name);
+        SaveSessPopup.IsOpen = false;
     }
 
     private void ConnectSaved_Click(object sender, RoutedEventArgs e)
@@ -900,7 +1001,9 @@ public partial class TerminalViewPanel : UserControl, IDisposable
             ShowMessage("请先在左侧下拉选择一个已保存的会话", "终端", MessageBoxImage.Information);
             return;
         }
-        if (s.Kind == "telnet")
+        if (s.Kind == "local")
+            StartLocalSession(customTitle: s.Name, commandLine: s.Host);
+        else if (s.Kind == "telnet")
             OpenTelnetDialog(s);
         else if (s.Kind == "rtt")
             OpenRttDialog(s);
@@ -925,10 +1028,22 @@ public partial class TerminalViewPanel : UserControl, IDisposable
         DeleteSavedBtn.IsEnabled = hasSelection;
     }
 
-    private void RefreshSavedCombo()
+    private void RefreshSavedCombo(string? selectName = null)
     {
+        var targetName = selectName ?? (SavedCombo.SelectedItem as SavedSession)?.Name;
         SavedCombo.ItemsSource = null;
         SavedCombo.ItemsSource = _saved.Items;
+        if (!string.IsNullOrEmpty(targetName))
+        {
+            for (int i = 0; i < _saved.Items.Count; i++)
+            {
+                if (string.Equals(_saved.Items[i].Name, targetName, StringComparison.Ordinal))
+                {
+                    SavedCombo.SelectedIndex = i;
+                    break;
+                }
+            }
+        }
         if (SavedCombo.SelectedIndex < 0 && _saved.Items.Count > 0)
             SavedCombo.SelectedIndex = 0;
         SyncSavedSessionControls();
@@ -942,18 +1057,18 @@ public partial class TerminalViewPanel : UserControl, IDisposable
         if (dlg.ShowDialog() != true || dlg.Request is not { } req)
             return;
 
+        var title = $"{req.User}@{req.Host}";
+        var saveTpl = new SavedSession(req.SaveName ?? title, "ssh", req.Host, req.Port, req.User,
+            req.Password is null ? 1 : 0, req.KeyPath ?? "");
         if (req.SaveToList)
         {
-            var name = req.SaveName ?? $"{req.User}@{req.Host}";
-            _saved.AddOrUpdate(new SavedSession(name, "ssh", req.Host, req.Port, req.User,
-                req.Password is null ? 1 : 0, req.KeyPath ?? ""));
-            RefreshSavedCombo();
+            _saved.AddOrUpdate(saveTpl);
+            RefreshSavedCombo(selectName: saveTpl.Name);
         }
 
         var backend = new SshBackend();
         backend.HostKeyVerifying += (_, e) => Dispatcher.Invoke(() => _vm.VerifyHostKey(e));
         var view = new TerminalView();
-        var title = $"{req.User}@{req.Host}";
         var session = TerminalSession.Ssh(backend, view, title);
 
         try
@@ -979,7 +1094,7 @@ public partial class TerminalViewPanel : UserControl, IDisposable
         AppLog.Info($"独立 SSH 会话已连接：{req.User}@{req.Host}:{req.Port}");
         var authKind = req.Password is null ? "私钥认证" : "密码认证";
         var info = $"SSH {req.User}@{req.Host}:{req.Port} · {authKind}";
-        var tab = AddTab(session, SessionKind.Ssh, closable: true, () => info);
+        var tab = AddTab(session, SessionKind.Ssh, closable: true, () => info, saveTpl);
         SelectTab(tab);
     }
 
@@ -991,11 +1106,11 @@ public partial class TerminalViewPanel : UserControl, IDisposable
         if (dlg.ShowDialog() != true || dlg.Request is not { } req)
             return;
 
+        var saveTpl = new SavedSession(req.SaveName ?? $"{req.Host}:{req.Port}", "telnet", req.Host, req.Port, "", 0, "");
         if (req.SaveToList)
         {
-            var name = req.SaveName ?? $"{req.Host}:{req.Port}";
-            _saved.AddOrUpdate(new SavedSession(name, "telnet", req.Host, req.Port, "", 0, ""));
-            RefreshSavedCombo();
+            _saved.AddOrUpdate(saveTpl);
+            RefreshSavedCombo(selectName: saveTpl.Name);
         }
 
         var backend = new Backends.Telnet.TelnetBackend();
@@ -1015,7 +1130,7 @@ public partial class TerminalViewPanel : UserControl, IDisposable
 
         AppLog.Info($"独立 Telnet 会话已连接：{req.Host}:{req.Port}");
         var info = $"Telnet {req.Host}:{req.Port} · RFC 854 IAC";
-        var tab = AddTab(session, SessionKind.Telnet, closable: true, () => info);
+        var tab = AddTab(session, SessionKind.Telnet, closable: true, () => info, saveTpl);
         SelectTab(tab);
     }
 
@@ -1027,18 +1142,18 @@ public partial class TerminalViewPanel : UserControl, IDisposable
         if (dlg.ShowDialog() != true || dlg.Request is not { } req)
             return;
 
+        var title = $"{req.Device} · RTT{req.Channel}";
+        var saveTpl = new SavedSession(req.SaveName ?? title, "rtt", req.Device, req.SpeedKhz,
+            req.Channel.ToString(), req.Iface, req.ControlBlockAddress is { } a ? $"0x{a:X}" : "",
+            $"sn={req.SerialNumber?.ToString() ?? ""};reset={(req.ResetTarget ? 1 : 0)}");
         if (req.SaveToList)
         {
-            var name = req.SaveName ?? $"{req.Device} · RTT{req.Channel}";
-            _saved.AddOrUpdate(new SavedSession(name, "rtt", req.Device, req.SpeedKhz,
-                req.Channel.ToString(), req.Iface, req.ControlBlockAddress is { } a ? $"0x{a:X}" : "",
-                $"sn={req.SerialNumber?.ToString() ?? ""};reset={(req.ResetTarget ? 1 : 0)}"));
-            RefreshSavedCombo();
+            _saved.AddOrUpdate(saveTpl);
+            RefreshSavedCombo(selectName: saveTpl.Name);
         }
 
         var backend = new Backends.Rtt.RttBackend();
         var view = new TerminalView();
-        var title = $"{req.Device} · RTT{req.Channel}";
         var session = TerminalSession.Rtt(backend, view, title);
 
         var ifaceName = req.Iface == 1 ? "JTAG" : "SWD";
@@ -1070,7 +1185,7 @@ public partial class TerminalViewPanel : UserControl, IDisposable
         AppLog.Info($"独立 RTT 会话已连接：{req.Device} {ifaceName}@{req.SpeedKhz}kHz ch{req.Channel}");
         var snPart = req.SerialNumber is { } sn ? $"J-Link S/N {sn}" : "J-Link";
         var info = $"{snPart} · {ifaceName} {req.SpeedKhz} kHz · 通道 {req.Channel} · {cbDesc}";
-        var tab = AddTab(session, SessionKind.Rtt, closable: true, () => info);
+        var tab = AddTab(session, SessionKind.Rtt, closable: true, () => info, saveTpl);
         SelectTab(tab);
     }
 
@@ -1110,6 +1225,7 @@ public partial class TerminalViewPanel : UserControl, IDisposable
         _disposed = true;
 
         NewSessPopup.IsOpen = false;
+        SaveSessPopup.IsOpen = false;
         _vm.RawRxTap -= OnRawRx;
         _vm.PropertyChanged -= OnVmPropertyChanged;
         Appearance.Instance.PropertyChanged -= OnAppearanceChanged;
