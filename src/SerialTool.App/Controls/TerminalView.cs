@@ -1113,8 +1113,21 @@ public class TerminalView : Grid
 
     public void PasteFromClipboard()
     {
-        if (Clipboard.ContainsText())
-            _terminal.Paste(Clipboard.GetText()); // 括号粘贴模式由引擎处理，经 DataReceived → InputEmitted 发后端
+        try
+        {
+            if (Clipboard.ContainsText())
+                _terminal.Paste(Clipboard.GetText()); // 括号粘贴模式由引擎处理，经 DataReceived → InputEmitted 发后端
+        }
+        catch
+        {
+            // 剪贴板被其他进程短暂占用时静默忽略
+        }
+    }
+
+    public void SelectAll()
+    {
+        _terminal.Selection.SelectAll();
+        InvalidateVisual();
     }
 
     public void ClearScreen()
@@ -1138,23 +1151,77 @@ public class TerminalView : Grid
         return sb.ToString();
     }
 
+    private static LineIcon MakeMenuIcon(string resourceKey)
+    {
+        var icon = new LineIcon
+        {
+            Size = 14.5,
+            StrokeThickness = 1.65,
+        };
+        icon.SetResourceReference(LineIcon.DataProperty, resourceKey);
+        return icon;
+    }
+
+    private static bool HasClipboardTextSafe()
+    {
+        try { return Clipboard.ContainsText(); }
+        catch { return true; }
+    }
+
     private ContextMenu BuildContextMenu()
     {
         var menu = new ContextMenu();
-        var copy = new MenuItem { Header = "复制(_C)" };
+        var copy = new MenuItem
+        {
+            Icon = MakeMenuIcon("IcoCopy"),
+            Header = "复制",
+            InputGestureText = "Ctrl+Shift+C",
+        };
         copy.Click += (_, _) => CopySelection();
-        var paste = new MenuItem { Header = "粘贴(_P)" };
+
+        var paste = new MenuItem
+        {
+            Icon = MakeMenuIcon("IcoPaste"),
+            Header = "粘贴",
+            InputGestureText = "Ctrl+V",
+        };
         paste.Click += (_, _) => PasteFromClipboard();
-        var clear = new MenuItem { Header = "清屏(_L)" };
+
+        var selectAll = new MenuItem
+        {
+            Icon = MakeMenuIcon("IcoSelectAll"),
+            Header = "全选",
+        };
+        selectAll.Click += (_, _) => SelectAll();
+
+        var clear = new MenuItem
+        {
+            Icon = MakeMenuIcon("IcoEraser"),
+            Header = "清屏",
+        };
         clear.Click += (_, _) => ClearScreen();
-        var bottom = new MenuItem { Header = "回到底部(_B)" };
+
+        var bottom = new MenuItem
+        {
+            Icon = MakeMenuIcon("IcoFollow"),
+            Header = "回到底部",
+        };
         bottom.Click += (_, _) => ScrollToBottom();
+
         menu.Items.Add(copy);
         menu.Items.Add(paste);
+        menu.Items.Add(selectAll);
         menu.Items.Add(new Separator());
         menu.Items.Add(clear);
         menu.Items.Add(bottom);
-        menu.Opened += (_, _) => copy.IsEnabled = _terminal.Selection.HasSelection;
+
+        menu.Opened += (_, _) =>
+        {
+            copy.IsEnabled = _terminal.Selection.HasSelection
+                && !string.IsNullOrEmpty(_terminal.Selection.GetSelectionText());
+            paste.IsEnabled = HasClipboardTextSafe();
+            bottom.IsEnabled = ViewportY < MaxViewportY;
+        };
         return menu;
     }
 }

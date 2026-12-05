@@ -91,6 +91,7 @@ SerialTool/
 | V1.5.6 | 左侧「会话配置」侧栏收起 / 展开（`276px ↔ 54px`）升级**锁宽左缘挤出 / 挤入动效**（`260ms CubicEase EaseOut`，与右侧发送工具对称）：`SidebarScrollClipHost` + `Canvas` 锁宽防压扁零 `LayoutClip` 断层、54px 窄轨轻滑交错淡入淡出、抬头文字平滑淡出与折叠箭头旋转 `0° ↔ 180°` 自动居中，支持中途反向接力与窄窗右栏安全钳制 | ✅ 完成（2026-12-05，152 单测全绿） |
 | V1.5.7 | 左侧「会话配置」折叠按钮换用 **Antigravity (AGY) 同款 `panel-left` 双层极简线条图标**（`IcoSidebarLeft` + `IcoSidebarLeftPaneFill`）：不旋转保持左栏语义，展开态左栏微填充（`Opacity 0.24`）与收起态空心轮廓（`Opacity 0`）随动效 `200ms` 平滑淡切，保留 150% DPI 精确 `27.000 DIP` 居中与零叠影左滑体验 | ✅ 完成（2026-12-05，152 单测全绿） |
 | V1.5.8 | 修复左侧「会话配置」卡片拖拽重排后折叠态 54px 图标窄轨顺序未同步问题：`SidebarRailButtons` 统一 `Margin="0,0,0,6"` 配合外框 `Padding="6,10,6,4"` 实现任意排序与 TCP/SSH 隐藏信号线时的对称留白，`ApplySidebarCardOrder()` 独立同步 `SideCards` 与 `SidebarRailButtons`，拖拽重排与冷启动持久化顺序 100% 一致 | ✅ 完成（2026-12-05，152 单测全绿） |
+| V1.5.9 | 重构全局现代圆角浮层右键菜单（`ContextMenu` / `MenuItem` / 1px `Separator`，去除 Win32 直角阴影与传统左灰槽，全主题深浅色自适应）并升级 `TerminalView` 终端右键菜单（细线图标 + 右对齐等宽快捷键 + 原生「全选」+ 打开时实时刷新复制/粘贴/回到底部可用态） | ✅ 完成（2026-12-05，152 单测全绿） |
 | V2 | I2C 后端（FT232H 官方包）+ 事务解析 | 规划 |
 | V3 | CAN 后端（PCAN/slcan）+ DBC 解析 + 信号曲线 | 规划 |
 

@@ -56,6 +56,8 @@
     <StreamGeometry x:Key="IcoPlus">M12,5 V19 M5,12 H19</StreamGeometry>
     <StreamGeometry x:Key="IcoPlay">M8.5,6.3 L18,12 L8.5,17.7 Z</StreamGeometry>
     <StreamGeometry x:Key="IcoCopy">M11,8.5 H17 A2.5,2.5 0 0 1 19.5,11 V17 A2.5,2.5 0 0 1 17,19.5 H11 A2.5,2.5 0 0 1 8.5,17 V11 A2.5,2.5 0 0 1 11,8.5 Z M15.5,8.5 V6.5 A2,2 0 0 0 13.5,4.5 H6.5 A2,2 0 0 0 4.5,6.5 V13.5 A2,2 0 0 0 6.5,15.5 H8.5</StreamGeometry>
+    <StreamGeometry x:Key="IcoPaste">M9,4.5 H15 A1.5,1.5 0 0 1 16.5,6 V7.5 H7.5 V6 A1.5,1.5 0 0 1 9,4.5 Z M7.5,6.5 H6 A2,2 0 0 0 4,8.5 V18.5 A2,2 0 0 0 6,20.5 H18 A2,2 0 0 0 20,18.5 V8.5 A2,2 0 0 0 18,6.5 H16.5 M9,12.5 H15 M9,16 H13</StreamGeometry>
+    <StreamGeometry x:Key="IcoSelectAll">M4.5,8.5 V6.5 A2,2 0 0 1 6.5,4.5 H8.5 M15.5,4.5 H17.5 A2,2 0 0 1 19.5,6.5 V8.5 M19.5,15.5 V17.5 A2,2 0 0 1 17.5,19.5 H15.5 M8.5,19.5 H6.5 A2,2 0 0 1 4.5,17.5 V15.5 M8.5,10 H15.5 M8.5,14 H13.5</StreamGeometry>
     <StreamGeometry x:Key="IcoInfo">M12,3.5 A8.5,8.5 0 1 0 12,20.5 A8.5,8.5 0 1 0 12,3.5 Z M12,11 V16 M12,8 H12.02</StreamGeometry>
     <StreamGeometry x:Key="IcoZoomIn">M10.5,4 A6.5,6.5 0 1 0 10.5,17 A6.5,6.5 0 1 0 10.5,4 Z M15.5,15.5 L20,20 M8,10.5 H13 M10.5,8 V13</StreamGeometry>
     <StreamGeometry x:Key="IcoZoomOut">M10.5,4 A6.5,6.5 0 1 0 10.5,17 A6.5,6.5 0 1 0 10.5,4 Z M15.5,15.5 L20,20 M8,10.5 H13</StreamGeometry>
