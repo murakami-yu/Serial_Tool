@@ -502,6 +502,19 @@
                             </Style>
                         </ScrollViewer.Resources>
                         <Grid>
+                            <!-- 卡片拖拽实时让位虚线圆角落位槽（置于卡片栈下方，跟随目标槽平滑移动） -->
+                            <Grid x:Name="CardDropSlot" VerticalAlignment="Top" HorizontalAlignment="Stretch"
+                                  IsHitTestVisible="False" Visibility="Collapsed">
+                                <Grid.RenderTransform>
+                                    <TranslateTransform x:Name="CardDropSlotTranslate" Y="0"/>
+                                </Grid.RenderTransform>
+                                <Border CornerRadius="14" Background="{DynamicResource TintBgBrush}" Opacity="0.65" SnapsToDevicePixels="True"/>
+                                <Rectangle RadiusX="14" RadiusY="14"
+                                           Stroke="{DynamicResource AccentBrush}" StrokeThickness="1.35"
+                                           StrokeDashArray="4 3" Opacity="0.55" Fill="Transparent"
+                                           SnapsToDevicePixels="True"/>
+                            </Grid>
+
                             <StackPanel x:Name="SideCards">
                                 <!-- ============ Card 1: 连接（conn） ============ -->
                                 <Border x:Name="CardConn" Tag="conn" Style="{StaticResource CardBorder}" Margin="0,0,0,7">
@@ -1198,7 +1211,7 @@
                                 </Border>
 
                                 <!-- ============ Card 5: 会话日志（log；未启用仅保留顶栏，启停下拉展开/收起 + 主题统一无框双按钮） ============ -->
-                                <Border x:Name="CardLog" Tag="log" Style="{StaticResource CardBorder}" Margin="0,0,0,4">
+                                <Border x:Name="CardLog" Tag="log" Style="{StaticResource CardBorder}" Margin="0,0,0,7">
                                     <StackPanel>
                                         <Grid Height="38" Margin="10,0,10,0" Background="Transparent" Cursor="{x:Static s:DragCursors.Grab}"
                                               PreviewMouseLeftButtonDown="CardHeader_MouseDown"
@@ -1274,19 +1287,17 @@
                                     </StackPanel>
                                 </Border>
                             </StackPanel>
-
-                            <!-- 卡片纵向拖拽插入指示线 -->
-                            <Border x:Name="CardDropIndicator" Height="2.5" CornerRadius="1.5"
-                                    Background="{DynamicResource AccentBrush}"
-                                    VerticalAlignment="Top" IsHitTestVisible="False"
-                                    Visibility="Collapsed"/>
                         </Grid>
                     </ScrollViewer>
 
-                    <!-- 卡片拖拽悬浮透明预览层（完整卡片快照跟手移动） -->
+                    <!-- 卡片拖拽悬浮透明预览层（完整卡片快照抬起跟手移动） -->
                     <Canvas x:Name="CardDragGhostCanvas" Grid.Row="1" Panel.ZIndex="20"
                             ClipToBounds="False" IsHitTestVisible="False" Visibility="Collapsed">
-                        <Border x:Name="CardDragGhost" CornerRadius="14" Opacity="0.82" SnapsToDevicePixels="True">
+                        <Border x:Name="CardDragGhost" CornerRadius="14" Opacity="0.90"
+                                RenderTransformOrigin="0.5,0.5" SnapsToDevicePixels="True">
+                            <Border.RenderTransform>
+                                <ScaleTransform x:Name="CardDragGhostScale" ScaleX="1" ScaleY="1"/>
+                            </Border.RenderTransform>
                             <Border.Effect>
                                 <DropShadowEffect Color="#000000" Opacity="0.22" BlurRadius="16" ShadowDepth="4"/>
                             </Border.Effect>

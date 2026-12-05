@@ -45,12 +45,23 @@ public partial class MainWindow : Window
     private ChartViewPanel? _chartPanel;
     private TemplateViewPanel? _templatePanel;
 
-    // 侧栏卡片纵向拖拽状态（含悬浮完整卡片透明预览）
+    // 侧栏卡片纵向拖拽状态（实时挤动让位 + 虚线圆角落位槽 + 抬起浮卡 + 归位回弹）
+    private readonly record struct DragCardMetrics(Border Card, double BaseTop, double ActualH, double SlotH);
+
     private Border? _dragCard;
     private Point _cardDragStart;
     private double _cardDragGrabOffsetY;
     private bool _isDraggingCard;
-    private int _cardDropIndex = -1;
+    private int _dragOrigVisIdx = -1;
+    private int _dragTargetVisIdx = -1;
+    private double _dragBaseOriginY;
+    private double _dragActualH;
+    private double _dragSlotH;
+    private List<DragCardMetrics> _dragVisibleCards = new();
+    private List<DragCardMetrics> _dragOtherCards = new();
+    private readonly Dictionary<Border, TranslateTransform> _cardDragTransforms = new();
+    private readonly Dictionary<Border, double> _cardDragTargetY = new();
+    private int _cardSettleVersion;
 
     // 信号线卡片方向挤出 / 挤入动画状态
     private bool _pinsShownState = true;
@@ -703,6 +714,74 @@ public partial class MainWindow : Window
             SideCards.Children.Add(card);
     }
 
+    private TranslateTransform EnsureCardDragTransform(Border card)
+    {
+        if (_cardDragTransforms.TryGetValue(card, out var tt))
+            return tt;
+        tt = new TranslateTransform(0, 0);
+        card.RenderTransform = tt;
+        _cardDragTransforms[card] = tt;
+        _cardDragTargetY[card] = 0;
+        return tt;
+    }
+
+    private void ResetAllCardDragTransforms()
+    {
+        _cardSettleVersion++;
+        foreach (var card in _cardMap.Values)
+        {
+            var tt = EnsureCardDragTransform(card);
+            tt.BeginAnimation(TranslateTransform.YProperty, null);
+            tt.Y = 0;
+            _cardDragTargetY[card] = 0;
+            card.ClearValue(Panel.ZIndexProperty);
+        }
+        CardDropSlotTranslate.BeginAnimation(TranslateTransform.YProperty, null);
+        CardDropSlotTranslate.Y = 0;
+    }
+
+    private double ComputeTargetSlotTop(int targetVisIdx)
+    {
+        double y = _dragBaseOriginY;
+        for (int j = 0; j < targetVisIdx && j < _dragOtherCards.Count; j++)
+            y += _dragOtherCards[j].SlotH;
+        return y;
+    }
+
+    private void AnimateCardDisplacements(int targetVisIdx, double slotTop)
+    {
+        var dur = TimeSpan.FromMilliseconds(200);
+        var ease = new CubicEase { EasingMode = EasingMode.EaseOut };
+
+        for (int k = 0; k < _dragVisibleCards.Count; k++)
+        {
+            if (k == _dragOrigVisIdx) continue;
+            var c = _dragVisibleCards[k].Card;
+            double desiredY = 0;
+            if (targetVisIdx > _dragOrigVisIdx && k > _dragOrigVisIdx && k <= targetVisIdx)
+                desiredY = -_dragSlotH;
+            else if (targetVisIdx < _dragOrigVisIdx && k >= targetVisIdx && k < _dragOrigVisIdx)
+                desiredY = _dragSlotH;
+
+            _cardDragTargetY.TryGetValue(c, out var prevTargetY);
+            if (Math.Abs(desiredY - prevTargetY) < 0.1) continue;
+
+            _cardDragTargetY[c] = desiredY;
+            var tt = EnsureCardDragTransform(c);
+            var curY = tt.Y;
+            tt.BeginAnimation(TranslateTransform.YProperty, new DoubleAnimation(curY, desiredY, dur)
+            {
+                EasingFunction = ease
+            });
+        }
+
+        var curSlotY = CardDropSlotTranslate.Y;
+        CardDropSlotTranslate.BeginAnimation(TranslateTransform.YProperty, new DoubleAnimation(curSlotY, slotTop, dur)
+        {
+            EasingFunction = ease
+        });
+    }
+
     private void CardHeader_MouseDown(object sender, MouseButtonEventArgs e)
     {
         if (IsInsideInteractiveChild(e.OriginalSource as DependencyObject))
@@ -712,11 +791,15 @@ public partial class MainWindow : Window
         var card = FindAncestorCard(hd);
         if (card is null) return;
 
+        // 立即结束上次可能残留的 150ms 归位动画，确保快照与抓点偏移 100% 精准
+        ResetAllCardDragTransforms();
+
         _dragCard = card;
         _cardDragStart = e.GetPosition(SideCards);
         _cardDragGrabOffsetY = e.GetPosition(card).Y;
         _isDraggingCard = false;
-        _cardDropIndex = -1;
+        _dragOrigVisIdx = -1;
+        _dragTargetVisIdx = -1;
         hd.CaptureMouse();
         Mouse.OverrideCursor = DragCursors.Grabbing;
     }
@@ -725,48 +808,107 @@ public partial class MainWindow : Window
     {
         if (_dragCard is null || e.LeftButton != MouseButtonState.Pressed) return;
         var pos = e.GetPosition(SideCards);
+        var scrollH = SidebarScroll.ActualHeight;
+
         if (!_isDraggingCard)
         {
             if (Math.Abs(pos.Y - _cardDragStart.Y) < 5) return;
             _isDraggingCard = true;
             RxColorPop.Close();
 
-            // 在淡化原卡片之前，以原生 DPI 完整抓取当前卡片快照作为透明悬浮预览
+            // 1. 隐藏原卡之前原生 DPI 截取完整卡片快照并抬起
             ShowCardDragGhost(_dragCard, e.GetPosition(CardDragGhostCanvas));
-            _dragCard.Opacity = 0.28;
-            CardDropIndicator.Visibility = Visibility.Visible;
+
+            // 2. 收集全部可见且可交互卡片，以不受 RenderTransform 影响的 VisualTreeHelper.GetOffset 记录纯净基线布局
+            _dragVisibleCards = new List<DragCardMetrics>(SideCards.Children.Count);
+            _dragOtherCards = new List<DragCardMetrics>(SideCards.Children.Count);
+            _dragOrigVisIdx = -1;
+
+            foreach (var child in SideCards.Children)
+            {
+                if (child is not Border b || b.Visibility != Visibility.Visible || !b.IsHitTestVisible)
+                    continue;
+                EnsureCardDragTransform(b);
+                var baseTop = VisualTreeHelper.GetOffset(b).Y - b.Margin.Top;
+                var actualH = b.ActualHeight;
+                var slotH = actualH + b.Margin.Top + b.Margin.Bottom;
+                var m = new DragCardMetrics(b, baseTop, actualH, slotH);
+                if (ReferenceEquals(b, _dragCard))
+                    _dragOrigVisIdx = _dragVisibleCards.Count;
+                else
+                    _dragOtherCards.Add(m);
+                _dragVisibleCards.Add(m);
+            }
+
+            if (_dragOrigVisIdx < 0)
+            {
+                ClearCardDragGhost();
+                return;
+            }
+
+            var self = _dragVisibleCards[_dragOrigVisIdx];
+            _dragBaseOriginY = _dragVisibleCards[0].BaseTop;
+            _dragTargetVisIdx = _dragOrigVisIdx;
+            _dragActualH = self.ActualH;
+            _dragSlotH = self.SlotH;
+
+            // 3. 原卡透明占位保持 ScrollViewer 总高恒定，虚线圆角槽就位
+            _dragCard.Opacity = 0;
+            CardDropSlot.Height = _dragActualH;
+            CardDropSlotTranslate.BeginAnimation(TranslateTransform.YProperty, null);
+            CardDropSlotTranslate.Y = self.BaseTop;
+            CardDropSlot.Visibility = Visibility.Visible;
         }
 
-        // 悬浮完整卡片预览平滑跟手 + 靠近顶/底边缘时轻柔自动滚动
+        // 悬浮完整卡片平滑跟手（轻度夹限防遮盖标题栏/底栏）+ 靠近顶/底 28px 自动滚动
         var ghostPos = e.GetPosition(CardDragGhostCanvas);
-        Canvas.SetTop(CardDragGhost, ghostPos.Y - _cardDragGrabOffsetY);
-        var scrollH = SidebarScroll.ActualHeight;
+        var clampedGhostTop = Math.Clamp(ghostPos.Y - _cardDragGrabOffsetY, -12, Math.Max(0, scrollH - 28));
+        Canvas.SetTop(CardDragGhost, clampedGhostTop);
+
         if (ghostPos.Y < 28 && SidebarScroll.VerticalOffset > 0)
             SidebarScroll.ScrollToVerticalOffset(Math.Max(0, SidebarScroll.VerticalOffset - 8));
         else if (ghostPos.Y > scrollH - 28 && SidebarScroll.VerticalOffset < SidebarScroll.ScrollableHeight)
             SidebarScroll.ScrollToVerticalOffset(Math.Min(SidebarScroll.ScrollableHeight, SidebarScroll.VerticalOffset + 8));
 
+        // 滚动后重取坐标，按不等高卡片「边缘过中线 + 7px 自然迟滞带」判定实时挤动让位
         pos = e.GetPosition(SideCards);
-        double cursorY = pos.Y;
-        int targetIdx = SideCards.Children.Count;
-        double lineY = 0;
+        var dragTopY = pos.Y - _cardDragGrabOffsetY;
+        var dragBottomY = dragTopY + _dragActualH;
+        var prevTargetIdx = _dragTargetVisIdx;
+        var slotTop = ComputeTargetSlotTop(_dragTargetVisIdx);
 
-        for (int i = 0; i < SideCards.Children.Count; i++)
+        while (_dragTargetVisIdx < _dragOtherCards.Count)
         {
-            if (SideCards.Children[i] is not FrameworkElement el || el.Visibility != Visibility.Visible || !el.IsHitTestVisible) continue;
-            var top = el.TranslatePoint(new Point(0, 0), SideCards).Y;
-            var mid = top + el.ActualHeight / 2;
-            if (cursorY < mid)
+            var below = _dragOtherCards[_dragTargetVisIdx];
+            var belowMid = slotTop + _dragSlotH + below.ActualH / 2.0;
+            if (dragBottomY > belowMid)
             {
-                targetIdx = i;
-                lineY = Math.Max(0, top - 3.5);
+                _dragTargetVisIdx++;
+                slotTop += below.SlotH;
+            }
+            else
+            {
                 break;
             }
-            lineY = top + el.ActualHeight + 2;
         }
 
-        _cardDropIndex = targetIdx;
-        CardDropIndicator.Margin = new Thickness(4, lineY, 4, 0);
+        while (_dragTargetVisIdx > 0)
+        {
+            var above = _dragOtherCards[_dragTargetVisIdx - 1];
+            var aboveMid = slotTop - above.SlotH + above.ActualH / 2.0;
+            if (dragTopY < aboveMid)
+            {
+                _dragTargetVisIdx--;
+                slotTop -= above.SlotH;
+            }
+            else
+            {
+                break;
+            }
+        }
+
+        if (_dragTargetVisIdx != prevTargetIdx)
+            AnimateCardDisplacements(_dragTargetVisIdx, slotTop);
     }
 
     private void ShowCardDragGhost(Border card, Point cursorInGhostCanvas)
@@ -800,21 +942,41 @@ public partial class MainWindow : Window
         CardDragGhostImage.Source = rtb;
         CardDragGhost.Width = w;
         CardDragGhost.Height = h;
+        var clampedTop = Math.Clamp(cursorInGhostCanvas.Y - _cardDragGrabOffsetY, -12, Math.Max(0, SidebarScroll.ActualHeight - 28));
         Canvas.SetLeft(CardDragGhost, card.TranslatePoint(new Point(0, 0), CardDragGhostCanvas).X);
-        Canvas.SetTop(CardDragGhost, cursorInGhostCanvas.Y - _cardDragGrabOffsetY);
+        Canvas.SetTop(CardDragGhost, clampedTop);
         CardDragGhostCanvas.Visibility = Visibility.Visible;
+
+        // 轻微「抬起」缩放质感：1.0 → 1.015（120ms CubicEase EaseOut）
+        var liftEase = new CubicEase { EasingMode = EasingMode.EaseOut };
+        var liftDur = TimeSpan.FromMilliseconds(120);
+        CardDragGhostScale.BeginAnimation(ScaleTransform.ScaleXProperty, new DoubleAnimation(1.0, 1.015, liftDur) { EasingFunction = liftEase });
+        CardDragGhostScale.BeginAnimation(ScaleTransform.ScaleYProperty, new DoubleAnimation(1.0, 1.015, liftDur) { EasingFunction = liftEase });
     }
 
-    private void ClearCardDragGhost()
+    private void ClearCardDragGhost(bool resetTransforms = true)
     {
         if (_dragCard is not null)
             _dragCard.ClearValue(OpacityProperty);
         _dragCard = null;
         _isDraggingCard = false;
-        _cardDropIndex = -1;
+        _dragOrigVisIdx = -1;
+        _dragTargetVisIdx = -1;
+        _dragVisibleCards.Clear();
+        _dragOtherCards.Clear();
+
+        CardDragGhostScale.BeginAnimation(ScaleTransform.ScaleXProperty, null);
+        CardDragGhostScale.BeginAnimation(ScaleTransform.ScaleYProperty, null);
+        CardDragGhostScale.ScaleX = 1.0;
+        CardDragGhostScale.ScaleY = 1.0;
+
         CardDragGhostCanvas.Visibility = Visibility.Collapsed;
         CardDragGhostImage.Source = null;
-        CardDropIndicator.Visibility = Visibility.Collapsed;
+        CardDropSlot.Visibility = Visibility.Collapsed;
+
+        if (resetTransforms)
+            ResetAllCardDragTransforms();
+
         if (ReferenceEquals(Mouse.OverrideCursor, DragCursors.Grabbing))
             Mouse.OverrideCursor = null;
     }
@@ -822,7 +984,7 @@ public partial class MainWindow : Window
     private void CardHeader_LostMouseCapture(object sender, MouseEventArgs e)
     {
         if (_dragCard is not null)
-            ClearCardDragGhost();
+            ClearCardDragGhost(resetTransforms: true);
         else if (ReferenceEquals(Mouse.OverrideCursor, DragCursors.Grabbing))
             Mouse.OverrideCursor = null;
     }
@@ -831,59 +993,103 @@ public partial class MainWindow : Window
     {
         var card = _dragCard;
         var wasDragging = _isDraggingCard;
-        var dropIdx = _cardDropIndex;
+        var origVisIdx = _dragOrigVisIdx;
+        var targetVisIdx = _dragTargetVisIdx;
+        var finalSlotTop = wasDragging && targetVisIdx >= 0 ? ComputeTargetSlotTop(targetVisIdx) : 0;
+        var anchorCard = wasDragging && targetVisIdx >= 0 && targetVisIdx < _dragVisibleCards.Count
+            ? _dragVisibleCards[targetVisIdx].Card
+            : null;
+        var ghostTopInSideCards = wasDragging && CardDragGhostCanvas.Visibility == Visibility.Visible
+            ? CardDragGhostCanvas.TranslatePoint(new Point(0, Canvas.GetTop(CardDragGhost)), SideCards).Y
+            : finalSlotTop;
 
-        ClearCardDragGhost();
+        // 捕获非拖拽卡片松手瞬间的视觉顶边，支持极速轻拂（含拖出后快速拉回原位）时剩余位移无缝收口（已就位卡片误差 0.00px）
+        List<(Border Card, double RemDeltaY)>? midFlightSettles = null;
+        if (wasDragging && targetVisIdx >= 0 && _dragOtherCards.Count > 0)
+        {
+            double cursorY = _dragBaseOriginY;
+            for (int j = 0; j < _dragOtherCards.Count; j++)
+            {
+                if (j == targetVisIdx) cursorY += _dragSlotH;
+                var m = _dragOtherCards[j];
+                var curVisualY = m.BaseTop + EnsureCardDragTransform(m.Card).Y;
+                var rem = curVisualY - cursorY;
+                if (Math.Abs(rem) > 0.5)
+                    (midFlightSettles ??= new()).Add((m.Card, rem));
+                cursorY += m.SlotH;
+            }
+        }
+
+        ClearCardDragGhost(resetTransforms: true);
 
         if (sender is FrameworkElement hd && hd.IsMouseCaptured)
             hd.ReleaseMouseCapture();
 
-        if (card is null || !wasDragging || dropIdx < 0) return;
+        if (card is null || !wasDragging || origVisIdx < 0 || targetVisIdx < 0)
+            return;
 
-        var oldIdx = SideCards.Children.IndexOf(card);
-        if (oldIdx < 0) return;
-
-        // 忽略与隐藏或退场中卡片（如 TCP/SSH 下隐藏的 CardPins）紧邻且中间无可见卡片的无意义落点，避免静默交换顺序
-        var hasVisibleBetween = false;
-        if (dropIdx > oldIdx)
+        // 按可见锚点重排 SideCards.Children，完美兼容 TCP/SSH 模式下隐藏的 CardPins
+        if (targetVisIdx != origVisIdx && anchorCard is not null && !ReferenceEquals(anchorCard, card))
         {
-            for (int i = oldIdx + 1; i < dropIdx && i < SideCards.Children.Count; i++)
+            SideCards.Children.Remove(card);
+            var anchorIdx = SideCards.Children.IndexOf(anchorCard);
+            if (anchorIdx >= 0)
             {
-                if (SideCards.Children[i] is FrameworkElement el && el.Visibility == Visibility.Visible && el.IsHitTestVisible)
-                {
-                    hasVisibleBetween = true;
-                    break;
-                }
+                var insertIdx = targetVisIdx > origVisIdx ? anchorIdx + 1 : anchorIdx;
+                insertIdx = Math.Clamp(insertIdx, 0, SideCards.Children.Count);
+                SideCards.Children.Insert(insertIdx, card);
+            }
+            else
+            {
+                SideCards.Children.Add(card);
+            }
+
+            if (DataContext is MainViewModel vm)
+            {
+                var newOrder = SideCards.Children.OfType<FrameworkElement>()
+                    .Select(el => el.Tag as string)
+                    .Where(s => !string.IsNullOrEmpty(s))
+                    .Cast<string>()
+                    .ToArray();
+                vm.SetSidebarCardOrder(newOrder);
             }
         }
-        else if (dropIdx < oldIdx)
+
+        // 被拖卡片（及极速松手时尚在滑行中的邻卡）150ms 平滑回弹归位，完成后释放动画锁
+        var settleDeltaY = ghostTopInSideCards - finalSlotTop;
+        var hasCardSettle = Math.Abs(settleDeltaY) > 0.5;
+        if (hasCardSettle || midFlightSettles is not null)
         {
-            for (int i = dropIdx; i < oldIdx; i++)
+            var settleVer = ++_cardSettleVersion;
+            var settleDur = TimeSpan.FromMilliseconds(150);
+            var settleEase = new CubicEase { EasingMode = EasingMode.EaseOut };
+
+            void StartSettle(Border targetCard, double deltaY, bool elevateZ)
             {
-                if (SideCards.Children[i] is FrameworkElement el && el.Visibility == Visibility.Visible && el.IsHitTestVisible)
+                if (elevateZ)
+                    Panel.SetZIndex(targetCard, 10);
+                var tt = EnsureCardDragTransform(targetCard);
+                tt.Y = deltaY;
+                var anim = new DoubleAnimation(deltaY, 0, settleDur) { EasingFunction = settleEase };
+                anim.Completed += (_, _) =>
                 {
-                    hasVisibleBetween = true;
-                    break;
-                }
+                    if (settleVer != _cardSettleVersion) return;
+                    tt.BeginAnimation(TranslateTransform.YProperty, null);
+                    tt.Y = 0;
+                    _cardDragTargetY[targetCard] = 0;
+                    if (elevateZ)
+                        targetCard.ClearValue(Panel.ZIndexProperty);
+                };
+                tt.BeginAnimation(TranslateTransform.YProperty, anim);
             }
-        }
-        if (!hasVisibleBetween) return;
 
-        var insertIdx = dropIdx > oldIdx ? dropIdx - 1 : dropIdx;
-        insertIdx = Math.Clamp(insertIdx, 0, SideCards.Children.Count - 1);
-        if (insertIdx == oldIdx) return;
-
-        SideCards.Children.RemoveAt(oldIdx);
-        SideCards.Children.Insert(insertIdx, card);
-
-        if (DataContext is MainViewModel vm)
-        {
-            var newOrder = SideCards.Children.OfType<FrameworkElement>()
-                .Select(el => el.Tag as string)
-                .Where(s => !string.IsNullOrEmpty(s))
-                .Cast<string>()
-                .ToArray();
-            vm.SetSidebarCardOrder(newOrder);
+            if (hasCardSettle)
+                StartSettle(card, settleDeltaY, elevateZ: true);
+            if (midFlightSettles is not null)
+            {
+                foreach (var (other, rem) in midFlightSettles)
+                    StartSettle(other, rem, elevateZ: false);
+            }
         }
     }
 
