@@ -116,6 +116,7 @@ public partial class MainWindow : Window
     private int _sidebarAnimVersion;
 
     private readonly Dictionary<string, Border> _cardMap;
+    private readonly Dictionary<string, Button> _railBtnMap;
 
     public MainWindow()
     {
@@ -131,6 +132,15 @@ public partial class MainWindow : Window
             ["rxcfg"] = CardRxCfg,
             ["parse"] = CardParse,
             ["log"] = CardLog,
+        };
+
+        _railBtnMap = new Dictionary<string, Button>(StringComparer.OrdinalIgnoreCase)
+        {
+            ["conn"] = RailBtnConn,
+            ["pins"] = RailBtnPins,
+            ["rxcfg"] = RailBtnRxCfg,
+            ["parse"] = RailBtnParse,
+            ["log"] = RailBtnLog,
         };
 
         // 初始化各滑动分段切换器标签
@@ -936,24 +946,39 @@ public partial class MainWindow : Window
         var order = vm.SidebarCardOrder;
         if (order is null || order.Length == 0) return;
 
-        var desired = new List<Border>();
+        var desiredCards = new List<Border>(_cardMap.Count);
+        var desiredRailBtns = new List<Button>(_railBtnMap.Count);
         foreach (var id in order)
         {
-            if (_cardMap.TryGetValue(id, out var card) && !desired.Contains(card))
-                desired.Add(card);
+            if (_cardMap.TryGetValue(id, out var card) && !desiredCards.Contains(card))
+                desiredCards.Add(card);
+            if (_railBtnMap.TryGetValue(id, out var btn) && !desiredRailBtns.Contains(btn))
+                desiredRailBtns.Add(btn);
         }
         foreach (var card in _cardMap.Values)
         {
-            if (!desired.Contains(card))
-                desired.Add(card);
+            if (!desiredCards.Contains(card))
+                desiredCards.Add(card);
+        }
+        foreach (var btn in _railBtnMap.Values)
+        {
+            if (!desiredRailBtns.Contains(btn))
+                desiredRailBtns.Add(btn);
         }
 
-        if (desired.Count == SideCards.Children.Count)
+        // 独立同步展开卡片栈与折叠窄轨图标栈（拖拽松手时会先重排 SideCards 再触发本方法，切勿因卡片已同序而提前返回）
+        SyncPanelChildrenOrder(SideCards, desiredCards);
+        SyncPanelChildrenOrder(SidebarRailButtons, desiredRailBtns);
+    }
+
+    private static void SyncPanelChildrenOrder<T>(Panel panel, IReadOnlyList<T> desired) where T : UIElement
+    {
+        if (desired.Count == panel.Children.Count)
         {
             var same = true;
             for (int i = 0; i < desired.Count; i++)
             {
-                if (!ReferenceEquals(SideCards.Children[i], desired[i]))
+                if (!ReferenceEquals(panel.Children[i], desired[i]))
                 {
                     same = false;
                     break;
@@ -962,9 +987,9 @@ public partial class MainWindow : Window
             if (same) return;
         }
 
-        SideCards.Children.Clear();
-        foreach (var card in desired)
-            SideCards.Children.Add(card);
+        panel.Children.Clear();
+        foreach (var item in desired)
+            panel.Children.Add(item);
     }
 
     private TranslateTransform EnsureCardDragTransform(Border card)

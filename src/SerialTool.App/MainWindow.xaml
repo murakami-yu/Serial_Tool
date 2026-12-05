@@ -422,29 +422,34 @@
                         </Button>
                     </Grid>
 
-                    <!-- 折叠态窄轨（锁宽 54px 左贴齐图标列，点击任意卡片图标即展开侧栏；动画期间错峰轻滑交错淡入/淡出） -->
+                    <!-- 折叠态窄轨（锁宽 54px 左贴齐图标列，顺序实时同步 SidebarCardOrder，点击任意图标即展开侧栏；动画期间错峰轻滑交错淡入/淡出） -->
                     <Border x:Name="SidebarCollapsedRail" Grid.Row="1"
                             Width="54" HorizontalAlignment="Left"
                             Style="{StaticResource CardBorder}"
-                            Padding="6,10" Visibility="Collapsed">
+                            Padding="6,10,6,4" Visibility="Collapsed">
                         <Border.RenderTransform>
                             <TranslateTransform x:Name="SidebarRailTranslate" X="0"/>
                         </Border.RenderTransform>
-                        <StackPanel HorizontalAlignment="Center">
-                            <Button Style="{StaticResource BorderlessIconButton}" Width="36" Height="36" Margin="0,0,0,6"
+                        <StackPanel x:Name="SidebarRailButtons" HorizontalAlignment="Center">
+                            <Button x:Name="RailBtnConn" Tag="conn"
+                                    Style="{StaticResource BorderlessIconButton}" Width="36" Height="36" Margin="0,0,0,6"
                                     ctl:UiProps.IconData="{StaticResource IcoPlug}" ctl:UiProps.IconSize="17"
                                     ToolTip="展开 · 连接配置" Click="ExpandSidebarFromRail_Click"/>
-                            <Button Style="{StaticResource BorderlessIconButton}" Width="36" Height="36" Margin="0,0,0,6"
+                            <Button x:Name="RailBtnPins" Tag="pins"
+                                    Style="{StaticResource BorderlessIconButton}" Width="36" Height="36" Margin="0,0,0,6"
                                     ctl:UiProps.IconData="{StaticResource IcoCpu}" ctl:UiProps.IconSize="17"
                                     ToolTip="展开 · 信号线" Click="ExpandSidebarFromRail_Click"
                                     Visibility="{Binding IsSerial, Converter={StaticResource BoolToVis}}"/>
-                            <Button Style="{StaticResource BorderlessIconButton}" Width="36" Height="36" Margin="0,0,0,6"
+                            <Button x:Name="RailBtnRxCfg" Tag="rxcfg"
+                                    Style="{StaticResource BorderlessIconButton}" Width="36" Height="36" Margin="0,0,0,6"
                                     ctl:UiProps.IconData="{StaticResource IcoSliders}" ctl:UiProps.IconSize="17"
                                     ToolTip="展开 · 接收设置" Click="ExpandSidebarFromRail_Click"/>
-                            <Button Style="{StaticResource BorderlessIconButton}" Width="36" Height="36" Margin="0,0,0,6"
+                            <Button x:Name="RailBtnParse" Tag="parse"
+                                    Style="{StaticResource BorderlessIconButton}" Width="36" Height="36" Margin="0,0,0,6"
                                     ctl:UiProps.IconData="{StaticResource IcoLayers}" ctl:UiProps.IconSize="17"
                                     ToolTip="展开 · 帧解析" Click="ExpandSidebarFromRail_Click"/>
-                            <Button Style="{StaticResource BorderlessIconButton}" Width="36" Height="36"
+                            <Button x:Name="RailBtnLog" Tag="log"
+                                    Style="{StaticResource BorderlessIconButton}" Width="36" Height="36" Margin="0,0,0,6"
                                     ctl:UiProps.IconData="{StaticResource IcoLog}" ctl:UiProps.IconSize="17"
                                     ToolTip="展开 · 会话日志" Click="ExpandSidebarFromRail_Click"/>
                         </StackPanel>
