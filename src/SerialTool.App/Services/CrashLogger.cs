@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.Globalization;
 using System.IO;
+using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Windows;
@@ -29,6 +30,23 @@ public static class CrashLogger
     private static long _lastPongTicks = DateTime.UtcNow.Ticks;
     private static bool _hangDumped;                  // 每次运行挂起只转储一次（恢复后记一行）
     private static bool _hangRecoveredLogged;         // 恢复响应只追记一次
+
+    /// <summary>读取程序集 InformationalVersion（含可选预发布后缀与源码提交号），缺失时回退程序集版本号。</summary>
+    internal static string GetAppVersionString()
+    {
+        try
+        {
+            var asm = typeof(CrashLogger).Assembly;
+            var info = asm.GetCustomAttribute<AssemblyInformationalVersionAttribute>()?.InformationalVersion;
+            if (!string.IsNullOrWhiteSpace(info))
+                return info;
+            return asm.GetName().Version?.ToString() ?? "unknown";
+        }
+        catch
+        {
+            return "unknown";
+        }
+    }
 
     /// <summary>安装全部处理器 + 启动看门狗；在 App.OnStartup 最前调用。</summary>
     public static void Install()
@@ -151,12 +169,7 @@ public static class CrashLogger
             sb.AppendLine($"类型: {kind}");
             sb.AppendLine($"机器: {Environment.MachineName} / {Environment.OSVersion} / {(Environment.Is64BitOperatingSystem ? "x64" : "x86")}");
             sb.AppendLine($"运行时: {RuntimeInformation.FrameworkDescription}");
-            try
-            {
-                var v = typeof(CrashLogger).Assembly.GetName().Version;
-                sb.AppendLine($"版本: {v}");
-            }
-            catch { }
+            sb.AppendLine($"版本: {GetAppVersionString()}");
             sb.AppendLine($"进程: PID {Environment.ProcessId}，工作目录 {AppContext.BaseDirectory}");
             if (ex is not null)
             {
@@ -167,8 +180,13 @@ public static class CrashLogger
             sb.AppendLine();
             sb.AppendLine("请将本文件与同名 .dmp 一并发回诊断；.dmp 可用 Visual Studio / WinDbg 打开查看全部线程栈。");
             File.WriteAllText(logPath, sb.ToString(), Encoding.UTF8);
-            // 运行日志同步一笔：事后可按时间线把崩溃与之前的操作序列对齐
+            // 运行日志同步一笔并排空异步队列：事后可按时间线把崩溃与之前的操作序列对齐
             AppLog.Error($"崩溃诊断已写入 {logPath}（{kind}）");
+            AppLog.Flush();
+            if (isFatal)
+            {
+                try { ConfigStorage.FlushAllPending(); } catch { }
+            }
 
             if (withDump) TryWriteDump(basePath + ".dmp");
         }

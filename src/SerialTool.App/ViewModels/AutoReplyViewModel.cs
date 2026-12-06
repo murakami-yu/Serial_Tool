@@ -53,6 +53,13 @@ public partial class AutoReplyViewModel : ObservableObject
     /// <summary>规则是否真正处于有效激活态（已启用且回复/过滤 HEX 全部合法且回复非空）。</summary>
     public bool IsEffectivelyActive { get; private set; }
 
+    /// <summary>预解析缓存的回复字节数组（合法且非空时有效，供自动应答热路径零分配复用）。</summary>
+    public byte[] CachedReplyBytes { get; private set; } = Array.Empty<byte>();
+
+    private long _pendingHits;
+    internal long LastLogTick;
+    internal int SuppressedLogCount;
+
     /// <summary>配置快照：任意配置属性变更后重建（命中计数与派生校验态除外）。</summary>
     public AutoReplyRule Snapshot { get; private set; }
 
@@ -66,7 +73,25 @@ public partial class AutoReplyViewModel : ObservableObject
     }
 
     /// <summary>清空命中计数（不触发配置落盘）。</summary>
-    public void ResetHitCount() => HitCount = 0;
+    public void ResetHitCount()
+    {
+        _pendingHits = 0;
+        HitCount = 0;
+    }
+
+    internal long IncrementPendingHit()
+    {
+        _pendingHits++;
+        return HitCount + _pendingHits;
+    }
+
+    internal void FlushPendingHits()
+    {
+        if (_pendingHits == 0) return;
+        var delta = _pendingHits;
+        _pendingHits = 0;
+        HitCount += delta;
+    }
 
     protected override void OnPropertyChanged(System.ComponentModel.PropertyChangedEventArgs e)
     {
@@ -107,6 +132,9 @@ public partial class AutoReplyViewModel : ObservableObject
 
         var allValid = replyDiag.IsValid && !replyEmpty && cmdDiag.IsValid && matchDiag.IsValid;
         var active = Enabled && allValid;
+        CachedReplyBytes = allValid && Hex.TryParse(ReplyHex, out var replyBytes) && replyBytes.Length > 0
+            ? replyBytes
+            : Array.Empty<byte>();
 
         var invalidChanged = IsInvalidReplyHex != replyRedWarn;
         var errChanged = ValidationError != errText;

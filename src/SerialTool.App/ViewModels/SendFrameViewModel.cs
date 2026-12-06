@@ -42,15 +42,54 @@ public partial class SendFrameViewModel : ObservableObject
     /// <summary>下次应发送时刻（循环调度用，不通知 UI）。</summary>
     public DateTime NextDue;
 
+    private byte[]? _cachedPayloadBytes;
+    private int _cachedLineEndingIndex = -2;
+    private bool _payloadDirty = true;
+
     public SendFrameViewModel(MainViewModel owner)
     {
         _owner = owner;
         RecomputeValidation(notify: false);
     }
 
-    partial void OnContentChanged(string value) => RecomputeValidation(notify: true);
+    partial void OnContentChanged(string value)
+    {
+        _payloadDirty = true;
+        RecomputeValidation(notify: true);
+    }
 
-    partial void OnIsHexChanged(bool value) => RecomputeValidation(notify: true);
+    partial void OnIsHexChanged(bool value)
+    {
+        _payloadDirty = true;
+        RecomputeValidation(notify: true);
+    }
+
+    /// <summary>获取或按需构建已编码的发送字节（内容/模式/行尾未变时零分配直接复用缓存数组）。</summary>
+    internal byte[]? GetOrBuildPayloadBytes(int txLineEndingIndex, string lineEnding)
+    {
+        var keyIdx = IsHex ? -1 : txLineEndingIndex;
+        if (!_payloadDirty && _cachedLineEndingIndex == keyIdx)
+            return _cachedPayloadBytes;
+
+        byte[]? built = null;
+        if (IsHex)
+        {
+            if (Hex.TryParse(Content, out var hexBytes) && hexBytes.Length > 0)
+                built = hexBytes;
+        }
+        else if (!string.IsNullOrEmpty(Content))
+        {
+            var payload = MainViewModel.UnescapeText(Content) + lineEnding;
+            var utf8 = System.Text.Encoding.UTF8.GetBytes(payload);
+            if (utf8.Length > 0)
+                built = utf8;
+        }
+
+        _cachedPayloadBytes = built;
+        _cachedLineEndingIndex = keyIdx;
+        _payloadDirty = false;
+        return built;
+    }
 
     private void RecomputeValidation(bool notify)
     {

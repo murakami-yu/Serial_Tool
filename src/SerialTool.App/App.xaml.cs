@@ -18,14 +18,16 @@ public partial class App : Application
         CrashTestEnabled = e.Args.Any(a => string.Equals(a, "--enable-crash-test", StringComparison.OrdinalIgnoreCase));
         // 崩溃/卡死诊断最先装：挂起看门狗 + 全局异常 → Logs/crash/（.log + .dmp 自转储）
         Services.CrashLogger.Install();
-        // 运行日志：启动横幅（版本/环境/PID）→ Logs/app/app_yyyyMMdd.log；与崩溃诊断互补
-        var v = typeof(App).Assembly.GetName().Version;
+        // 运行日志：启动横幅（InformationalVersion/环境/PID）→ Logs/app/app_yyyyMMdd.log；与崩溃诊断互补
+        var v = Services.CrashLogger.GetAppVersionString();
         Services.AppLog.Info($"===== 启动 v{v} | {Environment.OSVersion} | {RuntimeInformation.FrameworkDescription}" +
                              $" | PID {Environment.ProcessId} | 基目录 {AppContext.BaseDirectory} =====");
         Exit += (_, _) =>
         {
             WindowCoordinator.Instance.CloseAllForExit();
+            Services.ConfigStorage.FlushAllPending();
             Services.AppLog.Info("正常退出");
+            Services.AppLog.Flush();
         };
         // J-Link 原生层消息（被抑制的 DLL 弹窗文本等，多来自其内部线程）→ 运行日志留痕。
         SerialTool.Backends.Rtt.RttBackend.JLinkLog += msg => Services.AppLog.Warn($"[J-Link] {msg}");

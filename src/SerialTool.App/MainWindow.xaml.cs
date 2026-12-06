@@ -14,14 +14,32 @@ using SerialTool.App.Controls;
 using SerialTool.App.Services;
 using SerialTool.App.ViewModels;
 using SerialTool.App.Views;
+using SerialTool.Core;
 using SerialTool.Core.Framing;
 
 namespace SerialTool.App;
 
 public partial class MainWindow : Window
 {
-    private const int RxTrimThreshold = 800_000;
-    private const int RxTrimKeep = 400_000;
+    private const int RxTrimThreshold = 240_000;
+    private const int RxTrimKeep = 140_000;
+
+    private static readonly CubicEase CubicOut = CreateFrozenCubicOut();
+    private static readonly QuadraticEase QuadIn = CreateFrozenQuadIn();
+
+    private static CubicEase CreateFrozenCubicOut()
+    {
+        var e = new CubicEase { EasingMode = EasingMode.EaseOut };
+        e.Freeze();
+        return e;
+    }
+
+    private static QuadraticEase CreateFrozenQuadIn()
+    {
+        var e = new QuadraticEase { EasingMode = EasingMode.EaseIn };
+        e.Freeze();
+        return e;
+    }
 
     private const double SidebarExpandedWidth = 272;
     private const double SidebarCollapsedWidth = 60;
@@ -51,9 +69,14 @@ public partial class MainWindow : Window
     private TimeSpan _lastResizeRenderTime = TimeSpan.MinValue;
 
     private int _rxChars;
+    private readonly Queue<int> _rxParagraphLengths = new();
     private ScrollViewer? _rxScroll;
+    private ScrollViewer? _multiFramesScroll;
     private bool _rxPinnedToBottom = true;
     private bool _rxSuppressScrollCheck;
+    private bool _parseChipsDirty = true;
+    private bool _isAnimatingView;
+    private bool _rxPageWidthLocked;
     private long _historyPopupClosedTick;
 
     // WM_DEVICECHANGE 串口热插拔 + WM_NCHITTEST HTMAXBUTTON (Win11 Snap Layouts)
@@ -318,6 +341,7 @@ public partial class MainWindow : Window
             // Closing 时 Win32 HWND 尚存活，Window.RestoreBounds 可读取最大化/最小化前的精确正常矩形
             if (DataContext is MainViewModel vmClosing)
                 PersistWindowGeometry(vmClosing);
+            ConfigStorage.FlushAllPending();
         };
 
         Closed += (_, _) =>
@@ -350,6 +374,9 @@ public partial class MainWindow : Window
                 vm.Templates.CollectionChanged -= OnTemplatesCollectionChanged;
                 vm.Dispose();
             }
+
+            ConfigStorage.FlushAllPending();
+            AppLog.Flush();
         };
 
         // 实时平滑阻尼拉伸右侧多帧发送面板（与左侧「会话配置」同源缓动风格，零静态蓝框与硬跳变）
@@ -608,10 +635,32 @@ public partial class MainWindow : Window
         _ => 0,
     };
 
+    private BitmapCache CreateHiDpiBitmapCache()
+        => new(Math.Clamp(DeviceScale(), 1.0, 4.0));
+
+    private void SyncTransitionOptimizationState()
+    {
+        var squeezeActive = _isAnimatingSidebar || _isAnimatingToolsPanel || _isAnimatingToolsResize;
+        if (squeezeActive != _rxPageWidthLocked)
+        {
+            _rxPageWidthLocked = squeezeActive;
+            if (RxOutput?.Document is { } doc)
+            {
+                doc.PageWidth = squeezeActive
+                    ? Math.Max(80.0, RxOutput.ViewportWidth > 1 ? RxOutput.ViewportWidth : Math.Max(80.0, RxOutput.ActualWidth - 24.0))
+                    : double.NaN;
+            }
+        }
+
+        if (DataContext is MainViewModel vm)
+            vm.IsUiTransitioning = squeezeActive || _isAnimatingView;
+    }
+
     private void ClearViewAnimation(FrameworkElement host, TranslateTransform tr)
     {
         host.BeginAnimation(OpacityProperty, null);
         tr.BeginAnimation(TranslateTransform.XProperty, null);
+        host.CacheMode = null;
     }
 
     private void EnsureViewPanelCreated(AppWindowKind view, MainViewModel vm, out bool newlyCreated)
@@ -683,6 +732,7 @@ public partial class MainWindow : Window
 
         if (!canAnimate)
         {
+            _isAnimatingView = false;
             foreach (var kind in new[] { AppWindowKind.Debug, AppWindowKind.Terminal, AppWindowKind.Chart, AppWindowKind.Template })
             {
                 var (h, tr) = GetViewSlot(kind);
@@ -693,6 +743,7 @@ public partial class MainWindow : Window
                 Panel.SetZIndex(h, kind == view ? 2 : 0);
                 h.Visibility = kind == view ? Visibility.Visible : Visibility.Collapsed;
             }
+            SyncTransitionOptimizationState();
         }
         else
         {
@@ -743,15 +794,19 @@ public partial class MainWindow : Window
             {
                 if (version != _viewAnimVersion) return;
 
+                _isAnimatingView = true;
+                outHost.CacheMode = CreateHiDpiBitmapCache();
+                inHost.CacheMode = CreateHiDpiBitmapCache();
+                SyncTransitionOptimizationState();
+
                 var durIn = TimeSpan.FromMilliseconds(250);
                 var durOut = TimeSpan.FromMilliseconds(230);
-                var easeOut = new CubicEase { EasingMode = EasingMode.EaseOut };
 
-                var animOutX = new DoubleAnimation(outStartX, -dir * outTravel, durOut) { EasingFunction = easeOut };
-                var animOutO = new DoubleAnimation(outStartOp, 0.0, TimeSpan.FromMilliseconds(190)) { EasingFunction = easeOut };
+                var animOutX = new DoubleAnimation(outStartX, -dir * outTravel, durOut) { EasingFunction = CubicOut };
+                var animOutO = new DoubleAnimation(outStartOp, 0.0, TimeSpan.FromMilliseconds(190)) { EasingFunction = CubicOut };
 
-                var animInX = new DoubleAnimation(inStartX, 0.0, durIn) { EasingFunction = easeOut };
-                var animInO = new DoubleAnimation(inStartOp, 1.0, TimeSpan.FromMilliseconds(200)) { EasingFunction = easeOut };
+                var animInX = new DoubleAnimation(inStartX, 0.0, durIn) { EasingFunction = CubicOut };
+                var animInO = new DoubleAnimation(inStartOp, 1.0, TimeSpan.FromMilliseconds(200)) { EasingFunction = CubicOut };
 
                 animOutX.Completed += (_, _) =>
                 {
@@ -766,9 +821,11 @@ public partial class MainWindow : Window
                 animInX.Completed += (_, _) =>
                 {
                     if (version != _viewAnimVersion) return;
+                    _isAnimatingView = false;
                     ClearViewAnimation(inHost, inTr);
                     inTr.X = 0;
                     inHost.Opacity = 1;
+                    SyncTransitionOptimizationState();
                 };
 
                 outTr.BeginAnimation(TranslateTransform.XProperty, animOutX);
@@ -785,7 +842,7 @@ public partial class MainWindow : Window
 
         if (view == AppWindowKind.Debug)
         {
-            RebuildParseChips();
+            RebuildParseChipsIfDirty();
             Dispatcher.BeginInvoke(ClampToolsColumnOnLayoutChange, DispatcherPriority.Loaded);
         }
     }
@@ -982,14 +1039,13 @@ public partial class MainWindow : Window
 
         var durIn = TimeSpan.FromMilliseconds(220);
         var durOut = TimeSpan.FromMilliseconds(200);
-        var easeOut = new CubicEase { EasingMode = EasingMode.EaseOut };
+        var needHeightAnim = Math.Abs(targetH - startH) >= 0.5;
 
-        ConnFormHost.Height = startH;
-        var animH = new DoubleAnimation(startH, targetH, durIn) { EasingFunction = easeOut };
-        var animOutX = new DoubleAnimation(outStartX, -dir * outTravel, durOut) { EasingFunction = easeOut };
-        var animOutO = new DoubleAnimation(outStartOp, 0.0, TimeSpan.FromMilliseconds(165)) { EasingFunction = easeOut };
-        var animInX = new DoubleAnimation(inStartX, 0.0, durIn) { EasingFunction = easeOut };
-        var animInO = new DoubleAnimation(inStartOp, 1.0, TimeSpan.FromMilliseconds(185)) { EasingFunction = easeOut };
+        ConnFormHost.Height = needHeightAnim ? startH : targetH;
+        var animOutX = new DoubleAnimation(outStartX, -dir * outTravel, durOut) { EasingFunction = CubicOut };
+        var animOutO = new DoubleAnimation(outStartOp, 0.0, TimeSpan.FromMilliseconds(165)) { EasingFunction = CubicOut };
+        var animInX = new DoubleAnimation(inStartX, 0.0, durIn) { EasingFunction = CubicOut };
+        var animInO = new DoubleAnimation(inStartOp, 1.0, TimeSpan.FromMilliseconds(185)) { EasingFunction = CubicOut };
 
         animOutX.Completed += (_, _) =>
         {
@@ -1011,7 +1067,11 @@ public partial class MainWindow : Window
             ConnFormHost.Height = double.NaN;
         };
 
-        ConnFormHost.BeginAnimation(HeightProperty, animH);
+        if (needHeightAnim)
+        {
+            var animH = new DoubleAnimation(startH, targetH, durIn) { EasingFunction = CubicOut };
+            ConnFormHost.BeginAnimation(HeightProperty, animH);
+        }
         outTr.BeginAnimation(TranslateTransform.XProperty, animOutX);
         outForm.BeginAnimation(OpacityProperty, animOutO);
         inTr.BeginAnimation(TranslateTransform.XProperty, animInX);
@@ -1080,12 +1140,11 @@ public partial class MainWindow : Window
 
         var durIn = TimeSpan.FromMilliseconds(220);
         var durOut = TimeSpan.FromMilliseconds(195);
-        var easeOut = new CubicEase { EasingMode = EasingMode.EaseOut };
 
-        var animOutX = new DoubleAnimation(outStartX, -dir * outTravel, durOut) { EasingFunction = easeOut };
-        var animOutO = new DoubleAnimation(outStartOp, 0.0, TimeSpan.FromMilliseconds(160)) { EasingFunction = easeOut };
-        var animInX = new DoubleAnimation(inStartX, 0.0, durIn) { EasingFunction = easeOut };
-        var animInO = new DoubleAnimation(inStartOp, 1.0, TimeSpan.FromMilliseconds(180)) { EasingFunction = easeOut };
+        var animOutX = new DoubleAnimation(outStartX, -dir * outTravel, durOut) { EasingFunction = CubicOut };
+        var animOutO = new DoubleAnimation(outStartOp, 0.0, TimeSpan.FromMilliseconds(160)) { EasingFunction = CubicOut };
+        var animInX = new DoubleAnimation(inStartX, 0.0, durIn) { EasingFunction = CubicOut };
+        var animInO = new DoubleAnimation(inStartOp, 1.0, TimeSpan.FromMilliseconds(180)) { EasingFunction = CubicOut };
 
         animOutX.Completed += (_, _) =>
         {
@@ -1151,7 +1210,7 @@ public partial class MainWindow : Window
         _txLineEndingShownState = show;
         var version = ++_txLineEndingAnimVersion;
         var dur = TimeSpan.FromMilliseconds(220);
-        var easeOut = new CubicEase { EasingMode = EasingMode.EaseOut };
+        var easeOut = CubicOut;
 
         if (show)
         {
@@ -1216,7 +1275,7 @@ public partial class MainWindow : Window
             var animX = new DoubleAnimation(startX, -fullW, dur) { EasingFunction = easeOut };
             var animO = new DoubleAnimation(startOpacity, 0.0, TimeSpan.FromMilliseconds(160))
             {
-                EasingFunction = new QuadraticEase { EasingMode = EasingMode.EaseIn }
+                EasingFunction = QuadIn
             };
 
             animW.Completed += (_, _) =>
@@ -1244,6 +1303,7 @@ public partial class MainWindow : Window
         CardPinsTranslate.BeginAnimation(TranslateTransform.XProperty, null);
         CardPinsScale.BeginAnimation(ScaleTransform.ScaleXProperty, null);
         CardPinsInner.BeginAnimation(OpacityProperty, null);
+        CardPins.CacheMode = null;
     }
 
     private void SyncPinsCardImmediate(bool show)
@@ -1274,7 +1334,7 @@ public partial class MainWindow : Window
         _pinsShownState = show;
         var version = ++_pinsAnimVersion;
         var dur = TimeSpan.FromMilliseconds(240);
-        var easeOut = new CubicEase { EasingMode = EasingMode.EaseOut };
+        var easeOut = CubicOut;
         var availW = SideCards.ActualWidth > 10 ? SideCards.ActualWidth : SidebarExpandedWidth - 20;
         var slideW = Math.Max(180, availW);
 
@@ -1289,13 +1349,15 @@ public partial class MainWindow : Window
             var startScaleX = CardPinsScale.ScaleX;
             var startOpacity = CardPinsInner.Opacity;
 
+            CardPins.CacheMode = CreateHiDpiBitmapCache();
+
             var animH = new DoubleAnimation(startH, 0, dur) { EasingFunction = easeOut };
             var animM = new ThicknessAnimation(startMargin, new Thickness(0), dur) { EasingFunction = easeOut };
             var animX = new DoubleAnimation(startX, -slideW, dur) { EasingFunction = easeOut };
             var animS = new DoubleAnimation(startScaleX, 0.92, dur) { EasingFunction = easeOut };
             var animO = new DoubleAnimation(startOpacity, 0, TimeSpan.FromMilliseconds(200))
             {
-                EasingFunction = new QuadraticEase { EasingMode = EasingMode.EaseIn }
+                EasingFunction = QuadIn
             };
 
             animH.Completed += (_, _) =>
@@ -1345,6 +1407,7 @@ public partial class MainWindow : Window
             CardPinsTranslate.X = startX;
             CardPinsScale.ScaleX = startScaleX;
             CardPinsInner.Opacity = startOpacity;
+            CardPins.CacheMode = CreateHiDpiBitmapCache();
 
             var animH = new DoubleAnimation(startH, targetH, dur) { EasingFunction = easeOut };
             var animM = new ThicknessAnimation(startMargin, new Thickness(0, 0, 0, 7), dur) { EasingFunction = easeOut };
@@ -1434,7 +1497,7 @@ public partial class MainWindow : Window
         var innerW = card.ActualWidth > 10
             ? Math.Max(100, card.ActualWidth - card.BorderThickness.Left - card.BorderThickness.Right)
             : Math.Max(100, (SideCards.ActualWidth > 10 ? SideCards.ActualWidth : SidebarExpandedWidth - 6) - 1.5);
-        var easeOut = new CubicEase { EasingMode = EasingMode.EaseOut };
+        var easeOut = CubicOut;
 
         if (expanded)
         {
@@ -1511,7 +1574,7 @@ public partial class MainWindow : Window
             var animY = new DoubleAnimation(startY, -12.0, TimeSpan.FromMilliseconds(200)) { EasingFunction = easeOut };
             var animO = new DoubleAnimation(startO, 0.0, TimeSpan.FromMilliseconds(160))
             {
-                EasingFunction = new QuadraticEase { EasingMode = EasingMode.EaseIn }
+                EasingFunction = QuadIn
             };
 
             animH.Completed += (_, _) =>
@@ -1588,7 +1651,7 @@ public partial class MainWindow : Window
         SidebarScrollAnimOffset = curOff;
         var anim = new DoubleAnimation(curOff, targetOff, TimeSpan.FromMilliseconds(220))
         {
-            EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut },
+            EasingFunction = CubicOut,
         };
         anim.Completed += (_, _) =>
         {
@@ -1601,11 +1664,13 @@ public partial class MainWindow : Window
     private static void OnSidebarAnimWidthChanged(DependencyObject d, DependencyPropertyChangedEventArgs e)
     {
         if (d is not MainWindow win || !win._isAnimatingSidebar) return;
-        var w = Math.Clamp((double)e.NewValue, SidebarCollapsedWidth, SidebarExpandedWidth);
-        win.SidebarColDef.Width = new GridLength(w);
+        var rawW = Math.Clamp((double)e.NewValue, SidebarCollapsedWidth, SidebarExpandedWidth);
+        var w = win.SnapWidth(rawW);
+        if (!win.SidebarColDef.Width.IsAbsolute || Math.Abs(win.SidebarColDef.Width.Value - w) >= 0.01)
+            win.SidebarColDef.Width = new GridLength(w);
         Canvas.SetLeft(win.SidebarScroll, w - SidebarExpandedWidth);
-        var t = Math.Clamp((SidebarExpandedWidth - w) / (SidebarExpandedWidth - SidebarCollapsedWidth), 0, 1);
-        win.CollapseSidebarBtn.Margin = new Thickness(0, 0, SidebarBtnExpandedRight + (SidebarBtnCollapsedRight - SidebarBtnExpandedRight) * t, 0);
+        var t = Math.Clamp((SidebarExpandedWidth - rawW) / (SidebarExpandedWidth - SidebarCollapsedWidth), 0, 1);
+        win.CollapseSidebarBtnTranslate.X = -(SidebarBtnCollapsedRight - SidebarBtnExpandedRight) * t;
     }
 
     private void SidebarScrollClipHost_SizeChanged(object sender, SizeChangedEventArgs e)
@@ -1633,6 +1698,8 @@ public partial class MainWindow : Window
         SidebarTitleText.BeginAnimation(OpacityProperty, null);
         SidebarTitleTranslate.BeginAnimation(TranslateTransform.XProperty, null);
         SidebarIconPaneFill.BeginAnimation(OpacityProperty, null);
+        SidebarScroll.CacheMode = null;
+        SidebarCollapsedRail.CacheMode = null;
     }
 
     private void ApplySidebarCollapsedStateImmediate()
@@ -1644,6 +1711,7 @@ public partial class MainWindow : Window
         _isAnimatingSidebar = false;
         _sidebarCollapsedState = collapsed;
         ClearSidebarAnimations();
+        SyncTransitionOptimizationState();
 
         var w = collapsed ? SidebarCollapsedWidth : SidebarExpandedWidth;
         SidebarAnimWidth = w;
@@ -1655,7 +1723,7 @@ public partial class MainWindow : Window
         SidebarTitleTranslate.X = collapsed ? -14.0 : 0.0;
 
         CollapseSidebarBtn.ToolTip = collapsed ? "展开左侧会话配置栏" : "折叠左侧会话配置栏";
-        CollapseSidebarBtn.Margin = new Thickness(0, 0, collapsed ? SidebarBtnCollapsedRight : SidebarBtnExpandedRight, 0);
+        CollapseSidebarBtnTranslate.X = collapsed ? -(SidebarBtnCollapsedRight - SidebarBtnExpandedRight) : 0.0;
         SidebarIconPaneFill.Opacity = collapsed ? 0.0 : SidebarIconFillExpandedOpacity;
 
         SidebarCollapsedRail.Visibility = collapsed ? Visibility.Visible : Visibility.Collapsed;
@@ -1719,16 +1787,19 @@ public partial class MainWindow : Window
         }
 
         ClearSidebarAnimations();
+        SidebarScroll.CacheMode = CreateHiDpiBitmapCache();
+        SidebarCollapsedRail.CacheMode = CreateHiDpiBitmapCache();
+        SyncTransitionOptimizationState();
 
         var dur = TimeSpan.FromMilliseconds(260);
-        var easeOut = new CubicEase { EasingMode = EasingMode.EaseOut };
+        var easeOut = CubicOut;
         var targetW = collapsed ? SidebarCollapsedWidth : SidebarExpandedWidth;
         var startT = Math.Clamp((SidebarExpandedWidth - startW) / (SidebarExpandedWidth - SidebarCollapsedWidth), 0, 1);
 
         // 同步帧 0 起始态（零首帧闪跳）
         SidebarAnimWidth = startW;
-        SidebarColDef.Width = new GridLength(startW);
-        CollapseSidebarBtn.Margin = new Thickness(0, 0, SidebarBtnExpandedRight + (SidebarBtnCollapsedRight - SidebarBtnExpandedRight) * startT, 0);
+        SidebarColDef.Width = new GridLength(SnapWidth(startW));
+        CollapseSidebarBtnTranslate.X = -(SidebarBtnCollapsedRight - SidebarBtnExpandedRight) * startT;
         CollapseSidebarBtn.ToolTip = collapsed ? "展开左侧会话配置栏" : "折叠左侧会话配置栏";
         SidebarIconPaneFill.Opacity = curIconFillO;
 
@@ -1768,9 +1839,10 @@ public partial class MainWindow : Window
                 if (version != _sidebarAnimVersion) return;
                 _isAnimatingSidebar = false;
                 ClearSidebarAnimations();
+                SyncTransitionOptimizationState();
                 SidebarAnimWidth = SidebarCollapsedWidth;
                 SidebarColDef.Width = new GridLength(SidebarCollapsedWidth);
-                CollapseSidebarBtn.Margin = new Thickness(0, 0, SidebarBtnCollapsedRight, 0);
+                CollapseSidebarBtnTranslate.X = -(SidebarBtnCollapsedRight - SidebarBtnExpandedRight);
                 SidebarIconPaneFill.Opacity = 0.0;
                 SidebarScrollClipHost.Visibility = Visibility.Collapsed;
                 SidebarScrollClipHost.IsHitTestVisible = false;
@@ -1815,9 +1887,10 @@ public partial class MainWindow : Window
                 if (version != _sidebarAnimVersion) return;
                 _isAnimatingSidebar = false;
                 ClearSidebarAnimations();
+                SyncTransitionOptimizationState();
                 SidebarAnimWidth = SidebarExpandedWidth;
                 SidebarColDef.Width = new GridLength(SidebarExpandedWidth);
-                CollapseSidebarBtn.Margin = new Thickness(0, 0, SidebarBtnExpandedRight, 0);
+                CollapseSidebarBtnTranslate.X = 0.0;
                 SidebarIconPaneFill.Opacity = SidebarIconFillExpandedOpacity;
                 SidebarCollapsedRail.Visibility = Visibility.Collapsed;
                 SidebarCollapsedRail.IsHitTestVisible = false;
@@ -1938,7 +2011,7 @@ public partial class MainWindow : Window
     private void AnimateCardDisplacements(int targetVisIdx, double slotTop)
     {
         var dur = TimeSpan.FromMilliseconds(200);
-        var ease = new CubicEase { EasingMode = EasingMode.EaseOut };
+        var ease = CubicOut;
 
         for (int k = 0; k < _dragVisibleCards.Count; k++)
         {
@@ -2132,13 +2205,13 @@ public partial class MainWindow : Window
         var clampedTop = Math.Clamp(cursorInGhostCanvas.Y - _cardDragGrabOffsetY, -12, Math.Max(0, SidebarScroll.ActualHeight - 28));
         Canvas.SetLeft(CardDragGhost, card.TranslatePoint(new Point(0, 0), CardDragGhostCanvas).X);
         Canvas.SetTop(CardDragGhost, clampedTop);
+        CardDragGhost.CacheMode = CreateHiDpiBitmapCache();
         CardDragGhostCanvas.Visibility = Visibility.Visible;
 
         // 轻微「抬起」缩放质感：1.0 → 1.015（120ms CubicEase EaseOut）
-        var liftEase = new CubicEase { EasingMode = EasingMode.EaseOut };
         var liftDur = TimeSpan.FromMilliseconds(120);
-        CardDragGhostScale.BeginAnimation(ScaleTransform.ScaleXProperty, new DoubleAnimation(1.0, 1.015, liftDur) { EasingFunction = liftEase });
-        CardDragGhostScale.BeginAnimation(ScaleTransform.ScaleYProperty, new DoubleAnimation(1.0, 1.015, liftDur) { EasingFunction = liftEase });
+        CardDragGhostScale.BeginAnimation(ScaleTransform.ScaleXProperty, new DoubleAnimation(1.0, 1.015, liftDur) { EasingFunction = CubicOut });
+        CardDragGhostScale.BeginAnimation(ScaleTransform.ScaleYProperty, new DoubleAnimation(1.0, 1.015, liftDur) { EasingFunction = CubicOut });
     }
 
     private void ClearCardDragGhost(bool resetTransforms = true)
@@ -2156,6 +2229,7 @@ public partial class MainWindow : Window
         CardDragGhostScale.BeginAnimation(ScaleTransform.ScaleYProperty, null);
         CardDragGhostScale.ScaleX = 1.0;
         CardDragGhostScale.ScaleY = 1.0;
+        CardDragGhost.CacheMode = null;
 
         CardDragGhostCanvas.Visibility = Visibility.Collapsed;
         CardDragGhostImage.Source = null;
@@ -2249,7 +2323,7 @@ public partial class MainWindow : Window
         {
             var settleVer = ++_cardSettleVersion;
             var settleDur = TimeSpan.FromMilliseconds(150);
-            var settleEase = new CubicEase { EasingMode = EasingMode.EaseOut };
+            var settleEase = CubicOut;
 
             void StartSettle(Border targetCard, double deltaY, bool elevateZ)
             {
@@ -2315,7 +2389,7 @@ public partial class MainWindow : Window
     {
         var anim = new DoubleAnimation(0, 360, TimeSpan.FromMilliseconds(420))
         {
-            EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut }
+            EasingFunction = CubicOut
         };
         RefreshSpin.BeginAnimation(RotateTransform.AngleProperty, anim);
     }
@@ -2370,14 +2444,30 @@ public partial class MainWindow : Window
 
     // ==================== 帧解析：并行仲裁可点击胶囊 ====================
 
-    private void OnTemplatesChanged(object? sender, EventArgs e) => Dispatcher.InvokeAsync(RebuildParseChips);
+    private void OnTemplatesChanged(object? sender, EventArgs e)
+    {
+        _parseChipsDirty = true;
+        if (_displayedView == AppWindowKind.Debug)
+            Dispatcher.InvokeAsync(RebuildParseChipsIfDirty);
+    }
 
     private void OnTemplatesCollectionChanged(object? sender, NotifyCollectionChangedEventArgs e)
-        => Dispatcher.InvokeAsync(RebuildParseChips);
+    {
+        _parseChipsDirty = true;
+        if (_displayedView == AppWindowKind.Debug)
+            Dispatcher.InvokeAsync(RebuildParseChipsIfDirty);
+    }
+
+    private void RebuildParseChipsIfDirty()
+    {
+        if (_parseChipsDirty)
+            RebuildParseChips();
+    }
 
     private void RebuildParseChips()
     {
         if (DataContext is not MainViewModel vm) return;
+        _parseChipsDirty = false;
         string? focusedTplName = null;
         foreach (var existing in ParseChipsWrap.Children)
         {
@@ -2462,9 +2552,19 @@ public partial class MainWindow : Window
         UpdateMultiFramesMaxHeight();
     }
 
+    private void MultiFramesInnerScroll_Loaded(object sender, RoutedEventArgs e)
+    {
+        if (sender is ScrollViewer sv)
+        {
+            _multiFramesScroll = sv;
+            if (MultiFrameHeaderScrollSpacer is not null)
+                MultiFrameHeaderScrollSpacer.Tag = sv;
+        }
+    }
+
     private void UpdateMultiFramesMaxHeight(double? panelHeight = null)
     {
-        if (MultiFramesScroll is null || FramesPanel is null) return;
+        if (MultiFramesList is null || FramesPanel is null) return;
         var panelH = panelHeight ?? FramesPanel.ActualHeight;
         if (panelH <= 1) return;
         var headerH = MultiFramesHeader is not null && MultiFramesHeader.ActualHeight > 1
@@ -2476,8 +2576,8 @@ public partial class MainWindow : Window
         // 46 (46px 顶栏) + 2 (外框上下边框) + headerH (固定表头) + addBarH (底部「+ 添加」区) + 2 (余量)
         // 基于外部刚性受限的 FramesPanel 高度计算，彻底杜绝 MultiFrameView 自增长回路
         var nextMaxH = Math.Max(100, Math.Floor(panelH - (50 + headerH + addBarH)));
-        if (Math.Abs(MultiFramesScroll.MaxHeight - nextMaxH) >= 0.5)
-            MultiFramesScroll.MaxHeight = nextMaxH;
+        if (Math.Abs(MultiFramesList.MaxHeight - nextMaxH) >= 0.5)
+            MultiFramesList.MaxHeight = nextMaxH;
     }
 
     private void MultiFrameColResizeThumb_DragStarted(object sender, DragStartedEventArgs e)
@@ -2508,7 +2608,12 @@ public partial class MainWindow : Window
 
     private void AddMultiFrameBtn_Click(object sender, RoutedEventArgs e)
     {
-        Dispatcher.BeginInvoke(() => MultiFramesScroll.ScrollToEnd(), DispatcherPriority.Loaded);
+        Dispatcher.BeginInvoke(() =>
+        {
+            var sv = _multiFramesScroll
+                     ?? (MultiFramesList?.Template?.FindName("PART_ScrollViewer", MultiFramesList) as ScrollViewer);
+            sv?.ScrollToEnd();
+        }, DispatcherPriority.Loaded);
     }
 
     private void EnableParseFromReply_Click(object sender, RoutedEventArgs e)
@@ -2767,6 +2872,7 @@ public partial class MainWindow : Window
         _toolsResizeAnimVersion++;
         _isAnimatingToolsResize = false;
         BeginAnimation(ToolsResizeAnimWidthProperty, null);
+        SyncTransitionOptimizationState();
     }
 
     private void StopToolsResizeLoop(bool finalize)
@@ -2815,10 +2921,11 @@ public partial class MainWindow : Window
         CenterColDef.Width = new GridLength(1, GridUnitType.Star);
         BeginAnimation(ToolsResizeAnimWidthProperty, null);
         ToolsResizeAnimWidth = curW;
+        SyncTransitionOptimizationState();
 
         var anim = new DoubleAnimation(curW, targetW, TimeSpan.FromMilliseconds(durationMs))
         {
-            EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut }
+            EasingFunction = CubicOut
         };
         anim.Completed += (_, _) =>
         {
@@ -2830,6 +2937,7 @@ public partial class MainWindow : Window
             _dragTargetToolsW = targetW;
             _toolsPanelWidth = targetW;
             ToolsColDef.Width = new GridLength(targetW);
+            SyncTransitionOptimizationState();
             UpdateMultiFramesMaxHeight();
         };
         BeginAnimation(ToolsResizeAnimWidthProperty, anim);
@@ -2970,10 +3078,14 @@ public partial class MainWindow : Window
     private static void OnToolsAnimWidthChanged(DependencyObject d, DependencyPropertyChangedEventArgs e)
     {
         if (d is not MainWindow win || !win._isAnimatingToolsPanel) return;
-        var w = Math.Max(0, (double)e.NewValue);
-        win.ToolsColDef.Width = new GridLength(w);
-        var ratio = win._toolsAnimTargetW > 1 ? Math.Clamp(w / win._toolsAnimTargetW, 0, 1) : 0;
-        win.SplitterColDef.Width = new GridLength(SplitterWidth * ratio);
+        var rawW = Math.Max(0, (double)e.NewValue);
+        var w = win.SnapWidth(rawW);
+        if (!win.ToolsColDef.Width.IsAbsolute || Math.Abs(win.ToolsColDef.Width.Value - w) >= 0.01)
+            win.ToolsColDef.Width = new GridLength(w);
+        var ratio = win._toolsAnimTargetW > 1 ? Math.Clamp(rawW / win._toolsAnimTargetW, 0, 1) : 0;
+        var splitW = win.SnapWidth(SplitterWidth * ratio);
+        if (!win.SplitterColDef.Width.IsAbsolute || Math.Abs(win.SplitterColDef.Width.Value - splitW) >= 0.01)
+            win.SplitterColDef.Width = new GridLength(splitW);
     }
 
     private void ClearToolsPanelAnimations()
@@ -2981,6 +3093,7 @@ public partial class MainWindow : Window
         BeginAnimation(ToolsAnimWidthProperty, null);
         FramesPanelTranslate.BeginAnimation(TranslateTransform.XProperty, null);
         FramesPanel.BeginAnimation(OpacityProperty, null);
+        FramesPanel.CacheMode = null;
     }
 
     private void ApplyToolsPanelStateImmediate()
@@ -2992,6 +3105,7 @@ public partial class MainWindow : Window
         _isAnimatingToolsPanel = false;
         _toolsShownState = show;
         ClearToolsPanelAnimations();
+        SyncTransitionOptimizationState();
 
         if (show)
         {
@@ -3044,7 +3158,7 @@ public partial class MainWindow : Window
         var targetW = Math.Max(ToolsPanelMinWidth, SnapWidth(ClampToolsWidth(_toolsPanelWidth)));
         var version = ++_toolsAnimVersion;
         var dur = TimeSpan.FromMilliseconds(260);
-        var easeOut = new CubicEase { EasingMode = EasingMode.EaseOut };
+        var easeOut = CubicOut;
 
         if (show)
         {
@@ -3059,6 +3173,8 @@ public partial class MainWindow : Window
             CenterColDef.Width = new GridLength(1, GridUnitType.Star);
 
             ClearToolsPanelAnimations();
+            FramesPanel.CacheMode = CreateHiDpiBitmapCache();
+            SyncTransitionOptimizationState();
             ToolsColDef.MinWidth = 0;
             FramesPanelClipHost.Visibility = Visibility.Visible;
             FramesPanel.Visibility = Visibility.Visible;
@@ -3069,8 +3185,8 @@ public partial class MainWindow : Window
             FramesPanelTranslate.X = startX;
             FramesPanel.Opacity = startO;
             ToolsAnimWidth = startW;
-            ToolsColDef.Width = new GridLength(startW);
-            SplitterColDef.Width = new GridLength(SplitterWidth * (targetW > 1 ? Math.Clamp(startW / targetW, 0, 1) : 0));
+            ToolsColDef.Width = new GridLength(SnapWidth(startW));
+            SplitterColDef.Width = new GridLength(SnapWidth(SplitterWidth * (targetW > 1 ? Math.Clamp(startW / targetW, 0, 1) : 0)));
 
             var animW = new DoubleAnimation(startW, targetW, dur) { EasingFunction = easeOut };
             var animX = new DoubleAnimation(startX, 0, dur) { EasingFunction = easeOut };
@@ -3081,6 +3197,7 @@ public partial class MainWindow : Window
                 if (version != _toolsAnimVersion) return;
                 _isAnimatingToolsPanel = false;
                 ClearToolsPanelAnimations();
+                SyncTransitionOptimizationState();
                 ToolsAnimWidth = targetW;
                 ToolsColDef.MinWidth = ToolsPanelMinWidth;
                 ToolsColDef.Width = new GridLength(targetW);
@@ -3110,6 +3227,8 @@ public partial class MainWindow : Window
             CenterColDef.Width = new GridLength(1, GridUnitType.Star);
 
             ClearToolsPanelAnimations();
+            FramesPanel.CacheMode = CreateHiDpiBitmapCache();
+            SyncTransitionOptimizationState();
             ToolsColDef.MinWidth = 0;
             FramesPanel.IsHitTestVisible = false;
             FramesSplitter.Visibility = Visibility.Collapsed;
@@ -3118,14 +3237,14 @@ public partial class MainWindow : Window
             FramesPanelTranslate.X = startX;
             FramesPanel.Opacity = startO;
             ToolsAnimWidth = startW;
-            ToolsColDef.Width = new GridLength(startW);
-            SplitterColDef.Width = new GridLength(SplitterWidth * (targetW > 1 ? Math.Clamp(startW / targetW, 0, 1) : 0));
+            ToolsColDef.Width = new GridLength(SnapWidth(startW));
+            SplitterColDef.Width = new GridLength(SnapWidth(SplitterWidth * (targetW > 1 ? Math.Clamp(startW / targetW, 0, 1) : 0)));
 
             var animW = new DoubleAnimation(startW, 0, dur) { EasingFunction = easeOut };
             var animX = new DoubleAnimation(startX, 28.0, dur) { EasingFunction = easeOut };
             var animO = new DoubleAnimation(startO, 0.20, TimeSpan.FromMilliseconds(220))
             {
-                EasingFunction = new QuadraticEase { EasingMode = EasingMode.EaseIn }
+                EasingFunction = QuadIn
             };
 
             animW.Completed += (_, _) =>
@@ -3133,6 +3252,7 @@ public partial class MainWindow : Window
                 if (version != _toolsAnimVersion) return;
                 _isAnimatingToolsPanel = false;
                 ClearToolsPanelAnimations();
+                SyncTransitionOptimizationState();
                 ToolsAnimWidth = 0;
                 ToolsColDef.MinWidth = 0;
                 ToolsColDef.Width = new GridLength(0);
@@ -3226,15 +3346,26 @@ public partial class MainWindow : Window
         switch (r.Kind)
         {
             case RxRenderKind.Clear:
-                RxOutput.Document.Blocks.Clear();
-                _rxChars = 0;
+                RxOutput.BeginChange();
+                try
+                {
+                    RxOutput.Document.Blocks.Clear();
+                    _rxParagraphLengths.Clear();
+                    _rxChars = 0;
+                }
+                finally { RxOutput.EndChange(); }
                 _rxPinnedToBottom = true;
                 RxJumpBottomBtn.Visibility = Visibility.Collapsed;
                 break;
 
             case RxRenderKind.Append:
-                AppendSegments(r.Segments);
-                TrimIfNeeded();
+                RxOutput.BeginChange();
+                try
+                {
+                    AppendSegments(r.Segments);
+                    TrimIfNeeded();
+                }
+                finally { RxOutput.EndChange(); }
                 break;
 
             case RxRenderKind.Full:
@@ -3243,9 +3374,17 @@ public partial class MainWindow : Window
                 _rxSuppressScrollCheck = true;
                 try
                 {
-                    RxOutput.Document.Blocks.Clear();
-                    _rxChars = 0;
-                    AppendSegments(r.Segments);
+                    RxOutput.BeginChange();
+                    try
+                    {
+                        RxOutput.Document.Blocks.Clear();
+                        _rxParagraphLengths.Clear();
+                        _rxChars = 0;
+                        AppendSegments(r.Segments);
+                        TrimIfNeeded();
+                    }
+                    finally { RxOutput.EndChange(); }
+
                     if (wasPinned && DataContext is MainViewModel { AutoScroll: true })
                     {
                         _rxScroll?.ScrollToBottom();
@@ -3379,9 +3518,21 @@ public partial class MainWindow : Window
         var cmdBrush = ResBrush("CmdBrush", Brushes.MediumOrchid);
         var tailBrush = ResBrush("TailBrush", Brushes.DarkOrange);
         var autoBrush = ResBrush("AutoBrush", Brushes.DeepPink);
+        var tintTextBrush = ResBrush("TintTextBrush", okBrush);
 
         foreach (var seg in segs)
         {
+            if (seg.Kind is RxSegKind.FrameOk or RxSegKind.FrameErr && seg.Frame is { } frame)
+            {
+                var (p, frameLen) = BuildParsedFrameParagraph(
+                    frame, seg.SubFieldSummary, vm, seg.Timestamp,
+                    mutedBrush, okBrush, errBrush, errBgBrush, cmdBrush, tailBrush, tintTextBrush);
+                doc.Blocks.Add(p);
+                _rxParagraphLengths.Enqueue(frameLen);
+                _rxChars += frameLen;
+                continue;
+            }
+
             var text = seg.Text;
             if (text.Length == 0) continue;
 
@@ -3400,15 +3551,9 @@ public partial class MainWindow : Window
                 };
                 p.Inlines.Add(new Run(clean));
                 doc.Blocks.Add(p);
-                _rxChars += text.Length;
-                continue;
-            }
-
-            if (seg.Kind is RxSegKind.FrameOk or RxSegKind.FrameErr && seg.Frame is { } frame)
-            {
-                var p = BuildParsedFrameParagraph(frame, vm, seg.Timestamp, mutedBrush, okBrush, errBrush, errBgBrush, cmdBrush, tailBrush);
-                doc.Blocks.Add(p);
-                _rxChars += text.Length;
+                var sysLen = Math.Max(1, clean.Length + 1);
+                _rxParagraphLengths.Enqueue(sysLen);
+                _rxChars += sysLen;
                 continue;
             }
 
@@ -3434,18 +3579,22 @@ public partial class MainWindow : Window
                         p.Inlines.Add(new Run(line) { Foreground = lineBrush });
                     }
                     doc.Blocks.Add(p);
+                    var paraLen = line.Length + 1;
+                    _rxParagraphLengths.Enqueue(paraLen);
+                    _rxChars += paraLen;
                 }
                 start = i + 1;
             }
-            _rxChars += text.Length;
         }
     }
 
-    private Paragraph BuildParsedFrameParagraph(
-        ParsedFrame frame, MainViewModel vm, DateTime ts,
-        Brush mutedBrush, Brush okBrush, Brush errBrush, Brush errBgBrush, Brush cmdBrush, Brush tailBrush)
+    private static (Paragraph Para, int CharLen) BuildParsedFrameParagraph(
+        ParsedFrame frame, string? precomputedSubSummary, MainViewModel vm, DateTime ts,
+        Brush mutedBrush, Brush okBrush, Brush errBrush, Brush errBgBrush,
+        Brush cmdBrush, Brush tailBrush, Brush tintTextBrush)
     {
         var p = new Paragraph();
+        var charCount = 1;
         if (!frame.Ok)
         {
             p.Background = errBgBrush;
@@ -3457,7 +3606,9 @@ public partial class MainWindow : Window
         if (vm.ShowTimestamp)
         {
             var stamp = ts == default ? frame.Ts : ts;
-            p.Inlines.Add(new Run($"[{stamp:HH:mm:ss.fff}] ") { Foreground = mutedBrush });
+            var tsStr = $"[{stamp:HH:mm:ss.fff}] ";
+            p.Inlines.Add(new Run(tsStr) { Foreground = mutedBrush });
+            charCount += tsStr.Length;
         }
 
         p.Inlines.Add(new Run(frame.Ok ? "✓ " : "✗ ")
@@ -3465,11 +3616,15 @@ public partial class MainWindow : Window
             Foreground = frame.Ok ? okBrush : errBrush,
             FontWeight = FontWeights.SemiBold
         });
-        p.Inlines.Add(new Run($"[{frame.TemplateName}] ")
+        charCount += 2;
+
+        var tplStr = $"[{frame.TemplateName}] ";
+        p.Inlines.Add(new Run(tplStr)
         {
             Foreground = frame.Ok ? okBrush : errBrush,
             FontWeight = FontWeights.SemiBold
         });
+        charCount += tplStr.Length;
 
         var raw = frame.Raw;
         var cmdStart = Math.Clamp(frame.CommandOffset, 0, raw.Length);
@@ -3480,13 +3635,18 @@ public partial class MainWindow : Window
         void AddSegment(int s, int e, Brush brush, bool bold = false)
         {
             if (e <= s) return;
-            if (hasPrev) p.Inlines.Add(new Run(" │ ") { Foreground = mutedBrush });
-            var hex = BitConverter.ToString(raw, s, e - s).Replace('-', ' ');
+            if (hasPrev)
+            {
+                p.Inlines.Add(new Run(" │ ") { Foreground = mutedBrush });
+                charCount += 3;
+            }
+            var hex = Hex.Encode(raw.AsSpan(s, e - s));
             p.Inlines.Add(new Run(hex)
             {
                 Foreground = brush,
                 FontWeight = bold ? FontWeights.SemiBold : FontWeights.Normal
             });
+            charCount += hex.Length;
             hasPrev = true;
         }
 
@@ -3497,40 +3657,42 @@ public partial class MainWindow : Window
 
         if (!frame.Ok && !string.IsNullOrWhiteSpace(frame.Error))
         {
-            p.Inlines.Add(new Run($"  ← {frame.Error}")
+            var errStr = $"  ← {frame.Error}";
+            p.Inlines.Add(new Run(errStr)
             {
                 Foreground = errBrush,
                 FontWeight = FontWeights.SemiBold
             });
+            charCount += errStr.Length;
         }
         else if (frame.Ok)
         {
-            var summary = vm.GetFrameSubFieldSummary(frame);
+            var summary = precomputedSubSummary ?? vm.GetFrameSubFieldSummary(frame);
             if (!string.IsNullOrEmpty(summary))
             {
                 p.Inlines.Add(new Run("  │ ") { Foreground = mutedBrush });
                 p.Inlines.Add(new Run(summary)
                 {
-                    Foreground = ResBrush("TintTextBrush", okBrush),
+                    Foreground = tintTextBrush,
                     FontWeight = FontWeights.Medium
                 });
+                charCount += 4 + summary.Length;
             }
         }
 
-        return p;
+        return (p, charCount);
     }
 
     private void TrimIfNeeded()
     {
         if (_rxChars <= RxTrimThreshold) return;
         var blocks = RxOutput.Document.Blocks;
-        var removed = 0;
-        while (_rxChars - removed > RxTrimKeep && blocks.Count > 1 && blocks.FirstBlock is Paragraph p)
+        while (_rxChars > RxTrimKeep && blocks.Count > 1 && blocks.FirstBlock is Block first)
         {
-            removed += new TextRange(p.ContentStart, p.ContentEnd).Text.Length;
-            blocks.Remove(p);
+            blocks.Remove(first);
+            var len = _rxParagraphLengths.Count > 0 ? _rxParagraphLengths.Dequeue() : 1;
+            _rxChars = Math.Max(0, _rxChars - len);
         }
-        _rxChars -= removed;
     }
 
     private void AutoScroll_OnChecked(object sender, RoutedEventArgs e)

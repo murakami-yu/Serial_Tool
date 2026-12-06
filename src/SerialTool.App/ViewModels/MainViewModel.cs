@@ -3,6 +3,7 @@ using System.Collections.ObjectModel;
 using System.Collections.Specialized;
 using System.Diagnostics;
 using System.IO;
+using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.Json;
 using System.Windows;
@@ -73,7 +74,8 @@ public sealed record RxSeg(
     RxSegKind Kind = RxSegKind.Rx,
     ParsedFrame? Frame = null,
     DateTime Timestamp = default,
-    string? Tag = null);
+    string? Tag = null,
+    string? SubFieldSummary = null);
 
 public sealed record RxRender(RxRenderKind Kind, IReadOnlyList<RxSeg> Segments);
 
@@ -113,10 +115,18 @@ public sealed class WindowGeometryState
 public partial class MainViewModel : ObservableObject, IDisposable
 {
     private const int MaxLines = 2000;               // 行缓冲上限（超出丢弃最旧行）
+    private const int MaxHistoryBytes = 4 * 1024 * 1024; // 历史行缓冲总字节上限（4 MB，防大包撑爆内存）
+    private const int MaxQueuedItems = 4096;         // 待刷 UI 队列包数上限
+    private const int MaxQueuedBytes = 4 * 1024 * 1024;  // 待刷 UI 队列字节上限（4 MB）
+    private const int EmergencyMaxQueuedBytes = 32 * 1024 * 1024; // 开启会话日志但磁盘极端阻塞时的安全熔断上限
     private const int FlushIntervalMs = 50;          // 未启用超时分帧时的 UI 刷新周期
     private const int FastFlushIntervalMs = 16;      // 启用超时分帧时的高频轮询周期（确保 20ms 及时刷出）
     private const int MaxFlushPacketsPerTick = 200;  // 单 tick 最大消费包数（防止高波特率突发卡死 UI）
     private const int MaxFlushBytesPerTick = 64 * 1024; // 单 tick 最大消费字节预算
+    private const int TransitionFlushPacketsPerTick = 24; // 面板/视图过渡动画期收紧单帧包预算，保障满帧动画
+    private const int TransitionFlushBytesPerTick = 8 * 1024; // 面板/视图过渡动画期收紧单帧字节预算
+    private const int FilterDebounceMs = 120;        // 接收过滤输入防抖毫秒数
+    private const int AutoReplyLogThrottleMs = 1000; // 单条自动应答规则运行日志限频窗口
     private const int CyclicTickMs = 50;             // 循环发送调度粒度（也是最小周期）
     private const int MaxWavePoints = 60_000;        // 波形物理边沿上限（超出丢最旧一半）
     private const int WaveTrimKeep = 30_000;
@@ -135,6 +145,13 @@ public partial class MainViewModel : ObservableObject, IDisposable
     private readonly DispatcherTimer _cyclicTimer;
     private readonly DispatcherTimer _flushTimer;
     private readonly DispatcherTimer _hotHintTimer;
+    private readonly DispatcherTimer _filterDebounceTimer;
+    private readonly Action _startFlushTimerAction;
+    private int _flushWakeScheduled;
+    private bool _disposed;
+
+    /// <summary>主窗是否正执行侧栏/工具栏/视图切换过渡动画（动画期间临时收紧 FlushRx 单帧配额让路渲染）。</summary>
+    public bool IsUiTransitioning { get; set; }
 
     // 物理 UART 电平边沿波形：轻量最近包环形缓冲常驻，仅时序图可见时实时编码物理边沿，切入时按需补齐
     private readonly object _waveLock = new();
@@ -166,10 +183,23 @@ public partial class MainViewModel : ObservableObject, IDisposable
     /// <summary>窗口与面板几何持久化状态（供 MainWindow 启动恢复与关闭写回）。</summary>
     public WindowGeometryState SavedWindowGeometry { get; } = new();
 
-    // 字段曲线：读线程写点 / UI 线程拉快照
-    private const int MaxPlotPoints = 20_000;
-    private const int PlotTrimKeep = 10_000;
+    // 字段曲线：读线程写点 / UI 线程拉快照（点数上限控制在 10,240 使 double[] < 85KB 彻底规避 LOH 大对象堆分配）
+    private const int MaxPlotPoints = 10_240;
+    private const int PlotTrimKeep = 8_192;
     private readonly object _plotLock = new();
+    private readonly Dictionary<FieldPlotViewModel, PlotSnapshotCache> _plotSnapshotCaches = new();
+
+    private sealed class PlotSnapshotCache
+    {
+        public int CachedCount = -1;
+        public double FirstT;
+        public double LastT;
+        public double LastY;
+        public double[] ActiveXs = Array.Empty<double>();
+        public double[] ActiveYs = Array.Empty<double>();
+        public double[] AltXs = Array.Empty<double>();
+        public double[] AltYs = Array.Empty<double>();
+    }
 
     private readonly SerialBackend _serialBackend = new();
     private readonly TcpBackend _tcpBackend = new();
@@ -196,8 +226,13 @@ public partial class MainViewModel : ObservableObject, IDisposable
     private (string Host, int Port, string User, int AuthIndex, string KeyPath, string Password, string Passphrase)? _activeSshEndpoint;
 
     private readonly SessionLogger _logger = new();
+    private readonly object _queueTrimLock = new();
     private readonly ConcurrentQueue<RxItem> _rxQueue = new();
     private readonly List<RxItem> _lines = new();
+    private int _queuedItemCount;
+    private long _queuedBytes;
+    private long _linesBytes;
+    private bool _hasUndecodedLines;
     private long _pendingRxBytes;
     private DateTime _lastStatsUpdate = DateTime.MinValue;
 
@@ -500,6 +535,18 @@ public partial class MainViewModel : ObservableObject, IDisposable
                 RebuildWaveEdgesFromRecentIfNeeded();
                 WaveRendered?.Invoke(this, EventArgs.Empty);
             }
+            else
+            {
+                // 切离时序图立即释放 _rxEdges / _txEdges 占用的 ~2.1 MB LOH 数组，保留轻量最近包供下次按需重建
+                lock (_waveLock)
+                {
+                    _rxEdges.Clear();
+                    _rxEdges.TrimExcess();
+                    _txEdges.Clear();
+                    _txEdges.TrimExcess();
+                    _waveNeedsRebuild = _recentWavePackets.Count > 0;
+                }
+            }
         }
     }
 
@@ -748,14 +795,29 @@ public partial class MainViewModel : ObservableObject, IDisposable
             Interval = TimeSpan.FromMilliseconds(RxTimeoutMs > 0 ? FastFlushIntervalMs : FlushIntervalMs),
         };
         _flushTimer.Tick += FlushRx;
-        _flushTimer.Start();
+
+        _startFlushTimerAction = () =>
+        {
+            Volatile.Write(ref _flushWakeScheduled, 0);
+            if (!_disposed && !_flushTimer.IsEnabled)
+                _flushTimer.Start();
+        };
 
         _cyclicTimer = new DispatcherTimer(DispatcherPriority.Background)
         {
             Interval = TimeSpan.FromMilliseconds(CyclicTickMs),
         };
         _cyclicTimer.Tick += CyclicTick;
-        _cyclicTimer.Start();
+
+        _filterDebounceTimer = new DispatcherTimer(DispatcherPriority.Background)
+        {
+            Interval = TimeSpan.FromMilliseconds(FilterDebounceMs),
+        };
+        _filterDebounceTimer.Tick += (_, _) =>
+        {
+            _filterDebounceTimer.Stop();
+            ApplyFilterRefreshImmediate();
+        };
 
         _hotHintTimer = new DispatcherTimer(DispatcherPriority.Background)
         {
@@ -798,6 +860,7 @@ public partial class MainViewModel : ObservableObject, IDisposable
         UpdateFlushTimerInterval();
         UpdateBackgroundActivitySummary();
         UpdateMainLinkBadgeText();
+        UpdateFlushTimerState();
         if (!string.IsNullOrWhiteSpace(_startupConfigWarning))
             StatusText = _startupConfigWarning;
     }
@@ -906,11 +969,18 @@ public partial class MainViewModel : ObservableObject, IDisposable
             if (!string.IsNullOrWhiteSpace(t.Name) && !desired.Contains(t.Name, StringComparer.Ordinal))
                 desired.Add(t.Name);
         }
-        if (desired.Count == TemplateNameOptions.Count && desired.SequenceEqual(TemplateNameOptions, StringComparer.Ordinal))
-            return;
-        TemplateNameOptions.Clear();
-        foreach (var name in desired)
-            TemplateNameOptions.Add(name);
+
+        // 原位差分更新而非 Clear()+Add()，避免触发 Reset 风暴重置自动应答/图表的下拉框文本
+        var common = Math.Min(desired.Count, TemplateNameOptions.Count);
+        for (var i = 0; i < common; i++)
+        {
+            if (!string.Equals(TemplateNameOptions[i], desired[i], StringComparison.Ordinal))
+                TemplateNameOptions[i] = desired[i];
+        }
+        for (var i = common; i < desired.Count; i++)
+            TemplateNameOptions.Add(desired[i]);
+        while (TemplateNameOptions.Count > desired.Count)
+            TemplateNameOptions.RemoveAt(TemplateNameOptions.Count - 1);
     }
 
     private void RebuildTemplateLookup()
@@ -984,7 +1054,7 @@ public partial class MainViewModel : ObservableObject, IDisposable
 
     private void OnFrameEmitted(ParsedFrame frame)
     {
-        _rxQueue.Enqueue(new RxItem(frame.Ts, frame.Raw, IsTx: false, frame));
+        EnqueueRxItem(new RxItem(frame.Ts, frame.Raw, IsTx: false, frame));
         if (!frame.Ok) return;
 
         lock (_plotLock)
@@ -1003,6 +1073,61 @@ public partial class MainViewModel : ObservableObject, IDisposable
         }
     }
 
+    private (double[] Xs, double[] Ys) GetOrUpdatePlotArraysLocked(FieldPlotViewModel p)
+    {
+        var count = p.Pts.Count;
+        if (!p.Enabled || count == 0)
+            return (Array.Empty<double>(), Array.Empty<double>());
+
+        var span = CollectionsMarshal.AsSpan(p.Pts);
+        var firstT = span[0].T;
+        var lastT = span[^1].T;
+        var lastY = span[^1].Y;
+
+        if (_plotSnapshotCaches.TryGetValue(p, out var cache)
+            && cache.CachedCount == count
+            && cache.FirstT == firstT
+            && cache.LastT == lastT
+            && cache.LastY == lastY)
+        {
+            return (cache.ActiveXs, cache.ActiveYs);
+        }
+
+        cache ??= (_plotSnapshotCaches[p] = new PlotSnapshotCache());
+        double[] xs;
+        double[] ys;
+        if (cache.AltXs.Length == count && cache.AltYs.Length == count)
+        {
+            xs = cache.AltXs;
+            ys = cache.AltYs;
+            cache.AltXs = cache.ActiveXs;
+            cache.AltYs = cache.ActiveYs;
+            cache.ActiveXs = xs;
+            cache.ActiveYs = ys;
+        }
+        else
+        {
+            cache.AltXs = cache.ActiveXs;
+            cache.AltYs = cache.ActiveYs;
+            xs = new double[count];
+            ys = new double[count];
+            cache.ActiveXs = xs;
+            cache.ActiveYs = ys;
+        }
+
+        for (var j = 0; j < span.Length; j++)
+        {
+            xs[j] = span[j].T;
+            ys[j] = span[j].Y;
+        }
+
+        cache.CachedCount = count;
+        cache.FirstT = firstT;
+        cache.LastT = lastT;
+        cache.LastY = lastY;
+        return (xs, ys);
+    }
+
     /// <summary>曲线快照（兼容旧版 4 元组签名）。</summary>
     public (string Name, string Unit, double[] Xs, double[] Ys)[] FieldPlotSnapshot()
     {
@@ -1012,20 +1137,14 @@ public partial class MainViewModel : ObservableObject, IDisposable
             for (var i = 0; i < FieldPlots.Count; i++)
             {
                 var p = FieldPlots[i];
-                var xs = new double[p.Pts.Count];
-                var ys = new double[p.Pts.Count];
-                for (var j = 0; j < p.Pts.Count; j++)
-                {
-                    xs[j] = p.Pts[j].T;
-                    ys[j] = p.Pts[j].Y;
-                }
+                var (xs, ys) = GetOrUpdatePlotArraysLocked(p);
                 list[i] = (p.Name, p.Unit, xs, ys);
             }
             return list;
         }
     }
 
-    /// <summary>曲线快照增强版（含每条曲线颜色与启用状态，供 v32 图表窗渲染）。</summary>
+    /// <summary>曲线快照增强版（跳过未启用曲线并缓存/双缓冲复用 SOH 数组，供图表窗零 LOH 渲染）。</summary>
     public (string Name, string Unit, string ColorHex, bool Enabled, double[] Xs, double[] Ys)[] FieldPlotSeriesSnapshot()
     {
         lock (_plotLock)
@@ -1034,13 +1153,7 @@ public partial class MainViewModel : ObservableObject, IDisposable
             for (var i = 0; i < FieldPlots.Count; i++)
             {
                 var p = FieldPlots[i];
-                var xs = new double[p.Pts.Count];
-                var ys = new double[p.Pts.Count];
-                for (var j = 0; j < p.Pts.Count; j++)
-                {
-                    xs[j] = p.Pts[j].T;
-                    ys[j] = p.Pts[j].Y;
-                }
+                var (xs, ys) = GetOrUpdatePlotArraysLocked(p);
                 var color = IsValidHex(p.ColorHex)
                     ? p.ColorHex
                     : FieldPlotViewModel.DefaultPalette[i % FieldPlotViewModel.DefaultPalette.Length];
@@ -1312,7 +1425,7 @@ public partial class MainViewModel : ObservableObject, IDisposable
     public void EmitSystemLine(string text, bool isError = false)
     {
         if (string.IsNullOrWhiteSpace(text)) return;
-        _rxQueue.Enqueue(new RxItem(
+        EnqueueRxItem(new RxItem(
             DateTime.Now, Array.Empty<byte>(), IsTx: false,
             IsSystem: true, IsError: isError, SystemText: text));
     }
@@ -1971,6 +2084,7 @@ public partial class MainViewModel : ObservableObject, IDisposable
             TxLineEndingIndex = Math.Clamp(value, 0, 3);
             return;
         }
+        _mainTxPayloadDirty = true;
         UpdateTxValidation();
         if (!_loadingSettings)
             SaveUiSettings();
@@ -2222,7 +2336,7 @@ public partial class MainViewModel : ObservableObject, IDisposable
             return false;
         }
         var now = DateTime.Now;
-        _rxQueue.Enqueue(new RxItem(now, bytes, IsTx: true, Tag: tag));
+        EnqueueRxItem(new RxItem(now, bytes, IsTx: true, Tag: tag));
         RecordWavePacket(isTx: true, bytes, now);
         TxCount += bytes.Length;
         if (!silent)
@@ -2235,6 +2349,34 @@ public partial class MainViewModel : ObservableObject, IDisposable
 
     // ---------- 多帧发送 ----------
 
+    private byte[]? _cachedMainTxBytes;
+    private bool _mainTxPayloadDirty = true;
+
+    private byte[]? GetOrBuildMainTxBytes()
+    {
+        if (!_mainTxPayloadDirty)
+            return _cachedMainTxBytes;
+
+        byte[]? built = null;
+        var text = TxInput;
+        if (TxHexMode)
+        {
+            if (Hex.TryParse(text, out var hexBytes) && hexBytes.Length > 0)
+                built = hexBytes;
+        }
+        else if (!string.IsNullOrEmpty(text))
+        {
+            var payload = text + CurrentLineEndingString();
+            var utf8 = Encoding.UTF8.GetBytes(payload);
+            if (utf8.Length > 0)
+                built = utf8;
+        }
+
+        _cachedMainTxBytes = built;
+        _mainTxPayloadDirty = false;
+        return built;
+    }
+
     internal void SendFrame(SendFrameViewModel frame)
     {
         if (!IsPortOpen)
@@ -2244,51 +2386,58 @@ public partial class MainViewModel : ObservableObject, IDisposable
         }
         if (frame.IsHex)
         {
-            if (!Hex.TryParse(frame.Content, out var bytes, out var err))
+            if (frame.IsInvalidHex || frame.IsIncompleteHex)
             {
-                StatusText = $"帧 #{frame.Index} {(string.IsNullOrWhiteSpace(err) ? "HEX 格式错误" : err)}";
+                StatusText = $"帧 #{frame.Index} {(string.IsNullOrWhiteSpace(frame.ValidationError) ? "HEX 格式错误" : frame.ValidationError)}";
                 return;
             }
-            if (bytes.Length == 0) return;
+            var bytes = frame.GetOrBuildPayloadBytes(TxLineEndingIndex, string.Empty);
+            if (bytes is null || bytes.Length == 0)
+            {
+                if (!string.IsNullOrWhiteSpace(frame.Content) && !Hex.TryParse(frame.Content, out _, out var err))
+                    StatusText = $"帧 #{frame.Index} {(string.IsNullOrWhiteSpace(err) ? "HEX 格式错误" : err)}";
+                return;
+            }
             WriteBytes(bytes, $"帧 #{frame.Index}");
         }
         else
         {
             if (string.IsNullOrEmpty(frame.Content)) return;
-            var payload = UnescapeText(frame.Content) + CurrentLineEndingString();
-            WriteBytes(Encoding.UTF8.GetBytes(payload), $"帧 #{frame.Index}");
+            var bytes = frame.GetOrBuildPayloadBytes(TxLineEndingIndex, CurrentLineEndingString());
+            if (bytes is { Length: > 0 })
+                WriteBytes(bytes, $"帧 #{frame.Index}");
         }
     }
 
     private void CyclicTick(object? sender, EventArgs e)
     {
-        if (!IsPortOpen) return;
+        if (!IsPortOpen || ActiveCyclicCount <= 0)
+        {
+            UpdateCyclicTimerState();
+            return;
+        }
+
         var now = DateTime.Now;
 
         if (TxCyclic && now >= _txNextDue)
         {
             _txNextDue = now.AddMilliseconds(Math.Max(TxPeriodMs, CyclicTickMs));
-            SendMain(silent: true);
+            var mainBytes = GetOrBuildMainTxBytes();
+            if (mainBytes is { Length: > 0 })
+                WriteBytes(mainBytes, silent: true);
         }
 
+        var leIdx = TxLineEndingIndex;
+        string? leStr = null;
         foreach (var f in SendFrames)
         {
             if (!f.IsCyclic) continue;
             var period = Math.Max(f.PeriodMs, CyclicTickMs);
             if (now < f.NextDue) continue;
             f.NextDue = now.AddMilliseconds(period);
-            if (f.IsHex)
-            {
-                if (!Hex.TryParse(f.Content, out var bytes) || bytes.Length == 0) continue;
+            var bytes = f.GetOrBuildPayloadBytes(leIdx, leStr ??= CurrentLineEndingString());
+            if (bytes is { Length: > 0 })
                 WriteBytes(bytes, $"帧 #{f.Index}", silent: true);
-            }
-            else
-            {
-                if (string.IsNullOrEmpty(f.Content)) continue;
-                var payload = UnescapeText(f.Content) + CurrentLineEndingString();
-                var bytes = Encoding.UTF8.GetBytes(payload);
-                if (bytes.Length > 0) WriteBytes(bytes, $"帧 #{f.Index}", silent: true);
-            }
         }
     }
 
@@ -2425,8 +2574,16 @@ public partial class MainViewModel : ObservableObject, IDisposable
         if (_loadingFrames) return;
         try
         {
-            var dto = SendFrames.Select(f => new FrameDto(f.Content, f.Note, f.IsHex, f.PeriodMs, f.IsCyclic)).ToList();
-            ConfigStorage.WriteJsonAtomic(FramesConfigPath, dto);
+            ConfigStorage.ScheduleWriteJson(FramesConfigPath, () =>
+            {
+                var dto = new FrameDto[SendFrames.Count];
+                for (var i = 0; i < SendFrames.Count; i++)
+                {
+                    var f = SendFrames[i];
+                    dto[i] = new FrameDto(f.Content, f.Note, f.IsHex, f.PeriodMs, f.IsCyclic);
+                }
+                return dto;
+            });
         }
         catch (Exception ex)
         {
@@ -2500,10 +2657,18 @@ public partial class MainViewModel : ObservableObject, IDisposable
     {
         try
         {
-            var dto = FieldPlots.Select(p => new PlotDto(
-                p.Enabled, p.Name, p.Template, p.CommandHex,
-                p.Offset, p.Width, p.BigEndian, p.Signed, p.Scale, p.Unit, p.ColorHex, p.IsFloat)).ToList();
-            ConfigStorage.WriteJsonAtomic(PlotsConfigPath, dto);
+            ConfigStorage.ScheduleWriteJson(PlotsConfigPath, () =>
+            {
+                var dto = new PlotDto[FieldPlots.Count];
+                for (var i = 0; i < FieldPlots.Count; i++)
+                {
+                    var p = FieldPlots[i];
+                    dto[i] = new PlotDto(
+                        p.Enabled, p.Name, p.Template, p.CommandHex,
+                        p.Offset, p.Width, p.BigEndian, p.Signed, p.Scale, p.Unit, p.ColorHex, p.IsFloat);
+                }
+                return dto;
+            });
         }
         catch (Exception ex)
         {
@@ -2625,6 +2790,7 @@ public partial class MainViewModel : ObservableObject, IDisposable
         plot.VisualChanged -= OnPlotVisualChanged;
         lock (_plotLock)
         {
+            _plotSnapshotCaches.Remove(plot);
             FieldPlots.Remove(plot);
         }
         SavePlots();
@@ -2644,6 +2810,7 @@ public partial class MainViewModel : ObservableObject, IDisposable
         }
         lock (_plotLock)
         {
+            _plotSnapshotCaches.Clear();
             FieldPlots.Clear();
         }
         SavePlots();
@@ -2658,6 +2825,7 @@ public partial class MainViewModel : ObservableObject, IDisposable
         lock (_plotLock)
         {
             p.Pts.Clear();
+            _plotSnapshotCaches.Remove(p);
         }
         SavePlots();
         FieldPlotsRendered?.Invoke(this, EventArgs.Empty);
@@ -2735,10 +2903,18 @@ public partial class MainViewModel : ObservableObject, IDisposable
     {
         try
         {
-            var dto = AutoReplies.Select(r => new ReplyDto(
-                r.Enabled, r.Name, r.Template, r.CommandHex,
-                r.MatchHex, r.ReplyHex, r.DelayMs, r.Once)).ToList();
-            ConfigStorage.WriteJsonAtomic(RepliesConfigPath, dto);
+            ConfigStorage.ScheduleWriteJson(RepliesConfigPath, () =>
+            {
+                var dto = new ReplyDto[AutoReplies.Count];
+                for (var i = 0; i < AutoReplies.Count; i++)
+                {
+                    var r = AutoReplies[i];
+                    dto[i] = new ReplyDto(
+                        r.Enabled, r.Name, r.Template, r.CommandHex,
+                        r.MatchHex, r.ReplyHex, r.DelayMs, r.Once);
+                }
+                return dto;
+            });
         }
         catch (Exception ex)
         {
@@ -2761,6 +2937,7 @@ public partial class MainViewModel : ObservableObject, IDisposable
             f.IsCyclic && !string.IsNullOrWhiteSpace(f.Content) && (!f.IsHex || (!f.IsInvalidHex && !f.IsIncompleteHex)));
         var cyclic = frameCyclic + (TxCyclic ? 1 : 0);
         ActiveCyclicCount = cyclic;
+        UpdateCyclicTimerState();
 
         var reply = ActiveReplyCount;
         HasBackgroundActivity = cyclic > 0 || reply > 0;
@@ -2774,6 +2951,63 @@ public partial class MainViewModel : ObservableObject, IDisposable
         if (cyclic > 0) parts.Add($"定时发送 {cyclic} 项运行中");
         if (reply > 0) parts.Add($"自动应答 {reply} 条生效中");
         BackgroundActivityTooltip = "后台运行中：" + string.Join(" · ", parts);
+    }
+
+    private void UpdateCyclicTimerState()
+    {
+        var shouldRun = !_disposed && IsPortOpen && ActiveCyclicCount > 0;
+        if (shouldRun)
+        {
+            if (!_cyclicTimer.IsEnabled)
+                _cyclicTimer.Start();
+        }
+        else if (_cyclicTimer.IsEnabled)
+        {
+            _cyclicTimer.Stop();
+        }
+    }
+
+    private void EnsureFlushTimerRunning()
+    {
+        if (_disposed || _flushTimer.IsEnabled) return;
+        var d = _flushTimer.Dispatcher;
+        if (d.CheckAccess())
+        {
+            _flushTimer.Start();
+        }
+        else if (Interlocked.CompareExchange(ref _flushWakeScheduled, 1, 0) == 0)
+        {
+            d.BeginInvoke(DispatcherPriority.Background, _startFlushTimerAction);
+        }
+    }
+
+    private void UpdateFlushTimerState()
+    {
+        if (_disposed)
+        {
+            if (_flushTimer.IsEnabled)
+                _flushTimer.Stop();
+            return;
+        }
+
+        var shouldRun = IsPortOpen
+            || !_rxQueue.IsEmpty
+            || _pendingReplies.Count > 0
+            || Volatile.Read(ref _pendingRxBytes) > 0
+            || _rateWindow.Count > 0;
+
+        if (shouldRun)
+        {
+            if (!_flushTimer.IsEnabled)
+                _flushTimer.Start();
+        }
+        else if (_flushTimer.IsEnabled)
+        {
+            _flushTimer.Stop();
+            Thread.MemoryBarrier();
+            if (!_rxQueue.IsEmpty || Volatile.Read(ref _pendingRxBytes) > 0)
+                _flushTimer.Start();
+        }
     }
 
     [RelayCommand]
@@ -3141,101 +3375,111 @@ public partial class MainViewModel : ObservableObject, IDisposable
         if (_loadingSettings) return;
         try
         {
-            var ap = Services.Appearance.Instance;
-            var payload = new UiSettings
+            ConfigStorage.ScheduleWriteJson(UiSettingsPath, () =>
             {
-                ConnTypeIndex = ConnTypeIndex,
-                SelectedPortName = SelectedDevice?.Id ?? _savedPortName,
-                DataBits = SelectedDataBits,
-                StopBitsIndex = SelectedStopBitsIndex,
-                ParityIndex = SelectedParityIndex,
-                TcpHost = TcpHost,
-                TcpPort = TcpPort,
-                ShowHex = ShowHex,
-                RxEncodingModeIndex = RxEncodingModeIndex,
-                TxHexMode = TxHexMode,
-                TxLineEndingIndex = TxLineEndingIndex,
-                AutoReconnect = AutoReconnect,
-                SendHistory = SendHistory.Take(MaxSendHistory).Select(h => new SendHistoryDto(h.Content, h.IsHex)).ToList(),
+                var ap = Services.Appearance.Instance;
+                var historyCount = Math.Min(SendHistory.Count, MaxSendHistory);
+                var historyDto = new List<SendHistoryDto>(historyCount);
+                for (var i = 0; i < historyCount; i++)
+                {
+                    var h = SendHistory[i];
+                    historyDto.Add(new SendHistoryDto(h.Content, h.IsHex));
+                }
 
-                WindowLeft = SavedWindowGeometry.WindowLeft,
-                WindowTop = SavedWindowGeometry.WindowTop,
-                WindowWidth = SavedWindowGeometry.WindowWidth,
-                WindowHeight = SavedWindowGeometry.WindowHeight,
-                WindowMaximized = SavedWindowGeometry.WindowMaximized,
-                ToolsPanelWidth = SavedWindowGeometry.ToolsPanelWidth,
-                ComposerHeight = SavedWindowGeometry.ComposerHeight,
-                MultiFrameContentWeight = SavedWindowGeometry.MultiFrameContentWeight,
-                MultiFrameNoteWeight = SavedWindowGeometry.MultiFrameNoteWeight,
+                return new UiSettings
+                {
+                    ConnTypeIndex = ConnTypeIndex,
+                    SelectedPortName = SelectedDevice?.Id ?? _savedPortName,
+                    DataBits = SelectedDataBits,
+                    StopBitsIndex = SelectedStopBitsIndex,
+                    ParityIndex = SelectedParityIndex,
+                    TcpHost = TcpHost,
+                    TcpPort = TcpPort,
+                    ShowHex = ShowHex,
+                    RxEncodingModeIndex = RxEncodingModeIndex,
+                    TxHexMode = TxHexMode,
+                    TxLineEndingIndex = TxLineEndingIndex,
+                    AutoReconnect = AutoReconnect,
+                    SendHistory = historyDto,
 
-                ShowFramesPanel = ShowFramesPanel,
-                ShowWavePanel = ShowWavePanel,
-                WaveFollow = WaveFollow,
-                FieldFollow = FieldFollow,
-                WaveWindowSec = WaveWindowSec,
-                FieldWindowSec = FieldWindowSec,
-                WaveDecodeBaud = WaveDecodeBaud,
-                WaveHexMode = WaveHexMode,
-                TxColor = TxColorHex,
-                RxColor = RxColorHex,
-                Baud = BaudText,
-                TxCyclic = TxCyclic,
-                TxPeriodMs = TxPeriodMs,
-                ShowTerminalPanel = ShowTerminalPanel,
-                RxTimeoutMs = RxTimeoutMs,
-                TcpTimeoutMs = TcpTimeoutMs,
-                SidebarCollapsed = SidebarCollapsed,
-                SidebarCardOrder = SidebarCardOrder,
-                SshHost = SshHost,
-                SshPort = SshPort,
-                SshUser = SshUser,
-                SshAuthIndex = SshAuthIndex,
-                SshKeyPath = SshKeyPath,
+                    WindowLeft = SavedWindowGeometry.WindowLeft,
+                    WindowTop = SavedWindowGeometry.WindowTop,
+                    WindowWidth = SavedWindowGeometry.WindowWidth,
+                    WindowHeight = SavedWindowGeometry.WindowHeight,
+                    WindowMaximized = SavedWindowGeometry.WindowMaximized,
+                    ToolsPanelWidth = SavedWindowGeometry.ToolsPanelWidth,
+                    ComposerHeight = SavedWindowGeometry.ComposerHeight,
+                    MultiFrameContentWeight = SavedWindowGeometry.MultiFrameContentWeight,
+                    MultiFrameNoteWeight = SavedWindowGeometry.MultiFrameNoteWeight,
 
-                ActivePresetName = ap.ActivePresetName,
-                MainBg = ap.MainBgHex,
-                TerminalBg = ap.TerminalBgHex,
-                ChartBg = ap.ChartBgHex,
-                TemplateBg = ap.TemplateBgHex,
-                TermContentBg = ap.TermContentBgHex,
-                TermText = ap.TermTextHex,
-                TermMuted = ap.TermMutedHex,
-                Panel = ap.PanelHex,
-                InputBg = ap.InputBgHex,
-                SelBg = ap.SelBgHex,
-                SubCard = ap.SubCardHex,
-                ButtonBg = ap.ButtonBgHex,
-                Border = ap.BorderHex,
-                ControlBorder = ap.ControlBorderHex,
-                Separator = ap.SeparatorHex,
-                Fill = ap.FillHex,
-                Fill2 = ap.Fill2Hex,
-                SegBg = ap.SegBgHex,
-                SegActive = ap.SegActiveHex,
-                SwOff = ap.SwOffHex,
-                SwOn = ap.SwOnHex,
-                BarBg = ap.BarBgHex,
-                PopBg = ap.PopBgHex,
-                Text = ap.TextHex,
-                Muted = ap.MutedHex,
-                Accent = ap.AccentHex,
-                AccentFg = ap.AccentFgHex,
-                TintText = ap.TintTextHex,
-                TintBg = ap.TintBgHex,
-                Hover = ap.HoverHex,
-                Selected = ap.SelectedHex,
-                Ok = ap.OkHex,
-                Err = ap.ErrHex,
-                Warn = ap.WarnHex,
-                Tx = ap.TxHex,
-                Rx = ap.RxHex,
-                Cmd = ap.CmdHex,
-                Tail = ap.TailHex,
-                Auto = ap.AutoHex,
-                UiFontFamily = ap.UiFontFamily,
-                UiFontSize = ap.UiFontSize,
-            };
-            ConfigStorage.WriteJsonAtomic(UiSettingsPath, payload);
+                    ShowFramesPanel = ShowFramesPanel,
+                    ShowWavePanel = ShowWavePanel,
+                    WaveFollow = WaveFollow,
+                    FieldFollow = FieldFollow,
+                    WaveWindowSec = WaveWindowSec,
+                    FieldWindowSec = FieldWindowSec,
+                    WaveDecodeBaud = WaveDecodeBaud,
+                    WaveHexMode = WaveHexMode,
+                    TxColor = TxColorHex,
+                    RxColor = RxColorHex,
+                    Baud = BaudText,
+                    TxCyclic = TxCyclic,
+                    TxPeriodMs = TxPeriodMs,
+                    ShowTerminalPanel = ShowTerminalPanel,
+                    RxTimeoutMs = RxTimeoutMs,
+                    TcpTimeoutMs = TcpTimeoutMs,
+                    SidebarCollapsed = SidebarCollapsed,
+                    SidebarCardOrder = SidebarCardOrder?.ToArray(),
+                    SshHost = SshHost,
+                    SshPort = SshPort,
+                    SshUser = SshUser,
+                    SshAuthIndex = SshAuthIndex,
+                    SshKeyPath = SshKeyPath,
+
+                    ActivePresetName = ap.ActivePresetName,
+                    MainBg = ap.MainBgHex,
+                    TerminalBg = ap.TerminalBgHex,
+                    ChartBg = ap.ChartBgHex,
+                    TemplateBg = ap.TemplateBgHex,
+                    TermContentBg = ap.TermContentBgHex,
+                    TermText = ap.TermTextHex,
+                    TermMuted = ap.TermMutedHex,
+                    Panel = ap.PanelHex,
+                    InputBg = ap.InputBgHex,
+                    SelBg = ap.SelBgHex,
+                    SubCard = ap.SubCardHex,
+                    ButtonBg = ap.ButtonBgHex,
+                    Border = ap.BorderHex,
+                    ControlBorder = ap.ControlBorderHex,
+                    Separator = ap.SeparatorHex,
+                    Fill = ap.FillHex,
+                    Fill2 = ap.Fill2Hex,
+                    SegBg = ap.SegBgHex,
+                    SegActive = ap.SegActiveHex,
+                    SwOff = ap.SwOffHex,
+                    SwOn = ap.SwOnHex,
+                    BarBg = ap.BarBgHex,
+                    PopBg = ap.PopBgHex,
+                    Text = ap.TextHex,
+                    Muted = ap.MutedHex,
+                    Accent = ap.AccentHex,
+                    AccentFg = ap.AccentFgHex,
+                    TintText = ap.TintTextHex,
+                    TintBg = ap.TintBgHex,
+                    Hover = ap.HoverHex,
+                    Selected = ap.SelectedHex,
+                    Ok = ap.OkHex,
+                    Err = ap.ErrHex,
+                    Warn = ap.WarnHex,
+                    Tx = ap.TxHex,
+                    Rx = ap.RxHex,
+                    Cmd = ap.CmdHex,
+                    Tail = ap.TailHex,
+                    Auto = ap.AutoHex,
+                    UiFontFamily = ap.UiFontFamily,
+                    UiFontSize = ap.UiFontSize,
+                };
+            });
         }
         catch (Exception ex)
         {
@@ -3298,6 +3542,13 @@ public partial class MainViewModel : ObservableObject, IDisposable
                 : _rxTextDecoder.Decode(item.Bytes, mode, preserveNewlines: true);
             _lines[i] = item with { DecodedText = decoded };
         }
+        _hasUndecodedLines = false;
+    }
+
+    private void EnsureLinesDecoded()
+    {
+        if (!_hasUndecodedLines) return;
+        ReDecodeLinesForCurrentEncoding();
     }
 
     /// <summary>更新左侧会话配置卡片顺序并持久化（自动补全缺失项并去重）。</summary>
@@ -3550,11 +3801,14 @@ public partial class MainViewModel : ObservableObject, IDisposable
     private void ClearRx()
     {
         AppLog.Info($"清空接收区（原 {_lines.Count} 行）");
+        _filterDebounceTimer.Stop();
         lock (_rxAsmLock)
             _rxAssembler.Clear();
-        while (_rxQueue.TryDequeue(out _)) { }
+        ClearRxQueue();
         _rxTextDecoder.Reset();
         _lines.Clear();
+        _linesBytes = 0;
+        _hasUndecodedLines = false;
         _cachedFilteredCount = 0;
         RxCount = 0;
         TxCount = 0;
@@ -3566,6 +3820,7 @@ public partial class MainViewModel : ObservableObject, IDisposable
         RxRateText = "0 B/s";
         lock (_plotLock)
         {
+            _plotSnapshotCaches.Clear();
             foreach (var p in FieldPlots)
                 p.Pts.Clear();
         }
@@ -3586,6 +3841,7 @@ public partial class MainViewModel : ObservableObject, IDisposable
         RxRendered?.Invoke(this, new RxRender(RxRenderKind.Clear, Array.Empty<RxSeg>()));
         WaveRendered?.Invoke(this, EventArgs.Empty);
         FieldPlotsRendered?.Invoke(this, EventArgs.Empty);
+        UpdateFlushTimerState();
     }
 
     /// <summary>仅清空图表采样数据（时序图物理边沿 + 字段曲线点集），保留全部曲线配置与调试接收区。</summary>
@@ -3595,6 +3851,7 @@ public partial class MainViewModel : ObservableObject, IDisposable
         AppLog.Info("清空图表采样数据（保留曲线配置）");
         lock (_plotLock)
         {
+            _plotSnapshotCaches.Clear();
             foreach (var p in FieldPlots)
                 p.Pts.Clear();
         }
@@ -3672,6 +3929,8 @@ public partial class MainViewModel : ObservableObject, IDisposable
     {
         try
         {
+            if (!ShowHex)
+                EnsureLinesDecoded();
             _logger.Open(LogFilePath, append: false);
             _logger.WriteLine($"===== Serial Tool 会话 {DateTime.Now:yyyy-MM-dd HH:mm:ss} | {BuildCurrentTargetDesc()} =====");
             // 始终从全量未过滤缓冲 _lines 倾倒历史，确保与视图过滤状态彻底解耦
@@ -3681,6 +3940,7 @@ public partial class MainViewModel : ObservableObject, IDisposable
                 if (!string.IsNullOrEmpty(line))
                     _logger.WriteLine(line);
             }
+            _logger.Flush();
             AppLog.Info($"会话数据日志开启：{LogFilePath}");
         }
         catch (Exception ex)
@@ -3696,6 +3956,72 @@ public partial class MainViewModel : ObservableObject, IDisposable
     // ---------- 数据流 ----------
 
     public event EventHandler<byte[]>? RawRxTap;
+
+    private void EnqueueRxItem(RxItem item)
+    {
+        var byteLen = item.Bytes.Length;
+        _rxQueue.Enqueue(item);
+        var count = Interlocked.Increment(ref _queuedItemCount);
+        var bytes = Interlocked.Add(ref _queuedBytes, byteLen);
+
+        var preserveProtocolOrLog = _logger.IsActive || ParseEnabled || ActiveReplyCount > 0;
+        if (!preserveProtocolOrLog)
+        {
+            if (count > MaxQueuedItems || bytes > MaxQueuedBytes)
+                TrimProducerOverflow(MaxQueuedItems, MaxQueuedBytes, logDropped: false);
+        }
+        else if (bytes > EmergencyMaxQueuedBytes)
+        {
+            // UI 极端长时间阻塞（如模态框悬停数分钟且 2Mbps 灌入）时的 32MB 熔断保护，丢弃前强制写会话日志绝不丢包
+            TrimProducerOverflow(MaxQueuedItems * 8, EmergencyMaxQueuedBytes, logDropped: true);
+        }
+
+        EnsureFlushTimerRunning();
+    }
+
+    private bool TryDequeueRxItem(out RxItem? item)
+    {
+        if (_rxQueue.TryDequeue(out item))
+        {
+            Interlocked.Decrement(ref _queuedItemCount);
+            Interlocked.Add(ref _queuedBytes, -item.Bytes.Length);
+            return true;
+        }
+        return false;
+    }
+
+    private void ClearRxQueue()
+    {
+        while (TryDequeueRxItem(out _)) { }
+    }
+
+    private void TrimProducerOverflow(int maxItems, long maxBytes, bool logDropped)
+    {
+        if (!Monitor.TryEnter(_queueTrimLock)) return;
+        try
+        {
+            var flushedLog = false;
+            while ((Volatile.Read(ref _queuedItemCount) > maxItems || Volatile.Read(ref _queuedBytes) > maxBytes)
+                   && TryDequeueRxItem(out var dropped) && dropped is not null)
+            {
+                if (logDropped && _logger.IsActive)
+                {
+                    var line = FormatLine(dropped);
+                    if (!string.IsNullOrEmpty(line))
+                    {
+                        _logger.WriteLine(line);
+                        flushedLog = true;
+                    }
+                }
+            }
+            if (flushedLog)
+                _logger.Flush();
+        }
+        finally
+        {
+            Monitor.Exit(_queueTrimLock);
+        }
+    }
 
     private void OnDataReceived(object? sender, TimedData e)
     {
@@ -3722,19 +4048,25 @@ public partial class MainViewModel : ObservableObject, IDisposable
                         AppLog.Error("帧解析器异常（已自动关闭解析，转为原始显示）", ex);
                         parser.FrameEmitted -= OnFrameEmitted;
                         _parser = null;
-                        _rxQueue.Enqueue(new RxItem(e.Timestamp, e.Bytes, IsTx: false));
+                        EnqueueRxItem(new RxItem(e.Timestamp, e.Bytes, IsTx: false));
                     }
                     handled = true;
                 }
             }
-            if (handled) return;
+            if (handled)
+            {
+                EnsureFlushTimerRunning();
+                return;
+            }
         }
 
         RxPacket? pkt;
         lock (_rxAsmLock)
             pkt = _rxAssembler.Feed(e.Timestamp, e.Bytes, RxTimeoutMs);
         if (pkt is not null)
-            _rxQueue.Enqueue(new RxItem(pkt.Timestamp, pkt.Bytes, IsTx: false));
+            EnqueueRxItem(new RxItem(pkt.Timestamp, pkt.Bytes, IsTx: false));
+        else
+            EnsureFlushTimerRunning();
     }
 
     private void FlushAssemblerIntoQueue()
@@ -3743,13 +4075,18 @@ public partial class MainViewModel : ObservableObject, IDisposable
         lock (_rxAsmLock)
             pending = _rxAssembler.FlushAll();
         if (pending is not null)
-            _rxQueue.Enqueue(new RxItem(pending.Timestamp, pending.Bytes, IsTx: false));
+            EnqueueRxItem(new RxItem(pending.Timestamp, pending.Bytes, IsTx: false));
     }
 
     private RxItem PrepareDecodedItem(RxItem rawItem)
     {
         if (rawItem.IsSystem || rawItem.Frame is not null || rawItem.DecodedText is not null)
             return rawItem;
+        if (ShowHex && !IsFilteringActive)
+        {
+            _hasUndecodedLines = true;
+            return rawItem;
+        }
         var mode = CurrentTextEncodingMode;
         var decoded = rawItem.IsTx
             ? TextDecode.ToDisplay(rawItem.Bytes, mode, preserveNewlines: true)
@@ -3793,45 +4130,112 @@ public partial class MainViewModel : ObservableObject, IDisposable
             lock (_rxAsmLock)
                 due = _rxAssembler.FlushIfDue(now, RxTimeoutMs);
             if (due is not null)
-                _rxQueue.Enqueue(new RxItem(due.Timestamp, due.Bytes, IsTx: false));
+                EnqueueRxItem(new RxItem(due.Timestamp, due.Bytes, IsTx: false));
         }
 
-        if (_rxQueue.IsEmpty) return;
+        if (_rxQueue.IsEmpty)
+        {
+            UpdateFlushTimerState();
+            return;
+        }
 
-        // 单 tick 处理预算（200 包 / 64 KB），防止高波特率突发持续阻塞 UI 渲染
-        var newItems = new List<RxItem>(64);
+        var logActive = _logger.IsActive;
+        var loggedAny = false;
+        long ok = 0, err = 0;
+
+        // 若待刷 UI 队列积压超过水位（4096 包 / 4 MB），先泄洪最旧溢出包：
+        // 严格保留会话日志落盘、帧统计与自动应答触发，仅跳过 UI 历史缓冲与富文本渲染以防内存膨胀
+        while ((Volatile.Read(ref _queuedItemCount) > MaxQueuedItems || Volatile.Read(ref _queuedBytes) > MaxQueuedBytes)
+               && TryDequeueRxItem(out var overflowRaw) && overflowRaw is not null)
+        {
+            if (overflowRaw.Frame is { } of)
+            {
+                if (of.Ok)
+                {
+                    ok++;
+                    if (AutoReplies.Count > 0)
+                        MatchAutoReply(of);
+                }
+                else
+                {
+                    err++;
+                }
+
+                if (logActive)
+                {
+                    var frameLine = FormatFrameLine(overflowRaw.Ts, of);
+                    if (!string.IsNullOrEmpty(frameLine))
+                    {
+                        _logger.WriteLine(frameLine);
+                        loggedAny = true;
+                    }
+                }
+            }
+            else if (logActive)
+            {
+                var itemForLog = !ShowHex ? PrepareDecodedItem(overflowRaw) : overflowRaw;
+                var line = FormatLine(itemForLog);
+                if (!string.IsNullOrEmpty(line))
+                {
+                    _logger.WriteLine(line);
+                    loggedAny = true;
+                }
+            }
+        }
+
+        // 单 tick 处理预算（常规 200 包 / 64 KB；过渡动画期收紧为 24 包 / 8 KB 让路满帧动画）
+        var maxPackets = IsUiTransitioning ? TransitionFlushPacketsPerTick : MaxFlushPacketsPerTick;
+        var maxBytes = IsUiTransitioning ? TransitionFlushBytesPerTick : MaxFlushBytesPerTick;
+        var newItems = new List<RxItem>(Math.Min(maxPackets, 64));
         var processedBytes = 0;
-        while (newItems.Count < MaxFlushPacketsPerTick && processedBytes < MaxFlushBytesPerTick && _rxQueue.TryDequeue(out var rawItem))
+        while (newItems.Count < maxPackets && processedBytes < maxBytes && TryDequeueRxItem(out var rawItem) && rawItem is not null)
         {
             processedBytes += Math.Max(1, rawItem.Bytes.Length);
             var item = PrepareDecodedItem(rawItem);
             _lines.Add(item);
+            _linesBytes += item.Bytes.Length;
             newItems.Add(item);
         }
-        if (newItems.Count == 0) return;
 
-        var filtering = IsFilteringActive;
-        var excess = _lines.Count - MaxLines;
-        if (excess > 0)
+        if (newItems.Count == 0)
         {
-            if (filtering)
-            {
-                for (var i = 0; i < excess; i++)
-                    if (PassFilter(_lines[i])) _cachedFilteredCount--;
-            }
-            _lines.RemoveRange(0, excess);
+            if (ok > 0) FrameOkCount += ok;
+            if (err > 0) FrameErrCount += err;
+            FlushAutoReplyPendingHits();
+            if (loggedAny) _logger.Flush();
+            UpdateFlushTimerState();
+            return;
         }
 
-        long ok = 0, err = 0;
+        var filtering = IsFilteringActive;
+        var removeCount = 0;
+        var pendingBytes = _linesBytes;
+        while ((_lines.Count - removeCount > MaxLines || pendingBytes > MaxHistoryBytes)
+               && (_lines.Count - removeCount > 1))
+        {
+            var old = _lines[removeCount];
+            pendingBytes -= old.Bytes.Length;
+            if (filtering && PassFilter(old))
+                _cachedFilteredCount--;
+            removeCount++;
+        }
+        if (removeCount > 0)
+        {
+            _lines.RemoveRange(0, removeCount);
+            _linesBytes = Math.Max(0, pendingBytes);
+        }
+
+        var batchOk = 0L;
         foreach (var item in newItems)
         {
             if (item.Frame is null) continue;
-            if (item.Frame.Ok) ok++; else err++;
+            if (item.Frame.Ok) { ok++; batchOk++; }
+            else err++;
         }
         if (ok > 0) FrameOkCount += ok;
         if (err > 0) FrameErrCount += err;
 
-        if (AutoReplies.Count > 0 && ok > 0)
+        if (AutoReplies.Count > 0 && batchOk > 0)
         {
             foreach (var item in newItems)
             {
@@ -3839,19 +4243,50 @@ public partial class MainViewModel : ObservableObject, IDisposable
                 MatchAutoReply(f);
             }
         }
+        FlushAutoReplyPendingHits();
 
         var segs = new SegBuilder();
         foreach (var item in newItems)
         {
-            var line = FormatLine(item);
-            if (_logger.IsActive && !string.IsNullOrEmpty(line))
-                _logger.WriteLine(line);
             var matched = !filtering || PassFilter(item);
             if (filtering && matched)
                 _cachedFilteredCount++;
+
+            if (item.Frame is { } f)
+            {
+                if (logActive || matched)
+                {
+                    var sub = f.Ok ? GetFrameSubFieldSummary(f) : string.Empty;
+                    if (logActive)
+                    {
+                        var frameLine = FormatFrameLine(item.Ts, f, sub);
+                        if (!string.IsNullOrEmpty(frameLine))
+                        {
+                            _logger.WriteLine(frameLine);
+                            loggedAny = true;
+                        }
+                    }
+                    if (matched)
+                        segs.AddFrame(item, sub);
+                }
+                continue;
+            }
+
+            if (!logActive && !matched) continue;
+
+            var line = FormatLine(item);
+            if (logActive && !string.IsNullOrEmpty(line))
+            {
+                _logger.WriteLine(line);
+                loggedAny = true;
+            }
             if (matched && !string.IsNullOrEmpty(line))
                 segs.Add(line, item);
         }
+
+        if (loggedAny)
+            _logger.Flush();
+
         if (!filtering)
             _cachedFilteredCount = _lines.Count;
 
@@ -3863,6 +4298,14 @@ public partial class MainViewModel : ObservableObject, IDisposable
             WaveRendered?.Invoke(this, EventArgs.Empty);
         if (ok > 0 && FieldPlots.Count > 0)
             FieldPlotsRendered?.Invoke(this, EventArgs.Empty);
+
+        UpdateFlushTimerState();
+    }
+
+    private void FlushAutoReplyPendingHits()
+    {
+        for (var i = 0; i < AutoReplies.Count; i++)
+            AutoReplies[i].FlushPendingHits();
     }
 
     partial void OnRxFilterTextChanged(string value)
@@ -3875,11 +4318,26 @@ public partial class MainViewModel : ObservableObject, IDisposable
         }
     }
 
+    private void ScheduleFilterRefresh()
+    {
+        if (_disposed) return;
+        _filterDebounceTimer.Stop();
+        _filterDebounceTimer.Start();
+    }
+
+    private void ApplyFilterRefreshImmediate()
+    {
+        _filterDebounceTimer.Stop();
+        RecountFilteredLines();
+        RxRendered?.Invoke(this, new RxRender(RxRenderKind.Full, BuildFullSegs()));
+    }
+
     /// <summary>清空过滤词并复位过滤开关（仅触发一次全量恢复渲染）。</summary>
     [RelayCommand]
     public void ClearFilter()
     {
         var wasFiltering = FilterEnabled;
+        _filterDebounceTimer.Stop();
         _clearingFilter = true;
         try
         {
@@ -3891,7 +4349,9 @@ public partial class MainViewModel : ObservableObject, IDisposable
             _clearingFilter = false;
             _filterAutoEnabled = false;
         }
-        if (!wasFiltering)
+        if (wasFiltering)
+            ApplyFilterRefreshImmediate();
+        else
             RecountFilteredLines();
     }
 
@@ -3903,6 +4363,7 @@ public partial class MainViewModel : ObservableObject, IDisposable
     {
         if (IsFilteringActive)
         {
+            EnsureLinesDecoded();
             var vis = 0;
             foreach (var it in _lines)
                 if (PassFilter(it)) vis++;
@@ -3963,6 +4424,13 @@ public partial class MainViewModel : ObservableObject, IDisposable
                 _curKind = kind;
             }
             _cur.Append(line).Append('\n');
+        }
+
+        public void AddFrame(RxItem item, string? subFieldSummary)
+        {
+            Flush();
+            var kind = item.Frame!.Ok ? RxSegKind.FrameOk : RxSegKind.FrameErr;
+            _segs.Add(new RxSeg(string.Empty, item.IsTx, kind, item.Frame, item.Ts, item.Tag, SubFieldSummary: subFieldSummary));
         }
 
         public List<RxSeg> ToList()
@@ -4044,14 +4512,34 @@ public partial class MainViewModel : ObservableObject, IDisposable
     {
         foreach (var r in AutoReplies)
         {
-            if (!r.Enabled || !AutoReplyMatcher.IsMatch(r.Snapshot, f)) continue;
-            if (!Hex.TryParse(r.ReplyHex, out var bytes) || bytes.Length == 0) return;
-            r.HitCount++;
+            if (!r.IsEffectivelyActive || !AutoReplyMatcher.IsMatch(r.Snapshot, f)) continue;
+            var bytes = r.CachedReplyBytes;
+            if (bytes.Length == 0) return;
+
+            var hitTotal = r.IncrementPendingHit();
             if (r.Once)
+            {
+                r.FlushPendingHits();
                 r.Enabled = false;
-            AppLog.Info($"自动应答命中[{r.Name}]（第 {r.HitCount} 次）：待发 {bytes.Length} 字节，延迟 {Math.Max(0, r.DelayMs)} ms");
+            }
+
+            var nowTick = Environment.TickCount64;
+            if (r.Once || nowTick - r.LastLogTick >= AutoReplyLogThrottleMs)
+            {
+                var suppressed = r.SuppressedLogCount;
+                r.SuppressedLogCount = 0;
+                r.LastLogTick = nowTick;
+                var extra = suppressed > 0 ? $"（期间合并省略 {suppressed} 次高频命中日志）" : string.Empty;
+                AppLog.Info($"自动应答命中[{r.Name}]（第 {hitTotal} 次）：待发 {bytes.Length} 字节，延迟 {Math.Max(0, r.DelayMs)} ms{extra}");
+            }
+            else
+            {
+                r.SuppressedLogCount++;
+            }
+
             _pendingReplies.Add((DateTime.Now.AddMilliseconds(Math.Max(0, r.DelayMs)),
                 bytes, $"应答[{r.Name}]"));
+            EnsureFlushTimerRunning();
             return;
         }
     }
@@ -4270,7 +4758,7 @@ public partial class MainViewModel : ObservableObject, IDisposable
         return sbLines.ToString();
     }
 
-    private string FormatFrameLine(DateTime ts, ParsedFrame f)
+    private string FormatFrameLine(DateTime ts, ParsedFrame f, string? precomputedSubSummary = null)
     {
         var sb = new StringBuilder(64 + f.Raw.Length * 3);
         if (ShowTimestamp)
@@ -4293,7 +4781,7 @@ public partial class MainViewModel : ObservableObject, IDisposable
         }
         else
         {
-            var sub = GetFrameSubFieldSummary(f);
+            var sub = precomputedSubSummary ?? GetFrameSubFieldSummary(f);
             if (!string.IsNullOrEmpty(sub))
                 sb.Append(" | ").Append(sub);
         }
@@ -4302,10 +4790,19 @@ public partial class MainViewModel : ObservableObject, IDisposable
 
     private IReadOnlyList<RxSeg> BuildFullSegs()
     {
+        if (!ShowHex || IsFilteringActive)
+            EnsureLinesDecoded();
+
         var segs = new SegBuilder();
         foreach (var item in _lines)
         {
             if (!PassFilter(item)) continue;
+            if (item.Frame is { } f)
+            {
+                var sub = f.Ok ? GetFrameSubFieldSummary(f) : string.Empty;
+                segs.AddFrame(item, sub);
+                continue;
+            }
             var line = FormatLine(item);
             if (!string.IsNullOrEmpty(line))
                 segs.Add(line, item);
@@ -4372,16 +4869,20 @@ public partial class MainViewModel : ObservableObject, IDisposable
                 OnPropertyChanged(nameof(CanControlPins));
                 OnPropertyChanged(nameof(CanSendNow));
                 UpdateConnPill();
+                UpdateCyclicTimerState();
+                UpdateFlushTimerState();
                 break;
             case nameof(SelectedDevice) or nameof(TcpHost) or nameof(TcpPort):
                 TogglePortCommand.NotifyCanExecuteChanged();
                 break;
             case nameof(TxInput):
+                _mainTxPayloadDirty = true;
                 if (!_applyingHistory)
                     _historyCursor = -1;
                 UpdateTxValidation();
                 break;
             case nameof(TxHexMode):
+                _mainTxPayloadDirty = true;
                 UpdateTxValidation();
                 if (!_loadingSettings) SaveUiSettings();
                 break;
@@ -4395,22 +4896,27 @@ public partial class MainViewModel : ObservableObject, IDisposable
                 RemoveSelectedReplyCommand.NotifyCanExecuteChanged();
                 break;
             case nameof(RxFilterText):
+                if (_clearingFilter) break;
                 if (_filterAutoEnabled)
                 {
                     _filterAutoEnabled = false;
+                    ScheduleFilterRefresh();
                     break;
                 }
                 if (!FilterEnabled) break;
-                RecountFilteredLines();
-                RxRendered?.Invoke(this, new RxRender(RxRenderKind.Full, BuildFullSegs()));
+                ScheduleFilterRefresh();
                 break;
             case nameof(FilterEnabled):
-                RecountFilteredLines();
-                RxRendered?.Invoke(this, new RxRender(RxRenderKind.Full, BuildFullSegs()));
+                if (_clearingFilter) break;
+                if (_filterAutoEnabled)
+                    ScheduleFilterRefresh();
+                else
+                    ApplyFilterRefreshImmediate();
                 break;
             case nameof(ShowHex):
                 if (!_loadingSettings) SaveUiSettings();
-                ApplyRxLineStatsFromCache();
+                _filterDebounceTimer.Stop();
+                RecountFilteredLines();
                 RxRendered?.Invoke(this, new RxRender(RxRenderKind.Full, BuildFullSegs()));
                 break;
             case nameof(ShowTimestamp) or nameof(TxColorHex) or nameof(RxColorHex):
@@ -4440,11 +4946,13 @@ public partial class MainViewModel : ObservableObject, IDisposable
 
     public void Dispose()
     {
+        _disposed = true;
         Services.Appearance.Instance.PropertyChanged -= OnAppearancePropertyChanged;
         Services.Appearance.Instance.BatchCommitted -= OnAppearanceCommitted;
         Services.Appearance.Instance.LivePreviewCommitted -= OnAppearanceCommitted;
         _flushTimer.Stop();
         _cyclicTimer.Stop();
+        _filterDebounceTimer.Stop();
         _hotHintTimer.Stop();
         var active = _active;
         _active = null;

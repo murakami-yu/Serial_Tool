@@ -1,10 +1,13 @@
 <Window x:Class="SerialTool.App.MainWindow"
         xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
+        xmlns:po="http://schemas.microsoft.com/winfx/2006/xaml/presentation/options"
         xmlns:shell="clr-namespace:System.Windows.Shell;assembly=PresentationFramework"
         xmlns:vm="clr-namespace:SerialTool.App.ViewModels"
         xmlns:ctl="clr-namespace:SerialTool.App.Controls"
         xmlns:s="clr-namespace:SerialTool.App.Services"
+        mc:Ignorable="po"
         Title="Serial Tool"
         Width="1360" Height="820" MinWidth="1040" MinHeight="640"
         WindowStyle="SingleBorderWindow"
@@ -29,6 +32,42 @@
     </WindowChrome.WindowChrome>
 
     <Window.Resources>
+        <!-- 全局冻结浮层阴影资源：与底层无内容阴影壳搭配，避免内容悬停/滚动重触发软件/GPU 高斯模糊重绘 -->
+        <DropShadowEffect x:Key="ComboPopupShadowEffect" po:Freeze="True" Color="#000000" Opacity="0.16" BlurRadius="14" ShadowDepth="4"/>
+        <DropShadowEffect x:Key="JumpBottomShadowEffect" po:Freeze="True" Color="#000000" Opacity="0.16" BlurRadius="14" ShadowDepth="3"/>
+        <DropShadowEffect x:Key="DragGhostShadowEffect" po:Freeze="True" Color="#000000" Opacity="0.22" BlurRadius="16" ShadowDepth="4"/>
+        <DropShadowEffect x:Key="HelpPopupShadowEffect" po:Freeze="True" Color="#000000" Opacity="0.20" BlurRadius="24" ShadowDepth="6"/>
+        <DropShadowEffect x:Key="HistoryPopupShadowEffect" po:Freeze="True" Color="#000000" Opacity="0.20" BlurRadius="22" ShadowDepth="5"/>
+
+        <!-- 通用 Recycling 像素平滑虚拟化 ItemsControl 样式（内聚 ScrollViewer + VirtualizingStackPanel） -->
+        <Style x:Key="VirtualizedItemsControlStyle" TargetType="ItemsControl">
+            <Setter Property="Focusable" Value="False"/>
+            <Setter Property="ScrollViewer.CanContentScroll" Value="True"/>
+            <Setter Property="VirtualizingPanel.IsVirtualizing" Value="True"/>
+            <Setter Property="VirtualizingPanel.VirtualizationMode" Value="Recycling"/>
+            <Setter Property="VirtualizingPanel.ScrollUnit" Value="Pixel"/>
+            <Setter Property="ItemsPanel">
+                <Setter.Value>
+                    <ItemsPanelTemplate>
+                        <VirtualizingStackPanel/>
+                    </ItemsPanelTemplate>
+                </Setter.Value>
+            </Setter>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="ItemsControl">
+                        <ScrollViewer Padding="{TemplateBinding Padding}"
+                                      Focusable="False"
+                                      CanContentScroll="True"
+                                      VerticalScrollBarVisibility="Auto"
+                                      HorizontalScrollBarVisibility="Disabled">
+                            <ItemsPresenter SnapsToDevicePixels="{TemplateBinding SnapsToDevicePixels}"/>
+                        </ScrollViewer>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+
         <!-- Windows 11 DWM 原生圆角边框与阴影：常态零内边距；最大化时由代码按当前 DPI 精确计算 Win32 边框外扩补偿 -->
         <Style x:Key="WindowFrameStyle" TargetType="Border">
             <Setter Property="BorderThickness" Value="0"/>
@@ -267,6 +306,10 @@
             <Setter Property="MaxDropDownHeight" Value="240"/>
             <Setter Property="FontSize" Value="11.5"/>
             <Setter Property="FocusVisualStyle" Value="{x:Null}"/>
+            <Setter Property="ScrollViewer.CanContentScroll" Value="True"/>
+            <Setter Property="VirtualizingPanel.IsVirtualizing" Value="True"/>
+            <Setter Property="VirtualizingPanel.VirtualizationMode" Value="Recycling"/>
+            <Setter Property="VirtualizingPanel.ScrollUnit" Value="Pixel"/>
             <Setter Property="ctl:UiProps.CornerRadius" Value="8"/>
             <Setter Property="Template">
                 <Setter.Value>
@@ -338,23 +381,27 @@
                             <Popup x:Name="PART_Popup"
                                    IsOpen="{TemplateBinding IsDropDownOpen}" AllowsTransparency="True"
                                    Placement="Bottom" Focusable="False" PopupAnimation="Fade">
-                                <Border CornerRadius="10"
-                                        Background="{DynamicResource PopBgBrush}"
-                                        BorderBrush="{DynamicResource BorderBrush}"
-                                        BorderThickness="1"
-                                        Margin="4,4,4,8" Padding="4"
-                                        MinWidth="{TemplateBinding ActualWidth}"
-                                        SnapsToDevicePixels="True">
-                                    <Border.Effect>
-                                        <DropShadowEffect Color="#000000" Opacity="0.16" BlurRadius="14" ShadowDepth="4"/>
-                                    </Border.Effect>
-                                    <ScrollViewer MaxHeight="{TemplateBinding MaxDropDownHeight}"
-                                                  SnapsToDevicePixels="True"
-                                                  VerticalScrollBarVisibility="Auto">
-                                        <StackPanel IsItemsHost="True"
-                                                    KeyboardNavigation.DirectionalNavigation="Contained"/>
-                                    </ScrollViewer>
-                                </Border>
+                                <Grid Margin="4,4,4,8" MinWidth="{TemplateBinding ActualWidth}">
+                                    <Border CornerRadius="10"
+                                            Background="{DynamicResource PopBgBrush}"
+                                            Effect="{StaticResource ComboPopupShadowEffect}"
+                                            IsHitTestVisible="False"
+                                            SnapsToDevicePixels="True"/>
+                                    <Border CornerRadius="10"
+                                            Background="{DynamicResource PopBgBrush}"
+                                            BorderBrush="{DynamicResource BorderBrush}"
+                                            BorderThickness="1"
+                                            Padding="4"
+                                            SnapsToDevicePixels="True">
+                                        <ScrollViewer MaxHeight="{TemplateBinding MaxDropDownHeight}"
+                                                      CanContentScroll="True"
+                                                      SnapsToDevicePixels="True"
+                                                      VerticalScrollBarVisibility="Auto">
+                                            <VirtualizingStackPanel IsItemsHost="True"
+                                                                    KeyboardNavigation.DirectionalNavigation="Contained"/>
+                                        </ScrollViewer>
+                                    </Border>
+                                </Grid>
                             </Popup>
                         </Grid>
                         <ControlTemplate.Triggers>
@@ -541,18 +588,22 @@
             <Setter Property="Template">
                 <Setter.Value>
                     <ControlTemplate TargetType="Button">
-                        <Border x:Name="Bd" CornerRadius="15"
-                                Background="{TemplateBinding Background}"
-                                BorderBrush="{TemplateBinding BorderBrush}"
-                                BorderThickness="{TemplateBinding BorderThickness}"
-                                Padding="{TemplateBinding Padding}"
-                                SnapsToDevicePixels="True">
-                            <Border.Effect>
-                                <DropShadowEffect Color="#000000" Opacity="0.16" BlurRadius="14" ShadowDepth="3"/>
-                            </Border.Effect>
-                            <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"
-                                              TextElement.Foreground="{TemplateBinding Foreground}"/>
-                        </Border>
+                        <Grid>
+                            <Border CornerRadius="15"
+                                    Background="{DynamicResource PopBgBrush}"
+                                    Effect="{StaticResource JumpBottomShadowEffect}"
+                                    IsHitTestVisible="False"
+                                    SnapsToDevicePixels="True"/>
+                            <Border x:Name="Bd" CornerRadius="15"
+                                    Background="{TemplateBinding Background}"
+                                    BorderBrush="{TemplateBinding BorderBrush}"
+                                    BorderThickness="{TemplateBinding BorderThickness}"
+                                    Padding="{TemplateBinding Padding}"
+                                    SnapsToDevicePixels="True">
+                                <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"
+                                                  TextElement.Foreground="{TemplateBinding Foreground}"/>
+                            </Border>
+                        </Grid>
                         <ControlTemplate.Triggers>
                             <Trigger Property="IsMouseOver" Value="True">
                                 <Setter TargetName="Bd" Property="Background" Value="{DynamicResource TintBgBrush}"/>
@@ -667,6 +718,9 @@
                                 HorizontalAlignment="Right"
                                 ToolTip="折叠左侧会话配置栏"
                                 Click="CollapseSidebarBtn_Click">
+                            <Button.RenderTransform>
+                                <TranslateTransform x:Name="CollapseSidebarBtnTranslate" X="0"/>
+                            </Button.RenderTransform>
                             <Viewbox Width="16" Height="16" Stretch="Uniform" IsHitTestVisible="False">
                                 <Canvas Width="24" Height="24">
                                     <Path x:Name="SidebarIconPaneFill"
@@ -1687,13 +1741,11 @@
                     <Canvas x:Name="CardDragGhostCanvas" Grid.Row="1" Panel.ZIndex="20"
                             ClipToBounds="False" IsHitTestVisible="False" Visibility="Collapsed">
                         <Border x:Name="CardDragGhost" CornerRadius="14" Opacity="0.90"
+                                Effect="{StaticResource DragGhostShadowEffect}"
                                 RenderTransformOrigin="0.5,0.5" SnapsToDevicePixels="True">
                             <Border.RenderTransform>
                                 <ScaleTransform x:Name="CardDragGhostScale" ScaleX="1" ScaleY="1"/>
                             </Border.RenderTransform>
-                            <Border.Effect>
-                                <DropShadowEffect Color="#000000" Opacity="0.22" BlurRadius="16" ShadowDepth="4"/>
-                            </Border.Effect>
                             <Image x:Name="CardDragGhostImage" Stretch="Fill"/>
                         </Border>
                     </Canvas>
@@ -1831,18 +1883,19 @@
                                                    PopupAnimation="Fade"
                                                    Opened="RxFilterHelpPopup_Opened"
                                                    Closed="RxFilterHelpPopup_Closed">
-                                                <Border Width="384"
-                                                        CornerRadius="14"
-                                                        Background="{DynamicResource PopBgBrush}"
-                                                        BorderBrush="{DynamicResource ControlBorderBrush}"
-                                                        BorderThickness="1"
-                                                        Margin="8,2,10,14"
-                                                        TextElement.FontSize="12.5"
-                                                        SnapsToDevicePixels="True">
-                                                    <Border.Effect>
-                                                        <DropShadowEffect Color="#000000" Opacity="0.20" BlurRadius="24" ShadowDepth="6"/>
-                                                    </Border.Effect>
-                                                    <StackPanel>
+                                                <Grid Width="384" Margin="8,2,10,14">
+                                                    <Border CornerRadius="14"
+                                                            Background="{DynamicResource PopBgBrush}"
+                                                            Effect="{StaticResource HelpPopupShadowEffect}"
+                                                            IsHitTestVisible="False"
+                                                            SnapsToDevicePixels="True"/>
+                                                    <Border CornerRadius="14"
+                                                            Background="{DynamicResource PopBgBrush}"
+                                                            BorderBrush="{DynamicResource ControlBorderBrush}"
+                                                            BorderThickness="1"
+                                                            TextElement.FontSize="12.5"
+                                                            SnapsToDevicePixels="True">
+                                                        <StackPanel>
                                                         <!-- 顶栏 -->
                                                         <Border BorderBrush="{DynamicResource SeparatorBrush}"
                                                                 BorderThickness="0,0,0,1"
@@ -1981,7 +2034,8 @@
                                                             </StackPanel>
                                                         </Border>
                                                     </StackPanel>
-                                                </Border>
+                                                    </Border>
+                                                </Grid>
                                             </Popup>
                                         </StackPanel>
                                     </Grid>
@@ -2245,54 +2299,54 @@
                                                    AllowsTransparency="True"
                                                    PopupAnimation="Fade"
                                                    Closed="TxHistoryPopup_Closed">
-                                                <Border Width="340"
-                                                        CornerRadius="12"
-                                                        Background="{DynamicResource PopBgBrush}"
-                                                        BorderBrush="{DynamicResource ControlBorderBrush}"
-                                                        BorderThickness="1"
-                                                        Margin="8,10,8,4"
-                                                        TextElement.FontSize="12.5"
-                                                        SnapsToDevicePixels="True">
-                                                    <Border.Effect>
-                                                        <DropShadowEffect Color="#000000" Opacity="0.20" BlurRadius="22" ShadowDepth="5"/>
-                                                    </Border.Effect>
-                                                    <StackPanel>
-                                                        <Border BorderBrush="{DynamicResource SeparatorBrush}"
-                                                                BorderThickness="0,0,0,1"
-                                                                Padding="11,7,8,7">
-                                                            <Grid>
-                                                                <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
-                                                                    <ctl:LineIcon Data="{StaticResource IcoHistory}" Size="13.5"
-                                                                                  Foreground="{DynamicResource MutedBrush}" Margin="0,0,6,0"/>
-                                                                    <TextBlock Text="发送历史" FontWeight="SemiBold"
-                                                                               Foreground="{DynamicResource TextBrush}" VerticalAlignment="Center"/>
-                                                                    <TextBlock Text="Alt+↑/↓" FontSize="11"
-                                                                               FontFamily="{DynamicResource MonoFont}"
-                                                                               Foreground="{DynamicResource MutedBrush}"
-                                                                               Margin="7,0,0,0" VerticalAlignment="Center"/>
-                                                                </StackPanel>
-                                                                <Button Content="清空"
-                                                                        Style="{StaticResource GhostButton}"
-                                                                        Height="24" MinHeight="24" Padding="8,0" FontSize="11.5"
-                                                                        HorizontalAlignment="Right"
-                                                                        Visibility="{Binding HasSendHistory, Converter={StaticResource BoolToVis}}"
-                                                                        Command="{Binding ClearSendHistoryCommand}"/>
-                                                            </Grid>
-                                                        </Border>
+                                                <Grid Width="340" Margin="8,10,8,4">
+                                                    <Border CornerRadius="12"
+                                                            Background="{DynamicResource PopBgBrush}"
+                                                            Effect="{StaticResource HistoryPopupShadowEffect}"
+                                                            IsHitTestVisible="False"
+                                                            SnapsToDevicePixels="True"/>
+                                                    <Border CornerRadius="12"
+                                                            Background="{DynamicResource PopBgBrush}"
+                                                            BorderBrush="{DynamicResource ControlBorderBrush}"
+                                                            BorderThickness="1"
+                                                            TextElement.FontSize="12.5"
+                                                            SnapsToDevicePixels="True">
+                                                        <StackPanel>
+                                                            <Border BorderBrush="{DynamicResource SeparatorBrush}"
+                                                                    BorderThickness="0,0,0,1"
+                                                                    Padding="11,7,8,7">
+                                                                <Grid>
+                                                                    <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                                                        <ctl:LineIcon Data="{StaticResource IcoHistory}" Size="13.5"
+                                                                                      Foreground="{DynamicResource MutedBrush}" Margin="0,0,6,0"/>
+                                                                        <TextBlock Text="发送历史" FontWeight="SemiBold"
+                                                                                   Foreground="{DynamicResource TextBrush}" VerticalAlignment="Center"/>
+                                                                        <TextBlock Text="Alt+↑/↓" FontSize="11"
+                                                                                   FontFamily="{DynamicResource MonoFont}"
+                                                                                   Foreground="{DynamicResource MutedBrush}"
+                                                                                   Margin="7,0,0,0" VerticalAlignment="Center"/>
+                                                                    </StackPanel>
+                                                                    <Button Content="清空"
+                                                                            Style="{StaticResource GhostButton}"
+                                                                            Height="24" MinHeight="24" Padding="8,0" FontSize="11.5"
+                                                                            HorizontalAlignment="Right"
+                                                                            Visibility="{Binding HasSendHistory, Converter={StaticResource BoolToVis}}"
+                                                                            Command="{Binding ClearSendHistoryCommand}"/>
+                                                                </Grid>
+                                                            </Border>
 
-                                                        <TextBlock Text="暂无发送历史"
-                                                                   Foreground="{DynamicResource MutedBrush}"
-                                                                   FontSize="12"
-                                                                   HorizontalAlignment="Center"
-                                                                   Margin="0,18,0,18"
-                                                                   Visibility="{Binding HasSendHistory, Converter={StaticResource InverseBoolToVis}}"/>
+                                                            <TextBlock Text="暂无发送历史"
+                                                                       Foreground="{DynamicResource MutedBrush}"
+                                                                       FontSize="12"
+                                                                       HorizontalAlignment="Center"
+                                                                       Margin="0,18,0,18"
+                                                                       Visibility="{Binding HasSendHistory, Converter={StaticResource InverseBoolToVis}}"/>
 
-                                                        <ScrollViewer MaxHeight="226"
-                                                                      VerticalScrollBarVisibility="Auto"
-                                                                      HorizontalScrollBarVisibility="Disabled"
-                                                                      Padding="5"
-                                                                      Visibility="{Binding HasSendHistory, Converter={StaticResource BoolToVis}}">
-                                                            <ItemsControl ItemsSource="{Binding SendHistory}">
+                                                            <ItemsControl Style="{StaticResource VirtualizedItemsControlStyle}"
+                                                                          ItemsSource="{Binding SendHistory}"
+                                                                          MaxHeight="226"
+                                                                          Padding="5"
+                                                                          Visibility="{Binding HasSendHistory, Converter={StaticResource BoolToVis}}">
                                                                 <ItemsControl.ItemTemplate>
                                                                     <DataTemplate>
                                                                         <Button Style="{StaticResource TxHistoryItemStyle}"
@@ -2322,9 +2376,9 @@
                                                                     </DataTemplate>
                                                                 </ItemsControl.ItemTemplate>
                                                             </ItemsControl>
-                                                        </ScrollViewer>
-                                                    </StackPanel>
-                                                </Border>
+                                                        </StackPanel>
+                                                    </Border>
+                                                </Grid>
                                             </Popup>
                                             <Button Style="{StaticResource AgyIconButton}"
                                                     Width="32" Height="32" Margin="0,0,7,0"
@@ -2490,7 +2544,7 @@
                                         <Style TargetType="Border">
                                             <Setter Property="Width" Value="0"/>
                                             <Style.Triggers>
-                                                <DataTrigger Binding="{Binding ComputedVerticalScrollBarVisibility, ElementName=MultiFramesScroll}" Value="Visible">
+                                                <DataTrigger Binding="{Binding Tag.ComputedVerticalScrollBarVisibility, RelativeSource={RelativeSource Self}, FallbackValue=Collapsed}" Value="Visible">
                                                     <Setter Property="Width" Value="8"/>
                                                 </DataTrigger>
                                             </Style.Triggers>
@@ -2502,14 +2556,35 @@
                                         VerticalAlignment="Bottom" Margin="2,0" IsHitTestVisible="False"/>
                             </Grid>
 
-                            <!-- 多帧内容列表（右侧 204 DIP 像素列命中 Measure 缓存跳过 40 个控件重测 + 0.00px 零屏坐标抖动，左侧弹性区单遍同步重排） -->
-                            <ScrollViewer x:Name="MultiFramesScroll" Grid.Row="1" Margin="6,0,6,0"
-                                          VerticalScrollBarVisibility="Auto"
-                                          HorizontalScrollBarVisibility="Disabled"
-                                          CanContentScroll="False"
-                                          Focusable="False">
-                                <ItemsControl x:Name="MultiFramesList" ItemsSource="{Binding SendFrames}" Focusable="False">
-                                    <ItemsControl.ItemTemplate>
+                            <!-- 多帧内容列表（Recycling 像素虚拟化 + 右侧 204 DIP 像素列命中 Measure 缓存 + 左侧弹性区单遍同步重排零闪烁） -->
+                            <ItemsControl x:Name="MultiFramesList"
+                                          Grid.Row="1"
+                                          Margin="6,0,6,0"
+                                          ItemsSource="{Binding SendFrames}"
+                                          Focusable="False"
+                                          ScrollViewer.CanContentScroll="True"
+                                          VirtualizingPanel.IsVirtualizing="True"
+                                          VirtualizingPanel.VirtualizationMode="Recycling"
+                                          VirtualizingPanel.ScrollUnit="Pixel">
+                                <ItemsControl.ItemsPanel>
+                                    <ItemsPanelTemplate>
+                                        <VirtualizingStackPanel/>
+                                    </ItemsPanelTemplate>
+                                </ItemsControl.ItemsPanel>
+                                <ItemsControl.Template>
+                                    <ControlTemplate TargetType="ItemsControl">
+                                        <ScrollViewer x:Name="PART_ScrollViewer"
+                                                      Padding="{TemplateBinding Padding}"
+                                                      Focusable="False"
+                                                      CanContentScroll="True"
+                                                      VerticalScrollBarVisibility="Auto"
+                                                      HorizontalScrollBarVisibility="Disabled"
+                                                      Loaded="MultiFramesInnerScroll_Loaded">
+                                            <ItemsPresenter SnapsToDevicePixels="{TemplateBinding SnapsToDevicePixels}"/>
+                                        </ScrollViewer>
+                                    </ControlTemplate>
+                                </ItemsControl.Template>
+                                <ItemsControl.ItemTemplate>
                                         <DataTemplate>
                                             <StackPanel>
                                                 <Grid>
@@ -2576,8 +2651,7 @@
                                             </StackPanel>
                                         </DataTemplate>
                                     </ItemsControl.ItemTemplate>
-                                </ItemsControl>
-                            </ScrollViewer>
+                            </ItemsControl>
 
                             <!-- 列表底行全宽「+ 添加」按钮（紧贴末行，超长时固定于底部） -->
                             <Border x:Name="MultiFrameAddBar" Grid.Row="2" Margin="8,6,8,8"
@@ -2661,12 +2735,13 @@
                                 </Grid>
                             </Border>
 
-                            <!-- 自动应答规则卡片列表 + 极简空态引导 -->
+                            <!-- 自动应答规则卡片列表（Recycling 像素虚拟化） + 极简空态引导 -->
                             <Grid Grid.Row="2">
-                                <ScrollViewer VerticalScrollBarVisibility="Auto" Padding="10,8"
+                                <ItemsControl Style="{StaticResource VirtualizedItemsControlStyle}"
+                                              ItemsSource="{Binding AutoReplies}"
+                                              Padding="10,8"
                                               Visibility="{Binding HasAutoReplies, Converter={StaticResource BoolToVis}}">
-                                    <ItemsControl ItemsSource="{Binding AutoReplies}">
-                                        <ItemsControl.ItemTemplate>
+                                    <ItemsControl.ItemTemplate>
                                             <DataTemplate>
                                                 <Border Padding="10,8" Margin="0,0,0,8">
                                                     <Border.Style>
@@ -2707,10 +2782,10 @@
                                                                      Padding="7,2" ctl:UiProps.CornerRadius="7"
                                                                      Text="{Binding Name, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}"/>
                                                             <Border Grid.Column="2" Style="{StaticResource PillBadge}" Margin="6,0" Padding="7,2">
-                                                                <TextBlock FontSize="11" Foreground="{DynamicResource MutedBrush}">
-                                                                    <Run Text="命中 "/>
-                                                                    <Run Text="{Binding HitCount, Mode=OneWay}" FontWeight="SemiBold"/>
-                                                                </TextBlock>
+                                                                <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                                                    <TextBlock Text="命中 " FontSize="11" Foreground="{DynamicResource MutedBrush}"/>
+                                                                    <TextBlock Text="{Binding HitCount, Mode=OneWay}" FontSize="11" FontWeight="SemiBold" Foreground="{DynamicResource MutedBrush}"/>
+                                                                </StackPanel>
                                                             </Border>
                                                             <ToggleButton Grid.Column="3" Style="{StaticResource AgyToggleChipStyle}"
                                                                           Height="24" Padding="8,0" FontSize="11" Margin="0,0,5,0"
@@ -2830,8 +2905,7 @@
                                                 </Border>
                                             </DataTemplate>
                                         </ItemsControl.ItemTemplate>
-                                    </ItemsControl>
-                                </ScrollViewer>
+                                </ItemsControl>
 
                                 <!-- 自动应答极简空态引导 -->
                                 <StackPanel VerticalAlignment="Center" HorizontalAlignment="Center" Margin="20,0"
@@ -2884,27 +2958,34 @@
                                    TextWrapping="NoWrap"/>
                     </Grid>
 
-                    <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center" HorizontalAlignment="Right">
-                        <TextBlock FontFamily="{DynamicResource MonoFont}" FontSize="11.5" Foreground="{DynamicResource MutedBrush}" Margin="0,0,12,0">
-                            <Run Text="RX "/><Run Text="{Binding RxCount, Mode=OneWay}" Foreground="{DynamicResource TextBrush}"/><Run Text=" B"/>
-                        </TextBlock>
-                        <TextBlock FontFamily="{DynamicResource MonoFont}" FontSize="11.5" Foreground="{DynamicResource MutedBrush}" Margin="0,0,12,0">
-                            <Run Text="TX "/><Run Text="{Binding TxCount, Mode=OneWay}" Foreground="{DynamicResource TextBrush}"/><Run Text=" B"/>
-                        </TextBlock>
-                        <TextBlock FontFamily="{DynamicResource MonoFont}" FontSize="11.5" Foreground="{DynamicResource MutedBrush}" Margin="0,0,12,0">
-                            <Run Text="速率 "/><Run Text="{Binding RxRateText, Mode=OneWay}" Foreground="{DynamicResource TextBrush}"/>
-                        </TextBlock>
-                        <TextBlock FontFamily="{DynamicResource MonoFont}" FontSize="11.5" Foreground="{DynamicResource MutedBrush}" Margin="0,0,12,0">
-                            <Run Text="帧 "/>
-                            <Run Text="{Binding FrameOkCount, Mode=OneWay}" Foreground="{DynamicResource OkBrush}"/>
-                            <Run Text=" ✓ / "/>
-                            <Run Text="{Binding FrameErrCount, Mode=OneWay}" Foreground="{DynamicResource DangerBrush}"/>
-                            <Run Text=" ✗"/>
-                        </TextBlock>
-                        <TextBlock FontFamily="{DynamicResource MonoFont}" FontSize="11.5" Foreground="{DynamicResource MutedBrush}"
-                                   Visibility="{Binding ElapsedText, Converter={StaticResource StringNotEmptyToVis}}">
-                            <Run Text="时长 "/><Run Text="{Binding ElapsedText, Mode=OneWay}" Foreground="{DynamicResource TextBrush}"/>
-                        </TextBlock>
+                    <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center" HorizontalAlignment="Right"
+                                TextElement.FontFamily="{DynamicResource MonoFont}" TextElement.FontSize="11.5">
+                        <StackPanel Orientation="Horizontal" VerticalAlignment="Center" Margin="0,0,12,0">
+                            <TextBlock Text="RX " Foreground="{DynamicResource MutedBrush}"/>
+                            <TextBlock Text="{Binding RxCount, Mode=OneWay}" Foreground="{DynamicResource TextBrush}"/>
+                            <TextBlock Text=" B" Foreground="{DynamicResource MutedBrush}"/>
+                        </StackPanel>
+                        <StackPanel Orientation="Horizontal" VerticalAlignment="Center" Margin="0,0,12,0">
+                            <TextBlock Text="TX " Foreground="{DynamicResource MutedBrush}"/>
+                            <TextBlock Text="{Binding TxCount, Mode=OneWay}" Foreground="{DynamicResource TextBrush}"/>
+                            <TextBlock Text=" B" Foreground="{DynamicResource MutedBrush}"/>
+                        </StackPanel>
+                        <StackPanel Orientation="Horizontal" VerticalAlignment="Center" Margin="0,0,12,0">
+                            <TextBlock Text="速率 " Foreground="{DynamicResource MutedBrush}"/>
+                            <TextBlock Text="{Binding RxRateText, Mode=OneWay}" Foreground="{DynamicResource TextBrush}"/>
+                        </StackPanel>
+                        <StackPanel Orientation="Horizontal" VerticalAlignment="Center" Margin="0,0,12,0">
+                            <TextBlock Text="帧 " Foreground="{DynamicResource MutedBrush}"/>
+                            <TextBlock Text="{Binding FrameOkCount, Mode=OneWay}" Foreground="{DynamicResource OkBrush}"/>
+                            <TextBlock Text=" ✓ / " Foreground="{DynamicResource MutedBrush}"/>
+                            <TextBlock Text="{Binding FrameErrCount, Mode=OneWay}" Foreground="{DynamicResource DangerBrush}"/>
+                            <TextBlock Text=" ✗" Foreground="{DynamicResource MutedBrush}"/>
+                        </StackPanel>
+                        <StackPanel Orientation="Horizontal" VerticalAlignment="Center"
+                                    Visibility="{Binding ElapsedText, Converter={StaticResource StringNotEmptyToVis}}">
+                            <TextBlock Text="时长 " Foreground="{DynamicResource MutedBrush}"/>
+                            <TextBlock Text="{Binding ElapsedText, Mode=OneWay}" Foreground="{DynamicResource TextBrush}"/>
+                        </StackPanel>
                     </StackPanel>
                 </Grid>
             </Border>

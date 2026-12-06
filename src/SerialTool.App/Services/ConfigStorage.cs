@@ -13,7 +13,21 @@ namespace SerialTool.App.Services;
 /// </summary>
 public static class ConfigStorage
 {
+    private sealed class PendingWriteEntry
+    {
+        public readonly string FullPath;
+        public readonly object WriteGate = new();
+        public Action? WriteAction;
+        public long ScheduledVersion;
+        public long CompletedVersion;
+        public Timer? Timer;
+
+        public PendingWriteEntry(string fullPath) => FullPath = fullPath;
+    }
+
     private static readonly object DirGate = new();
+    private static readonly object ScheduleGate = new();
+    private static readonly Dictionary<string, PendingWriteEntry> PendingWrites = new(StringComparer.OrdinalIgnoreCase);
     private static readonly UTF8Encoding Utf8NoBom = new(encoderShouldEmitUTF8Identifier: false);
     private static string? _configDir;
     private static string? _logsDir;
@@ -80,6 +94,95 @@ public static class ConfigStorage
     {
         var json = JsonSerializer.Serialize(value, options ?? IndentedJsonOptions);
         WriteAllTextAtomic(path, json);
+    }
+
+    /// <summary>
+    /// 防抖异步写盘调度器：在调用线程立即调用 <paramref name="snapshotFactory"/> 轻量捕获不可变 DTO 快照，
+    /// 合并 <paramref name="debounceMs"/> 窗口内的重复变更后，在后台线程执行 JSON 序列化与原子落盘。
+    /// </summary>
+    public static void ScheduleWriteJson<T>(string path, Func<T> snapshotFactory, int debounceMs = 300)
+    {
+        ArgumentNullException.ThrowIfNull(path);
+        ArgumentNullException.ThrowIfNull(snapshotFactory);
+
+        var snapshot = snapshotFactory();
+        var fullPath = Path.GetFullPath(path);
+        var delay = Math.Max(0, debounceMs);
+
+        lock (ScheduleGate)
+        {
+            if (!PendingWrites.TryGetValue(fullPath, out var entry))
+            {
+                entry = new PendingWriteEntry(fullPath);
+                PendingWrites[fullPath] = entry;
+            }
+
+            entry.ScheduledVersion++;
+            entry.WriteAction = () => WriteJsonAtomic(fullPath, snapshot, IndentedJsonOptions);
+
+            if (entry.Timer is null)
+            {
+                entry.Timer = new Timer(static state => ExecutePendingEntry((PendingWriteEntry)state!), entry, delay, Timeout.Infinite);
+            }
+            else
+            {
+                entry.Timer.Change(delay, Timeout.Infinite);
+            }
+        }
+    }
+
+    /// <summary>同步排空并落盘全部挂起的防抖配置写入（主窗关闭与进程退出时调用，确保配置零丢失）。</summary>
+    public static void FlushAllPending()
+    {
+        PendingWriteEntry[] entries;
+        lock (ScheduleGate)
+        {
+            if (PendingWrites.Count == 0)
+                return;
+            entries = new PendingWriteEntry[PendingWrites.Count];
+            var idx = 0;
+            foreach (var kv in PendingWrites)
+            {
+                kv.Value.Timer?.Change(Timeout.Infinite, Timeout.Infinite);
+                entries[idx++] = kv.Value;
+            }
+        }
+
+        foreach (var entry in entries)
+            ExecutePendingEntry(entry);
+    }
+
+    private static void ExecutePendingEntry(PendingWriteEntry entry)
+    {
+        lock (entry.WriteGate)
+        {
+            Action? action;
+            long ver;
+            lock (ScheduleGate)
+            {
+                ver = entry.ScheduledVersion;
+                if (ver <= entry.CompletedVersion || entry.WriteAction is null)
+                    return;
+                action = entry.WriteAction;
+            }
+
+            try
+            {
+                action();
+            }
+            catch (Exception ex)
+            {
+                AppLog.Warn($"配置异步保存失败：{entry.FullPath}", ex);
+            }
+
+            lock (ScheduleGate)
+            {
+                if (ver > entry.CompletedVersion)
+                    entry.CompletedVersion = ver;
+                if (entry.CompletedVersion >= entry.ScheduledVersion)
+                    entry.WriteAction = null;
+            }
+        }
     }
 
     /// <summary>将损坏配置文件备份为 <c>&lt;原路径&gt;.corrupt.&lt;yyyyMMdd_HHmmss&gt;.bak</c> 并返回备份路径。</summary>

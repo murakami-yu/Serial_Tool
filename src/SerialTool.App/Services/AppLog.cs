@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Globalization;
 using System.IO;
 using System.Text;
@@ -8,18 +9,36 @@ namespace SerialTool.App.Services;
 /// 软件运行日志：关键操作（启动/退出、连接/断开、发送失败、配置读写异常、后端错误中断、
 /// SSH 指纹裁决、独立终端会话等）按天落盘，便于事后还原操作序列、定位「何时做了什么、哪步失败」。
 /// 与 CrashLogger（崩溃/挂起转储）和 SessionLogger（用户主动开启的收发数据记录）互补：
-/// 本日志始终开启、低开销、只记事件不记数据流。
+/// 本日志始终开启、无锁入队 + 后台单消费者异步批量落盘，绝不阻塞 UI 线程或原生 DLL 回调线程。
 /// 目录 Logs/app/app_yyyyMMdd.log；exe 目录不可写时回落 %LOCALAPPDATA%\SerialTool\Logs\app。
 /// 首次解析目录时清理 30 天前的旧文件。任何写入失败静默忽略——日志绝不拖垮应用。
 /// </summary>
 public static class AppLog
 {
     private const int RetentionDays = 30;
+    private const int MaxQueuedEntries = 16_384;
 
-    private static readonly object Gate = new();
+    private static readonly UTF8Encoding Utf8NoBom = new(encoderShouldEmitUTF8Identifier: false);
+    private static readonly ConcurrentQueue<(string Day, string Line)> Queue = new();
+    private static readonly AutoResetEvent WakeEvent = new(initialState: false);
+    private static readonly object DirGate = new();
+    private static readonly object WriteGate = new();
+
+    private static int _queuedCount;
+    private static int _wakeSignaled;
     private static string? _dir;
-    private static string? _currentPath;
     private static string _currentDay = string.Empty;
+    private static StreamWriter? _writer;
+
+    static AppLog()
+    {
+        var writerThread = new Thread(WriterLoop)
+        {
+            IsBackground = true,
+            Name = "AppLogWriter",
+        };
+        writerThread.Start();
+    }
 
     /// <summary>运行日志目录（供「打开目录」类功能使用）。</summary>
     public static string Dir => LogDir();
@@ -33,36 +52,121 @@ public static class AppLog
     /// <summary>错误中断（后端掉线/崩溃报告已写等）。</summary>
     public static void Error(string message, Exception? ex = null) => Write("ERROR", message, ex);
 
+    /// <summary>同步排空待写日志队列并刷盘（用于进程正常退出或崩溃转储前兜底）。</summary>
+    public static void Flush() => DrainToDisk(timeoutMs: 1000);
+
     private static void Write(string level, string message, Exception? ex)
     {
         try
         {
+            var now = DateTime.Now;
+            var day = now.ToString("yyyyMMdd", CultureInfo.InvariantCulture);
             var sb = new StringBuilder(message.Length + 48);
-            sb.Append('[').Append(DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss.fff", CultureInfo.InvariantCulture))
+            sb.Append('[').Append(now.ToString("yyyy-MM-dd HH:mm:ss.fff", CultureInfo.InvariantCulture))
               .Append("] [").Append(level)
               .Append("] [T").Append(Environment.CurrentManagedThreadId).Append("] ")
               .Append(message);
             if (ex is not null)
                 sb.Append(" | ").Append(ex.GetType().Name).Append(": ").Append(ex.Message);
 
-            lock (Gate)
+            Queue.Enqueue((day, sb.ToString()));
+            if (Interlocked.Increment(ref _queuedCount) > MaxQueuedEntries)
             {
-                // 跨天滚动：日期变化即换文件（按天一个文件，天然限大小）
-                var day = DateTime.Now.ToString("yyyyMMdd", CultureInfo.InvariantCulture);
-                if (day != _currentDay || _currentPath is null)
-                {
-                    _currentPath = Path.Combine(LogDir(), $"app_{day}.log");
-                    _currentDay = day;
-                }
-                File.AppendAllText(_currentPath, sb.ToString() + Environment.NewLine, Encoding.UTF8);
+                if (Queue.TryDequeue(out _))
+                    Interlocked.Decrement(ref _queuedCount);
             }
+
+            if (Interlocked.CompareExchange(ref _wakeSignaled, 1, 0) == 0)
+                WakeEvent.Set();
         }
         catch { /* 日志自身绝不影响应用 */ }
     }
 
+    private static void WriterLoop()
+    {
+        while (true)
+        {
+            try
+            {
+                WakeEvent.WaitOne();
+                Volatile.Write(ref _wakeSignaled, 0);
+                DrainToDisk(timeoutMs: Timeout.Infinite);
+            }
+            catch
+            {
+                // 后台写线程永不退出
+            }
+        }
+    }
+
+    private static void DrainToDisk(int timeoutMs)
+    {
+        if (Queue.IsEmpty) return;
+
+        var lockTaken = false;
+        try
+        {
+            Monitor.TryEnter(WriteGate, timeoutMs, ref lockTaken);
+            if (!lockTaken) return;
+
+            var wroteAny = false;
+            while (Queue.TryDequeue(out var entry))
+            {
+                Interlocked.Decrement(ref _queuedCount);
+                try
+                {
+                    var w = EnsureWriterLocked(entry.Day);
+                    w.WriteLine(entry.Line);
+                    wroteAny = true;
+                }
+                catch
+                {
+                    CloseWriterLocked();
+                }
+            }
+
+            if (wroteAny)
+            {
+                try { _writer?.Flush(); }
+                catch { CloseWriterLocked(); }
+            }
+        }
+        catch { /* 忽略日志刷盘异常 */ }
+        finally
+        {
+            if (lockTaken)
+                Monitor.Exit(WriteGate);
+        }
+    }
+
+    private static StreamWriter EnsureWriterLocked(string day)
+    {
+        if (_writer is not null && day == _currentDay)
+            return _writer;
+
+        CloseWriterLocked();
+        var path = Path.Combine(LogDir(), $"app_{day}.log");
+        var fs = new FileStream(path, FileMode.Append, FileAccess.Write, FileShare.ReadWrite, bufferSize: 8192);
+        _writer = new StreamWriter(fs, Utf8NoBom, bufferSize: 4096)
+        {
+            AutoFlush = false,
+        };
+        _currentDay = day;
+        return _writer;
+    }
+
+    private static void CloseWriterLocked()
+    {
+        if (_writer is null) return;
+        try { _writer.Flush(); } catch { }
+        try { _writer.Dispose(); } catch { }
+        _writer = null;
+        _currentDay = string.Empty;
+    }
+
     private static string LogDir()
     {
-        lock (Gate)
+        lock (DirGate)
         {
             if (_dir is not null) return _dir;
             var dir = Path.Combine(AppContext.BaseDirectory, "Logs", "app");
