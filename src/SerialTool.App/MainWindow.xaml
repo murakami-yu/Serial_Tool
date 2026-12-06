@@ -689,7 +689,7 @@
                 <Grid.ColumnDefinitions>
                     <ColumnDefinition x:Name="SidebarColDef" Width="272"/>
                     <ColumnDefinition Width="2"/>
-                    <ColumnDefinition x:Name="CenterColDef" Width="*" MinWidth="360"/>
+                    <ColumnDefinition x:Name="CenterColDef" Width="*" MinWidth="440"/>
                     <ColumnDefinition x:Name="SplitterColDef" Width="6"/>
                     <ColumnDefinition x:Name="ToolsColDef" Width="444" MinWidth="404"/>
                 </Grid.ColumnDefinitions>
@@ -1763,11 +1763,12 @@
                                 <Grid>
                                     <Grid.ColumnDefinitions>
                                         <ColumnDefinition Width="Auto"/>
-                                        <ColumnDefinition Width="*" MinWidth="68"/>
+                                        <ColumnDefinition Width="*" MinWidth="122"/>
                                         <ColumnDefinition Width="Auto"/>
                                     </Grid.ColumnDefinitions>
 
-                                    <StackPanel Grid.Column="0" Orientation="Horizontal" VerticalAlignment="Center">
+                                    <StackPanel x:Name="RxHeaderLeft" Grid.Column="0" Orientation="Horizontal" VerticalAlignment="Center"
+                                                SizeChanged="RxHeaderEdge_SizeChanged">
                                         <TextBlock Text="接收" FontWeight="SemiBold" FontSize="13.5"
                                                    Foreground="{DynamicResource TextBrush}" VerticalAlignment="Center"/>
                                         <Border Style="{StaticResource PillBadge}" Margin="7,0,0,0" Padding="7,2">
@@ -1781,88 +1782,93 @@
                                                               SelectedIndex="{Binding ShowHex, Converter={StaticResource BoolToIndex}, Mode=TwoWay}"/>
                                     </StackPanel>
 
-                                    <!-- 弹性过滤胶囊条 + 使用说明图标按钮（宽屏封顶 186px 贴右，窄屏同步收缩永不挤出右侧「清空」） -->
+                                    <!-- 弹性过滤胶囊条 + 使用说明图标按钮（原生双列 Grid + 178px 零高跨列锚点：宽屏恒定封顶 186px 贴右且输入短词不回缩，窄屏平滑收缩至 84px 绝不溢出邻列） -->
                                     <Grid x:Name="RxFilterSlot" Grid.Column="1" Margin="8,0,0,0"
-                                          VerticalAlignment="Center"
-                                          SizeChanged="RxFilterSlot_SizeChanged">
-                                        <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" VerticalAlignment="Center">
-                                            <Border x:Name="RxFilterPill"
-                                                    Width="186" MaxWidth="186"
-                                                    Height="28"
-                                                    CornerRadius="14" Padding="2,0,4,0"
-                                                    BorderThickness="1"
-                                                    SnapsToDevicePixels="True">
-                                                <Border.Style>
-                                                    <Style TargetType="Border">
-                                                        <Setter Property="Background" Value="{DynamicResource FillBrush}"/>
-                                                        <Setter Property="BorderBrush" Value="Transparent"/>
-                                                        <Style.Triggers>
-                                                            <Trigger Property="IsMouseOver" Value="True">
-                                                                <Setter Property="BorderBrush" Value="{DynamicResource ControlBorderBrush}"/>
-                                                            </Trigger>
-                                                            <DataTrigger Binding="{Binding FilterEnabled}" Value="True">
-                                                                <Setter Property="Background" Value="{DynamicResource TintBgBrush}"/>
-                                                                <Setter Property="BorderBrush" Value="{DynamicResource AccentBrush}"/>
-                                                            </DataTrigger>
-                                                            <Trigger Property="IsKeyboardFocusWithin" Value="True">
-                                                                <Setter Property="Background" Value="{DynamicResource InputBgBrush}"/>
-                                                                <Setter Property="BorderBrush" Value="{DynamicResource AccentBrush}"/>
-                                                            </Trigger>
-                                                        </Style.Triggers>
-                                                    </Style>
-                                                </Border.Style>
-                                                <Grid VerticalAlignment="Center">
-                                                    <Grid.ColumnDefinitions>
-                                                        <ColumnDefinition Width="Auto"/>
-                                                        <ColumnDefinition Width="*"/>
-                                                        <ColumnDefinition Width="Auto"/>
-                                                    </Grid.ColumnDefinitions>
-                                                    <ToggleButton Grid.Column="0"
-                                                                  Style="{StaticResource FilterToggleIconStyle}"
-                                                                  IsChecked="{Binding FilterEnabled, Mode=TwoWay}"
-                                                                  VerticalAlignment="Center"
-                                                                  ToolTip="启用/关闭接收视图过滤（不影响日志与原始缓冲）"/>
-                                                    <TextBox x:Name="RxFilterBox" Grid.Column="1"
-                                                             MinWidth="32" MinHeight="22"
-                                                             FontSize="12"
-                                                             Style="{StaticResource FilterPillTextBox}"
-                                                             ctl:UiProps.Placeholder="过滤 HEX / 文本…"
-                                                             Text="{Binding RxFilterText, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}"/>
-                                                    <Button Grid.Column="2"
-                                                            Style="{StaticResource BorderlessIconButton}"
-                                                            Width="20" Height="20"
-                                                            ctl:UiProps.CornerRadius="10"
-                                                            ctl:UiProps.IconData="{StaticResource IcoXmarkCircle}"
-                                                            ctl:UiProps.IconSize="13"
-                                                            ToolTip="清空过滤词"
-                                                            Visibility="{Binding RxFilterText, Converter={StaticResource StringNotEmptyToVis}}"
-                                                            Click="ClearFilter_Click"/>
-                                                </Grid>
-                                            </Border>
+                                          VerticalAlignment="Center">
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="*"/>
+                                            <ColumnDefinition Width="Auto"/>
+                                        </Grid.ColumnDefinitions>
 
-                                            <Button x:Name="RxFilterHelpBtn"
-                                                    Width="26" Height="26"
-                                                    Margin="4,0,0,0"
-                                                    VerticalAlignment="Center"
-                                                    ctl:UiProps.CornerRadius="13"
-                                                    ctl:UiProps.IconData="{StaticResource IcoInfo}"
-                                                    ctl:UiProps.IconSize="14.5"
-                                                    ToolTip="接收过滤使用说明"
-                                                    Click="RxFilterHelpBtn_Click">
-                                                <Button.Style>
-                                                    <Style TargetType="Button" BasedOn="{StaticResource BorderlessIconButton}">
-                                                        <Style.Triggers>
-                                                            <Trigger Property="ctl:UiProps.IsLive" Value="True">
-                                                                <Setter Property="Background" Value="{DynamicResource TintBgBrush}"/>
-                                                                <Setter Property="Foreground" Value="{DynamicResource TintTextBrush}"/>
-                                                            </Trigger>
-                                                        </Style.Triggers>
-                                                    </Style>
-                                                </Button.Style>
-                                            </Button>
+                                        <Border x:Name="RxFilterPill" Grid.Column="0"
+                                                MinWidth="84" MaxWidth="186"
+                                                Height="28"
+                                                HorizontalAlignment="Right"
+                                                CornerRadius="14" Padding="2,0,4,0"
+                                                BorderThickness="1"
+                                                SnapsToDevicePixels="True">
+                                            <Border.Style>
+                                                <Style TargetType="Border">
+                                                    <Setter Property="Background" Value="{DynamicResource FillBrush}"/>
+                                                    <Setter Property="BorderBrush" Value="Transparent"/>
+                                                    <Style.Triggers>
+                                                        <Trigger Property="IsMouseOver" Value="True">
+                                                            <Setter Property="BorderBrush" Value="{DynamicResource ControlBorderBrush}"/>
+                                                        </Trigger>
+                                                        <DataTrigger Binding="{Binding FilterEnabled}" Value="True">
+                                                            <Setter Property="Background" Value="{DynamicResource TintBgBrush}"/>
+                                                            <Setter Property="BorderBrush" Value="{DynamicResource AccentBrush}"/>
+                                                        </DataTrigger>
+                                                        <Trigger Property="IsKeyboardFocusWithin" Value="True">
+                                                            <Setter Property="Background" Value="{DynamicResource InputBgBrush}"/>
+                                                            <Setter Property="BorderBrush" Value="{DynamicResource AccentBrush}"/>
+                                                        </Trigger>
+                                                    </Style.Triggers>
+                                                </Style>
+                                            </Border.Style>
+                                            <Grid VerticalAlignment="Center">
+                                                <Grid.ColumnDefinitions>
+                                                    <ColumnDefinition Width="Auto"/>
+                                                    <ColumnDefinition Width="*"/>
+                                                    <ColumnDefinition Width="Auto"/>
+                                                </Grid.ColumnDefinitions>
+                                                <FrameworkElement Grid.ColumnSpan="3" Width="178" Height="0" IsHitTestVisible="False"/>
+                                                <ToggleButton Grid.Column="0"
+                                                              Style="{StaticResource FilterToggleIconStyle}"
+                                                              IsChecked="{Binding FilterEnabled, Mode=TwoWay}"
+                                                              VerticalAlignment="Center"
+                                                              ToolTip="启用/关闭接收视图过滤（不影响日志与原始缓冲）"/>
+                                                <TextBox x:Name="RxFilterBox" Grid.Column="1"
+                                                         MinWidth="32" MinHeight="22"
+                                                         FontSize="12"
+                                                         Style="{StaticResource FilterPillTextBox}"
+                                                         ctl:UiProps.Placeholder="过滤 HEX / 文本…"
+                                                         Text="{Binding RxFilterText, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}"/>
+                                                <Button Grid.Column="2"
+                                                        Style="{StaticResource BorderlessIconButton}"
+                                                        Width="20" Height="20"
+                                                        ctl:UiProps.CornerRadius="10"
+                                                        ctl:UiProps.IconData="{StaticResource IcoXmarkCircle}"
+                                                        ctl:UiProps.IconSize="13"
+                                                        ToolTip="清空过滤词"
+                                                        Visibility="{Binding RxFilterText, Converter={StaticResource StringNotEmptyToVis}}"
+                                                        Click="ClearFilter_Click"/>
+                                            </Grid>
+                                        </Border>
 
-                                            <Popup x:Name="RxFilterHelpPopup"
-                                                   PlacementTarget="{Binding ElementName=RxFilterHelpBtn}"
+                                        <Button x:Name="RxFilterHelpBtn" Grid.Column="1"
+                                                Width="26" Height="26"
+                                                Margin="4,0,0,0"
+                                                VerticalAlignment="Center"
+                                                ctl:UiProps.CornerRadius="13"
+                                                ctl:UiProps.IconData="{StaticResource IcoInfo}"
+                                                ctl:UiProps.IconSize="14.5"
+                                                ToolTip="接收过滤使用说明"
+                                                Click="RxFilterHelpBtn_Click">
+                                            <Button.Style>
+                                                <Style TargetType="Button" BasedOn="{StaticResource BorderlessIconButton}">
+                                                    <Style.Triggers>
+                                                        <Trigger Property="ctl:UiProps.IsLive" Value="True">
+                                                            <Setter Property="Background" Value="{DynamicResource TintBgBrush}"/>
+                                                            <Setter Property="Foreground" Value="{DynamicResource TintTextBrush}"/>
+                                                        </Trigger>
+                                                    </Style.Triggers>
+                                                </Style>
+                                            </Button.Style>
+                                        </Button>
+
+                                        <Popup x:Name="RxFilterHelpPopup" Grid.Column="1"
+                                               PlacementTarget="{Binding ElementName=RxFilterHelpBtn}"
                                                    Placement="Bottom"
                                                    VerticalOffset="6"
                                                    StaysOpen="False"
@@ -2023,11 +2029,11 @@
                                                     </StackPanel>
                                                     </Border>
                                                 </Grid>
-                                            </Popup>
-                                        </StackPanel>
+                                        </Popup>
                                     </Grid>
 
-                                    <StackPanel Grid.Column="2" Orientation="Horizontal" VerticalAlignment="Center">
+                                    <StackPanel x:Name="RxHeaderRight" Grid.Column="2" Orientation="Horizontal" VerticalAlignment="Center"
+                                                SizeChanged="RxHeaderEdge_SizeChanged">
                                         <Border Width="1" Height="16" Background="{DynamicResource SeparatorBrush}" Margin="8,0"/>
 
                                         <Button Style="{StaticResource GhostButton}" Height="28" Padding="8,0"
@@ -2148,7 +2154,7 @@
 
                                     <StackPanel x:Name="SendHeaderLeft" Grid.Column="0" Orientation="Horizontal"
                                                 VerticalAlignment="Center" HorizontalAlignment="Left"
-                                                SizeChanged="SendHeaderGrid_SizeChanged">
+                                                SizeChanged="SendHeaderLeft_SizeChanged">
                                         <TextBlock Text="发送" FontWeight="SemiBold" FontSize="13.5"
                                                    Foreground="{DynamicResource TextBrush}" VerticalAlignment="Center" Margin="0,0,8,0"/>
                                         <ctl:SegmentedControl x:Name="TxFmtSeg" Panel.ZIndex="2" Compact="True" UniformWidth="False"

@@ -48,11 +48,14 @@ public partial class MainWindow : Window
     private const double SidebarIconFillExpandedOpacity = 0.24;
     private const double SidebarGapWidth = 2;
     private const double SplitterWidth = 6;
-    private const double CenterColumnMinWidth = 360;
+    private const double CenterColumnMinWidth = 440;
+    private const double RxFilterColumnMinWidth = 122;
+    private const double SendHeaderChromeSafety = 30;
+    private const double RxHeaderChromeSafety = 28;
+    private const double WindowChromeSafety = 36;
     private const double ToolsPanelMinWidth = 404;
     private const double DefaultToolsPanelWidth = 444;
     private const double ToolsColumnSafety = 2;
-    private const double NarrowLayoutThreshold = 1120;
 
     private double _toolsPanelWidth = DefaultToolsPanelWidth;
     private bool _autoAdjustingPanels;
@@ -321,6 +324,9 @@ public partial class MainWindow : Window
 
         if (DataContext is MainViewModel vm)
         {
+            SyncTxLineEndingImmediate(!vm.TxHexMode);
+            SyncConnFormImmediate(vm.ConnTypeIndex);
+            SyncSshAuthFormImmediate(vm.SshAuthIndex);
             RestoreWindowGeometry(vm);
             vm.RxRendered += OnRxRendered;
             vm.HostKeyChallenge += OnHostKeyChallenge;
@@ -328,9 +334,6 @@ public partial class MainWindow : Window
             vm.TemplatesChanged += OnTemplatesChanged;
             vm.Templates.CollectionChanged += OnTemplatesCollectionChanged;
             vm.CaptureRxText = () => new TextRange(RxOutput.Document.ContentStart, RxOutput.Document.ContentEnd).Text;
-            SyncTxLineEndingImmediate(!vm.TxHexMode);
-            SyncConnFormImmediate(vm.ConnTypeIndex);
-            SyncSshAuthFormImmediate(vm.SshAuthIndex);
         }
 
         WindowCoordinator.Instance.ActiveViewChanged += OnActiveViewChanged;
@@ -421,8 +424,6 @@ public partial class MainWindow : Window
 
         Dispatcher.BeginInvoke(() =>
         {
-            UpdateDynamicMinWidth();
-            ApplySidebarCollapsedStateImmediate();
             ApplySidebarCardOrder();
             RebuildParseChips();
             if (DataContext is MainViewModel vm)
@@ -434,9 +435,15 @@ public partial class MainWindow : Window
                 SyncConnFormImmediate(vm.ConnTypeIndex);
                 SyncSshAuthFormImmediate(vm.SshAuthIndex);
             }
+            ApplySidebarCollapsedStateImmediate();
+            SwitchActiveView(WindowCoordinator.Instance.ActiveView);
+            UpdateLayout();
+            if (TxLineEndingHost.Visibility == Visibility.Visible && TxLineEndingInner.ActualWidth > 1)
+                _lastTxLineEndingWidth = TxLineEndingInner.ActualWidth;
+            RefreshCenterColumnConstraints(clampStoredToolsWidth: true);
             ApplyToolsPanelStateImmediate();
             UpdateMultiFramesMaxHeight();
-            SwitchActiveView(WindowCoordinator.Instance.ActiveView);
+            UpdateSendHeaderHint();
         }, DispatcherPriority.Loaded);
     }
 
@@ -461,13 +468,14 @@ public partial class MainWindow : Window
                 MultiFrameNoteColWidth = new GridLength(nw, GridUnitType.Star);
             }
 
-            var maxW = Math.Max(1040.0, SystemParameters.VirtualScreenWidth);
+            var narrowThreshold = EffectiveNarrowLayoutThreshold();
+            var maxW = Math.Max(narrowThreshold, SystemParameters.VirtualScreenWidth);
             var maxH = Math.Max(640.0, SystemParameters.VirtualScreenHeight);
             var targetW = g.WindowWidth is { } sw && double.IsFinite(sw) ? Math.Clamp(sw, 680.0, maxW) : Width;
             var targetH = g.WindowHeight is { } sh && double.IsFinite(sh) ? Math.Clamp(sh, MinHeight, maxH) : Height;
 
-            // 若恢复的窗口宽 < 1120 且左右栏双开，启动前自动收起左栏为窄轨，支持 960px 半屏启动零裁切
-            if (targetW < NarrowLayoutThreshold && !vm.SidebarCollapsed && vm.ShowFramesPanel)
+            // 若恢复的窗口宽 < EffectiveNarrowLayoutThreshold() 且左右栏双开，启动前自动收起左栏为窄轨，支持 960px 半屏启动零裁切
+            if (targetW < narrowThreshold && !vm.SidebarCollapsed && vm.ShowFramesPanel)
             {
                 _autoAdjustingPanels = true;
                 try { vm.SidebarCollapsed = true; }
@@ -543,19 +551,100 @@ public partial class MainWindow : Window
             MultiFrameContentColWidth.Value, MultiFrameNoteColWidth.Value);
     }
 
+    private double GetEffectiveCenterMinWidth()
+    {
+        var fontScale = Math.Max(1.0, Appearance.Instance.EffectiveFontSize / Appearance.DefaultUiFontSizeValue);
+        var targetLineEndingW = Math.Max(70.0 * fontScale, _lastTxLineEndingWidth);
+
+        var sendNeeded = 0.0;
+        if (SendHeaderLeft is not null)
+        {
+            if (SendHeaderLeft.ActualWidth > 1.0)
+            {
+                var sendLeftW = SendHeaderLeft.ActualWidth;
+                var curLineEndingW = TxLineEndingHost is { Visibility: Visibility.Visible }
+                    ? TxLineEndingHost.ActualWidth
+                    : 0.0;
+                var extraLineEndingW = Math.Max(0.0, targetLineEndingW - curLineEndingW);
+                sendNeeded = sendLeftW + extraLineEndingW + SendHeaderChromeSafety;
+            }
+            else if (SendHeaderLeft.DesiredSize.Width > 1.0)
+            {
+                var sendLeftW = SendHeaderLeft.DesiredSize.Width;
+                var curLineEndingW = TxLineEndingHost is { Visibility: Visibility.Visible }
+                    ? TxLineEndingHost.DesiredSize.Width
+                    : 0.0;
+                var extraLineEndingW = Math.Max(0.0, targetLineEndingW - curLineEndingW);
+                sendNeeded = sendLeftW + extraLineEndingW + SendHeaderChromeSafety;
+            }
+            else
+            {
+                sendNeeded = 250.0 + Math.Max(68.0, 56.0 * fontScale) + targetLineEndingW + SendHeaderChromeSafety;
+            }
+        }
+
+        var rxNeeded = 0.0;
+        if (RxHeaderLeft is not null && RxHeaderRight is not null)
+        {
+            var rxLeftW = Math.Max(RxHeaderLeft.ActualWidth, RxHeaderLeft.DesiredSize.Width);
+            var rxRightW = Math.Max(RxHeaderRight.ActualWidth, RxHeaderRight.DesiredSize.Width);
+            if (rxLeftW > 1.0 && rxRightW > 1.0)
+                rxNeeded = rxLeftW + rxRightW + RxFilterColumnMinWidth + RxHeaderChromeSafety;
+        }
+
+        return Math.Ceiling(Math.Max(CenterColumnMinWidth, Math.Max(sendNeeded, rxNeeded)));
+    }
+
+    private double SyncCenterColMinWidth()
+    {
+        var centerMin = GetEffectiveCenterMinWidth();
+        if (CenterColDef is not null && Math.Abs(CenterColDef.MinWidth - centerMin) >= 0.5)
+            CenterColDef.MinWidth = centerMin;
+        return centerMin;
+    }
+
+    private double EffectiveNarrowLayoutThreshold()
+    {
+        var centerMin = GetEffectiveCenterMinWidth();
+        return SidebarExpandedWidth + SidebarGapWidth + centerMin + SplitterWidth + DefaultToolsPanelWidth + WindowChromeSafety;
+    }
+
     private void UpdateDynamicMinWidth()
     {
+        var centerMin = SyncCenterColMinWidth();
         if (DataContext is not MainViewModel vm) return;
         var leftOpen = !vm.SidebarCollapsed;
         var rightOpen = vm.ShowFramesPanel;
         var targetMin = (leftOpen, rightOpen) switch
         {
-            (true, true) => 1040.0,
-            (false, false) => 680.0,
-            _ => 860.0,
+            (true, true) => SidebarExpandedWidth + SidebarGapWidth + centerMin + SplitterWidth + ToolsPanelMinWidth + WindowChromeSafety,
+            (false, true) => SidebarCollapsedWidth + SidebarGapWidth + centerMin + SplitterWidth + ToolsPanelMinWidth + WindowChromeSafety,
+            (true, false) => Math.Max(860.0, SidebarExpandedWidth + SidebarGapWidth + centerMin + WindowChromeSafety),
+            (false, false) => Math.Max(680.0, SidebarCollapsedWidth + SidebarGapWidth + centerMin + WindowChromeSafety),
         };
         if (Math.Abs(MinWidth - targetMin) >= 0.5)
             MinWidth = targetMin;
+    }
+
+    private void RefreshCenterColumnConstraints(bool clampStoredToolsWidth = false)
+    {
+        SyncCenterColMinWidth();
+
+        if (IsLoaded && !_restoringGeometry && !_autoAdjustingPanels &&
+            ActualWidth > 1 && ActualWidth < EffectiveNarrowLayoutThreshold() &&
+            DataContext is MainViewModel vm && !vm.SidebarCollapsed && vm.ShowFramesPanel)
+        {
+            _autoAdjustingPanels = true;
+            try { vm.SidebarCollapsed = true; }
+            finally { _autoAdjustingPanels = false; }
+        }
+
+        UpdateDynamicMinWidth();
+
+        if (clampStoredToolsWidth && (RootGrid is { ActualWidth: > 1 } || RootTargetWidth() > 1))
+            _toolsPanelWidth = SnapWidth(ClampToolsWidth(_toolsPanelWidth));
+
+        ClampToolsColumnOnLayoutChange();
     }
 
     private static double GetSystemDpiScale()
@@ -843,7 +932,7 @@ public partial class MainWindow : Window
         if (view == AppWindowKind.Debug)
         {
             RebuildParseChipsIfDirty();
-            Dispatcher.BeginInvoke(ClampToolsColumnOnLayoutChange, DispatcherPriority.Loaded);
+            Dispatcher.BeginInvoke(() => RefreshCenterColumnConstraints(), DispatcherPriority.Loaded);
         }
     }
 
@@ -855,6 +944,20 @@ public partial class MainWindow : Window
             or nameof(Appearance.TemplateBgHex))
         {
             Dispatcher.InvokeAsync(() => ApplyActiveViewBackground(WindowCoordinator.Instance.ActiveView));
+        }
+
+        if (string.IsNullOrEmpty(e.PropertyName)
+            || e.PropertyName is nameof(Appearance.UiFontSize) or nameof(Appearance.UiFontFamily))
+        {
+            var fontScale = Math.Max(1.0, Appearance.Instance.EffectiveFontSize / Appearance.DefaultUiFontSizeValue);
+            _lastTxLineEndingWidth = 70.0 * fontScale;
+            Dispatcher.BeginInvoke(() =>
+            {
+                if (!_isAnimatingTxLineEnding && TxLineEndingHost is { Visibility: Visibility.Visible } && TxLineEndingInner is { ActualWidth: > 1 })
+                    _lastTxLineEndingWidth = TxLineEndingInner.ActualWidth;
+                RefreshCenterColumnConstraints();
+                UpdateSendHeaderHint();
+            }, DispatcherPriority.Loaded);
         }
     }
 
@@ -897,7 +1000,7 @@ public partial class MainWindow : Window
                 if (DataContext is MainViewModel vmTools)
                 {
                     if (vmTools.ShowFramesPanel && !_autoAdjustingPanels &&
-                        ActualWidth > 1 && ActualWidth < NarrowLayoutThreshold && !vmTools.SidebarCollapsed)
+                        ActualWidth > 1 && ActualWidth < EffectiveNarrowLayoutThreshold() && !vmTools.SidebarCollapsed)
                     {
                         _autoAdjustingPanels = true;
                         try { vmTools.SidebarCollapsed = true; }
@@ -911,7 +1014,7 @@ public partial class MainWindow : Window
                 if (DataContext is MainViewModel vmSide)
                 {
                     if (!vmSide.SidebarCollapsed && !_autoAdjustingPanels &&
-                        ActualWidth > 1 && ActualWidth < NarrowLayoutThreshold && vmSide.ShowFramesPanel)
+                        ActualWidth > 1 && ActualWidth < EffectiveNarrowLayoutThreshold() && vmSide.ShowFramesPanel)
                     {
                         _autoAdjustingPanels = true;
                         try { vmSide.ShowFramesPanel = false; }
@@ -1173,11 +1276,13 @@ public partial class MainWindow : Window
     // ==================== 文本模式行尾下拉框：从文本/HEX 滑块右侧滑出（右挤） / 滑入（左拉）动效 ====================
 
     private bool _txLineEndingShownState;
+    private bool _isAnimatingTxLineEnding;
     private int _txLineEndingAnimVersion;
     private double _lastTxLineEndingWidth = 70.0;
 
     private void ClearTxLineEndingAnimations()
     {
+        _isAnimatingTxLineEnding = false;
         TxLineEndingHost.BeginAnimation(WidthProperty, null);
         TxLineEndingTranslate.BeginAnimation(TranslateTransform.XProperty, null);
         TxLineEndingInner.BeginAnimation(OpacityProperty, null);
@@ -1252,6 +1357,7 @@ public partial class MainWindow : Window
             TxLineEndingHost.BeginAnimation(WidthProperty, animW);
             TxLineEndingTranslate.BeginAnimation(TranslateTransform.XProperty, animX);
             TxLineEndingInner.BeginAnimation(OpacityProperty, animO);
+            _isAnimatingTxLineEnding = true;
         }
         else
         {
@@ -1291,6 +1397,7 @@ public partial class MainWindow : Window
             TxLineEndingHost.BeginAnimation(WidthProperty, animW);
             TxLineEndingTranslate.BeginAnimation(TranslateTransform.XProperty, animX);
             TxLineEndingInner.BeginAnimation(OpacityProperty, animO);
+            _isAnimatingTxLineEnding = true;
         }
     }
 
@@ -2687,20 +2794,25 @@ public partial class MainWindow : Window
         if (WindowState != WindowState.Maximized)
         {
             WindowFrameBorder.Padding = new Thickness(0);
-            return;
         }
-        try
+        else
         {
-            var dpi = VisualTreeHelper.GetDpi(this);
-            var padPx = GetSystemMetrics(SM_CXPADDEDBORDER);
-            var bx = (GetSystemMetrics(SM_CXSIZEFRAME) + padPx) / Math.Max(0.5, dpi.DpiScaleX);
-            var by = (GetSystemMetrics(SM_CYSIZEFRAME) + padPx) / Math.Max(0.5, dpi.DpiScaleY);
-            WindowFrameBorder.Padding = new Thickness(Math.Clamp(bx, 4, 14), Math.Clamp(by, 4, 14), Math.Clamp(bx, 4, 14), Math.Clamp(by, 4, 14));
+            try
+            {
+                var dpi = VisualTreeHelper.GetDpi(this);
+                var padPx = GetSystemMetrics(SM_CXPADDEDBORDER);
+                var bx = (GetSystemMetrics(SM_CXSIZEFRAME) + padPx) / Math.Max(0.5, dpi.DpiScaleX);
+                var by = (GetSystemMetrics(SM_CYSIZEFRAME) + padPx) / Math.Max(0.5, dpi.DpiScaleY);
+                WindowFrameBorder.Padding = new Thickness(Math.Clamp(bx, 4, 14), Math.Clamp(by, 4, 14), Math.Clamp(bx, 4, 14), Math.Clamp(by, 4, 14));
+            }
+            catch
+            {
+                WindowFrameBorder.Padding = new Thickness(7);
+            }
         }
-        catch
-        {
-            WindowFrameBorder.Padding = new Thickness(7);
-        }
+
+        if (IsLoaded)
+            RefreshCenterColumnConstraints();
     }
 
     private IntPtr WndProcHook(IntPtr hwnd, int msg, IntPtr wParam, IntPtr lParam, ref bool handled)
@@ -2761,21 +2873,26 @@ public partial class MainWindow : Window
         return IntPtr.Zero;
     }
 
-    private void RxFilterSlot_SizeChanged(object sender, SizeChangedEventArgs e)
+    private void RxHeaderEdge_SizeChanged(object sender, SizeChangedEventArgs e)
     {
-        if (!e.WidthChanged || RxFilterPill is null) return;
-        var slotW = e.NewSize.Width;
-        if (slotW <= 0) return;
-        // 宽屏保持 186px 视觉舒适宽度，窄屏同步扣除右侧 30px 帮助按钮并收缩，确保「清空」始终 100% 可见
-        var nextW = Math.Max(60.0, Math.Min(186.0, Math.Floor(slotW - 30.0)));
-        if (Math.Abs(RxFilterPill.Width - nextW) >= 0.5)
-            RxFilterPill.Width = nextW;
+        if (!e.WidthChanged || !IsLoaded) return;
+        RefreshCenterColumnConstraints();
     }
 
     private void SendHeaderGrid_SizeChanged(object sender, SizeChangedEventArgs e)
     {
         if (!e.WidthChanged) return;
         UpdateSendHeaderHint();
+    }
+
+    private void SendHeaderLeft_SizeChanged(object sender, SizeChangedEventArgs e)
+    {
+        if (!e.WidthChanged) return;
+        if (!_isAnimatingTxLineEnding && TxLineEndingHost is { Visibility: Visibility.Visible } && TxLineEndingInner is { ActualWidth: > 1 })
+            _lastTxLineEndingWidth = TxLineEndingInner.ActualWidth;
+        UpdateSendHeaderHint();
+        if (IsLoaded)
+            RefreshCenterColumnConstraints();
     }
 
     private void UpdateSendHeaderHint()
@@ -2807,8 +2924,12 @@ public partial class MainWindow : Window
         => (DataContext is MainViewModel { SidebarCollapsed: true } ? SidebarCollapsedWidth : SidebarExpandedWidth) + SidebarGapWidth;
 
     private double MaxToolsWidth()
-        => Math.Max(ToolsPanelMinWidth,
-            RootGrid.ActualWidth - ActiveSidebarTotalWidth() - SplitterWidth - CenterColumnMinWidth - ToolsColumnSafety);
+    {
+        var centerMin = SyncCenterColMinWidth();
+        var rootW = RootGrid is { ActualWidth: > 1 } ? RootGrid.ActualWidth : RootTargetWidth();
+        return Math.Max(ToolsPanelMinWidth,
+            rootW - ActiveSidebarTotalWidth() - SplitterWidth - centerMin - ToolsColumnSafety);
+    }
 
     private double ClampToolsWidth(double width)
         => Math.Max(ToolsPanelMinWidth, Math.Min(width, MaxToolsWidth()));
@@ -2997,7 +3118,7 @@ public partial class MainWindow : Window
     {
         if (!e.WidthChanged) return;
         if (IsLoaded && !_restoringGeometry && !_autoAdjustingPanels &&
-            e.NewSize.Width > 1 && e.NewSize.Width < NarrowLayoutThreshold &&
+            e.NewSize.Width > 1 && e.NewSize.Width < EffectiveNarrowLayoutThreshold() &&
             DataContext is MainViewModel vm && !vm.SidebarCollapsed && vm.ShowFramesPanel)
         {
             _autoAdjustingPanels = true;
@@ -3009,18 +3130,19 @@ public partial class MainWindow : Window
 
     private void ClampToolsColumnOnLayoutChange()
     {
+        var centerMin = SyncCenterColMinWidth();
         if (_isAnimatingToolsPanel || _isAnimatingSidebar || _isDraggingToolsResize || _isToolsResizeLoopActive || _isAnimatingToolsResize ||
             ToolsColDef is null || DataContext is not MainViewModel { ShowFramesPanel: true }) return;
         var s = DeviceScale();
         var rootT = RootTargetWidth();
-        var avail = Math.Max(CenterColumnMinWidth + SplitterWidth + ToolsPanelMinWidth, rootT - ActiveSidebarTotalWidth());
-        var max = SnapWidth(Math.Max(ToolsPanelMinWidth, avail - SplitterWidth - CenterColumnMinWidth - ToolsColumnSafety));
+        var avail = Math.Max(centerMin + SplitterWidth + ToolsPanelMinWidth, rootT - ActiveSidebarTotalWidth());
+        var max = SnapWidth(Math.Max(ToolsPanelMinWidth, avail - SplitterWidth - centerMin - ToolsColumnSafety));
         var curRight = ToolsColDef.Width.IsAbsolute ? ToolsColDef.Width.Value : _toolsPanelWidth;
         var right = Math.Min(curRight, max);
         if (CenterColDef.Width.IsAbsolute)
         {
             var rightDev = Math.Round(right * s);
-            var centerDev = Math.Max(Math.Round(CenterColumnMinWidth * s),
+            var centerDev = Math.Max(Math.Round(centerMin * s),
                 Math.Round(avail * s) - Math.Round(SplitterWidth * s) - rightDev);
             var nextCenter = centerDev / s;
             if (Math.Abs(CenterColDef.Width.Value - nextCenter) >= 0.01)
@@ -3034,10 +3156,16 @@ public partial class MainWindow : Window
 
     private double RootTargetWidth()
     {
+        var framePad = WindowFrameBorder is not null
+            ? WindowFrameBorder.Padding.Left + WindowFrameBorder.Padding.Right
+            : 0.0;
+        var rootMargin = RootGrid is not null
+            ? RootGrid.Margin.Left + RootGrid.Margin.Right
+            : 16.0;
         var hwnd = new WindowInteropHelper(this).Handle;
-        if (hwnd != IntPtr.Zero && GetClientRect(hwnd, out var r))
-            return r.Right / DeviceScale() - 16;
-        return RootGrid.ActualWidth;
+        if (hwnd != IntPtr.Zero && GetClientRect(hwnd, out var r) && r.Right > 0)
+            return Math.Max(0.0, r.Right / DeviceScale() - framePad - rootMargin);
+        return RootGrid?.ActualWidth ?? 0.0;
     }
 
     private const uint MONITOR_DEFAULTTONULL = 0;
@@ -3110,6 +3238,8 @@ public partial class MainWindow : Window
         if (show)
         {
             var targetW = SnapWidth(ClampToolsWidth(_toolsPanelWidth));
+            if (RootGrid is { ActualWidth: > 1 } || RootTargetWidth() > 1)
+                _toolsPanelWidth = targetW;
             _toolsAnimTargetW = targetW;
             ToolsAnimWidth = targetW;
             ToolsColDef.MinWidth = ToolsPanelMinWidth;
@@ -3199,6 +3329,7 @@ public partial class MainWindow : Window
                 ClearToolsPanelAnimations();
                 SyncTransitionOptimizationState();
                 ToolsAnimWidth = targetW;
+                _toolsPanelWidth = targetW;
                 ToolsColDef.MinWidth = ToolsPanelMinWidth;
                 ToolsColDef.Width = new GridLength(targetW);
                 SplitterColDef.Width = new GridLength(SplitterWidth);
