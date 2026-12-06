@@ -2,6 +2,8 @@ using System.ComponentModel;
 using System.Globalization;
 using System.Text.Json;
 using System.Windows;
+using System.Windows.Automation.Peers;
+using System.Windows.Automation.Provider;
 using System.Windows.Controls;
 using System.Windows.Input;
 using System.Windows.Media;
@@ -23,11 +25,30 @@ public partial class TemplateViewPanel : UserControl, IDisposable
 {
     private readonly MainViewModel _vm;
     private readonly List<Border> _fieldRowBorders = new();
+    private readonly List<TemplateCardView> _templateCards = new();
     private readonly DispatcherTimer _pulseTimer;
 
     private bool _syncingUi;
     private bool _selfNotifyingTemplates;
+    private bool _selfSelectingTemplate;
+    private bool _hasInitialRender;
     private bool _disposed;
+
+    private sealed class TemplateCardView
+    {
+        public required FrameTemplate Template { get; init; }
+        public required TemplateCardBorder Card { get; init; }
+        public required CheckBox Switch { get; init; }
+        public required TextBlock NameTb { get; init; }
+        public required Border FmtPill { get; init; }
+        public required TextBlock FmtTb { get; init; }
+        public required TextBlock ModeTb { get; init; }
+        public required TextBlock SumTb { get; init; }
+        public bool IsSelected { get; set; }
+        public bool IsHovered { get; set; }
+        public bool IsAscii { get; set; }
+        public bool SyncingSwitch { get; set; }
+    }
     private int _openSubFieldAddIdx = -1;
     private int _editingSubFieldIdx = -1;
     private Border? _pulsingElement;
@@ -101,13 +122,18 @@ public partial class TemplateViewPanel : UserControl, IDisposable
         _pulseTimer.Tick += (_, _) => ClearPulse();
 
         if (_vm.SelectedTemplate is null && _vm.Templates.Count > 0)
-            _vm.SelectedTemplate = _vm.Templates[0];
+            SetSelectedTemplateSilently(_vm.Templates[0]);
 
         _vm.PropertyChanged += OnVmPropertyChanged;
         _vm.TemplatesChanged += OnVmTemplatesChanged;
         Appearance.Instance.PropertyChanged += OnAppearanceChanged;
 
-        Loaded += (_, _) => RenderAll(resetTestInput: true);
+        Loaded += (_, _) =>
+        {
+            if (_disposed || _hasInitialRender) return;
+            _hasInitialRender = true;
+            RenderAll(resetTestInput: true);
+        };
         IsVisibleChanged += OnPanelIsVisibleChanged;
     }
 
@@ -131,9 +157,11 @@ public partial class TemplateViewPanel : UserControl, IDisposable
         if (_disposed) return;
         if (e.NewValue is true)
         {
+            if (!IsLoaded) return;
+            _hasInitialRender = true;
             // 切回模板页签时同步外部（如调试页仲裁胶囊）所做的启用/切换变更
             if (_vm.SelectedTemplate is null && _vm.Templates.Count > 0)
-                _vm.SelectedTemplate = _vm.Templates[0];
+                SetSelectedTemplateSilently(_vm.Templates[0]);
             RenderAll(resetTestInput: true);
         }
         else if (e.NewValue is false)
@@ -204,17 +232,39 @@ public partial class TemplateViewPanel : UserControl, IDisposable
 
     private FrameTemplate? Current => _vm.SelectedTemplate;
 
+    private void SetSelectedTemplateSilently(FrameTemplate? t)
+    {
+        _selfSelectingTemplate = true;
+        try { _vm.SelectedTemplate = t; }
+        finally { _selfSelectingTemplate = false; }
+    }
+
+    private void SelectTemplateFromPanel(FrameTemplate t)
+    {
+        if (ReferenceEquals(_vm.SelectedTemplate, t)) return;
+        SetSelectedTemplateSilently(t);
+        RenderAll(resetTestInput: true);
+    }
+
     private void OnVmPropertyChanged(object? sender, PropertyChangedEventArgs e)
     {
-        if (_disposed || !IsVisible) return;
+        if (_disposed || !IsVisible || _selfSelectingTemplate) return;
         if (e.PropertyName == nameof(MainViewModel.SelectedTemplate))
-            Dispatcher.BeginInvoke(() => RenderAll(resetTestInput: true));
+            Dispatcher.BeginInvoke(() =>
+            {
+                if (!_disposed && IsVisible)
+                    RenderAll(resetTestInput: true);
+            });
     }
 
     private void OnVmTemplatesChanged(object? sender, EventArgs e)
     {
         if (_disposed || _selfNotifyingTemplates || !IsVisible) return;
-        Dispatcher.BeginInvoke(() => RenderAll(resetTestInput: false));
+        Dispatcher.BeginInvoke(() =>
+        {
+            if (!_disposed && IsVisible)
+                RenderAll(resetTestInput: false);
+        });
     }
 
     private void OnAppearanceChanged(object? sender, PropertyChangedEventArgs e)
@@ -223,7 +273,7 @@ public partial class TemplateViewPanel : UserControl, IDisposable
         Dispatcher.BeginInvoke(() =>
         {
             if (_disposed) return;
-            RenderTemplateList();
+            SyncTemplateList(silentSwitchSync: true, refreshBrushes: true);
             RenderStructureDiagram();
             RenderTestBench();
         }, DispatcherPriority.Background);
@@ -242,7 +292,7 @@ public partial class TemplateViewPanel : UserControl, IDisposable
     {
         _openSubFieldAddIdx = -1;
         _editingSubFieldIdx = -1;
-        RenderTemplateList();
+        SyncTemplateList(silentSwitchSync: true);
         var t = Current;
         if (t is null)
         {
@@ -256,21 +306,21 @@ public partial class TemplateViewPanel : UserControl, IDisposable
         _syncingUi = true;
         try
         {
-            EnableSwitch.IsChecked = t.Enabled;
+            ToggleSwitchBehavior.SetCheckedImmediate(EnableSwitch, t.Enabled);
             NameInput.Text = t.Name;
 
             bool isAscii = string.Equals(t.Format, "ascii", StringComparison.OrdinalIgnoreCase);
-            FormatSeg.SelectedIndex = isAscii ? 1 : 0;
+            FormatSeg.SetSelectedIndexImmediate(isAscii ? 1 : 0);
 
-            FramingSeg.SelectedIndex = t.FramingMode switch
+            FramingSeg.SetSelectedIndexImmediate(t.FramingMode switch
             {
                 "fixed" => 1,
                 "footer" => 2,
                 "timeout" => 3,
                 _ => 0,
-            };
+            });
 
-            EndianSeg.SelectedIndex = t.DefaultBigEndian ? 0 : 1;
+            EndianSeg.SetSelectedIndexImmediate(t.DefaultBigEndian ? 0 : 1);
 
             HeaderLabel.Text = isAscii ? "帧头 Sync (HEX / 如 24=$)" : "帧头 Sync (HEX)";
             HeaderInput.Text = t.Header;
@@ -326,7 +376,7 @@ public partial class TemplateViewPanel : UserControl, IDisposable
 
     private void NotifyLiveSync(string? statusOverride = null)
     {
-        RenderTemplateList();
+        SyncTemplateList(silentSwitchSync: true);
         RenderStructureDiagram();
         RenderTestBench();
         RaiseTemplatesChangedSafe();
@@ -341,161 +391,308 @@ public partial class TemplateViewPanel : UserControl, IDisposable
         FooterStatusText.SetResourceReference(TextBlock.ForegroundProperty, isError ? "DangerBrush" : "MutedBrush");
     }
 
-    // ---------- 左侧：协议模板列表 ----------
+    // ---------- 左侧：协议模板列表（原位复用，切换零重建、开关与文本零弹动） ----------
 
-    private void RenderTemplateList()
+    private void SyncTemplateList(bool silentSwitchSync, bool refreshBrushes = false)
     {
-        TemplateListHost.Children.Clear();
         var cur = Current;
 
+        // 1) 移除已不存在的模板卡片
+        for (int i = _templateCards.Count - 1; i >= 0; i--)
+        {
+            if (!_vm.Templates.Contains(_templateCards[i].Template))
+            {
+                TemplateListHost.Children.Remove(_templateCards[i].Card);
+                _templateCards.RemoveAt(i);
+            }
+        }
+
+        // 2) 按当前模板顺序原位复用或增量创建卡片
         for (int i = 0; i < _vm.Templates.Count; i++)
         {
             var t = _vm.Templates[i];
-            bool selected = ReferenceEquals(t, cur);
+            int existingIdx = _templateCards.FindIndex(c => ReferenceEquals(c.Template, t));
+            TemplateCardView cv;
+            bool isNew = existingIdx < 0;
 
-            var card = new Border
+            if (isNew)
             {
-                CornerRadius = new CornerRadius(10),
-                Padding = new Thickness(8, 7, 8, 7),
-                Margin = new Thickness(0, 0, 0, 5),
-                BorderThickness = new Thickness(1),
-                Cursor = Cursors.Hand,
-                SnapsToDevicePixels = true,
-            };
-
-            if (selected)
-            {
-                card.SetResourceReference(Border.BackgroundProperty, "TintBgBrush");
-                card.SetResourceReference(Border.BorderBrushProperty, "AccentBrush");
+                cv = CreateTemplateCard(t);
+                _templateCards.Insert(i, cv);
+                TemplateListHost.Children.Insert(i, cv.Card);
             }
             else
             {
-                card.Background = Brushes.Transparent;
-                card.BorderBrush = Brushes.Transparent;
-                card.MouseEnter += (_, _) => card.SetResourceReference(Border.BackgroundProperty, "FillBrush");
-                card.MouseLeave += (_, _) => card.Background = Brushes.Transparent;
+                cv = _templateCards[existingIdx];
+                if (existingIdx != i)
+                {
+                    _templateCards.RemoveAt(existingIdx);
+                    _templateCards.Insert(i, cv);
+                    TemplateListHost.Children.Remove(cv.Card);
+                    TemplateListHost.Children.Insert(i, cv.Card);
+                }
             }
 
-            var row = new Grid();
-            row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-            row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(8) });
-            row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            UpdateTemplateCard(cv, selected: ReferenceEquals(t, cur), silentSwitchSync: silentSwitchSync || isNew, forceVisuals: isNew || refreshBrushes);
+        }
+    }
 
-            var sw = new CheckBox
+    private TemplateCardView CreateTemplateCard(FrameTemplate t)
+    {
+        var card = new TemplateCardBorder(
+            () => string.IsNullOrWhiteSpace(t.Name) ? "未命名协议" : t.Name,
+            () => SelectTemplateFromPanel(t))
+        {
+            CornerRadius = new CornerRadius(10),
+            Padding = new Thickness(8, 7, 8, 7),
+            Margin = new Thickness(0, 0, 0, 5),
+            BorderThickness = new Thickness(1),
+            Background = Brushes.Transparent,
+            BorderBrush = Brushes.Transparent,
+            Cursor = Cursors.Hand,
+            Focusable = true,
+            SnapsToDevicePixels = true,
+        };
+        card.SetResourceReference(FrameworkElement.FocusVisualStyleProperty, "SoftFocusVisual");
+
+        var row = new Grid();
+        row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(8) });
+        row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+
+        var sw = new CheckBox
+        {
+            Style = (Style)FindResource("ToggleSwitchXsStyle"),
+            IsChecked = t.Enabled,
+            VerticalAlignment = VerticalAlignment.Center,
+            ToolTip = t.Enabled ? "停用并行仲裁" : "启用并行仲裁",
+        };
+        Grid.SetColumn(sw, 0);
+        row.Children.Add(sw);
+
+        var body = new StackPanel();
+        Grid.SetColumn(body, 2);
+
+        var topGrid = new Grid { MinHeight = 18 };
+        topGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        topGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+        var nameTb = new TextBlock
+        {
+            FontWeight = FontWeights.Medium,
+            FontSize = 12.5,
+            TextTrimming = TextTrimming.CharacterEllipsis,
+            VerticalAlignment = VerticalAlignment.Center,
+        };
+        Grid.SetColumn(nameTb, 0);
+        topGrid.Children.Add(nameTb);
+
+        var fmtPill = new Border
+        {
+            CornerRadius = new CornerRadius(5),
+            Padding = new Thickness(5, 1, 5, 1),
+            Margin = new Thickness(5, 0, 0, 0),
+            VerticalAlignment = VerticalAlignment.Center,
+        };
+        var fmtTb = new TextBlock
+        {
+            FontSize = 9.5,
+            FontWeight = FontWeights.Bold,
+        };
+        fmtPill.Child = fmtTb;
+        Grid.SetColumn(fmtPill, 1);
+        topGrid.Children.Add(fmtPill);
+
+        body.Children.Add(topGrid);
+
+        var metaGrid = new Grid { Margin = new Thickness(0, 3, 0, 0) };
+        metaGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        metaGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+
+        var modePill = new Border
+        {
+            CornerRadius = new CornerRadius(4),
+            Padding = new Thickness(5, 1, 5, 1),
+            Margin = new Thickness(0, 0, 5, 0),
+            VerticalAlignment = VerticalAlignment.Center,
+        };
+        modePill.SetResourceReference(Border.BackgroundProperty, "FillBrush");
+        var modeTb = new TextBlock { FontSize = 10 };
+        modeTb.SetResourceReference(TextBlock.ForegroundProperty, "MutedBrush");
+        modePill.Child = modeTb;
+        Grid.SetColumn(modePill, 0);
+        metaGrid.Children.Add(modePill);
+
+        var sumTb = new TextBlock
+        {
+            FontSize = 10.5,
+            TextTrimming = TextTrimming.CharacterEllipsis,
+            VerticalAlignment = VerticalAlignment.Center,
+        };
+        sumTb.SetResourceReference(TextBlock.FontFamilyProperty, "MonoFont");
+        sumTb.SetResourceReference(TextBlock.ForegroundProperty, "MutedBrush");
+        Grid.SetColumn(sumTb, 1);
+        metaGrid.Children.Add(sumTb);
+
+        body.Children.Add(metaGrid);
+        row.Children.Add(body);
+        card.Child = row;
+
+        var cv = new TemplateCardView
+        {
+            Template = t,
+            Card = card,
+            Switch = sw,
+            NameTb = nameTb,
+            FmtPill = fmtPill,
+            FmtTb = fmtTb,
+            ModeTb = modeTb,
+            SumTb = sumTb,
+        };
+
+        void OnSwitchToggled(object? _, RoutedEventArgs args)
+        {
+            args.Handled = true;
+            if (_syncingUi || cv.SyncingSwitch) return;
+            t.Enabled = sw.IsChecked == true;
+            sw.ToolTip = t.Enabled ? "停用并行仲裁" : "启用并行仲裁";
+            if (ReferenceEquals(t, Current))
             {
-                Style = (Style)FindResource("ToggleSwitchXsStyle"),
-                IsChecked = t.Enabled,
-                VerticalAlignment = VerticalAlignment.Center,
-                ToolTip = t.Enabled ? "停用并行仲裁" : "启用并行仲裁",
+                _syncingUi = true;
+                try { EnableSwitch.IsChecked = t.Enabled; }
+                finally { _syncingUi = false; }
+            }
+            _vm.SaveTemplates();
+            _vm.RebuildParser();
+            RaiseTemplatesChangedSafe();
+            SetFooterStatus($"模板「{t.Name}」已{(t.Enabled ? "启用" : "停用")}并行仲裁", isError: false);
+        }
+        sw.Checked += OnSwitchToggled;
+        sw.Unchecked += OnSwitchToggled;
+
+        card.MouseEnter += (_, _) =>
+        {
+            cv.IsHovered = true;
+            ApplyCardSelectionVisuals(cv, cv.IsSelected, force: true);
+        };
+        card.MouseLeave += (_, _) =>
+        {
+            cv.IsHovered = false;
+            ApplyCardSelectionVisuals(cv, cv.IsSelected, force: true);
+        };
+        card.MouseLeftButtonDown += (_, args) =>
+        {
+            if (args.OriginalSource is DependencyObject dep)
+            {
+                for (var node = dep; node is not null && !ReferenceEquals(node, card); node = VisualTreeHelper.GetParent(node))
+                {
+                    if (ReferenceEquals(node, sw)) return;
+                }
+            }
+            args.Handled = true;
+            card.Focus();
+            SelectTemplateFromPanel(t);
+        };
+        card.KeyDown += (_, args) =>
+        {
+            if (_templateCards.Count == 0) return;
+            int idx = _templateCards.IndexOf(cv);
+            if (idx < 0) return;
+
+            int nextIdx = args.Key switch
+            {
+                Key.Up => Math.Max(0, idx - 1),
+                Key.Down => Math.Min(_templateCards.Count - 1, idx + 1),
+                Key.Home => 0,
+                Key.End => _templateCards.Count - 1,
+                _ => -1,
             };
-            sw.PreviewMouseLeftButtonDown += (_, args) => args.Handled = false;
-            sw.Click += (_, args) =>
+            if (nextIdx >= 0)
             {
                 args.Handled = true;
-                t.Enabled = sw.IsChecked == true;
-                if (ReferenceEquals(t, Current))
-                {
-                    _syncingUi = true;
-                    try { EnableSwitch.IsChecked = t.Enabled; }
-                    finally { _syncingUi = false; }
-                }
-                _vm.SaveTemplates();
-                _vm.RebuildParser();
-                RaiseTemplatesChangedSafe();
-                SetFooterStatus($"模板「{t.Name}」已{(t.Enabled ? "启用" : "停用")}并行仲裁", isError: false);
-            };
-            Grid.SetColumn(sw, 0);
-            row.Children.Add(sw);
-
-            var body = new StackPanel();
-            Grid.SetColumn(body, 2);
-
-            var topGrid = new Grid();
-            topGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-            topGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-
-            var nameTb = new TextBlock
+                var target = _templateCards[nextIdx];
+                target.Card.Focus();
+                target.Card.BringIntoView();
+                SelectTemplateFromPanel(target.Template);
+                return;
+            }
+            if (args.Key is Key.Enter or Key.Space && ReferenceEquals(args.OriginalSource, card))
             {
-                Text = string.IsNullOrWhiteSpace(t.Name) ? "未命名协议" : t.Name,
-                FontWeight = selected ? FontWeights.SemiBold : FontWeights.Medium,
-                FontSize = 12.5,
-                TextTrimming = TextTrimming.CharacterEllipsis,
-                VerticalAlignment = VerticalAlignment.Center,
-            };
-            nameTb.SetResourceReference(TextBlock.ForegroundProperty, selected ? "TintTextBrush" : "TextBrush");
-            Grid.SetColumn(nameTb, 0);
-            topGrid.Children.Add(nameTb);
+                args.Handled = true;
+                SelectTemplateFromPanel(t);
+            }
+        };
 
-            bool isAscii = string.Equals(t.Format, "ascii", StringComparison.OrdinalIgnoreCase);
-            var fmtPill = new Border
+        return cv;
+    }
+
+    private static void UpdateTemplateCard(TemplateCardView cv, bool selected, bool silentSwitchSync, bool forceVisuals)
+    {
+        var t = cv.Template;
+
+        if ((cv.Switch.IsChecked == true) != t.Enabled)
+        {
+            cv.SyncingSwitch = true;
+            try
             {
-                CornerRadius = new CornerRadius(5),
-                Padding = new Thickness(5, 1, 5, 1),
-                Margin = new Thickness(5, 0, 0, 0),
-                VerticalAlignment = VerticalAlignment.Center,
-            };
-            fmtPill.SetResourceReference(Border.BackgroundProperty, isAscii ? "OkBgBrush" : "TintBgBrush");
-            var fmtTb = new TextBlock
+                if (silentSwitchSync)
+                    ToggleSwitchBehavior.SetCheckedImmediate(cv.Switch, t.Enabled);
+                else
+                    cv.Switch.IsChecked = t.Enabled;
+            }
+            finally
             {
-                Text = isAscii ? "ASCII" : "BIN",
-                FontSize = 9.5,
-                FontWeight = FontWeights.Bold,
-            };
-            fmtTb.SetResourceReference(TextBlock.ForegroundProperty, isAscii ? "OkBrush" : "TintTextBrush");
-            fmtPill.Child = fmtTb;
-            Grid.SetColumn(fmtPill, 1);
-            topGrid.Children.Add(fmtPill);
+                cv.SyncingSwitch = false;
+            }
+        }
 
-            body.Children.Add(topGrid);
+        string tip = t.Enabled ? "停用并行仲裁" : "启用并行仲裁";
+        if (!Equals(cv.Switch.ToolTip, tip))
+            cv.Switch.ToolTip = tip;
 
-            var metaGrid = new Grid { Margin = new Thickness(0, 3, 0, 0) };
-            metaGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-            metaGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        string name = string.IsNullOrWhiteSpace(t.Name) ? "未命名协议" : t.Name;
+        if (cv.NameTb.Text != name)
+            cv.NameTb.Text = name;
 
-            var modePill = new Border
-            {
-                CornerRadius = new CornerRadius(4),
-                Padding = new Thickness(5, 1, 5, 1),
-                Margin = new Thickness(0, 0, 5, 0),
-                VerticalAlignment = VerticalAlignment.Center,
-            };
-            modePill.SetResourceReference(Border.BackgroundProperty, "FillBrush");
-            var modeTb = new TextBlock
-            {
-                Text = FormatModeShort(t),
-                FontSize = 10,
-            };
-            modeTb.SetResourceReference(TextBlock.ForegroundProperty, "MutedBrush");
-            modePill.Child = modeTb;
-            Grid.SetColumn(modePill, 0);
-            metaGrid.Children.Add(modePill);
+        bool isAscii = string.Equals(t.Format, "ascii", StringComparison.OrdinalIgnoreCase);
+        if (forceVisuals || cv.IsAscii != isAscii)
+        {
+            cv.IsAscii = isAscii;
+            cv.FmtPill.SetResourceReference(Border.BackgroundProperty, isAscii ? "OkBgBrush" : "TintBgBrush");
+            cv.FmtTb.Text = isAscii ? "ASCII" : "BIN";
+            cv.FmtTb.SetResourceReference(TextBlock.ForegroundProperty, isAscii ? "OkBrush" : "TintTextBrush");
+        }
 
-            var sumTb = new TextBlock
-            {
-                Text = $"{(string.IsNullOrWhiteSpace(t.Header) ? "无帧头" : t.Header.Trim())} · {ChecksumShort(t.Checksum)}",
-                FontSize = 10.5,
-                TextTrimming = TextTrimming.CharacterEllipsis,
-                VerticalAlignment = VerticalAlignment.Center,
-            };
-            sumTb.SetResourceReference(TextBlock.FontFamilyProperty, "MonoFont");
-            sumTb.SetResourceReference(TextBlock.ForegroundProperty, "MutedBrush");
-            Grid.SetColumn(sumTb, 1);
-            metaGrid.Children.Add(sumTb);
+        string modeText = FormatModeShort(t);
+        if (cv.ModeTb.Text != modeText)
+            cv.ModeTb.Text = modeText;
 
-            body.Children.Add(metaGrid);
-            row.Children.Add(body);
-            card.Child = row;
+        string sumText = $"{(string.IsNullOrWhiteSpace(t.Header) ? "无帧头" : t.Header.Trim())} · {ChecksumShort(t.Checksum)}";
+        if (cv.SumTb.Text != sumText)
+            cv.SumTb.Text = sumText;
 
-            card.MouseLeftButtonDown += (_, _) =>
-            {
-                if (!ReferenceEquals(_vm.SelectedTemplate, t))
-                {
-                    _vm.SelectedTemplate = t;
-                    RenderAll(resetTestInput: true);
-                }
-            };
+        ApplyCardSelectionVisuals(cv, selected, force: forceVisuals);
+    }
 
-            TemplateListHost.Children.Add(card);
+    private static void ApplyCardSelectionVisuals(TemplateCardView cv, bool selected, bool force)
+    {
+        if (!force && cv.IsSelected == selected) return;
+        cv.IsSelected = selected;
+
+        if (selected)
+        {
+            cv.Card.SetResourceReference(Border.BackgroundProperty, "TintBgBrush");
+            cv.Card.SetResourceReference(Border.BorderBrushProperty, "AccentBrush");
+            cv.NameTb.SetResourceReference(TextBlock.ForegroundProperty, "TintTextBrush");
+        }
+        else
+        {
+            if (cv.IsHovered)
+                cv.Card.SetResourceReference(Border.BackgroundProperty, "FillBrush");
+            else
+                cv.Card.Background = Brushes.Transparent;
+            cv.Card.BorderBrush = Brushes.Transparent;
+            cv.NameTb.SetResourceReference(TextBlock.ForegroundProperty, "TextBrush");
         }
     }
 
@@ -1488,8 +1685,9 @@ public partial class TemplateViewPanel : UserControl, IDisposable
         };
         t.SampleHex = SafeBuildSampleHex(t);
         _vm.Templates.Add(t);
-        _vm.SelectedTemplate = t;
+        SetSelectedTemplateSilently(t);
         RenderAll(resetTestInput: true);
+        _templateCards.LastOrDefault()?.Card.BringIntoView();
         RaiseTemplatesChangedSafe();
         SetFooterStatus($"已新增模板「{t.Name}」", isError: false);
     }
@@ -1502,8 +1700,9 @@ public partial class TemplateViewPanel : UserControl, IDisposable
         if (copy is null) return;
         copy.Name = $"{Current.Name} 副本";
         _vm.Templates.Add(copy);
-        _vm.SelectedTemplate = copy;
+        SetSelectedTemplateSilently(copy);
         RenderAll(resetTestInput: true);
+        _templateCards.LastOrDefault()?.Card.BringIntoView();
         RaiseTemplatesChangedSafe();
         SetFooterStatus($"已复制模板「{copy.Name}」", isError: false);
     }
@@ -1519,7 +1718,7 @@ public partial class TemplateViewPanel : UserControl, IDisposable
         int idx = _vm.Templates.IndexOf(Current);
         string name = Current.Name;
         _vm.Templates.Remove(Current);
-        _vm.SelectedTemplate = _vm.Templates[Math.Max(0, idx - 1)];
+        SetSelectedTemplateSilently(_vm.Templates[Math.Max(0, idx - 1)]);
         RenderAll(resetTestInput: true);
         RaiseTemplatesChangedSafe();
         SetFooterStatus($"已删除模板「{name}」", isError: false);
@@ -1539,7 +1738,9 @@ public partial class TemplateViewPanel : UserControl, IDisposable
         Current.Enabled = EnableSwitch.IsChecked == true;
         _vm.SaveTemplates();
         _vm.RebuildParser();
-        NotifyLiveSync();
+        SyncTemplateList(silentSwitchSync: false);
+        RaiseTemplatesChangedSafe();
+        SetFooterStatus($"模板「{Current.Name}」已{(Current.Enabled ? "启用" : "停用")}并行仲裁", isError: false);
     }
 
     private void NameInput_TextChanged(object sender, TextChangedEventArgs e)
@@ -1727,7 +1928,7 @@ public partial class TemplateViewPanel : UserControl, IDisposable
             }
             catch (FormatException ex)
             {
-                _vm.SelectedTemplate = t;
+                SetSelectedTemplateSilently(t);
                 RenderAll(resetTestInput: true);
                 SetFooterStatus($"模板「{t.Name}」校验失败：{ex.Message}", isError: true);
                 PulseElement(SecBoundary, isSection: true);
@@ -1930,4 +2131,55 @@ public partial class TemplateViewPanel : UserControl, IDisposable
         "data" => "载荷 Payload",
         _ => kind,
     };
+
+    private sealed class TemplateCardBorder : Border
+    {
+        private readonly Func<string> _getLabel;
+        private readonly Action _onInvoke;
+
+        public TemplateCardBorder(Func<string> getLabel, Action onInvoke)
+        {
+            _getLabel = getLabel;
+            _onInvoke = onInvoke;
+        }
+
+        internal string Label => _getLabel();
+
+        internal void InvokeFromAutomation()
+        {
+            if (Dispatcher.CheckAccess())
+                _onInvoke();
+            else
+                Dispatcher.Invoke(_onInvoke);
+        }
+
+        protected override AutomationPeer OnCreateAutomationPeer()
+            => new TemplateCardAutomationPeer(this);
+    }
+
+    private sealed class TemplateCardAutomationPeer : FrameworkElementAutomationPeer, IInvokeProvider
+    {
+        public TemplateCardAutomationPeer(TemplateCardBorder owner) : base(owner) { }
+
+        protected override AutomationControlType GetAutomationControlTypeCore()
+            => AutomationControlType.ListItem;
+
+        protected override string GetClassNameCore() => "TemplateCard";
+
+        protected override string GetNameCore()
+            => ((TemplateCardBorder)Owner).Label;
+
+        protected override bool IsControlElementCore() => true;
+
+        protected override bool IsContentElementCore() => true;
+
+        public override object? GetPattern(PatternInterface patternInterface)
+            => patternInterface == PatternInterface.Invoke ? this : base.GetPattern(patternInterface);
+
+        public void Invoke()
+        {
+            if (!IsEnabled()) return;
+            ((TemplateCardBorder)Owner).InvokeFromAutomation();
+        }
+    }
 }

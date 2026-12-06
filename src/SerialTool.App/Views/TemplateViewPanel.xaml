@@ -74,8 +74,10 @@
                         </Grid>
                     </Border>
 
-                    <ScrollViewer Grid.Row="1" VerticalScrollBarVisibility="Auto"
+                    <ScrollViewer x:Name="TemplateListScroll" Grid.Row="1"
+                                  VerticalScrollBarVisibility="Auto"
                                   HorizontalScrollBarVisibility="Disabled"
+                                  Focusable="False"
                                   Padding="7,7,7,8">
                         <StackPanel x:Name="TemplateListHost"/>
                     </ScrollViewer>
@@ -86,6 +88,7 @@
             <ScrollViewer x:Name="MainScroll" Grid.Column="2"
                           VerticalScrollBarVisibility="Auto"
                           HorizontalScrollBarVisibility="Disabled"
+                          Focusable="False"
                           Padding="0,0,2,0">
                 <StackPanel>
 

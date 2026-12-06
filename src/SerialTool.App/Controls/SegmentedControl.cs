@@ -130,6 +130,7 @@ public sealed class SegmentedControl : ContentControl
     private readonly Grid _itemsHost;
     private readonly List<SegmentSlot> _slots = new();
     private bool _isAnimating;
+    private bool _suppressNextThumbAnim;
     private int? _pendingFromIndex;
     private double _lastHostWidth = -1;
 
@@ -256,6 +257,25 @@ public sealed class SegmentedControl : ContentControl
     public FrameworkElement? GetSegmentElement(int index)
         => index >= 0 && index < _slots.Count ? _slots[index].ButtonBorder : null;
 
+    /// <summary>静默设置选中项并立即落位滑块（用于切换不同模板/文档的表单回填，避免伪交互滑块弹动）。</summary>
+    public void SetSelectedIndexImmediate(int index)
+    {
+        if (SelectedIndex == index)
+        {
+            PositionThumb(animate: false);
+            return;
+        }
+        _suppressNextThumbAnim = true;
+        try
+        {
+            SelectedIndex = index;
+        }
+        finally
+        {
+            _suppressNextThumbAnim = false;
+        }
+    }
+
     private static void OnItemsSourceChanged(DependencyObject d, DependencyPropertyChangedEventArgs e)
     {
         if (d is not SegmentedControl seg) return;
@@ -272,7 +292,7 @@ public sealed class SegmentedControl : ContentControl
     {
         if (d is not SegmentedControl seg) return;
         seg.UpdateSlotStates();
-        seg.PositionThumb(animate: seg.IsLoaded && seg._innerGrid.ActualWidth > 1);
+        seg.PositionThumb(animate: !seg._suppressNextThumbAnim && seg.IsLoaded && seg._innerGrid.ActualWidth > 1);
         seg.SelectionChanged?.Invoke(seg, (int)e.NewValue);
     }
 
