@@ -40,7 +40,7 @@
         <!-- 非调试视图时的紧凑主连接 / 日志录制指示胶囊 -->
         <Style x:Key="CrossViewLinkPillStyle" TargetType="Button">
             <Setter Property="Height" Value="26"/>
-            <Setter Property="MinWidth" Value="0"/>
+            <Setter Property="MinWidth" Value="32"/>
             <Setter Property="MinHeight" Value="26"/>
             <Setter Property="Padding" Value="9,0"/>
             <Setter Property="Background" Value="{DynamicResource FillBrush}"/>
@@ -82,13 +82,14 @@
             BorderThickness="0,0,0,1"
             SnapsToDevicePixels="True"
             MouseLeftButtonDown="TitleBar_MouseLeftButtonDown">
-        <Grid Margin="12,0,10,0">
+        <Grid x:Name="TitleBarRootGrid" Margin="12,0,10,0">
             <!-- 左侧：定稿 S1 单线条双向流「S」图标 + 恒定品牌标题（四窗不跳变） -->
             <StackPanel x:Name="BrandStack"
                         Orientation="Horizontal"
                         HorizontalAlignment="Left"
                         VerticalAlignment="Center"
-                        IsHitTestVisible="False">
+                        IsHitTestVisible="False"
+                        SizeChanged="TitleBarElement_SizeChanged">
                 <Viewbox Width="23" Height="23" Margin="0,0,8,0" VerticalAlignment="Center">
                     <Canvas Width="24" Height="24">
                         <Path Data="{StaticResource IcoAppS1}"
@@ -119,7 +120,7 @@
                            VerticalAlignment="Center"/>
             </StackPanel>
 
-            <!-- 正中（绝对 50% 居中覆盖，绝不随左右控件宽度偏移）：紧凑对称两字四窗切换器（高 29.5px，上下各留 6.75px 呼吸空间） -->
+            <!-- 正中（常规/宽窗严格 50% 居中；窄窗非对称空隙自适应平滑左移避让，零重叠）：紧凑对称两字四窗切换器（高 29.5px，上下各留 6.75px 呼吸空间） -->
             <ctl:SegmentedControl x:Name="WinSwitcher"
                                   HorizontalAlignment="Center"
                                   VerticalAlignment="Center"
@@ -128,13 +129,19 @@
                                   ItemMinWidth="68"
                                   ItemPadding="11,0"
                                   CornerRadius="10"
-                                  shell:WindowChrome.IsHitTestVisibleInChrome="True"/>
+                                  SizeChanged="TitleBarElement_SizeChanged"
+                                  shell:WindowChrome.IsHitTestVisibleInChrome="True">
+                <ctl:SegmentedControl.RenderTransform>
+                    <TranslateTransform x:Name="WinSwitcherTranslate" X="0"/>
+                </ctl:SegmentedControl.RenderTransform>
+            </ctl:SegmentedControl>
 
             <!-- 右侧：跨视图主连接指示胶囊 + 扩展区（主窗「发送工具」及后台任务微角标） + 常驻调色盘按钮 + 窗口控制按钮 -->
             <StackPanel x:Name="RightCommandsStack"
                         Orientation="Horizontal"
                         HorizontalAlignment="Right"
                         VerticalAlignment="Center"
+                        SizeChanged="RightCommandsStack_SizeChanged"
                         shell:WindowChrome.IsHitTestVisibleInChrome="True">
                 <!-- 仅非调试视图且主连接已打开或日志录制中显示，点击直达「调试」视图 -->
                 <Button x:Name="CrossViewLinkBtn"
@@ -142,6 +149,7 @@
                         Margin="0,0,6,0"
                         VerticalAlignment="Center"
                         ToolTip="点击切回「调试」主视图查看连接与日志状态"
+                        IsVisibleChanged="CrossViewLinkBtn_IsVisibleChanged"
                         Click="CrossViewLinkBtn_Click">
                     <Button.Style>
                         <Style TargetType="Button" BasedOn="{StaticResource CrossViewLinkPillStyle}">
@@ -164,29 +172,66 @@
                             </Style.Triggers>
                         </Style>
                     </Button.Style>
-                    <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
-                        <Border Width="7" Height="7" CornerRadius="3.5"
+                    <StackPanel x:Name="CrossViewContentStack" Orientation="Horizontal" VerticalAlignment="Center">
+                        <Border x:Name="CrossViewPortDot"
+                                Width="7" Height="7" CornerRadius="3.5"
                                 Background="{DynamicResource OkBrush}"
                                 VerticalAlignment="Center"
-                                Margin="0,0,5,0"
-                                Visibility="{Binding IsPortOpen, Converter={StaticResource BoolToVis}}"/>
-                        <TextBlock Text="{Binding MainLinkBadgeText}"
+                                Visibility="{Binding IsPortOpen, Converter={StaticResource BoolToVis}}">
+                            <Border.Style>
+                                <Style TargetType="Border">
+                                    <Setter Property="Margin" Value="0,0,5,0"/>
+                                    <Style.Triggers>
+                                        <MultiDataTrigger>
+                                            <MultiDataTrigger.Conditions>
+                                                <Condition Binding="{Binding IsCrossViewCompact, RelativeSource={RelativeSource AncestorType=ctl:AppTitleBar}}" Value="True"/>
+                                                <Condition Binding="{Binding LogEnabled}" Value="False"/>
+                                            </MultiDataTrigger.Conditions>
+                                            <Setter Property="Margin" Value="0"/>
+                                        </MultiDataTrigger>
+                                    </Style.Triggers>
+                                </Style>
+                            </Border.Style>
+                        </Border>
+                        <TextBlock x:Name="CrossViewBadgeText"
+                                   Text="{Binding MainLinkBadgeText}"
                                    FontSize="11.5"
                                    FontWeight="Medium"
                                    Foreground="{DynamicResource TextBrush}"
                                    MaxWidth="128"
                                    TextTrimming="CharacterEllipsis"
-                                   VerticalAlignment="Center"
-                                   Visibility="{Binding MainLinkBadgeText, Converter={StaticResource StringNotEmptyToVis}}"/>
-                        <StackPanel Orientation="Horizontal"
+                                   VerticalAlignment="Center">
+                            <TextBlock.Style>
+                                <Style TargetType="TextBlock">
+                                    <Setter Property="Visibility" Value="{Binding MainLinkBadgeText, Converter={StaticResource StringNotEmptyToVis}}"/>
+                                    <Style.Triggers>
+                                        <DataTrigger Binding="{Binding IsCrossViewCompact, RelativeSource={RelativeSource AncestorType=ctl:AppTitleBar}}" Value="True">
+                                            <Setter Property="Visibility" Value="Collapsed"/>
+                                        </DataTrigger>
+                                    </Style.Triggers>
+                                </Style>
+                            </TextBlock.Style>
+                        </TextBlock>
+                        <StackPanel x:Name="CrossViewRecBadge"
+                                    Orientation="Horizontal"
                                     VerticalAlignment="Center"
-                                    Margin="6,0,0,0"
                                     Visibility="{Binding LogEnabled, Converter={StaticResource BoolToVis}}">
+                            <StackPanel.Style>
+                                <Style TargetType="StackPanel">
+                                    <Setter Property="Margin" Value="6,0,0,0"/>
+                                    <Style.Triggers>
+                                        <DataTrigger Binding="{Binding IsCrossViewCompact, RelativeSource={RelativeSource AncestorType=ctl:AppTitleBar}}" Value="True">
+                                            <Setter Property="Margin" Value="0"/>
+                                        </DataTrigger>
+                                    </Style.Triggers>
+                                </Style>
+                            </StackPanel.Style>
                             <Border Width="6.5" Height="6.5" CornerRadius="3.25"
                                     Background="{DynamicResource DangerBrush}"
                                     VerticalAlignment="Center"
                                     Margin="0,0,3,0"/>
-                            <TextBlock Text="REC"
+                            <TextBlock x:Name="CrossViewRecText"
+                                       Text="REC"
                                        FontSize="10"
                                        FontWeight="SemiBold"
                                        Foreground="{DynamicResource DangerBrush}"
@@ -196,7 +241,8 @@
                 </Button>
 
                 <!-- 扩展区（「发送工具」开关）+ 收起态后台任务运行微角标 -->
-                <Grid Visibility="{Binding ShowExtraContent, RelativeSource={RelativeSource AncestorType=ctl:AppTitleBar}, Converter={StaticResource BoolToVis}}"
+                <Grid x:Name="ExtraHostGrid"
+                      Visibility="{Binding ShowExtraContent, RelativeSource={RelativeSource AncestorType=ctl:AppTitleBar}, Converter={StaticResource BoolToVis}}"
                       VerticalAlignment="Center"
                       Margin="0,0,6,0">
                     <ContentPresenter x:Name="ExtraHost"

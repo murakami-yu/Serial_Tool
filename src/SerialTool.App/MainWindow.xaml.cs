@@ -622,6 +622,16 @@ public partial class MainWindow : Window
             (true, false) => Math.Max(860.0, SidebarExpandedWidth + SidebarGapWidth + centerMin + WindowChromeSafety),
             (false, false) => Math.Max(680.0, SidebarCollapsedWidth + SidebarGapWidth + centerMin + WindowChromeSafety),
         };
+        if (TitleBar is not null)
+        {
+            var frameExtra = WindowState != WindowState.Maximized
+                             && ActualWidth > 1.0
+                             && TitleBar.ActualWidth > 1.0
+                             && ActualWidth >= TitleBar.ActualWidth
+                ? Math.Clamp(ActualWidth - TitleBar.ActualWidth, 0.0, 24.0)
+                : 16.0;
+            targetMin = Math.Max(targetMin, Math.Ceiling(TitleBar.GetMinimumRequiredWidth() + frameExtra));
+        }
         if (Math.Abs(MinWidth - targetMin) >= 0.5)
             MinWidth = targetMin;
     }
@@ -808,6 +818,10 @@ public partial class MainWindow : Window
 
         // 「发送工具」按钮仅在调试视图显示
         TitleBar.ShowExtraContent = view == AppWindowKind.Debug;
+        TitleBar.RefreshLayout();
+        UpdateDynamicMinWidth();
+        if (view == AppWindowKind.Debug)
+            UpdateStatusBarLayout();
         ApplyActiveViewBackground(view);
 
         var prevView = _displayedView;
@@ -957,6 +971,7 @@ public partial class MainWindow : Window
                     _lastTxLineEndingWidth = TxLineEndingInner.ActualWidth;
                 RefreshCenterColumnConstraints();
                 UpdateSendHeaderHint();
+                UpdateStatusBarLayout();
             }, DispatcherPriority.Loaded);
         }
     }
@@ -2918,6 +2933,178 @@ public partial class MainWindow : Window
             if (TxShortcutHint.Visibility != Visibility.Collapsed)
                 TxShortcutHint.Visibility = Visibility.Collapsed;
         }
+    }
+
+    private double _cachedStatTxWidth = 54.0;
+    private double _cachedStatRateWidth = 82.0;
+    private double _cachedStatFrameWidth = 96.0;
+    private double _cachedStatElapsedWidth = 84.0;
+    private bool _updatingStatusBar;
+
+    private void StatusBarBorder_SizeChanged(object sender, SizeChangedEventArgs e)
+    {
+        if (e.WidthChanged)
+            UpdateStatusBarLayout();
+    }
+
+    private void StatusBarGrid_SizeChanged(object sender, SizeChangedEventArgs e)
+    {
+        if (e.WidthChanged)
+            UpdateStatusBarLayout();
+    }
+
+    private void StatusStatsStack_SizeChanged(object sender, SizeChangedEventArgs e)
+    {
+        if (e.WidthChanged)
+            UpdateStatusBarLayout();
+    }
+
+    private void StatusBarItem_SizeChanged(object sender, SizeChangedEventArgs e)
+    {
+        if (e.WidthChanged)
+            UpdateStatusBarLayout();
+    }
+
+    private void StatElapsedItem_IsVisibleChanged(object sender, DependencyPropertyChangedEventArgs e)
+    {
+        UpdateStatusBarLayout();
+    }
+
+    private void UpdateStatusBarLayout()
+    {
+        if (_updatingStatusBar || StatusBarBorder is null || StatusBarGrid is null || StatusStatsStack is null)
+            return;
+
+        var outerW = StatusBarBorder.ActualWidth;
+        if (outerW <= 1.0)
+            return;
+
+        var innerW = Math.Max(0.0, outerW - StatusBarBorder.Padding.Left - StatusBarBorder.Padding.Right);
+        if (innerW <= 1.0)
+            return;
+
+        _updatingStatusBar = true;
+        try
+        {
+            if (StatTxItem.Visibility == Visibility.Visible && StatTxItem.ActualWidth > 1.0)
+                _cachedStatTxWidth = StatTxItem.ActualWidth;
+            if (StatRateItem.Visibility == Visibility.Visible && StatRateItem.ActualWidth > 1.0)
+                _cachedStatRateWidth = StatRateItem.ActualWidth;
+            if (StatFrameItem.Visibility == Visibility.Visible && StatFrameItem.ActualWidth > 1.0)
+                _cachedStatFrameWidth = StatFrameItem.ActualWidth;
+            if (StatElapsedHost.Visibility == Visibility.Visible
+                && StatElapsedItem.Visibility == Visibility.Visible
+                && StatElapsedItem.ActualWidth > 1.0)
+            {
+                _cachedStatElapsedWidth = StatElapsedItem.ActualWidth;
+            }
+
+            var rxW = StatRxItem.ActualWidth > 1.0 ? StatRxItem.ActualWidth : 54.0;
+            var txW = _cachedStatTxWidth;
+            var rateW = _cachedStatRateWidth;
+            var frameW = _cachedStatFrameWidth;
+            var hasElapsedData = StatElapsedItem.Visibility == Visibility.Visible;
+            var elapsedW = hasElapsedData ? _cachedStatElapsedWidth : 0.0;
+
+            // Col 0 保留 MinWidth="108"，再留 2 DIP 像素舍入安全余量，确保 StatusStatsStack 右缘绝不越过 innerW
+            var availStatsW = Math.Max(0.0, innerW - 108.0 - 2.0);
+
+            const double hysteresis = 4.0;
+            var txHyst = StatTxItem.Visibility == Visibility.Collapsed ? hysteresis : 0.0;
+            var rateHyst = StatRateItem.Visibility == Visibility.Collapsed ? hysteresis : 0.0;
+            var frameHyst = StatFrameItem.Visibility == Visibility.Collapsed ? hysteresis : 0.0;
+            var elHyst = hasElapsedData && StatElapsedHost.Visibility == Visibility.Collapsed ? hysteresis : 0.0;
+
+            var fullW = rxW + 12.0 + txW + 12.0 + rateW + 12.0 + frameW + (hasElapsedData ? 12.0 + elapsedW : 0.0)
+                        + txHyst + rateHyst + frameHyst + elHyst;
+            var tightAllW = rxW + 8.0 + txW + 8.0 + rateW + 8.0 + frameW + (hasElapsedData ? 8.0 + elapsedW : 0.0)
+                            + txHyst + rateHyst + frameHyst + elHyst;
+            var noFrameW = rxW + 8.0 + txW + 8.0 + rateW + (hasElapsedData ? 8.0 + elapsedW : 0.0)
+                           + txHyst + rateHyst + elHyst;
+            var noRateW = rxW + 8.0 + txW + (hasElapsedData ? 8.0 + elapsedW : 0.0)
+                          + txHyst + elHyst;
+            var noElapsedW = rxW + 8.0 + txW + txHyst;
+
+            bool showTx = true;
+            bool showRate = true;
+            bool showFrame = true;
+            bool showElapsed = hasElapsedData;
+            double gap = 12.0;
+
+            if (fullW <= availStatsW)
+            {
+                gap = 12.0;
+            }
+            else if (tightAllW <= availStatsW)
+            {
+                gap = 8.0;
+            }
+            else if (noFrameW <= availStatsW)
+            {
+                gap = 8.0;
+                showFrame = false;
+            }
+            else if (noRateW <= availStatsW)
+            {
+                gap = 8.0;
+                showFrame = false;
+                showRate = false;
+            }
+            else if (noElapsedW <= availStatsW)
+            {
+                gap = 8.0;
+                showFrame = false;
+                showRate = false;
+                showElapsed = false;
+            }
+            else
+            {
+                gap = 8.0;
+                showFrame = false;
+                showRate = false;
+                showElapsed = false;
+                showTx = false;
+            }
+
+            var targetTxVis = showTx ? Visibility.Visible : Visibility.Collapsed;
+            var targetRateVis = showRate ? Visibility.Visible : Visibility.Collapsed;
+            var targetFrameVis = showFrame ? Visibility.Visible : Visibility.Collapsed;
+            var targetElapsedHostVis = showElapsed ? Visibility.Visible : Visibility.Collapsed;
+
+            if (StatTxItem.Visibility != targetTxVis)
+                StatTxItem.Visibility = targetTxVis;
+            if (StatRateItem.Visibility != targetRateVis)
+                StatRateItem.Visibility = targetRateVis;
+            if (StatFrameItem.Visibility != targetFrameVis)
+                StatFrameItem.Visibility = targetFrameVis;
+            if (StatElapsedHost.Visibility != targetElapsedHostVis)
+                StatElapsedHost.Visibility = targetElapsedHostVis;
+
+            SetRightMarginIfNeeded(StatRxItem, showTx || showRate || showFrame || showElapsed ? gap : 0.0);
+            SetRightMarginIfNeeded(StatTxItem, showRate || showFrame || showElapsed ? gap : 0.0);
+            SetRightMarginIfNeeded(StatRateItem, showFrame || showElapsed ? gap : 0.0);
+            SetRightMarginIfNeeded(StatFrameItem, showElapsed ? gap : 0.0);
+
+            if (!showFrame || !showRate || (hasElapsedData && !showElapsed) || !showTx)
+            {
+                if (DataContext is MainViewModel vm)
+                    StatusStatsStack.ToolTip = $"RX {vm.RxCount} B · TX {vm.TxCount} B · 速率 {vm.RxRateText} · 帧 {vm.FrameOkCount} ✓ / {vm.FrameErrCount} ✗{(string.IsNullOrEmpty(vm.ElapsedText) ? string.Empty : $" · 时长 {vm.ElapsedText}")}";
+            }
+            else if (StatusStatsStack.ToolTip is not null)
+            {
+                StatusStatsStack.ToolTip = null;
+            }
+        }
+        finally
+        {
+            _updatingStatusBar = false;
+        }
+    }
+
+    private static void SetRightMarginIfNeeded(FrameworkElement el, double right)
+    {
+        if (Math.Abs(el.Margin.Right - right) >= 0.1)
+            el.Margin = new Thickness(0, 0, right, 0);
     }
 
     private double ActiveSidebarTotalWidth()

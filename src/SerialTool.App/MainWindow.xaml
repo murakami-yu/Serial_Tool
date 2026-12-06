@@ -2925,62 +2925,77 @@
                 </Border>
             </Grid>
 
-            <!-- ==================== 底栏（30px 调试状态条） ==================== -->
-            <Border Grid.Row="1" Height="30"
+            <!-- ==================== 底栏（30px 调试状态条：零期望宽宿主隔离长路径与大统计，杜绝反向撑大父容器） ==================== -->
+            <Border x:Name="StatusBarBorder" Grid.Row="1" Height="30"
                     Background="{DynamicResource BarBgBrush}"
                     BorderBrush="{DynamicResource SeparatorBrush}"
                     BorderThickness="0,1,0,0"
-                    Padding="12,0">
-                <Grid>
-                    <Grid.ColumnDefinitions>
-                        <ColumnDefinition Width="*"/>
-                        <ColumnDefinition Width="Auto"/>
-                    </Grid.ColumnDefinitions>
-
-                    <Grid Grid.Column="0" VerticalAlignment="Center" Margin="0,0,12,0">
+                    Padding="12,0"
+                    ClipToBounds="True"
+                    SizeChanged="StatusBarBorder_SizeChanged">
+                <ctl:ZeroWidthDecorator ClipToBounds="True">
+                    <Grid x:Name="StatusBarGrid" SizeChanged="StatusBarGrid_SizeChanged">
                         <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*" MinWidth="108"/>
                             <ColumnDefinition Width="Auto"/>
-                            <ColumnDefinition Width="*"/>
                         </Grid.ColumnDefinitions>
-                        <Ellipse Grid.Column="0" Style="{StaticResource StatusDot}" ctl:UiProps.IsLive="{Binding IsPortOpen}" Margin="0,0,7,0"/>
-                        <TextBlock Grid.Column="1" Text="{Binding StatusText}" ToolTip="{Binding StatusText}"
-                                   FontSize="11.5"
-                                   Foreground="{DynamicResource TextBrush}"
-                                   VerticalAlignment="Center"
-                                   TextTrimming="CharacterEllipsis"
-                                   TextWrapping="NoWrap"/>
-                    </Grid>
 
-                    <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center" HorizontalAlignment="Right"
-                                TextElement.FontFamily="{DynamicResource MonoFont}" TextElement.FontSize="11.5">
-                        <StackPanel Orientation="Horizontal" VerticalAlignment="Center" Margin="0,0,12,0">
-                            <TextBlock Text="RX " Foreground="{DynamicResource MutedBrush}"/>
-                            <TextBlock Text="{Binding RxCount, Mode=OneWay}" Foreground="{DynamicResource TextBrush}"/>
-                            <TextBlock Text=" B" Foreground="{DynamicResource MutedBrush}"/>
+                        <Grid Grid.Column="0" VerticalAlignment="Center" Margin="0,0,12,0" ClipToBounds="True">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="Auto"/>
+                                <ColumnDefinition Width="*"/>
+                            </Grid.ColumnDefinitions>
+                            <Ellipse Grid.Column="0" Style="{StaticResource StatusDot}" ctl:UiProps.IsLive="{Binding IsPortOpen}" Margin="0,0,7,0"/>
+                            <ctl:ZeroWidthDecorator Grid.Column="1" VerticalAlignment="Center">
+                                <TextBlock Text="{Binding StatusText}" ToolTip="{Binding StatusText}"
+                                           FontSize="11.5"
+                                           Foreground="{DynamicResource TextBrush}"
+                                           VerticalAlignment="Center"
+                                           TextTrimming="CharacterEllipsis"
+                                           TextWrapping="NoWrap"/>
+                            </ctl:ZeroWidthDecorator>
+                        </Grid>
+
+                        <StackPanel x:Name="StatusStatsStack" Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center" HorizontalAlignment="Right"
+                                    SizeChanged="StatusStatsStack_SizeChanged"
+                                    TextElement.FontFamily="{DynamicResource MonoFont}" TextElement.FontSize="11.5">
+                            <StackPanel x:Name="StatRxItem" Orientation="Horizontal" VerticalAlignment="Center" Margin="0,0,12,0"
+                                        SizeChanged="StatusBarItem_SizeChanged">
+                                <TextBlock Text="RX " Foreground="{DynamicResource MutedBrush}"/>
+                                <TextBlock Text="{Binding RxCount, Mode=OneWay}" Foreground="{DynamicResource TextBrush}"/>
+                                <TextBlock Text=" B" Foreground="{DynamicResource MutedBrush}"/>
+                            </StackPanel>
+                            <StackPanel x:Name="StatTxItem" Orientation="Horizontal" VerticalAlignment="Center" Margin="0,0,12,0"
+                                        SizeChanged="StatusBarItem_SizeChanged">
+                                <TextBlock Text="TX " Foreground="{DynamicResource MutedBrush}"/>
+                                <TextBlock Text="{Binding TxCount, Mode=OneWay}" Foreground="{DynamicResource TextBrush}"/>
+                                <TextBlock Text=" B" Foreground="{DynamicResource MutedBrush}"/>
+                            </StackPanel>
+                            <StackPanel x:Name="StatRateItem" Orientation="Horizontal" VerticalAlignment="Center" Margin="0,0,12,0"
+                                        SizeChanged="StatusBarItem_SizeChanged">
+                                <TextBlock Text="速率 " Foreground="{DynamicResource MutedBrush}"/>
+                                <TextBlock Text="{Binding RxRateText, Mode=OneWay}" Foreground="{DynamicResource TextBrush}"/>
+                            </StackPanel>
+                            <StackPanel x:Name="StatFrameItem" Orientation="Horizontal" VerticalAlignment="Center" Margin="0,0,12,0"
+                                        SizeChanged="StatusBarItem_SizeChanged">
+                                <TextBlock Text="帧 " Foreground="{DynamicResource MutedBrush}"/>
+                                <TextBlock Text="{Binding FrameOkCount, Mode=OneWay}" Foreground="{DynamicResource OkBrush}"/>
+                                <TextBlock Text=" ✓ / " Foreground="{DynamicResource MutedBrush}"/>
+                                <TextBlock Text="{Binding FrameErrCount, Mode=OneWay}" Foreground="{DynamicResource DangerBrush}"/>
+                                <TextBlock Text=" ✗" Foreground="{DynamicResource MutedBrush}"/>
+                            </StackPanel>
+                            <Border x:Name="StatElapsedHost" VerticalAlignment="Center">
+                                <StackPanel x:Name="StatElapsedItem" Orientation="Horizontal" VerticalAlignment="Center"
+                                            SizeChanged="StatusBarItem_SizeChanged"
+                                            IsVisibleChanged="StatElapsedItem_IsVisibleChanged"
+                                            Visibility="{Binding ElapsedText, Converter={StaticResource StringNotEmptyToVis}}">
+                                    <TextBlock Text="时长 " Foreground="{DynamicResource MutedBrush}"/>
+                                    <TextBlock Text="{Binding ElapsedText, Mode=OneWay}" Foreground="{DynamicResource TextBrush}"/>
+                                </StackPanel>
+                            </Border>
                         </StackPanel>
-                        <StackPanel Orientation="Horizontal" VerticalAlignment="Center" Margin="0,0,12,0">
-                            <TextBlock Text="TX " Foreground="{DynamicResource MutedBrush}"/>
-                            <TextBlock Text="{Binding TxCount, Mode=OneWay}" Foreground="{DynamicResource TextBrush}"/>
-                            <TextBlock Text=" B" Foreground="{DynamicResource MutedBrush}"/>
-                        </StackPanel>
-                        <StackPanel Orientation="Horizontal" VerticalAlignment="Center" Margin="0,0,12,0">
-                            <TextBlock Text="速率 " Foreground="{DynamicResource MutedBrush}"/>
-                            <TextBlock Text="{Binding RxRateText, Mode=OneWay}" Foreground="{DynamicResource TextBrush}"/>
-                        </StackPanel>
-                        <StackPanel Orientation="Horizontal" VerticalAlignment="Center" Margin="0,0,12,0">
-                            <TextBlock Text="帧 " Foreground="{DynamicResource MutedBrush}"/>
-                            <TextBlock Text="{Binding FrameOkCount, Mode=OneWay}" Foreground="{DynamicResource OkBrush}"/>
-                            <TextBlock Text=" ✓ / " Foreground="{DynamicResource MutedBrush}"/>
-                            <TextBlock Text="{Binding FrameErrCount, Mode=OneWay}" Foreground="{DynamicResource DangerBrush}"/>
-                            <TextBlock Text=" ✗" Foreground="{DynamicResource MutedBrush}"/>
-                        </StackPanel>
-                        <StackPanel Orientation="Horizontal" VerticalAlignment="Center"
-                                    Visibility="{Binding ElapsedText, Converter={StaticResource StringNotEmptyToVis}}">
-                            <TextBlock Text="时长 " Foreground="{DynamicResource MutedBrush}"/>
-                            <TextBlock Text="{Binding ElapsedText, Mode=OneWay}" Foreground="{DynamicResource TextBrush}"/>
-                        </StackPanel>
-                    </StackPanel>
-                </Grid>
+                    </Grid>
+                </ctl:ZeroWidthDecorator>
             </Border>
                         </Grid>
                     </AdornerDecorator>

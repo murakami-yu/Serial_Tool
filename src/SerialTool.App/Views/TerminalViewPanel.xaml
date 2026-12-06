@@ -58,7 +58,8 @@
         <Style x:Key="TermLogToggleStyle" TargetType="Button">
             <Setter Property="MinWidth" Value="0"/>
             <Setter Property="MinHeight" Value="30"/>
-            <Setter Property="Padding" Value="11,4"/>
+            <Setter Property="Padding" Value="10,4"/>
+            <Setter Property="FontSize" Value="12"/>
             <Setter Property="Background" Value="{DynamicResource FillBrush}"/>
             <Setter Property="Foreground" Value="{DynamicResource TextBrush}"/>
             <Setter Property="FontWeight" Value="Medium"/>
@@ -128,7 +129,8 @@
         <Style x:Key="TermTsToggleStyle" TargetType="Button">
             <Setter Property="MinWidth" Value="0"/>
             <Setter Property="MinHeight" Value="30"/>
-            <Setter Property="Padding" Value="11,4"/>
+            <Setter Property="Padding" Value="10,4"/>
+            <Setter Property="FontSize" Value="12"/>
             <Setter Property="Background" Value="{DynamicResource FillBrush}"/>
             <Setter Property="Foreground" Value="{DynamicResource TextBrush}"/>
             <Setter Property="FontWeight" Value="Medium"/>
@@ -332,18 +334,33 @@
                     <ColumnDefinition Width="Auto"/>
                 </Grid.ColumnDefinitions>
 
-                <!-- 左侧：已保存会话管理与快速连接组 -->
-                <StackPanel Grid.Column="0" Orientation="Horizontal" VerticalAlignment="Center">
-                    <TextBlock Text="已保存"
+                <!-- 左侧：已保存会话管理与快速连接组（原生多列 Grid + 236px 零高撑宽锚点：宽屏保持 236px，窄屏平滑收缩至 88px 零裁切） -->
+                <Grid x:Name="TermToolbarLeftGrid"
+                      Grid.Column="0"
+                      HorizontalAlignment="Left"
+                      VerticalAlignment="Center">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="Auto"/>
+                        <ColumnDefinition Width="*" MinWidth="88" MaxWidth="236"/>
+                        <ColumnDefinition Width="Auto"/>
+                        <ColumnDefinition Width="Auto"/>
+                        <ColumnDefinition Width="Auto"/>
+                    </Grid.ColumnDefinitions>
+
+                    <TextBlock Grid.Column="0"
+                               Text="已保存"
                                Foreground="{DynamicResource MutedBrush}"
                                FontSize="12"
                                VerticalAlignment="Center"
                                Margin="0,0,7,0"/>
 
-                    <Grid VerticalAlignment="Center">
+                    <Grid Grid.Column="1" VerticalAlignment="Center">
+                        <FrameworkElement Width="236" Height="0" IsHitTestVisible="False"/>
                         <ComboBox x:Name="SavedCombo"
                                   ctl:UiProps.AlignLeft="True"
-                                  Width="236"
+                                  MinWidth="88"
+                                  MaxWidth="236"
+                                  HorizontalAlignment="Stretch"
                                   MinHeight="30"
                                   DisplayMemberPath="Name"
                                   SelectionChanged="SavedCombo_SelectionChanged"
@@ -351,6 +368,7 @@
                                   ToolTip="已保存的会话（Config/terminal_sessions.json）"/>
                         <TextBlock x:Name="SavedComboPlaceholder"
                                    Text="暂无已保存会话"
+                                   FontSize="12"
                                    Foreground="{DynamicResource MutedBrush}"
                                    Opacity="0.62"
                                    Margin="10,0,26,0"
@@ -360,10 +378,12 @@
                     </Grid>
 
                     <Button x:Name="ConnectSavedBtn"
+                            Grid.Column="2"
                             Style="{StaticResource TintedButton}"
                             ctl:UiProps.CornerRadius="9"
+                            FontSize="12"
                             MinHeight="30"
-                            Padding="11,4"
+                            Padding="10,4"
                             Margin="6,0,0,0"
                             Click="ConnectSaved_Click"
                             ToolTip="一键直连本地 / Telnet / RTT 已保存会话（按住 Shift 点击可先编辑参数；SSH 需输入凭据）">
@@ -377,10 +397,12 @@
                     </Button>
 
                     <Button x:Name="SaveCurrentBtn"
+                            Grid.Column="3"
                             Style="{StaticResource SubtleRoundedButton}"
                             ctl:UiProps.CornerRadius="9"
+                            FontSize="12"
                             MinHeight="30"
-                            Padding="11,4"
+                            Padding="10,4"
                             Margin="6,0,0,0"
                             Click="SaveCurrentBtn_Click"
                             ToolTip="将当前活动会话保存到已保存列表（便于下次一键快速连接，凭据不落盘）">
@@ -395,6 +417,7 @@
 
                     <!-- 保存当前会话轻量内联圆角浮层（与新建会话浮层同源） -->
                     <Popup x:Name="SaveSessPopup"
+                           Grid.Column="3"
                            StaysOpen="False"
                            AllowsTransparency="True"
                            PopupAnimation="Fade"
@@ -478,14 +501,15 @@
                     </Popup>
 
                     <Button x:Name="DeleteSavedBtn"
+                            Grid.Column="4"
                             Style="{StaticResource TermDangerIconButtonStyle}"
                             Margin="4,0,0,0"
                             Click="DeleteSaved_Click"
                             ToolTip="删除选中的已保存会话（仅列表项，不影响连接）"/>
-                </StackPanel>
+                </Grid>
 
                 <!-- 右侧：查找 / 日志 / 时间戳 / 导出 统一无边框 9px 圆角工具组 -->
-                <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center" Margin="10,0,0,0">
+                <StackPanel x:Name="TermToolbarRightStack" Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center" Margin="8,0,0,0">
                     <Button x:Name="TermSearchBtn"
                             Style="{StaticResource SubtleRoundedButton}"
                             ctl:UiProps.CornerRadius="9"
@@ -520,8 +544,9 @@
                     <Button x:Name="ExportBtn"
                             Style="{StaticResource SubtleRoundedButton}"
                             ctl:UiProps.CornerRadius="9"
+                            FontSize="12"
                             MinHeight="30"
-                            Padding="11,4"
+                            Padding="10,4"
                             Margin="6,0,0,0"
                             Click="ExportActive_Click"
                             ToolTip="把当前标签终端的全部内容（含滚回）另存为 txt 文件">
@@ -832,8 +857,12 @@
             </Grid.ColumnDefinitions>
 
             <!-- 左侧：实时状态 LED + 当前会话描述 -->
-            <StackPanel Grid.Column="0" Orientation="Horizontal" VerticalAlignment="Center">
-                <Grid Width="15" Height="15" VerticalAlignment="Center" Margin="0,0,6,0">
+            <Grid Grid.Column="0" VerticalAlignment="Center" ClipToBounds="True">
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="Auto"/>
+                    <ColumnDefinition Width="*"/>
+                </Grid.ColumnDefinitions>
+                <Grid Grid.Column="0" Width="15" Height="15" VerticalAlignment="Center" Margin="0,0,6,0">
                     <Ellipse x:Name="StatusLedGlow" Width="15" Height="15"
                              Fill="{DynamicResource LiveGlowBrush}"
                              Visibility="Collapsed"/>
@@ -842,10 +871,12 @@
                              Opacity="0.42"/>
                 </Grid>
                 <TextBlock x:Name="StatusConnText"
+                           Grid.Column="1"
                            Foreground="{DynamicResource TextBrush}"
                            VerticalAlignment="Center"
-                           TextTrimming="CharacterEllipsis"/>
-            </StackPanel>
+                           TextTrimming="CharacterEllipsis"
+                           TextWrapping="NoWrap"/>
+            </Grid>
 
             <!-- 右侧：尺寸 / 编码 / 日志状态 -->
             <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center" Margin="16,0,0,0">
