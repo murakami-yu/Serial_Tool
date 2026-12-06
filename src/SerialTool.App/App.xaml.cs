@@ -22,11 +22,16 @@ public partial class App : Application
         var v = Services.CrashLogger.GetAppVersionString();
         Services.AppLog.Info($"===== 启动 v{v} | {Environment.OSVersion} | {RuntimeInformation.FrameworkDescription}" +
                              $" | PID {Environment.ProcessId} | 基目录 {AppContext.BaseDirectory} =====");
+
+        // 自更新命令行配置与旧版 .old 残留文件静默清理（异步后台执行，零阻塞冷启动）
+        Services.UpdateService.Instance.ConfigureCommandLineArgs(e.Args);
+        Services.UpdateInstaller.HandleStartupCleanup(e.Args, Services.UpdateService.Instance.CurrentVersion);
         Exit += (_, _) =>
         {
             WindowCoordinator.Instance.CloseAllForExit();
             Services.ConfigStorage.FlushAllPending();
             Services.AppLog.Info("正常退出");
+            Services.UpdateService.Instance.CommitPendingUpdateOnProcessExit();
             Services.AppLog.Flush();
         };
         // J-Link 原生层消息（被抑制的 DLL 弹窗文本等，多来自其内部线程）→ 运行日志留痕。

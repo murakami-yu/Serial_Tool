@@ -3040,6 +3040,12 @@
                     </AdornerDecorator>
                 </Border>
             </Grid>
+
+            <!-- ==================== 主窗内嵌顶层在线自更新浮层（跨四视图共享，无 HWND_TOPMOST 跨应用遮挡） ==================== -->
+            <ctl:UpdateFlyout x:Name="UpdateStudio"
+                              Grid.Row="0"
+                              Grid.RowSpan="2"
+                              Panel.ZIndex="120"/>
         </Grid>
     </Border>
 </Window>

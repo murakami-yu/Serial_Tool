@@ -88,6 +88,21 @@ public partial class TerminalViewPanel : UserControl, IDisposable
     /// <summary>当前活动终端是否正处于备用屏幕（vim / less / htop 等全屏 TUI）。</summary>
     public bool IsActiveTerminalAltBuffer => _activeTab?.Session.View.IsAltBuffer == true;
 
+    /// <summary>当前仍在运行中的独立终端会话数量（不含主连接镜像标签、不含未启动的惰性占位页与已断开会话）。</summary>
+    public int ActiveStandaloneSessionCount
+    {
+        get
+        {
+            var count = 0;
+            foreach (var t in _tabs)
+            {
+                if (!t.Session.IsMain && !t.IsLazyPending && !t.Session.IsDisconnected)
+                    count++;
+            }
+            return count;
+        }
+    }
+
     private Window? OwnerWindow => Window.GetWindow(this);
 
     public TerminalViewPanel(MainViewModel vm)

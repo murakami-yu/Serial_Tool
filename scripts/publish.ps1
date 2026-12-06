@@ -2,7 +2,7 @@
 # 产物: dist/v<版本号或标签>/SerialTool_v<版本号或标签>_win-x64.exe (~70MB)
 # 版本目录制（2026-09-19 用户要求）：每次发布新建版本目录，不覆盖历史版本；
 # 同版本号重复发布自动加 _yyyyMMdd_HHmmss 后缀。发新版本 = 先升 csproj <Version>。
-# 可选 -ReleaseLabel（如 "1.6.0-preview"）：仅覆盖输出目录名与 exe 文件名，编译进 exe 内部的程序集版本仍保持 csproj <Version>。
+# 可选 -ReleaseLabel（如 "1.7.0-preview.1"）：覆盖输出目录名、exe 文件名与程序集 InformationalVersion（支持自更新精确比对预发布与正式版）。
 # dist 根部的 SerialTool.App.exe/Config/Logs/RELEASE_NOTES.md 为版本目录制之前的遗留，本脚本不再触碰。
 # 注意: WPF 不支持 PublishTrimmed（会启动失败），勿开启裁剪
 param(
@@ -45,6 +45,8 @@ if ($pkgLabel -ne $version) {
   -p:PublishSingleFile=true `
   -p:EnableCompressionInSingleFile=true `
   -p:IncludeNativeLibrariesForSelfExtract=true `
+  -p:InformationalVersion=$pkgLabel `
+  -p:IncludeSourceRevisionInInformationalVersion=false `
   -o $dest
 if ($LASTEXITCODE -ne 0) { throw "dotnet publish 失败（exit $LASTEXITCODE）" }
 

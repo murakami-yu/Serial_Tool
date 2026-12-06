@@ -1,0 +1,389 @@
+<UserControl x:Class="SerialTool.App.Controls.UpdateFlyout"
+             xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:ctl="clr-namespace:SerialTool.App.Controls"
+             Visibility="Collapsed"
+             Focusable="True"
+             PreviewKeyDown="Flyout_PreviewKeyDown">
+    <!-- 主窗内嵌顶层在线自更新浮层（纯 WPF GPU 硬件合成：无跨应用 HWND_TOPMOST 遮挡、零 UpdateLayeredWindow 软件回读、完整接入主窗无障碍树） -->
+    <Grid x:Name="OverlayRoot">
+        <!-- 全窗透明点击外部即关遮罩层 -->
+        <Border x:Name="DismissBackdrop"
+                Background="Transparent"
+                MouseLeftButtonDown="DismissBackdrop_MouseDown"
+                MouseRightButtonDown="DismissBackdrop_MouseDown"/>
+
+        <!-- 右上角对齐于顶栏「更新」按钮正下方的浮层卡片 -->
+        <Grid x:Name="CardWrap"
+              Width="396"
+              HorizontalAlignment="Right"
+              VerticalAlignment="Top"
+              Margin="12,42,36,12"
+              TextElement.FontSize="13"
+              SnapsToDevicePixels="True">
+            <Grid.RenderTransform>
+                <TranslateTransform x:Name="CardSlideTransform" Y="0"/>
+            </Grid.RenderTransform>
+            <Border CornerRadius="16"
+                    Background="{DynamicResource PopBgBrush}"
+                    Effect="{StaticResource PopupShadow24}"
+                    IsHitTestVisible="False"
+                    SnapsToDevicePixels="True"/>
+            <Border CornerRadius="16"
+                    Background="{DynamicResource PopBgBrush}"
+                    BorderBrush="{DynamicResource BorderBrush}"
+                    BorderThickness="1"
+                    Padding="14"
+                    SnapsToDevicePixels="True">
+                <StackPanel>
+                    <!-- ==================== 顶栏 ==================== -->
+                    <Grid Margin="0,0,0,10">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="Auto"/>
+                            <ColumnDefinition Width="*"/>
+                            <ColumnDefinition Width="Auto"/>
+                        </Grid.ColumnDefinitions>
+                        <ctl:LineIcon Grid.Column="0"
+                                      Data="{StaticResource IcoUpdate}"
+                                      Size="16"
+                                      Foreground="{DynamicResource TintTextBrush}"
+                                      Margin="0,0,7,0"/>
+                        <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
+                            <TextBlock Text="版本与在线更新"
+                                       FontWeight="SemiBold"
+                                       FontSize="13.5"
+                                       Foreground="{DynamicResource TextBrush}"
+                                       VerticalAlignment="Center"/>
+                            <Border Style="{StaticResource PillBadge}" Margin="8,0,0,0" Padding="7,1">
+                                <TextBlock x:Name="CurrentVerBadge"
+                                           Text="v1.7.0"
+                                           FontFamily="{DynamicResource MonoFont}"
+                                           FontSize="11"
+                                           Foreground="{DynamicResource MutedBrush}"/>
+                            </Border>
+                        </StackPanel>
+                        <Button x:Name="ClosePopupBtn"
+                                Grid.Column="2"
+                                AutomationProperties.AutomationId="UpdateCloseBtn"
+                                Style="{StaticResource BorderlessIconButton}"
+                                Width="26" Height="26"
+                                ctl:UiProps.IconData="{StaticResource IcoXmark}"
+                                ctl:UiProps.IconSize="13"
+                                ToolTip="关闭"
+                                Click="Close_Click"/>
+                    </Grid>
+
+                    <!-- ==================== 主状态卡片 ==================== -->
+                    <Border Style="{StaticResource SubCardBorder}" Padding="12,10" Margin="0,0,0,10">
+                        <StackPanel>
+                            <!-- 状态抬头 -->
+                            <Grid x:Name="SummaryHeaderGrid">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="Auto"/>
+                                    <ColumnDefinition Width="*"/>
+                                </Grid.ColumnDefinitions>
+                                <ctl:LineIcon x:Name="StateIcon"
+                                              Grid.Column="0"
+                                              Data="{StaticResource IcoCheckCircle}"
+                                              Size="16"
+                                              Foreground="{DynamicResource OkBrush}"
+                                              VerticalAlignment="Top"
+                                              Margin="0,2,8,0"/>
+                                <StackPanel Grid.Column="1">
+                                    <TextBlock x:Name="HeadlineText"
+                                               AutomationProperties.AutomationId="UpdateHeadlineText"
+                                               Text="当前已是最新版本"
+                                               FontWeight="SemiBold"
+                                               FontSize="12.8"
+                                               Foreground="{DynamicResource TextBrush}"
+                                               TextWrapping="Wrap"/>
+                                    <TextBlock x:Name="SubStatusText"
+                                               AutomationProperties.AutomationId="UpdateSubStatusText"
+                                               Text="尚未检查更新"
+                                               FontSize="11.5"
+                                               Foreground="{DynamicResource MutedBrush}"
+                                               Margin="0,2,0,0"
+                                               TextWrapping="Wrap"/>
+                                </StackPanel>
+                            </Grid>
+
+                            <!-- 检查中细进度条 -->
+                            <ProgressBar x:Name="CheckingBar"
+                                         IsIndeterminate="True"
+                                         Height="3"
+                                         Margin="0,8,0,0"
+                                         Background="{DynamicResource FillBrush}"
+                                         Foreground="{DynamicResource AccentBrush}"
+                                         BorderThickness="0"
+                                         Visibility="Collapsed"/>
+
+                            <!-- 发现新版详情面板 -->
+                            <StackPanel x:Name="ReleaseDetailPanel" Visibility="Collapsed" Margin="0,8,0,0">
+                                <!-- 版本对比胶囊行 -->
+                                <WrapPanel VerticalAlignment="Center" Margin="0,0,0,6">
+                                    <Border Background="{DynamicResource FillBrush}" CornerRadius="6" Padding="6,2" Margin="0,0,5,2">
+                                        <TextBlock x:Name="FromVerChipText"
+                                                   Text="v1.6.0"
+                                                   FontFamily="{DynamicResource MonoFont}"
+                                                   FontSize="11"
+                                                   Foreground="{DynamicResource MutedBrush}"/>
+                                    </Border>
+                                    <TextBlock Text="→"
+                                               FontSize="12"
+                                               Foreground="{DynamicResource MutedBrush}"
+                                               VerticalAlignment="Center"
+                                               Margin="0,0,5,2"/>
+                                    <Border Background="{DynamicResource TintBgBrush}" CornerRadius="6" Padding="7,2" Margin="0,0,6,2">
+                                        <TextBlock x:Name="ToVerChipText"
+                                                   Text="v1.7.0"
+                                                   FontFamily="{DynamicResource MonoFont}"
+                                                   FontWeight="SemiBold"
+                                                   FontSize="11"
+                                                   Foreground="{DynamicResource TintTextBrush}"/>
+                                    </Border>
+                                    <Border x:Name="PrereleaseBadge"
+                                            Background="{DynamicResource WarnBgBrush}"
+                                            CornerRadius="6"
+                                            Padding="6,2"
+                                            Margin="0,0,6,2"
+                                            Visibility="Collapsed">
+                                        <TextBlock Text="Preview"
+                                                   FontSize="10.5"
+                                                   FontWeight="SemiBold"
+                                                   Foreground="{DynamicResource WarnTextBrush}"/>
+                                    </Border>
+                                    <TextBlock x:Name="ReleaseMetaText"
+                                               Text="72.7 MB · SHA-256"
+                                               FontSize="11"
+                                               Foreground="{DynamicResource MutedBrush}"
+                                               VerticalAlignment="Center"
+                                               Margin="0,0,0,2"/>
+                                </WrapPanel>
+
+                                <!-- Release 标题 -->
+                                <TextBlock x:Name="ReleaseTitleText"
+                                           FontSize="12"
+                                           FontWeight="Medium"
+                                           Foreground="{DynamicResource TextBrush}"
+                                           TextWrapping="Wrap"
+                                           Margin="0,0,0,6"/>
+
+                                <!-- Release Notes 滚动框 -->
+                                <Border Background="{DynamicResource InputBgBrush}"
+                                        BorderBrush="{DynamicResource SeparatorBrush}"
+                                        BorderThickness="1"
+                                        CornerRadius="8"
+                                        Padding="9,7">
+                                    <ScrollViewer MaxHeight="172"
+                                                  VerticalScrollBarVisibility="Auto"
+                                                  HorizontalScrollBarVisibility="Disabled">
+                                        <StackPanel x:Name="ReleaseNotesStack"/>
+                                    </ScrollViewer>
+                                </Border>
+                            </StackPanel>
+
+                            <!-- 下载实时进度面板 -->
+                            <StackPanel x:Name="DownloadProgressPanel" Visibility="Collapsed" Margin="0,9,0,0">
+                                <Border x:Name="ProgressTrack"
+                                        Height="6"
+                                        CornerRadius="3"
+                                        Background="{DynamicResource FillBrush}"
+                                        ClipToBounds="True"
+                                        SizeChanged="ProgressTrack_SizeChanged">
+                                    <Border x:Name="ProgressFill"
+                                            HorizontalAlignment="Left"
+                                            Width="0"
+                                            CornerRadius="3"
+                                            Background="{DynamicResource AccentBrush}"/>
+                                </Border>
+                                <Grid Margin="0,5,0,0">
+                                    <TextBlock x:Name="ProgressBytesText"
+                                               HorizontalAlignment="Left"
+                                               FontFamily="{DynamicResource MonoFont}"
+                                               FontSize="11"
+                                               Foreground="{DynamicResource TextBrush}"
+                                               Text="0.0 / 0.0 MB (0%)"/>
+                                    <TextBlock x:Name="ProgressSpeedText"
+                                               HorizontalAlignment="Right"
+                                               FontFamily="{DynamicResource MonoFont}"
+                                               FontSize="11"
+                                               Foreground="{DynamicResource MutedBrush}"
+                                               Text=""/>
+                                </Grid>
+                            </StackPanel>
+
+                            <!-- 错误提示横幅 -->
+                            <Border x:Name="ErrorBanner"
+                                    Background="{DynamicResource DangerBgBrush}"
+                                    CornerRadius="8"
+                                    Padding="9,6"
+                                    Margin="0,8,0,0"
+                                    Visibility="Collapsed">
+                                <TextBlock x:Name="ErrorBannerText"
+                                           FontSize="11.5"
+                                           Foreground="{DynamicResource DangerBrush}"
+                                           TextWrapping="Wrap"/>
+                            </Border>
+
+                            <!-- 活跃连接/日志录制重启二次确认内联横幅 -->
+                            <Border x:Name="RestartConfirmBanner"
+                                    Background="{DynamicResource WarnBgBrush}"
+                                    CornerRadius="8"
+                                    Padding="10,8"
+                                    Margin="0,8,0,0"
+                                    Visibility="Collapsed">
+                                <StackPanel>
+                                    <TextBlock x:Name="RestartConfirmText"
+                                               FontSize="11.5"
+                                               Foreground="{DynamicResource TextBrush}"
+                                               TextWrapping="Wrap"
+                                               Margin="0,0,0,7"/>
+                                    <StackPanel Orientation="Horizontal" HorizontalAlignment="Right">
+                                        <Button x:Name="CancelRestartConfirmBtn"
+                                                AutomationProperties.AutomationId="UpdateCancelRestartBtn"
+                                                Content="稍后手动重启"
+                                                Style="{StaticResource SubtleRoundedButton}"
+                                                Height="26" MinHeight="26" Padding="10,0" FontSize="11.5"
+                                                Margin="0,0,6,0"
+                                                Click="CancelRestartConfirm_Click"/>
+                                        <Button x:Name="ConfirmRestartNowBtn"
+                                                AutomationProperties.AutomationId="UpdateConfirmRestartBtn"
+                                                Content="确认断开并重启"
+                                                Style="{StaticResource PrimaryButton}"
+                                                Height="26" MinHeight="26" Padding="11,0" FontSize="11.5"
+                                                Click="ConfirmRestartNow_Click"/>
+                                    </StackPanel>
+                                </StackPanel>
+                            </Border>
+                        </StackPanel>
+                    </Border>
+
+                    <!-- ==================== 操作按钮行 ==================== -->
+                    <Grid Margin="0,0,0,10">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="Auto"/>
+                            <ColumnDefinition Width="*"/>
+                            <ColumnDefinition Width="Auto"/>
+                        </Grid.ColumnDefinitions>
+
+                        <StackPanel Grid.Column="0" Orientation="Horizontal" VerticalAlignment="Center">
+                            <Button x:Name="OpenGitHubBtn"
+                                    AutomationProperties.AutomationId="UpdateOpenGitHubBtn"
+                                    Style="{StaticResource GhostButton}"
+                                    Height="28" MinHeight="28" Padding="8,0" FontSize="11.5"
+                                    ToolTip="在浏览器中打开 GitHub Releases 页面"
+                                    Click="OpenGitHub_Click">
+                                <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                    <TextBlock Text="GitHub 页面" VerticalAlignment="Center" Margin="0,0,4,0"/>
+                                    <ctl:LineIcon Data="{StaticResource IcoExternal}"
+                                                  Size="12"
+                                                  Foreground="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}"/>
+                                </StackPanel>
+                            </Button>
+
+                            <Button x:Name="SkipVersionBtn"
+                                    AutomationProperties.AutomationId="UpdateSkipVersionBtn"
+                                    Content="跳过此版"
+                                    Style="{StaticResource GhostButton}"
+                                    Height="28" MinHeight="28" Padding="8,0" FontSize="11.5"
+                                    Margin="2,0,0,0"
+                                    Visibility="Collapsed"
+                                    ToolTip="不再自动提醒此版本号，有更新的下一版本时恢复提醒"
+                                    Click="SkipVersion_Click"/>
+                        </StackPanel>
+
+                        <StackPanel Grid.Column="2" Orientation="Horizontal" HorizontalAlignment="Right" VerticalAlignment="Center">
+                            <Button x:Name="SecondaryCheckBtn"
+                                    AutomationProperties.AutomationId="UpdateRecheckBtn"
+                                    Content="重新检查"
+                                    Style="{StaticResource SubtleRoundedButton}"
+                                    Height="30" MinHeight="30" Padding="10,0" FontSize="12"
+                                    Margin="0,0,6,0"
+                                    Visibility="Collapsed"
+                                    Click="ManualCheck_Click"/>
+
+                            <Button x:Name="PrimaryActionBtn"
+                                    AutomationProperties.AutomationId="UpdatePrimaryActionBtn"
+                                    Style="{StaticResource PrimaryButton}"
+                                    Height="30" MinHeight="30" Padding="14,0" FontSize="12"
+                                    Click="PrimaryAction_Click">
+                                <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                    <ctl:LineIcon x:Name="PrimaryActionIcon"
+                                                  Data="{StaticResource IcoRefresh}"
+                                                  Size="13"
+                                                  Foreground="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}"
+                                                  Margin="0,0,5,0"/>
+                                    <TextBlock x:Name="PrimaryActionText" Text="检查更新" VerticalAlignment="Center"/>
+                                </StackPanel>
+                            </Button>
+                        </StackPanel>
+                    </Grid>
+
+                    <!-- ==================== 底部更新偏好开关 ==================== -->
+                    <Border Height="1" Background="{DynamicResource SeparatorBrush}" Margin="0,0,0,9"/>
+
+                    <StackPanel>
+                        <Grid Margin="2,0,2,7">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*"/>
+                                <ColumnDefinition Width="Auto"/>
+                            </Grid.ColumnDefinitions>
+                            <TextBlock Grid.Column="0"
+                                       Text="启动时自动检查更新"
+                                       FontSize="12"
+                                       Foreground="{DynamicResource TextBrush}"
+                                       VerticalAlignment="Center"/>
+                            <CheckBox x:Name="AutoCheckSwitch"
+                                      AutomationProperties.AutomationId="UpdateAutoCheckSwitch"
+                                      Grid.Column="1"
+                                      Style="{StaticResource ToggleSwitchXsStyle}"
+                                      Checked="AutoCheckSwitch_Changed"
+                                      Unchecked="AutoCheckSwitch_Changed"/>
+                        </Grid>
+
+                        <Grid Margin="2,0,2,7">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*"/>
+                                <ColumnDefinition Width="Auto"/>
+                            </Grid.ColumnDefinitions>
+                            <TextBlock Grid.Column="0"
+                                       Text="发现新版后台自动下载"
+                                       FontSize="12"
+                                       Foreground="{DynamicResource TextBrush}"
+                                       VerticalAlignment="Center"/>
+                            <CheckBox x:Name="AutoDownloadSwitch"
+                                      AutomationProperties.AutomationId="UpdateAutoDownloadSwitch"
+                                      Grid.Column="1"
+                                      Style="{StaticResource ToggleSwitchXsStyle}"
+                                      Checked="AutoDownloadSwitch_Changed"
+                                      Unchecked="AutoDownloadSwitch_Changed"/>
+                        </Grid>
+
+                        <Grid Margin="2,0,2,0">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*"/>
+                                <ColumnDefinition Width="Auto"/>
+                            </Grid.ColumnDefinitions>
+                            <StackPanel Grid.Column="0" Orientation="Horizontal" VerticalAlignment="Center">
+                                <TextBlock Text="接收预览版 (Preview)"
+                                           FontSize="12"
+                                           Foreground="{DynamicResource TextBrush}"
+                                           VerticalAlignment="Center"/>
+                                <TextBlock Text=" · 尝鲜测试通道"
+                                           FontSize="11"
+                                           Foreground="{DynamicResource MutedBrush}"
+                                           VerticalAlignment="Center"/>
+                            </StackPanel>
+                            <CheckBox x:Name="PreviewSwitch"
+                                      AutomationProperties.AutomationId="UpdatePreviewSwitch"
+                                      Grid.Column="1"
+                                      Style="{StaticResource ToggleSwitchXsStyle}"
+                                      Checked="PreviewSwitch_Changed"
+                                      Unchecked="PreviewSwitch_Changed"/>
+                        </Grid>
+                    </StackPanel>
+                </StackPanel>
+            </Border>
+        </Grid>
+    </Grid>
+</UserControl>

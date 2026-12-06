@@ -444,7 +444,27 @@ public partial class MainWindow : Window
             ApplyToolsPanelStateImmediate();
             UpdateMultiFramesMaxHeight();
             UpdateSendHeaderHint();
+            TitleBar.BindUpdateFlyout(UpdateStudio);
+            UpdateService.Instance.ScheduleStartupCheck();
         }, DispatcherPriority.Loaded);
+    }
+
+    /// <summary>检查当前是否存在活跃连接、日志录制或独立终端会话，供在线自更新重启前弹出友好二次确认。</summary>
+    public string? GetActiveWorkSummaryForRestart()
+    {
+        var parts = new List<string>(3);
+        if (DataContext is MainViewModel vm)
+        {
+            if (vm.IsPortOpen)
+                parts.Add($"主连接已打开（{vm.MainLinkBadgeText}）");
+            if (vm.LogEnabled)
+                parts.Add("主会话日志正在录制");
+        }
+        if (_terminalPanel is { ActiveStandaloneSessionCount: > 0 } tp)
+        {
+            parts.Add($"{tp.ActiveStandaloneSessionCount} 个独立终端会话运行中");
+        }
+        return parts.Count > 0 ? string.Join("、", parts) : null;
     }
 
     // ==================== 窗口与关键面板几何恢复/持久化 + 动态 MinWidth ====================

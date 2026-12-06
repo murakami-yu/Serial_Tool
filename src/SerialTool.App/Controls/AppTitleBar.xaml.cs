@@ -83,9 +83,10 @@ public partial class AppTitleBar : UserControl
     private const double SubtitleCollapseClearance = 16.0;
     private const double SubtitleExpandClearance = 20.0;
     private const double PillCompactHysteresis = 4.0;
-    private const double FixedTrailingButtonsWidth = 133.0; // Palette(30) + Sep(15) + Min(28) + Max(32) + Close(28)
+    private const double FixedTrailingButtonsWidth = 167.0; // Update(34) + Palette(30) + Sep(15) + Min(28) + Max(32) + Close(28)
 
     private Window? _hostWindow;
+    private UpdateFlyout? _updateFlyout;
     private INotifyPropertyChanged? _subscribedVm;
     private bool _syncingSwitcher;
     private bool _updatingLayout;
@@ -134,6 +135,7 @@ public partial class AppTitleBar : UserControl
         {
             if (isOpen)
             {
+                _updateFlyout?.Close();
                 PaletteBtn.SetResourceReference(ForegroundProperty, "TintTextBrush");
                 PaletteBtn.SetResourceReference(BackgroundProperty, "TintBgBrush");
             }
@@ -222,7 +224,9 @@ public partial class AppTitleBar : UserControl
         SyncToView(WindowCoordinator.Instance.ActiveView);
         WindowCoordinator.Instance.ActiveViewChanged += OnActiveViewChanged;
         Appearance.Instance.PropertyChanged += OnAppearancePropertyChanged;
+        UpdateService.Instance.PropertyChanged += OnUpdateServicePropertyChanged;
         RebindViewModel(DataContext as INotifyPropertyChanged);
+        RefreshUpdateIndicator();
 
         _hostWindow = Window.GetWindow(this);
         if (_hostWindow is not null)
@@ -242,6 +246,7 @@ public partial class AppTitleBar : UserControl
     {
         WindowCoordinator.Instance.ActiveViewChanged -= OnActiveViewChanged;
         Appearance.Instance.PropertyChanged -= OnAppearancePropertyChanged;
+        UpdateService.Instance.PropertyChanged -= OnUpdateServicePropertyChanged;
         RebindViewModel(null);
         if (_hostWindow is not null)
         {
@@ -320,6 +325,21 @@ public partial class AppTitleBar : UserControl
         }
         RightCommandsStack?.InvalidateMeasure();
     }
+
+    /// <summary>绑定主窗口内嵌的 <see cref="UpdateFlyout"/> 实例，实现顶栏按钮与浮层的双向状态同步及调色盘互斥。</summary>
+    public void BindUpdateFlyout(UpdateFlyout flyout)
+    {
+        if (ReferenceEquals(_updateFlyout, flyout))
+            return;
+        if (_updateFlyout is not null)
+            _updateFlyout.OpenStateChanged -= OnUpdateFlyoutOpenStateChanged;
+        _updateFlyout = flyout;
+        _updateFlyout.OpenStateChanged += OnUpdateFlyoutOpenStateChanged;
+        RefreshUpdateButtonVisual(_updateFlyout.IsOpen);
+    }
+
+    private void OnUpdateFlyoutOpenStateChanged(object? sender, bool isOpen)
+        => RefreshUpdateButtonVisual(isOpen);
 
     /// <summary>供宿主主窗在视图切换或字号变更后主动刷新标题栏自适应防碰撞布局。</summary>
     public void RefreshLayout() => UpdateTitleBarLayout();
@@ -707,6 +727,7 @@ public partial class AppTitleBar : UserControl
         if (_syncingSwitcher) return;
         var target = (AppWindowKind)Math.Clamp(index, 0, 3);
         PaletteStudio.Close();
+        _updateFlyout?.Close();
         _syncingSwitcher = true;
         try
         {
@@ -819,12 +840,110 @@ public partial class AppTitleBar : UserControl
             : WindowState.Maximized;
     }
 
-    private void PaletteBtn_Click(object sender, RoutedEventArgs e) => PaletteStudio.Toggle(PaletteBtn);
+    private void UpdateBtn_Click(object sender, RoutedEventArgs e)
+    {
+        PaletteStudio.Close();
+        _updateFlyout?.Toggle(UpdateBtn);
+    }
+
+    private void PaletteBtn_Click(object sender, RoutedEventArgs e)
+    {
+        _updateFlyout?.Close();
+        PaletteStudio.Toggle(PaletteBtn);
+    }
 
     private void CrossViewLinkBtn_Click(object sender, RoutedEventArgs e)
     {
         PaletteStudio.Close();
+        _updateFlyout?.Close();
         WindowCoordinator.Instance.NavigateTo(AppWindowKind.Debug);
+    }
+
+    private void OnUpdateServicePropertyChanged(object? sender, PropertyChangedEventArgs e)
+        => RefreshUpdateIndicator();
+
+    private void RefreshUpdateIndicator()
+    {
+        var svc = UpdateService.Instance;
+        var rel = svc.AvailableRelease;
+
+        switch (svc.Phase)
+        {
+            case UpdatePhase.ReadyToRestart:
+                UpdateStatusDot.SetResourceReference(Border.BackgroundProperty, "OkBrush");
+                UpdateStatusDot.Visibility = Visibility.Visible;
+                UpdateProgressArc.Visibility = Visibility.Collapsed;
+                UpdateBtn.ToolTip = rel is not null
+                    ? $"新版本 {rel.Version.ToTagString()} 已校验就绪 — 点击重启生效"
+                    : "新版本已就绪 — 点击重启生效";
+                break;
+
+            case UpdatePhase.UpdateAvailable:
+                UpdateStatusDot.SetResourceReference(Border.BackgroundProperty, "AccentBrush");
+                UpdateStatusDot.Visibility = Visibility.Visible;
+                UpdateProgressArc.Visibility = Visibility.Collapsed;
+                UpdateBtn.ToolTip = rel is not null
+                    ? $"发现新版本 {rel.Version.ToTagString()} — 点击查看与下载"
+                    : "发现新版本 — 点击查看";
+                break;
+
+            case UpdatePhase.Downloading:
+                UpdateStatusDot.Visibility = Visibility.Collapsed;
+                UpdateProgressArc.Data = BuildCircularProgressArc(15.0, 15.0, 12.2, svc.DownloadProgress);
+                UpdateProgressArc.Visibility = Visibility.Visible;
+                UpdateBtn.ToolTip = rel is not null
+                    ? $"正在下载 {rel.Version.ToTagString()} ({svc.DownloadProgress:F0}%)"
+                    : $"正在下载更新 ({svc.DownloadProgress:F0}%)";
+                break;
+
+            default:
+                UpdateStatusDot.Visibility = Visibility.Collapsed;
+                UpdateProgressArc.Visibility = Visibility.Collapsed;
+                UpdateBtn.ToolTip = $"版本与在线更新（当前 v{svc.CurrentVersionText}）";
+                break;
+        }
+
+        RefreshUpdateButtonVisual(_updateFlyout?.IsOpen == true);
+    }
+
+    private void RefreshUpdateButtonVisual(bool isOpen)
+    {
+        if (isOpen)
+        {
+            UpdateBtn.SetResourceReference(ForegroundProperty, "TintTextBrush");
+            UpdateBtn.SetResourceReference(BackgroundProperty, "TintBgBrush");
+        }
+        else if (UpdateService.Instance.HasUpdateBadge || UpdateService.Instance.IsDownloading)
+        {
+            UpdateBtn.SetResourceReference(ForegroundProperty, "TintTextBrush");
+            UpdateBtn.ClearValue(BackgroundProperty);
+        }
+        else
+        {
+            UpdateBtn.SetResourceReference(ForegroundProperty, "MutedBrush");
+            UpdateBtn.ClearValue(BackgroundProperty);
+        }
+    }
+
+    private static Geometry BuildCircularProgressArc(double cx, double cy, double radius, double percent)
+    {
+        var clamped = Math.Clamp(percent, 4.0, 99.6);
+        var sweepRad = clamped / 100.0 * Math.PI * 2.0;
+        const double startRad = -Math.PI / 2.0;
+        var endRad = startRad + sweepRad;
+
+        var startPt = new Point(cx + radius * Math.Cos(startRad), cy + radius * Math.Sin(startRad));
+        var endPt = new Point(cx + radius * Math.Cos(endRad), cy + radius * Math.Sin(endRad));
+        var isLargeArc = sweepRad > Math.PI;
+
+        var geom = new StreamGeometry();
+        using (var ctx = geom.Open())
+        {
+            ctx.BeginFigure(startPt, isFilled: false, isClosed: false);
+            ctx.ArcTo(endPt, new Size(radius, radius), 0, isLargeArc, SweepDirection.Clockwise, isStroked: true, isSmoothJoin: true);
+        }
+        geom.Freeze();
+        return geom;
     }
 
     private void BgActivityBadge_MouseLeftButtonUp(object sender, MouseButtonEventArgs e)

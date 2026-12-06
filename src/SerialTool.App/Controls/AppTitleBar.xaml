@@ -113,7 +113,7 @@
                            Foreground="{DynamicResource TextBrush}"
                            VerticalAlignment="Center"/>
                 <TextBlock x:Name="SubtitleText"
-                           Text="通用串口调试工具 · v1.6.0"
+                           Text="通用串口调试工具 · v1.7.0"
                            FontSize="11.5"
                            Foreground="{DynamicResource MutedBrush}"
                            Margin="9,1,0,0"
@@ -276,6 +276,37 @@
                             </Style>
                         </Border.Style>
                     </Border>
+                </Grid>
+
+                <Grid Width="30" Height="30" Margin="0,0,4,0" VerticalAlignment="Center">
+                    <Button x:Name="UpdateBtn"
+                            Style="{StaticResource BorderlessIconButton}"
+                            Width="30" Height="30"
+                            ctl:UiProps.IconData="{StaticResource IcoUpdate}"
+                            ctl:UiProps.IconSize="16"
+                            ToolTip="版本与在线更新"
+                            Click="UpdateBtn_Click"/>
+                    <Path x:Name="UpdateProgressArc"
+                          Width="30" Height="30"
+                          Stroke="{DynamicResource AccentBrush}"
+                          StrokeThickness="1.8"
+                          StrokeStartLineCap="Round"
+                          StrokeEndLineCap="Round"
+                          IsHitTestVisible="False"
+                          SnapsToDevicePixels="True"
+                          Visibility="Collapsed"/>
+                    <Border x:Name="UpdateStatusDot"
+                            HorizontalAlignment="Right"
+                            VerticalAlignment="Top"
+                            Margin="0,3,3,0"
+                            Width="8.5" Height="8.5"
+                            CornerRadius="4.25"
+                            Background="{DynamicResource AccentBrush}"
+                            BorderBrush="{DynamicResource BarBgBrush}"
+                            BorderThickness="1.5"
+                            IsHitTestVisible="False"
+                            SnapsToDevicePixels="True"
+                            Visibility="Collapsed"/>
                 </Grid>
 
                 <Button x:Name="PaletteBtn"
