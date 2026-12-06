@@ -171,7 +171,7 @@ public static class ToggleSwitchBehavior
     private static void OnDataContextChanged(object sender, DependencyPropertyChangedEventArgs e)
     {
         if (sender is not CheckBox cb || !cb.IsLoaded) return;
-        if (e.OldValue is null || e.NewValue is null || ReferenceEquals(e.OldValue, e.NewValue)) return;
+        if (e.NewValue is null || ReferenceEquals(e.OldValue, e.NewValue)) return;
 
         // DataGrid / ItemsControl 虚拟化容器复用时抑制绑定回填触发的伪滑动
         cb.SetValue(SuppressUntilIdleProperty, true);

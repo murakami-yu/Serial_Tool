@@ -367,14 +367,8 @@
                                       MinWidth="{TemplateBinding ActualWidth}">
                                     <Border CornerRadius="12"
                                             Background="{DynamicResource PopBgBrush}"
-                                            IsHitTestVisible="False">
-                                        <Border.CacheMode>
-                                            <BitmapCache/>
-                                        </Border.CacheMode>
-                                        <Border.Effect>
-                                            <DropShadowEffect Color="#000000" Opacity="0.16" BlurRadius="16" ShadowDepth="4"/>
-                                        </Border.Effect>
-                                    </Border>
+                                            Effect="{StaticResource PopupShadow16}"
+                                            IsHitTestVisible="False"/>
                                     <Border CornerRadius="12"
                                             Background="{DynamicResource PopBgBrush}"
                                             BorderBrush="{DynamicResource BorderBrush}"
@@ -731,14 +725,8 @@
                                   Visibility="Collapsed">
                                 <Border CornerRadius="9"
                                         Background="{DynamicResource PopBgBrush}"
-                                        IsHitTestVisible="False">
-                                    <Border.CacheMode>
-                                        <BitmapCache/>
-                                    </Border.CacheMode>
-                                    <Border.Effect>
-                                        <DropShadowEffect Color="#000000" Opacity="0.14" BlurRadius="12" ShadowDepth="3"/>
-                                    </Border.Effect>
-                                </Border>
+                                        Effect="{StaticResource PopupShadow12}"
+                                        IsHitTestVisible="False"/>
                                 <Border CornerRadius="9"
                                         Padding="9,6"
                                         Background="{DynamicResource PopBgBrush}"
@@ -1105,14 +1093,8 @@
                                   Visibility="Collapsed">
                                 <Border CornerRadius="9"
                                         Background="{DynamicResource PopBgBrush}"
-                                        IsHitTestVisible="False">
-                                    <Border.CacheMode>
-                                        <BitmapCache/>
-                                    </Border.CacheMode>
-                                    <Border.Effect>
-                                        <DropShadowEffect Color="#000000" Opacity="0.14" BlurRadius="12" ShadowDepth="3"/>
-                                    </Border.Effect>
-                                </Border>
+                                        Effect="{StaticResource PopupShadow12}"
+                                        IsHitTestVisible="False"/>
                                 <Border CornerRadius="9"
                                         Padding="9,6"
                                         Background="{DynamicResource PopBgBrush}"
@@ -1362,14 +1344,8 @@
                   TextElement.FontSize="13">
                 <Border CornerRadius="14"
                         Background="{DynamicResource PopBgBrush}"
-                        IsHitTestVisible="False">
-                    <Border.CacheMode>
-                        <BitmapCache/>
-                    </Border.CacheMode>
-                    <Border.Effect>
-                        <DropShadowEffect Color="#000000" Opacity="0.20" BlurRadius="24" ShadowDepth="6"/>
-                    </Border.Effect>
-                </Border>
+                        Effect="{StaticResource PopupShadow24}"
+                        IsHitTestVisible="False"/>
                 <Border CornerRadius="14"
                         Background="{DynamicResource PopBgBrush}"
                         BorderBrush="{DynamicResource ControlBorderBrush}"
