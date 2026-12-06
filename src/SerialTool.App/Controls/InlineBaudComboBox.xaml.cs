@@ -36,10 +36,6 @@ public partial class InlineBaudComboBox : UserControl
         DependencyProperty.Register(nameof(BaudText), typeof(string), typeof(InlineBaudComboBox),
             new FrameworkPropertyMetadata("115200", FrameworkPropertyMetadataOptions.BindsTwoWayByDefault, OnBaudTextChanged));
 
-    public static readonly DependencyProperty IsLiveProperty =
-        DependencyProperty.Register(nameof(IsLive), typeof(bool), typeof(InlineBaudComboBox),
-            new FrameworkPropertyMetadata(false, OnIsLiveChanged));
-
     public int BaudValue
     {
         get => (int)GetValue(BaudValueProperty);
@@ -50,12 +46,6 @@ public partial class InlineBaudComboBox : UserControl
     {
         get => (string)GetValue(BaudTextProperty);
         set => SetValue(BaudTextProperty, value);
-    }
-
-    public bool IsLive
-    {
-        get => (bool)GetValue(IsLiveProperty);
-        set => SetValue(IsLiveProperty, value);
     }
 
     /// <summary>用户选择预设或内联应用合法自定义波特率时触发。</summary>
@@ -108,11 +98,6 @@ public partial class InlineBaudComboBox : UserControl
         }
     }
 
-    private static void OnIsLiveChanged(DependencyObject d, DependencyPropertyChangedEventArgs e)
-    {
-        if (d is InlineBaudComboBox box) box.UpdateTriggerBorder();
-    }
-
     private void SyncDisplay()
     {
         DisplayText.Text = string.IsNullOrWhiteSpace(BaudText) ? BaudValue.ToString() : BaudText.Trim();
@@ -149,11 +134,6 @@ public partial class InlineBaudComboBox : UserControl
         {
             TriggerBd.SetResourceReference(Border.BorderBrushProperty, "AccentBrush");
             Chevron.SetResourceReference(ForegroundProperty, "TextBrush");
-        }
-        else if (IsLive)
-        {
-            TriggerBd.SetResourceReference(Border.BorderBrushProperty, "LiveBorderBrush");
-            Chevron.SetResourceReference(ForegroundProperty, "MutedBrush");
         }
         else
         {

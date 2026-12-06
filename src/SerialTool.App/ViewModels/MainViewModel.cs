@@ -3306,56 +3306,71 @@ public partial class MainViewModel : ObservableObject, IDisposable
                     if (s.SshAuthIndex is 0 or 1) SshAuthIndex = s.SshAuthIndex;
                     SshKeyPath = s.SshKeyPath ?? "";
 
-                    // 28 令牌外观加载：先按 ActivePresetName 设定基准预设，再叠加逐项自定义色（兼容旧版配置）
+                    // 29 令牌外观加载：在批量静默保护下先按 ActivePresetName 设定基准预设，再叠加逐项自定义色（抑制 OnBorderHexChanged 覆盖 ControlBorderHex）
                     var ap = Services.Appearance.Instance;
-                    if (!string.IsNullOrWhiteSpace(s.ActivePresetName))
-                        ap.ApplyPresetByName(s.ActivePresetName);
+                    string txHex = ap.TxHex;
+                    string rxHex = ap.RxHex;
+                    ap.RestoreBatch(s.ActivePresetName, _ =>
+                    {
+                        if (IsValidHex(s.MainBg)) ap.MainBgHex = s.MainBg!;
+                        if (IsValidHex(s.TerminalBg)) ap.TerminalBgHex = s.TerminalBg!;
+                        if (IsValidHex(s.ChartBg)) ap.ChartBgHex = s.ChartBg!;
+                        if (IsValidHex(s.TemplateBg)) ap.TemplateBgHex = s.TemplateBg!;
+                        if (IsValidHex(s.TermContentBg)) ap.TermContentBgHex = s.TermContentBg!;
+                        if (IsValidHex(s.TermText)) ap.TermTextHex = s.TermText!;
+                        if (IsValidHex(s.TermMuted)) ap.TermMutedHex = s.TermMuted!;
 
-                    if (IsValidHex(s.MainBg)) ap.MainBgHex = s.MainBg!;
-                    if (IsValidHex(s.TerminalBg)) ap.TerminalBgHex = s.TerminalBg!;
-                    if (IsValidHex(s.ChartBg)) ap.ChartBgHex = s.ChartBg!;
-                    if (IsValidHex(s.TemplateBg)) ap.TemplateBgHex = s.TemplateBg!;
-                    if (IsValidHex(s.TermContentBg)) ap.TermContentBgHex = s.TermContentBg!;
-                    if (IsValidHex(s.TermText)) ap.TermTextHex = s.TermText!;
-                    if (IsValidHex(s.TermMuted)) ap.TermMutedHex = s.TermMuted!;
+                        if (IsValidHex(s.Panel)) ap.PanelHex = s.Panel!;
+                        if (IsValidHex(s.InputBg)) ap.InputBgHex = s.InputBg!;
+                        if (IsValidHex(s.SelBg)) ap.SelBgHex = s.SelBg!;
+                        if (IsValidHex(s.SubCard)) ap.SubCardHex = s.SubCard!;
+                        if (IsValidHex(s.ButtonBg)) ap.ButtonBgHex = s.ButtonBg!;
+                        if (IsValidHex(s.Border)) ap.BorderHex = s.Border!;
+                        if (IsValidHex(s.ControlBorder))
+                            ap.ControlBorderHex = s.ControlBorder!;
+                        else if (IsValidHex(s.Border) && !string.Equals(s.Border, ap.BasePreset.Border, StringComparison.OrdinalIgnoreCase))
+                            ap.ControlBorderHex = ap.ComputeDerivedControlBorder(s.Border!);
 
-                    if (IsValidHex(s.Panel)) ap.PanelHex = s.Panel!;
-                    if (IsValidHex(s.InputBg)) ap.InputBgHex = s.InputBg!;
-                    if (IsValidHex(s.SelBg)) ap.SelBgHex = s.SelBg!;
-                    if (IsValidHex(s.SubCard)) ap.SubCardHex = s.SubCard!;
-                    if (IsValidHex(s.ButtonBg)) ap.ButtonBgHex = s.ButtonBg!;
-                    if (IsValidHex(s.Border)) ap.BorderHex = s.Border!;
-                    if (IsValidHex(s.ControlBorder)) ap.ControlBorderHex = s.ControlBorder!;
-                    if (IsValidHex(s.Separator)) ap.SeparatorHex = s.Separator!;
-                    if (IsValidHex(s.Fill)) ap.FillHex = s.Fill!;
-                    if (IsValidHex(s.Fill2)) ap.Fill2Hex = s.Fill2!;
-                    if (IsValidHex(s.SegBg)) ap.SegBgHex = s.SegBg!;
-                    if (IsValidHex(s.SegActive)) ap.SegActiveHex = s.SegActive!;
-                    if (IsValidHex(s.SwOff)) ap.SwOffHex = s.SwOff!;
-                    if (IsValidHex(s.SwOn)) ap.SwOnHex = s.SwOn!;
-                    if (IsValidHex(s.BarBg)) ap.BarBgHex = s.BarBg!;
-                    if (IsValidHex(s.PopBg)) ap.PopBgHex = s.PopBg!;
+                        if (IsValidHex(s.Separator))
+                            ap.SeparatorHex = s.Separator!;
+                        else if (IsValidHex(s.Border) && !string.Equals(s.Border, ap.BasePreset.Border, StringComparison.OrdinalIgnoreCase))
+                            ap.SeparatorHex = ap.ComputeDerivedSeparator(s.Border!);
 
-                    if (IsValidHex(s.Text)) ap.TextHex = s.Text!;
-                    if (IsValidHex(s.Muted)) ap.MutedHex = s.Muted!;
-                    if (IsValidHex(s.Accent)) ap.AccentHex = s.Accent!;
-                    if (IsValidHex(s.AccentFg)) ap.AccentFgHex = s.AccentFg!;
-                    if (IsValidHex(s.TintText)) ap.TintTextHex = s.TintText!;
-                    if (IsValidHex(s.TintBg)) ap.TintBgHex = s.TintBg!;
-                    if (IsValidHex(s.Hover)) ap.HoverHex = s.Hover!;
-                    if (IsValidHex(s.Selected)) ap.SelectedHex = s.Selected!;
+                        if (IsValidHex(s.Fill)) ap.FillHex = s.Fill!;
+                        if (IsValidHex(s.Fill2)) ap.Fill2Hex = s.Fill2!;
+                        if (IsValidHex(s.SegBg)) ap.SegBgHex = s.SegBg!;
+                        if (IsValidHex(s.SegActive)) ap.SegActiveHex = s.SegActive!;
+                        if (IsValidHex(s.SwOff)) ap.SwOffHex = s.SwOff!;
+                        if (IsValidHex(s.SwOn)) ap.SwOnHex = s.SwOn!;
+                        if (IsValidHex(s.BarBg)) ap.BarBgHex = s.BarBg!;
+                        if (IsValidHex(s.PopBg)) ap.PopBgHex = s.PopBg!;
 
-                    if (IsValidHex(s.Ok)) ap.OkHex = s.Ok!;
-                    if (IsValidHex(s.Err)) ap.ErrHex = s.Err!;
-                    if (IsValidHex(s.Warn)) ap.WarnHex = s.Warn!;
-                    if (IsValidHex(s.Cmd)) ap.CmdHex = s.Cmd!;
-                    if (IsValidHex(s.Tail)) ap.TailHex = s.Tail!;
-                    if (IsValidHex(s.Auto)) ap.AutoHex = s.Auto!;
+                        if (IsValidHex(s.Text)) ap.TextHex = s.Text!;
+                        if (IsValidHex(s.Muted)) ap.MutedHex = s.Muted!;
+                        if (IsValidHex(s.Accent)) ap.AccentHex = s.Accent!;
+                        if (IsValidHex(s.AccentFg)) ap.AccentFgHex = s.AccentFg!;
+                        if (IsValidHex(s.TintText)) ap.TintTextHex = s.TintText!;
+                        if (IsValidHex(s.TintBg)) ap.TintBgHex = s.TintBg!;
+                        if (IsValidHex(s.Hover)) ap.HoverHex = s.Hover!;
+                        if (IsValidHex(s.Selected)) ap.SelectedHex = s.Selected!;
 
-                    var txHex = IsValidHex(s.Tx) ? s.Tx! : (IsValidHex(s.TxColor) ? s.TxColor! : ap.TxHex);
-                    var rxHex = IsValidHex(s.Rx) ? s.Rx! : (IsValidHex(s.RxColor) ? s.RxColor! : ap.RxHex);
-                    ap.TxHex = txHex;
-                    ap.RxHex = rxHex;
+                        if (IsValidHex(s.Ok)) ap.OkHex = s.Ok!;
+                        if (IsValidHex(s.Err)) ap.ErrHex = s.Err!;
+                        if (IsValidHex(s.Warn)) ap.WarnHex = s.Warn!;
+                        if (IsValidHex(s.Cmd)) ap.CmdHex = s.Cmd!;
+                        if (IsValidHex(s.Tail)) ap.TailHex = s.Tail!;
+                        if (IsValidHex(s.Auto)) ap.AutoHex = s.Auto!;
+
+                        txHex = IsValidHex(s.Tx) ? s.Tx! : (IsValidHex(s.TxColor) ? s.TxColor! : ap.TxHex);
+                        rxHex = IsValidHex(s.Rx) ? s.Rx! : (IsValidHex(s.RxColor) ? s.RxColor! : ap.RxHex);
+                        ap.TxHex = txHex;
+                        ap.RxHex = rxHex;
+
+                        if (!string.IsNullOrWhiteSpace(s.UiFontFamily) && IsKnownFont(s.UiFontFamily.Trim()))
+                            ap.UiFontFamily = s.UiFontFamily.Trim();
+                        if (!string.IsNullOrWhiteSpace(s.UiFontSize) && IsValidFontSize(s.UiFontSize))
+                            ap.UiFontSize = s.UiFontSize.Trim();
+                    });
 
                     _syncingColors = true;
                     try
@@ -3364,14 +3379,6 @@ public partial class MainViewModel : ObservableObject, IDisposable
                         RxColorHex = rxHex;
                     }
                     finally { _syncingColors = false; }
-
-                    if (!string.IsNullOrWhiteSpace(s.UiFontFamily) && IsKnownFont(s.UiFontFamily.Trim()))
-                        ap.UiFontFamily = s.UiFontFamily.Trim();
-                    if (!string.IsNullOrWhiteSpace(s.UiFontSize) && IsValidFontSize(s.UiFontSize))
-                        ap.UiFontSize = s.UiFontSize.Trim();
-
-                    if (Application.Current is not null)
-                        ap.ApplyAllToApplication(Application.Current);
                 }
                 else
                 {

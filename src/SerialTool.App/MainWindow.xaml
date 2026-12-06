@@ -965,7 +965,6 @@
                                             <ctl:SegmentedControl x:Name="ConnModeSeg"
                                                                   Compact="True" UniformWidth="True"
                                                                   SelectedIndex="{Binding ConnTypeIndex, Mode=TwoWay}"
-                                                                  IsLive="{Binding IsPortOpen}"
                                                                   Margin="0,0,0,9"/>
 
                                             <!-- 等高表单区（MinHeight=202，串口/TCP/SSH 切换带方向滑入滑出与平滑高度过渡） -->
@@ -992,7 +991,6 @@
                                                             <ComboBox ItemsSource="{Binding PortItems}"
                                                                       SelectedItem="{Binding SelectedDevice, Mode=TwoWay}"
                                                                       ctl:UiProps.AlignLeft="True"
-                                                                      ctl:UiProps.IsLive="{Binding IsPortOpen}"
                                                                       ToolTip="{Binding SelectedDevice.DisplayName}">
                                                                 <ComboBox.ItemTemplate>
                                                                     <DataTemplate>
@@ -1036,7 +1034,6 @@
                                                     <ctl:InlineBaudComboBox x:Name="BaudCombo"
                                                                             BaudValue="{Binding BaudRate, Mode=TwoWay}"
                                                                             BaudText="{Binding BaudText, Mode=TwoWay}"
-                                                                            IsLive="{Binding IsPortOpen}"
                                                                             Margin="0,0,0,8"/>
 
                                                     <!-- 数据位 / 停止位 / 校验（1* / 1* / 1.12* + 居中标签） -->
@@ -1053,24 +1050,21 @@
                                                                        HorizontalAlignment="Center" Margin="0,0,0,4"/>
                                                             <ComboBox ItemsSource="{Binding DataBitsOptions}"
                                                                       SelectedItem="{Binding SelectedDataBits, Mode=TwoWay}"
-                                                                      MinWidth="0"
-                                                                      ctl:UiProps.IsLive="{Binding IsPortOpen}"/>
+                                                                      MinWidth="0"/>
                                                         </StackPanel>
                                                         <StackPanel Grid.Column="2">
                                                             <TextBlock Text="停止位" FontSize="11.5" Foreground="{DynamicResource MutedBrush}"
                                                                        HorizontalAlignment="Center" Margin="0,0,0,4"/>
                                                             <ComboBox ItemsSource="{Binding StopBitsOptions}"
                                                                       SelectedIndex="{Binding SelectedStopBitsIndex, Mode=TwoWay}"
-                                                                      MinWidth="0"
-                                                                      ctl:UiProps.IsLive="{Binding IsPortOpen}"/>
+                                                                      MinWidth="0"/>
                                                         </StackPanel>
                                                         <StackPanel Grid.Column="4">
                                                             <TextBlock Text="校验" FontSize="11.5" Foreground="{DynamicResource MutedBrush}"
                                                                        HorizontalAlignment="Center" Margin="0,0,0,4"/>
                                                             <ComboBox ItemsSource="{Binding ParityOptions}"
                                                                       SelectedIndex="{Binding SelectedParityIndex, Mode=TwoWay}"
-                                                                      MinWidth="0"
-                                                                      ctl:UiProps.IsLive="{Binding IsPortOpen}"/>
+                                                                      MinWidth="0"/>
                                                         </StackPanel>
                                                     </Grid>
 
@@ -1100,7 +1094,6 @@
                                                         <TextBlock Text="服务器地址" Style="{StaticResource CardFieldLabel}"/>
                                                         <TextBox Text="{Binding TcpHost, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}"
                                                                  FontFamily="{DynamicResource MonoFont}"
-                                                                 ctl:UiProps.IsLive="{Binding IsPortOpen}"
                                                                  KeyDown="HotEndpoint_KeyDown"
                                                                  LostKeyboardFocus="HotEndpoint_LostFocus"/>
                                                     </StackPanel>
@@ -1114,7 +1107,6 @@
                                                             <TextBlock Text="端口" Style="{StaticResource CardFieldLabel}"/>
                                                             <TextBox Text="{Binding TcpPort, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}"
                                                                      FontFamily="{DynamicResource MonoFont}"
-                                                                     ctl:UiProps.IsLive="{Binding IsPortOpen}"
                                                                      KeyDown="HotEndpoint_KeyDown"
                                                                      LostKeyboardFocus="HotEndpoint_LostFocus"/>
                                                         </StackPanel>
@@ -1122,7 +1114,6 @@
                                                             <TextBlock Text="超时 (ms)" Style="{StaticResource CardFieldLabel}"/>
                                                             <TextBox Text="{Binding TcpTimeoutMs, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}"
                                                                      FontFamily="{DynamicResource MonoFont}"
-                                                                     ctl:UiProps.IsLive="{Binding IsPortOpen}"
                                                                      KeyDown="HotEndpoint_KeyDown"
                                                                      LostKeyboardFocus="HotEndpoint_LostFocus"/>
                                                         </StackPanel>
@@ -1153,7 +1144,6 @@
                                                             <TextBlock Text="主机" Style="{StaticResource CardFieldLabel}"/>
                                                             <TextBox Text="{Binding SshHost, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}"
                                                                      FontFamily="{DynamicResource MonoFont}"
-                                                                     ctl:UiProps.IsLive="{Binding IsPortOpen}"
                                                                      KeyDown="HotEndpoint_KeyDown"
                                                                      LostKeyboardFocus="HotEndpoint_LostFocus"/>
                                                         </StackPanel>
@@ -1161,7 +1151,6 @@
                                                             <TextBlock Text="端口" Style="{StaticResource CardFieldLabel}"/>
                                                             <TextBox Text="{Binding SshPort, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}"
                                                                      FontFamily="{DynamicResource MonoFont}"
-                                                                     ctl:UiProps.IsLive="{Binding IsPortOpen}"
                                                                      KeyDown="HotEndpoint_KeyDown"
                                                                      LostKeyboardFocus="HotEndpoint_LostFocus"/>
                                                         </StackPanel>
@@ -1177,7 +1166,6 @@
                                                             <TextBlock Text="用户" Style="{StaticResource CardFieldLabel}"/>
                                                             <TextBox Text="{Binding SshUser, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}"
                                                                      FontFamily="{DynamicResource MonoFont}"
-                                                                     ctl:UiProps.IsLive="{Binding IsPortOpen}"
                                                                      KeyDown="HotEndpoint_KeyDown"
                                                                      LostKeyboardFocus="HotEndpoint_LostFocus"/>
                                                         </StackPanel>
@@ -1199,7 +1187,6 @@
                                                             </StackPanel.RenderTransform>
                                                             <TextBlock Text="密码（仅内存，不落盘）" Style="{StaticResource CardFieldLabel}"/>
                                                             <PasswordBox x:Name="SshPasswordBox"
-                                                                         ctl:UiProps.IsLive="{Binding IsPortOpen}"
                                                                          PasswordChanged="SshPasswordBox_PasswordChanged"
                                                                          KeyDown="HotEndpoint_KeyDown"
                                                                          LostKeyboardFocus="HotEndpoint_LostFocus"/>

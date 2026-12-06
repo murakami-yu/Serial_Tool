@@ -78,7 +78,7 @@
                         <ctl:SegmentedControl x:Name="FontSeg" Compact="True" UniformWidth="True"/>
                     </StackPanel>
 
-                    <!-- ==================== Tab 2: 精细调色（4 分类 · 28 令牌） ==================== -->
+                    <!-- ==================== Tab 2: 精细调色（4 分类 · 29 令牌） ==================== -->
                     <StackPanel x:Name="CustomPanel" Visibility="Collapsed">
                         <ctl:SegmentedControl x:Name="CatSeg" Compact="True" UniformWidth="True" Margin="0,0,0,9"/>
 

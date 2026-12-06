@@ -22,7 +22,7 @@ public sealed record SegmentItem(
 
 /// <summary>iOS UISegmentedControl 风格滑动分段切换器：
 /// 白色圆角滑块采用无过冲 CubicEase 平滑过渡 + ClipToBounds 严格边界钳制（永不溢出）；
-/// 支持 OpenedMask（四窗标题栏蓝色已打开圆点）、IsLive（热切换绿边）与跨窗 AnimateFromIndex 过渡。</summary>
+/// 支持 OpenedMask（四窗标题栏蓝色已打开圆点）与跨窗 AnimateFromIndex 过渡。</summary>
 public sealed class SegmentedControl : ContentControl
 {
     public static readonly DependencyProperty ItemsSourceProperty =
@@ -36,10 +36,6 @@ public sealed class SegmentedControl : ContentControl
     public static readonly DependencyProperty CompactProperty =
         DependencyProperty.Register(nameof(Compact), typeof(bool), typeof(SegmentedControl),
             new FrameworkPropertyMetadata(false, OnVisualModeChanged));
-
-    public static readonly DependencyProperty IsLiveProperty =
-        DependencyProperty.Register(nameof(IsLive), typeof(bool), typeof(SegmentedControl),
-            new FrameworkPropertyMetadata(false, OnIsLiveChanged));
 
     public static readonly DependencyProperty OpenedMaskProperty =
         DependencyProperty.Register(nameof(OpenedMask), typeof(int), typeof(SegmentedControl),
@@ -77,12 +73,6 @@ public sealed class SegmentedControl : ContentControl
     {
         get => (bool)GetValue(CompactProperty);
         set => SetValue(CompactProperty, value);
-    }
-
-    public bool IsLive
-    {
-        get => (bool)GetValue(IsLiveProperty);
-        set => SetValue(IsLiveProperty, value);
     }
 
     public int OpenedMask
@@ -331,13 +321,6 @@ public sealed class SegmentedControl : ContentControl
         if (d is not SegmentedControl seg) return;
         seg.ApplyVisualMode();
         seg.RebuildItems();
-    }
-
-    private static void OnIsLiveChanged(DependencyObject d, DependencyPropertyChangedEventArgs e)
-    {
-        if (d is not SegmentedControl seg) return;
-        seg._outerBorder.SetResourceReference(Border.BorderBrushProperty, seg.IsLive ? "LiveBorderBrush" : "SeparatorBrush");
-        seg._outerBorder.BorderThickness = seg.IsLive ? new Thickness(1) : new Thickness(0.75);
     }
 
     private static void OnOpenedMaskChanged(DependencyObject d, DependencyPropertyChangedEventArgs e)

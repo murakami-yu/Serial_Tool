@@ -5,7 +5,7 @@ using CommunityToolkit.Mvvm.ComponentModel;
 
 namespace SerialTool.App.Services;
 
-/// <summary>外观设置单例：6 套主题预设 + 28 项实时可调配色令牌 + 全局字体/字号（默认 iOS 浅色，13px）。
+/// <summary>外观设置单例：6 套主题预设 + 29 项实时可调配色令牌 + 全局字体/字号（默认 iOS 浅色，13px）。
 /// 各窗口 DataContext 类型不同，通过静态单例 + Application.Resources 动态画刷整实例替换，
 /// 实现四窗（调试 / 终端 / 图表 / 模板）及全部弹窗 100% 实时级联换肤。</summary>
 public sealed partial class Appearance : ObservableObject
@@ -167,27 +167,52 @@ public sealed partial class Appearance : ObservableObject
     partial void OnBorderHexChanged(string value)
     {
         if (_batchUpdating) return;
-        if (TryParseColor(value, out var b))
+        if (string.Equals(value, BasePreset.Border, StringComparison.OrdinalIgnoreCase))
         {
             _batchUpdating = true;
             try
             {
-                if (b.A < 255)
-                {
-                    ControlBorderHex = FormatColor(Color.FromArgb((byte)Math.Min(255, b.A + 18), b.R, b.G, b.B));
-                    SeparatorHex = FormatColor(Color.FromArgb((byte)Math.Max(14, b.A - 10), b.R, b.G, b.B));
-                }
-                else
-                {
-                    ControlBorderHex = FormatColor(IsDarkTheme ? Lighten(b, 0.16) : Darken(b, 0.14));
-                    SeparatorHex = FormatColor(IsDarkTheme ? Darken(b, 0.18) : Lighten(b, 0.42));
-                }
+                ControlBorderHex = BasePreset.ControlBorder;
+                SeparatorHex = BasePreset.Separator;
+            }
+            finally
+            {
+                _batchUpdating = false;
+            }
+            return;
+        }
+
+        if (TryParseColor(value, out _))
+        {
+            _batchUpdating = true;
+            try
+            {
+                ControlBorderHex = ComputeDerivedControlBorder(value);
+                SeparatorHex = ComputeDerivedSeparator(value);
             }
             finally
             {
                 _batchUpdating = false;
             }
         }
+    }
+
+    /// <summary>由卡片边框色派生控件外框色（供「边框 / 分割」联动及旧版无 ControlBorder 字段配置迁移使用）。</summary>
+    public string ComputeDerivedControlBorder(string borderHex)
+    {
+        if (!TryParseColor(borderHex, out var b)) return BasePreset.ControlBorder;
+        return b.A < 255
+            ? FormatColor(Color.FromArgb((byte)Math.Min(255, b.A + 18), b.R, b.G, b.B))
+            : FormatColor(IsDarkTheme ? Lighten(b, 0.16) : Darken(b, 0.14));
+    }
+
+    /// <summary>由卡片边框色派生分割线色（供「边框 / 分割」联动及旧版无 Separator 字段配置迁移使用）。</summary>
+    public string ComputeDerivedSeparator(string borderHex)
+    {
+        if (!TryParseColor(borderHex, out var b)) return BasePreset.Separator;
+        return b.A < 255
+            ? FormatColor(Color.FromArgb((byte)Math.Max(14, b.A - 10), b.R, b.G, b.B))
+            : FormatColor(IsDarkTheme ? Darken(b, 0.18) : Lighten(b, 0.42));
     }
 
     // ---------- 6 套内置主题预设（精确对应 ui-mockup.html v32） ----------
@@ -293,7 +318,7 @@ public sealed partial class Appearance : ObservableObject
         ("琥珀橙", "#FF9500"), ("翡翠绿", "#34C759"), ("墨黑", "#1C1C1E"), ("纯白", "#FFFFFF"),
     };
 
-    /// <summary>精细调色 4 分类 × 28 项令牌定义（含开关开启/关闭色，全量实时可调）。</summary>
+    /// <summary>精细调色 4 分类 × 29 项令牌定义（含控件外框、开关开启/关闭色，全量实时可调）。</summary>
     public static PaletteCategory[] PaletteCategories { get; } =
     {
         new("win", "视图", new[]
@@ -311,6 +336,7 @@ public sealed partial class Appearance : ObservableObject
             new PaletteTokenItem(nameof(SelBgHex), "下拉框底色"),
             new PaletteTokenItem(nameof(ButtonBgHex), "按钮底色"),
             new PaletteTokenItem(nameof(BorderHex), "边框 / 分割"),
+            new PaletteTokenItem(nameof(ControlBorderHex), "控件外框"),
             new PaletteTokenItem(nameof(SwOnHex), "开关开启"),
             new PaletteTokenItem(nameof(SwOffHex), "开关关闭"),
         }),
@@ -345,50 +371,7 @@ public sealed partial class Appearance : ObservableObject
         _batchUpdating = true;
         try
         {
-            MainBgHex = p.MainBg;
-            TerminalBgHex = p.TerminalBg;
-            ChartBgHex = p.ChartBg;
-            TemplateBgHex = p.TemplateBg;
-            TermContentBgHex = p.TermContentBg;
-            TermTextHex = p.TermText;
-            TermMutedHex = p.TermMuted;
-
-            PanelHex = p.Panel;
-            InputBgHex = p.InputBg;
-            SelBgHex = p.SelBg;
-            SubCardHex = p.SubCard;
-            ButtonBgHex = p.ButtonBg;
-            BorderHex = p.Border;
-            ControlBorderHex = p.ControlBorder;
-            SeparatorHex = p.Separator;
-            FillHex = p.Fill;
-            Fill2Hex = p.Fill2;
-            SegBgHex = p.SegBg;
-            SegActiveHex = p.SegActive;
-            SwOffHex = p.SwOff;
-            SwOnHex = p.SwOn;
-            BarBgHex = p.BarBg;
-            PopBgHex = p.PopBg;
-
-            TextHex = p.Text;
-            MutedHex = p.Muted;
-            AccentHex = p.Accent;
-            AccentFgHex = p.AccentFg;
-            TintTextHex = p.TintText;
-            TintBgHex = p.TintBg;
-            HoverHex = p.Hover;
-            SelectedHex = p.Selected;
-
-            OkHex = p.Ok;
-            ErrHex = p.Err;
-            WarnHex = p.Warn;
-            TxHex = p.Tx;
-            RxHex = p.Rx;
-            CmdHex = p.Cmd;
-            TailHex = p.Tail;
-            AutoHex = p.Auto;
-
-            ActivePresetName = p.Name;
+            CopyPresetFields(p);
         }
         finally
         {
@@ -399,6 +382,81 @@ public sealed partial class Appearance : ObservableObject
             ApplyAllToApplication(Application.Current);
 
         BatchCommitted?.Invoke();
+    }
+
+    /// <summary>在批量静默保护下还原持久化外观配置（抑制 OnBorderHexChanged 等单属性联动覆盖，结束后一次性刷新全局资源，不触发写盘事件）。</summary>
+    public void RestoreBatch(string? basePresetName, Action<Appearance> restoreAction)
+    {
+        _batchUpdating = true;
+        try
+        {
+            if (!string.IsNullOrWhiteSpace(basePresetName))
+            {
+                var p = Presets.FirstOrDefault(x => string.Equals(x.Name, basePresetName, StringComparison.OrdinalIgnoreCase));
+                if (p is not null)
+                {
+                    _basePreset = p;
+                    CopyPresetFields(p);
+                }
+            }
+
+            restoreAction(this);
+        }
+        finally
+        {
+            _batchUpdating = false;
+        }
+
+        if (Application.Current is not null)
+            ApplyAllToApplication(Application.Current);
+    }
+
+    private void CopyPresetFields(AppearancePreset p)
+    {
+        MainBgHex = p.MainBg;
+        TerminalBgHex = p.TerminalBg;
+        ChartBgHex = p.ChartBg;
+        TemplateBgHex = p.TemplateBg;
+        TermContentBgHex = p.TermContentBg;
+        TermTextHex = p.TermText;
+        TermMutedHex = p.TermMuted;
+
+        PanelHex = p.Panel;
+        InputBgHex = p.InputBg;
+        SelBgHex = p.SelBg;
+        SubCardHex = p.SubCard;
+        ButtonBgHex = p.ButtonBg;
+        BorderHex = p.Border;
+        ControlBorderHex = p.ControlBorder;
+        SeparatorHex = p.Separator;
+        FillHex = p.Fill;
+        Fill2Hex = p.Fill2;
+        SegBgHex = p.SegBg;
+        SegActiveHex = p.SegActive;
+        SwOffHex = p.SwOff;
+        SwOnHex = p.SwOn;
+        BarBgHex = p.BarBg;
+        PopBgHex = p.PopBg;
+
+        TextHex = p.Text;
+        MutedHex = p.Muted;
+        AccentHex = p.Accent;
+        AccentFgHex = p.AccentFg;
+        TintTextHex = p.TintText;
+        TintBgHex = p.TintBg;
+        HoverHex = p.Hover;
+        SelectedHex = p.Selected;
+
+        OkHex = p.Ok;
+        ErrHex = p.Err;
+        WarnHex = p.Warn;
+        TxHex = p.Tx;
+        RxHex = p.Rx;
+        CmdHex = p.Cmd;
+        TailHex = p.Tail;
+        AutoHex = p.Auto;
+
+        ActivePresetName = p.Name;
     }
 
     /// <summary>按预设名查找并应用（忽略旧版后缀差异）。</summary>
@@ -600,7 +658,7 @@ public sealed partial class Appearance : ObservableObject
             if (Eq(MainBgHex, p.MainBg) && Eq(TerminalBgHex, p.TerminalBg) && Eq(ChartBgHex, p.ChartBg) &&
                 Eq(TemplateBgHex, p.TemplateBg) && Eq(TermContentBgHex, p.TermContentBg) &&
                 Eq(PanelHex, p.Panel) && Eq(InputBgHex, p.InputBg) && Eq(SelBgHex, p.SelBg) &&
-                Eq(ButtonBgHex, p.ButtonBg) && Eq(BorderHex, p.Border) &&
+                Eq(ButtonBgHex, p.ButtonBg) && Eq(BorderHex, p.Border) && Eq(ControlBorderHex, p.ControlBorder) &&
                 Eq(SwOnHex, p.SwOn) && Eq(SwOffHex, p.SwOff) &&
                 Eq(TextHex, p.Text) && Eq(MutedHex, p.Muted) &&
                 Eq(TermTextHex, p.TermText) && Eq(TermMutedHex, p.TermMuted) &&
@@ -615,7 +673,7 @@ public sealed partial class Appearance : ObservableObject
         static bool Eq(string a, string b) => string.Equals(a, b, StringComparison.OrdinalIgnoreCase);
     }
 
-    /// <summary>将全部 28 项调色令牌及派生画刷、字体资源整实例写入 Application.Resources，实时级联全部 DynamicResource。</summary>
+    /// <summary>将全部 29 项调色令牌及派生画刷、字体资源整实例写入 Application.Resources，实时级联全部 DynamicResource。</summary>
     public void ApplyAllToApplication(Application app)
     {
         var res = app.Resources;

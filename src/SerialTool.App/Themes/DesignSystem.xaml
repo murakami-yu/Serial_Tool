@@ -693,9 +693,6 @@
                         <Trigger Property="ctl:UiProps.Placeholder" Value="">
                             <Setter TargetName="Watermark" Property="Visibility" Value="Collapsed"/>
                         </Trigger>
-                        <Trigger Property="ctl:UiProps.IsLive" Value="True">
-                            <Setter TargetName="Bd" Property="BorderBrush" Value="{DynamicResource LiveBorderBrush}"/>
-                        </Trigger>
                         <Trigger Property="IsMouseOver" Value="True">
                             <Setter TargetName="Bd" Property="BorderBrush" Value="{DynamicResource AccentBrush}"/>
                         </Trigger>
@@ -809,9 +806,6 @@
                                       Focusable="False"/>
                     </Border>
                     <ControlTemplate.Triggers>
-                        <Trigger Property="ctl:UiProps.IsLive" Value="True">
-                            <Setter TargetName="Bd" Property="BorderBrush" Value="{DynamicResource LiveBorderBrush}"/>
-                        </Trigger>
                         <Trigger Property="IsMouseOver" Value="True">
                             <Setter TargetName="Bd" Property="BorderBrush" Value="{DynamicResource AccentBrush}"/>
                         </Trigger>
@@ -830,7 +824,7 @@
 
     <!-- ==================== 纯扁平 2D Style A 下拉框（方案 A 定稿） ==================== -->
     <!-- 规则：SelBgBrush 纯底 + 1px ControlBorderBrush + 右侧常规流单线箭头；文本在扣除右侧箭头后的剩余区域严格居中；
-         端口/已保存会话设 ctl:UiProps.AlignLeft="True" 左对齐；串口/连接热切换生效时设 ctl:UiProps.IsLive="True" 显示绿色细边 -->
+         端口/已保存会话设 ctl:UiProps.AlignLeft="True" 左对齐 -->
     <Style TargetType="ComboBox">
         <Setter Property="Background" Value="{DynamicResource SelBgBrush}"/>
         <Setter Property="Foreground" Value="{DynamicResource TextBrush}"/>
@@ -932,9 +926,6 @@
                         <Trigger Property="ctl:UiProps.AlignLeft" Value="True">
                             <Setter TargetName="ContentSite" Property="HorizontalAlignment" Value="Left"/>
                             <Setter TargetName="ContentWrap" Property="Margin" Value="10,0,6,0"/>
-                        </Trigger>
-                        <Trigger Property="ctl:UiProps.IsLive" Value="True">
-                            <Setter TargetName="Bd" Property="BorderBrush" Value="{DynamicResource LiveBorderBrush}"/>
                         </Trigger>
                         <Trigger Property="HasItems" Value="False">
                             <Setter TargetName="EmptyHint" Property="Visibility" Value="Visible"/>
