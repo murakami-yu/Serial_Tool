@@ -113,4 +113,38 @@ public class FieldPlotTests
     [Fact]
     public void EmptyPayload_NoSample()
         => Assert.Null(Eval(new FieldPlotConfig { Offset = 0, Width = 1 }, Frame(0x01)));
+
+    [Fact]
+    public void Float32_LittleAndBigEndian_WithScale()
+    {
+        var leBytes = new byte[4];
+        System.Buffers.Binary.BinaryPrimitives.WriteSingleLittleEndian(leBytes, -12.5f);
+        var fLe = Frame(0x01, leBytes);
+        var vLe = Eval(new FieldPlotConfig { Offset = 0, Width = 4, BigEndian = false, IsFloat = true, Scale = 2.0 }, fLe);
+        Assert.NotNull(vLe);
+        Assert.Equal(-25.0, vLe!.Value, precision: 5);
+
+        var beBytes = new byte[4];
+        System.Buffers.Binary.BinaryPrimitives.WriteSingleBigEndian(beBytes, 3.25f);
+        var fBe = Frame(0x01, beBytes);
+        var vBe = Eval(new FieldPlotConfig { Offset = 0, Width = 4, BigEndian = true, IsFloat = true, Scale = 1.0 }, fBe);
+        Assert.NotNull(vBe);
+        Assert.Equal(3.25, vBe!.Value, precision: 5);
+    }
+
+    [Fact]
+    public void Float32_NonFiniteOrWrongWidth_ReturnsNull()
+    {
+        var nanBytes = new byte[4];
+        System.Buffers.Binary.BinaryPrimitives.WriteSingleBigEndian(nanBytes, float.NaN);
+        Assert.Null(Eval(new FieldPlotConfig { Offset = 0, Width = 4, BigEndian = true, IsFloat = true }, Frame(0x01, nanBytes)));
+
+        var infBytes = new byte[4];
+        System.Buffers.Binary.BinaryPrimitives.WriteSingleLittleEndian(infBytes, float.PositiveInfinity);
+        Assert.Null(Eval(new FieldPlotConfig { Offset = 0, Width = 4, BigEndian = false, IsFloat = true }, Frame(0x01, infBytes)));
+
+        var normalBytes = new byte[4];
+        System.Buffers.Binary.BinaryPrimitives.WriteSingleLittleEndian(normalBytes, 1.5f);
+        Assert.Null(Eval(new FieldPlotConfig { Offset = 0, Width = 2, IsFloat = true }, Frame(0x01, normalBytes)));
+    }
 }

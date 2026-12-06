@@ -118,12 +118,13 @@ public partial class RttConnectDialog : Window
     }
 
     /// <summary>后台枚举探针（J-Link DLL 定位 + USB 枚举），回 UI 线程更新状态行并预填 S/N。
-    /// DLL 定位失败的原因也落 AppLog——现场日志能看出是「没装软件」还是「没插探针」。</summary>
+    /// 通过 ScanDetailed() 精确区分「DLL 缺失 / 架构不匹配」与「DLL 已就绪但未检测到探针」。</summary>
     private async void DetectProbes()
     {
-        var probes = await Task.Run(() => new RttBackend().Scan());
+        var scan = await Task.Run(() => new RttBackend().ScanDetailed());
         if (!IsLoaded) return; // 弹窗已在后台检测期间关闭，不再触碰控件
 
+        var probes = scan.Probes;
         if (probes.Count == 1)
         {
             ProbePickerBox.Visibility = Visibility.Collapsed;
@@ -188,16 +189,39 @@ public partial class RttConnectDialog : Window
             }
         }
 
-        var names = string.Join("、", probes.Select(p => p.DisplayName));
-        Services.AppLog.Info(probes.Count > 0
-            ? $"RTT 对话框：检测到 {probes.Count} 个 J-Link 探针（{names}）"
-            : "RTT 对话框：未检测到探针（未装 J-Link 软件或未连接探针）");
-        ProbeStatus.Text = probes.Count switch
+        if (!scan.DllLoaded)
         {
-            > 1 => $"检测到 {probes.Count} 个探针：{names}（可在下方拉选或手填 S/N）",
-            1 => $"检测到 {names}",
-            _ => "未检测到探针（未装 J-Link 软件或未连接探针，仍可尝试连接）",
-        };
+            var diag = string.IsNullOrWhiteSpace(scan.DiagnosticMessage)
+                ? "未找到 J-Link 驱动 DLL（请安装 64 位 SEGGER J-Link 软件包）"
+                : scan.DiagnosticMessage;
+            Services.AppLog.Warn($"RTT 对话框：J-Link DLL 未就绪 — {diag}");
+            ProbeStatus.SetResourceReference(TextBlock.ForegroundProperty, "DangerBrush");
+            ProbeStatus.Text = $"J-Link DLL 未就绪：{diag}";
+            return;
+        }
+
+        var names = string.Join("、", probes.Select(p => p.DisplayName));
+        if (probes.Count > 1)
+        {
+            Services.AppLog.Info($"RTT 对话框：检测到 {probes.Count} 个 J-Link 探针（{names}）");
+            ProbeStatus.SetResourceReference(TextBlock.ForegroundProperty, "OkBrush");
+            ProbeStatus.Text = $"检测到 {probes.Count} 个探针：{names}（可在下方拉选或手填 S/N）";
+        }
+        else if (probes.Count == 1)
+        {
+            Services.AppLog.Info($"RTT 对话框：检测到 1 个 J-Link 探针（{names}）");
+            ProbeStatus.SetResourceReference(TextBlock.ForegroundProperty, "OkBrush");
+            ProbeStatus.Text = $"已就绪 · 检测到 {names}";
+        }
+        else
+        {
+            var diag = string.IsNullOrWhiteSpace(scan.DiagnosticMessage)
+                ? "J-Link 驱动已就绪，但未检测到已连接的 USB 探针（请检查连接与供电，仍可尝试连接）"
+                : $"{scan.DiagnosticMessage}（仍可尝试连接）";
+            Services.AppLog.Info($"RTT 对话框：{diag}");
+            ProbeStatus.SetResourceReference(TextBlock.ForegroundProperty, "WarnBrush");
+            ProbeStatus.Text = diag;
+        }
     }
 
     private void OnConnect(object sender, RoutedEventArgs e)

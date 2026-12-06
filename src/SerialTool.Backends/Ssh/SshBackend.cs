@@ -131,14 +131,14 @@ public sealed class SshBackend : ISshBackend
         readThread.Start();
     }
 
-    private static AuthenticationMethod BuildAuth(SshConfig cfg)
+    private static AuthenticationMethod[] BuildAuth(SshConfig cfg)
     {
         if (cfg.KeyFilePath is { Length: > 0 } path)
         {
             try
             {
                 var key = new PrivateKeyFile(path, cfg.KeyPassphrase ?? string.Empty);
-                return new PrivateKeyAuthenticationMethod(cfg.Username, key);
+                return new AuthenticationMethod[] { new PrivateKeyAuthenticationMethod(cfg.Username, key) };
             }
             catch (Exception ex)
             {
@@ -146,7 +146,17 @@ public sealed class SshBackend : ISshBackend
             }
         }
         if (cfg.Password is { Length: > 0 } pwd)
-            return new PasswordAuthenticationMethod(cfg.Username, pwd);
+        {
+            // 同时注册标准 password 与 PAM keyboard-interactive（许多 Linux/嵌入式/网络设备仅开启后者）
+            var pwdAuth = new PasswordAuthenticationMethod(cfg.Username, pwd);
+            var kbdAuth = new KeyboardInteractiveAuthenticationMethod(cfg.Username);
+            kbdAuth.AuthenticationPrompt += (_, args) =>
+            {
+                foreach (var prompt in args.Prompts)
+                    prompt.Response = pwd;
+            };
+            return new AuthenticationMethod[] { pwdAuth, kbdAuth };
+        }
         throw new InvalidOperationException("未配置认证方式：请填写密码或选择私钥文件");
     }
 

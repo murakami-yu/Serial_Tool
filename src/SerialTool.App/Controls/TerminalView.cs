@@ -3,6 +3,7 @@ using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Globalization;
 using System.Text;
+using System.Threading;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
@@ -34,9 +35,17 @@ public class TerminalView : Grid
     private const double PadV = 3.0;
     private const int ScrollWheelLines = 3;
     private const int ScrollKeyLines = 20;   // Shift+PgUp/PgDn 步进
+    private const int MaxPumpBytesPerFrame = 64 * 1024;    // 单 16ms 渲染帧最多喂入 64 KB，防止高吞吐持续输出卡死 UI
+    private const long MaxInboxBytes = 4L * 1024 * 1024;   // 队列积压总字节上限 4 MB，超限丢弃最旧块保内存与实时性
+    private const long DropWarnIntervalMs = 5000;          // 溢出丢包告警限流间隔（5 秒至多一次）
 
     private readonly Terminal _terminal;
     private readonly ConcurrentQueue<byte[]> _inbox = new();
+    private long _inboxBytes;
+    private long _pendingDroppedBytes;
+    private long _lastDropLogTick;
+    private long _uiPendingDroppedBytes;
+    private long _lastDropUiNoticeTick;
     private readonly DispatcherTimer _pump;    // 字节泵 + 重绘合帧
     private readonly DispatcherTimer _blink;   // 光标闪烁
     private bool _cursorOn = true;
@@ -130,11 +139,33 @@ public class TerminalView : Grid
         SizeChanged += (_, _) => InvalidateVisual();
     }
 
-    /// <summary>任意线程调用：原始字节入队（读取线程 RX / 其他来源），UI 泵统一消费。</summary>
+    /// <summary>任意线程调用：原始字节入队（读取线程 RX / 其他来源），UI 泵统一消费。
+    /// 队列积压超过 4 MB 时丢弃最旧数据块并温和限流告警，避免无限内存增长。</summary>
     public void EnqueueBytes(byte[] data)
     {
-        if (data.Length == 0) return;
+        if (data.Length == 0 || _disposed) return;
+        var queued = Interlocked.Add(ref _inboxBytes, data.Length);
         _inbox.Enqueue(data);
+
+        if (queued <= MaxInboxBytes) return;
+
+        long droppedNow = 0;
+        while (Volatile.Read(ref _inboxBytes) > MaxInboxBytes && _inbox.TryDequeue(out var old))
+        {
+            Interlocked.Add(ref _inboxBytes, -old.Length);
+            droppedNow += old.Length;
+        }
+        if (droppedNow > 0)
+        {
+            var totalDropped = Interlocked.Add(ref _pendingDroppedBytes, droppedNow);
+            var now = Environment.TickCount64;
+            var prev = Volatile.Read(ref _lastDropLogTick);
+            if ((prev == 0 || now - prev >= DropWarnIntervalMs)
+                && Interlocked.CompareExchange(ref _lastDropLogTick, now, prev) == prev)
+            {
+                AppLog.Warn($"终端输出积压超过 {MaxInboxBytes / (1024 * 1024)} MB，已丢弃较早数据 {totalDropped / 1024.0:F1} KB 以保持流畅");
+            }
+        }
     }
 
     public void Dispose()
@@ -144,6 +175,8 @@ public class TerminalView : Grid
         DetachImeHook();
         _pump.Stop();
         _blink.Stop();
+        while (_inbox.TryDequeue(out _)) { }
+        Interlocked.Exchange(ref _inboxBytes, 0);
         _terminal.Dispose();
     }
 
@@ -151,10 +184,34 @@ public class TerminalView : Grid
 
     private void PumpBytes()
     {
+        if (_disposed) return;
+
+        var newlyDropped = Interlocked.Exchange(ref _pendingDroppedBytes, 0);
+        if (newlyDropped > 0)
+            _uiPendingDroppedBytes += newlyDropped;
+
         var any = false;
-        while (_inbox.TryDequeue(out var bytes))
+        var now = Environment.TickCount64;
+        if (_uiPendingDroppedBytes > 0 && (_lastDropUiNoticeTick == 0 || now - _lastDropUiNoticeTick >= DropWarnIntervalMs))
         {
+            var report = _uiPendingDroppedBytes;
+            _uiPendingDroppedBytes = 0;
+            _lastDropUiNoticeTick = now;
+            try
+            {
+                _terminal.Write($"\r\n\x1b[2;33m[输出积压超过 4 MB，已跳过 {report / 1024.0:F1} KB 较早内容]\x1b[0m\r\n");
+                any = true;
+            }
+            catch { /* 引擎已释放等：忽略 */ }
+        }
+
+        // 单帧处理预算 64 KB，剩余数据留待下一 16ms 帧平滑续吐
+        var budget = MaxPumpBytesPerFrame;
+        while (budget > 0 && _inbox.TryDequeue(out var bytes))
+        {
+            Interlocked.Add(ref _inboxBytes, -bytes.Length);
             try { _terminal.Write(bytes); } catch { /* 引擎已释放等：丢弃后续 */ }
+            budget -= bytes.Length;
             any = true;
         }
         if (any)

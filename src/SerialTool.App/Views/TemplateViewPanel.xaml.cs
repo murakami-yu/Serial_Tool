@@ -29,6 +29,7 @@ public partial class TemplateViewPanel : UserControl, IDisposable
     private bool _selfNotifyingTemplates;
     private bool _disposed;
     private int _openSubFieldAddIdx = -1;
+    private int _editingSubFieldIdx = -1;
     private Border? _pulsingElement;
     private string _pulsingRestoreBrushKey = "BorderBrush";
     private Thickness _pulsingRestoreThickness = new(0.75);
@@ -137,12 +138,19 @@ public partial class TemplateViewPanel : UserControl, IDisposable
         }
         else if (e.NewValue is false)
         {
-            // 切离模板页签时静默持久化合法模板并重建解析器，实现真正实时同步
-            if (_vm.Templates.All(IsTemplateValid))
+            // 切离模板页签时校验全部模板：全部合法则持久化并重建解析器；存在错误则显式红字告警，不静默跳过
+            if (TryValidateTemplates(out var bad, out var err))
             {
                 _vm.SaveTemplates();
                 _vm.RebuildParser();
                 RaiseTemplatesChangedSafe();
+                SetFooterStatus("协议模板修改实时同步", isError: false);
+            }
+            else
+            {
+                var warn = $"⚠ 模板「{bad!.Name}」存在错误：{err}，尚未同步至实时解析";
+                SetFooterStatus(warn, isError: true);
+                _vm.StatusText = warn;
             }
         }
     }
@@ -151,6 +159,47 @@ public partial class TemplateViewPanel : UserControl, IDisposable
     {
         try { t.Validate(); return true; }
         catch { return false; }
+    }
+
+    private bool TryValidateTemplates(out FrameTemplate? invalidTemplate, out string? errorMessage)
+    {
+        // 优先校验当前正在编辑的模板，让错误定位最直观
+        if (Current is { } cur)
+        {
+            try { cur.Validate(); }
+            catch (FormatException ex)
+            {
+                invalidTemplate = cur;
+                errorMessage = ex.Message;
+                return false;
+            }
+        }
+        foreach (var t in _vm.Templates)
+        {
+            if (ReferenceEquals(t, Current)) continue;
+            try { t.Validate(); }
+            catch (FormatException ex)
+            {
+                invalidTemplate = t;
+                errorMessage = ex.Message;
+                return false;
+            }
+        }
+        invalidTemplate = null;
+        errorMessage = null;
+        return true;
+    }
+
+    private bool RefreshFooterSyncStatus(string? normalMessage = null)
+    {
+        if (!TryValidateTemplates(out var bad, out var err))
+        {
+            var prefix = string.IsNullOrEmpty(normalMessage) ? string.Empty : $"{normalMessage}；";
+            SetFooterStatus($"{prefix}⚠ 模板「{bad!.Name}」存在错误：{err}，尚未同步至实时解析", isError: true);
+            return false;
+        }
+        SetFooterStatus(normalMessage ?? "协议模板修改实时同步", isError: false);
+        return true;
     }
 
     private FrameTemplate? Current => _vm.SelectedTemplate;
@@ -192,6 +241,7 @@ public partial class TemplateViewPanel : UserControl, IDisposable
     private void RenderAll(bool resetTestInput)
     {
         _openSubFieldAddIdx = -1;
+        _editingSubFieldIdx = -1;
         RenderTemplateList();
         var t = Current;
         if (t is null)
@@ -245,13 +295,14 @@ public partial class TemplateViewPanel : UserControl, IDisposable
         RenderFields();
         RenderStructureDiagram();
         RenderTestBench();
-        SetFooterStatus("协议模板修改实时同步", isError: false);
+        RefreshFooterSyncStatus();
     }
 
     private void UpdateBound2Field(FrameTemplate t)
     {
         if (t.FramingMode == "timeout")
         {
+            HexEditBehavior.SetIsEnabled(Bound2Input, false);
             Bound2Label.Text = "分帧超时 (ms)";
             Bound2Input.Text = t.TimeoutMs.ToString(CultureInfo.InvariantCulture);
             UiProps.SetPlaceholder(Bound2Input, "20");
@@ -262,6 +313,7 @@ public partial class TemplateViewPanel : UserControl, IDisposable
             Bound2Label.Text = req ? "帧尾 Tail (必填 · HEX)" : "帧尾 Tail (可选 · HEX)";
             Bound2Input.Text = t.Footer;
             UiProps.SetPlaceholder(Bound2Input, req ? "如 0D 0A 或 ED" : "可留空");
+            HexEditBehavior.SetIsEnabled(Bound2Input, true);
         }
     }
 
@@ -272,19 +324,20 @@ public partial class TemplateViewPanel : UserControl, IDisposable
         ChecksumScopeCombo.IsEnabled = ckSize > 0;
     }
 
-    private void NotifyLiveSync()
+    private void NotifyLiveSync(string? statusOverride = null)
     {
         RenderTemplateList();
         RenderStructureDiagram();
         RenderTestBench();
         RaiseTemplatesChangedSafe();
-        if (Current is { } t && IsTemplateValid(t))
-            SetFooterStatus("协议模板修改实时同步", isError: false);
+        RefreshFooterSyncStatus(statusOverride);
     }
 
     private void SetFooterStatus(string text, bool isError)
     {
         FooterStatusText.Text = text;
+        FooterStatusText.ToolTip = text;
+        FooterStatusText.FontWeight = isError ? FontWeights.Medium : FontWeights.Normal;
         FooterStatusText.SetResourceReference(TextBlock.ForegroundProperty, isError ? "DangerBrush" : "MutedBrush");
     }
 
@@ -697,6 +750,7 @@ public partial class TemplateViewPanel : UserControl, IDisposable
                 if (f.Kind == "length") f.BigEndian = t.DefaultBigEndian;
                 if (f.Kind == "data") f.ScanToFooter = t.FramingMode == "footer";
                 _openSubFieldAddIdx = -1;
+                _editingSubFieldIdx = -1;
                 RenderFields();
                 NotifyLiveSync();
             };
@@ -727,6 +781,7 @@ public partial class TemplateViewPanel : UserControl, IDisposable
                 }
                 t.Fields.RemoveAt(idx);
                 _openSubFieldAddIdx = -1;
+                _editingSubFieldIdx = -1;
                 RenderFields();
                 NotifyLiveSync();
             };
@@ -758,7 +813,7 @@ public partial class TemplateViewPanel : UserControl, IDisposable
             {
                 f.MatchHex = txt.Trim();
                 NotifyLiveSync();
-            }, placeholder: "任意"));
+            }, placeholder: "任意", hexMode: true));
 
             wrap.Children.Add(MakeInlineLabeledInput("标签", f.Label, 86, null, false, txt =>
             {
@@ -786,7 +841,7 @@ public partial class TemplateViewPanel : UserControl, IDisposable
             {
                 f.MatchHex = txt.Trim();
                 NotifyLiveSync();
-            }, placeholder: "任意"));
+            }, placeholder: "任意", hexMode: true));
 
             var hint = new TextBlock
             {
@@ -943,12 +998,42 @@ public partial class TemplateViewPanel : UserControl, IDisposable
             {
                 int sfIdx = si;
                 var sf = f.SubFields[si];
-                subWrap.Children.Add(BuildSubFieldChip(sf, () =>
-                {
-                    f.SubFields.RemoveAt(sfIdx);
-                    RenderFields();
-                    NotifyLiveSync();
-                }));
+                bool isEditingThis = _openSubFieldAddIdx == idx && _editingSubFieldIdx == sfIdx;
+                subWrap.Children.Add(BuildSubFieldChip(
+                    sf,
+                    isEditingThis,
+                    onEdit: () =>
+                    {
+                        if (_openSubFieldAddIdx == idx && _editingSubFieldIdx == sfIdx)
+                        {
+                            _openSubFieldAddIdx = -1;
+                            _editingSubFieldIdx = -1;
+                        }
+                        else
+                        {
+                            _openSubFieldAddIdx = idx;
+                            _editingSubFieldIdx = sfIdx;
+                        }
+                        RenderFields();
+                    },
+                    onRemove: () =>
+                    {
+                        f.SubFields.RemoveAt(sfIdx);
+                        if (_openSubFieldAddIdx == idx)
+                        {
+                            if (_editingSubFieldIdx == sfIdx)
+                            {
+                                _openSubFieldAddIdx = -1;
+                                _editingSubFieldIdx = -1;
+                            }
+                            else if (_editingSubFieldIdx > sfIdx)
+                            {
+                                _editingSubFieldIdx--;
+                            }
+                        }
+                        RenderFields();
+                        NotifyLiveSync();
+                    }));
             }
         }
 
@@ -967,29 +1052,39 @@ public partial class TemplateViewPanel : UserControl, IDisposable
         addSfBtn.Content = addSfStack;
         addSfBtn.Click += (_, _) =>
         {
-            _openSubFieldAddIdx = _openSubFieldAddIdx == idx ? -1 : idx;
+            if (_openSubFieldAddIdx == idx && _editingSubFieldIdx < 0)
+            {
+                _openSubFieldAddIdx = -1;
+            }
+            else
+            {
+                _openSubFieldAddIdx = idx;
+                _editingSubFieldIdx = -1;
+            }
             RenderFields();
         };
         subWrap.Children.Add(addSfBtn);
         root.Children.Add(subWrap);
 
         if (_openSubFieldAddIdx == idx)
-            root.Children.Add(BuildAddSubFieldForm(t, f));
+            root.Children.Add(BuildAddSubFieldForm(t, f, _editingSubFieldIdx));
 
         return root;
     }
 
-    private Border BuildSubFieldChip(PayloadSubField sf, Action onRemove)
+    private Border BuildSubFieldChip(PayloadSubField sf, bool isEditing, Action onEdit, Action onRemove)
     {
         var chip = new Border
         {
             CornerRadius = new CornerRadius(11),
             Padding = new Thickness(8, 2, 4, 2),
             Margin = new Thickness(0, 2, 5, 2),
-            BorderThickness = new Thickness(1),
+            BorderThickness = new Thickness(isEditing ? 1.4 : 1),
+            Cursor = Cursors.Hand,
+            ToolTip = "点击原位编辑该载荷子字段",
         };
         chip.SetResourceReference(Border.BackgroundProperty, "TintBgBrush");
-        chip.SetResourceReference(Border.BorderBrushProperty, "SeparatorBrush");
+        chip.SetResourceReference(Border.BorderBrushProperty, isEditing ? "AccentBrush" : "SeparatorBrush");
 
         var sp = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
 
@@ -998,11 +1093,13 @@ public partial class TemplateViewPanel : UserControl, IDisposable
         nm.SetResourceReference(TextBlock.ForegroundProperty, "TintTextBrush");
         sp.Children.Add(nm);
 
-        string scalePart = Math.Abs(sf.Scale - 1.0) > 1e-12 ? $"×{sf.Scale.ToString(CultureInfo.InvariantCulture)}" : "";
+        bool isAscii = string.Equals(sf.DataType, "ascii", StringComparison.OrdinalIgnoreCase);
+        string lenPart = isAscii ? (sf.Length > 0 ? $"[{sf.Length}B]" : "[→尾]") : "";
+        string scalePart = !isAscii && Math.Abs(sf.Scale - 1.0) > 1e-12 ? $"×{sf.Scale.ToString(CultureInfo.InvariantCulture)}" : "";
         string unitPart = string.IsNullOrWhiteSpace(sf.Unit) ? "" : $" {sf.Unit.Trim()}";
         var spec = new TextBlock
         {
-            Text = $":{sf.DataType}@{sf.Offset}{scalePart}{unitPart}",
+            Text = $":{sf.DataType}{lenPart}@{sf.Offset}{scalePart}{unitPart}",
             FontSize = 11,
             VerticalAlignment = VerticalAlignment.Center,
         };
@@ -1020,15 +1117,36 @@ public partial class TemplateViewPanel : UserControl, IDisposable
         };
         UiProps.SetIconData(rmBtn, TryFindResource("IcoXmark") as Geometry);
         UiProps.SetIconSize(rmBtn, 9);
-        rmBtn.Click += (_, _) => onRemove();
+        rmBtn.Click += (_, e) =>
+        {
+            e.Handled = true;
+            onRemove();
+        };
         sp.Children.Add(rmBtn);
+
+        chip.MouseLeftButtonUp += (_, e) =>
+        {
+            if (e.OriginalSource is DependencyObject dep)
+            {
+                for (var cur = dep; cur is not null && !ReferenceEquals(cur, chip); cur = VisualTreeHelper.GetParent(cur))
+                {
+                    if (cur is Button) return;
+                }
+            }
+            e.Handled = true;
+            onEdit();
+        };
 
         chip.Child = sp;
         return chip;
     }
 
-    private Border BuildAddSubFieldForm(FrameTemplate t, FrameField dataField)
+    private Border BuildAddSubFieldForm(FrameTemplate t, FrameField dataField, int editingIdx)
     {
+        var editing = editingIdx >= 0 && editingIdx < dataField.SubFields.Count
+            ? dataField.SubFields[editingIdx]
+            : null;
+
         int nextOff = dataField.SubFields.Count > 0
             ? dataField.SubFields.Max(x => x.Offset + Math.Max(1, x.ByteWidth))
             : 0;
@@ -1045,16 +1163,20 @@ public partial class TemplateViewPanel : UserControl, IDisposable
         var nameBox = new TextBox
         {
             Style = (Style)FindResource("CompactTextBox"),
+            Text = editing?.Name ?? string.Empty,
             Width = 72,
             Height = 25,
             Margin = new Thickness(0, 2, 5, 2),
         };
         UiProps.SetPlaceholder(nameBox, "字段名");
 
+        var initialType = editing is not null && SubFieldDataTypes.Contains(editing.DataType)
+            ? editing.DataType
+            : "i16";
         var typeCombo = new ComboBox
         {
             ItemsSource = SubFieldDataTypes,
-            SelectedItem = "i16",
+            SelectedItem = initialType,
             Width = 68,
             Height = 25,
             MinWidth = 0,
@@ -1066,7 +1188,7 @@ public partial class TemplateViewPanel : UserControl, IDisposable
         var offBox = new TextBox
         {
             Style = (Style)FindResource("CompactTextBox"),
-            Text = nextOff.ToString(CultureInfo.InvariantCulture),
+            Text = (editing?.Offset ?? nextOff).ToString(CultureInfo.InvariantCulture),
             Width = 46,
             Height = 25,
             Margin = new Thickness(0, 2, 5, 2),
@@ -1074,7 +1196,19 @@ public partial class TemplateViewPanel : UserControl, IDisposable
         };
         offBox.SetResourceReference(Control.FontFamilyProperty, "MonoFont");
 
-        bool sfBigEndian = t.DefaultBigEndian;
+        var lenBox = new TextBox
+        {
+            Style = (Style)FindResource("CompactTextBox"),
+            Text = editing is not null && editing.Length > 0 ? editing.Length.ToString(CultureInfo.InvariantCulture) : string.Empty,
+            Width = 58,
+            Height = 25,
+            Margin = new Thickness(0, 2, 5, 2),
+            ToolTip = "ASCII 截断长度（字节；0 或留空 = 读至载荷末尾）",
+        };
+        lenBox.SetResourceReference(Control.FontFamilyProperty, "MonoFont");
+        UiProps.SetPlaceholder(lenBox, "0=末尾");
+
+        bool sfBigEndian = editing?.BigEndian ?? t.DefaultBigEndian;
         var beToggle = new Button
         {
             Style = (Style)FindResource("AgySubtleButton"),
@@ -1095,27 +1229,38 @@ public partial class TemplateViewPanel : UserControl, IDisposable
         var scaleBox = new TextBox
         {
             Style = (Style)FindResource("CompactTextBox"),
-            Text = "0.01",
+            Text = editing is not null ? editing.Scale.ToString(CultureInfo.InvariantCulture) : "1",
             Width = 56,
             Height = 25,
             Margin = new Thickness(0, 2, 5, 2),
-            ToolTip = "缩放系数",
+            ToolTip = "缩放系数（默认 1）",
         };
         scaleBox.SetResourceReference(Control.FontFamilyProperty, "MonoFont");
 
         var unitBox = new TextBox
         {
             Style = (Style)FindResource("CompactTextBox"),
+            Text = editing?.Unit ?? string.Empty,
             Width = 52,
             Height = 25,
             Margin = new Thickness(0, 2, 6, 2),
         };
         UiProps.SetPlaceholder(unitBox, "单位");
 
+        void SyncTypeControls()
+        {
+            bool isAscii = string.Equals(typeCombo.SelectedItem as string, "ascii", StringComparison.OrdinalIgnoreCase);
+            lenBox.Visibility = isAscii ? Visibility.Visible : Visibility.Collapsed;
+            beToggle.Visibility = isAscii ? Visibility.Collapsed : Visibility.Visible;
+            scaleBox.Visibility = isAscii ? Visibility.Collapsed : Visibility.Visible;
+        }
+        SyncTypeControls();
+        typeCombo.SelectionChanged += (_, _) => SyncTypeControls();
+
         var okBtn = new Button
         {
             Style = (Style)FindResource("AgyEmphasisButton"),
-            Content = "确定",
+            Content = editing is not null ? "更新字段" : "确定",
             Height = 25,
             Padding = new Thickness(10, 0, 10, 0),
             FontSize = 11.5,
@@ -1124,21 +1269,42 @@ public partial class TemplateViewPanel : UserControl, IDisposable
         okBtn.Click += (_, _) =>
         {
             var nm = nameBox.Text.Trim();
-            if (nm.Length == 0) nm = $"val{dataField.SubFields.Count + 1}";
+            if (nm.Length == 0)
+                nm = editing is { Name.Length: > 0 } ? editing.Name : $"val{dataField.SubFields.Count + 1}";
             var tp = typeCombo.SelectedItem as string ?? "u16";
+            bool isAscii = string.Equals(tp, "ascii", StringComparison.OrdinalIgnoreCase);
             int off = int.TryParse(offBox.Text.Trim(), out var ov) && ov >= 0 ? ov : 0;
-            double sc = double.TryParse(scaleBox.Text.Trim(), NumberStyles.Float, CultureInfo.InvariantCulture, out var sv) && double.IsFinite(sv) ? sv : 1.0;
+            int len = isAscii && int.TryParse(lenBox.Text.Trim(), out var lv) && lv >= 0 ? lv : 0;
+            double sc = !isAscii
+                        && double.TryParse(scaleBox.Text.Trim(), NumberStyles.Float, CultureInfo.InvariantCulture, out var sv)
+                        && double.IsFinite(sv)
+                ? sv : 1.0;
 
-            dataField.SubFields.Add(new PayloadSubField
+            if (editing is not null)
             {
-                Name = nm,
-                DataType = tp,
-                Offset = off,
-                BigEndian = sfBigEndian,
-                Scale = sc,
-                Unit = unitBox.Text.Trim(),
-            });
+                editing.Name = nm;
+                editing.DataType = tp;
+                editing.Offset = off;
+                editing.Length = len;
+                editing.BigEndian = sfBigEndian;
+                editing.Scale = sc;
+                editing.Unit = unitBox.Text.Trim();
+            }
+            else
+            {
+                dataField.SubFields.Add(new PayloadSubField
+                {
+                    Name = nm,
+                    DataType = tp,
+                    Offset = off,
+                    Length = len,
+                    BigEndian = sfBigEndian,
+                    Scale = sc,
+                    Unit = unitBox.Text.Trim(),
+                });
+            }
             _openSubFieldAddIdx = -1;
+            _editingSubFieldIdx = -1;
             RenderFields();
             NotifyLiveSync();
         };
@@ -1155,12 +1321,14 @@ public partial class TemplateViewPanel : UserControl, IDisposable
         cancelBtn.Click += (_, _) =>
         {
             _openSubFieldAddIdx = -1;
+            _editingSubFieldIdx = -1;
             RenderFields();
         };
 
         wrap.Children.Add(nameBox);
         wrap.Children.Add(typeCombo);
         wrap.Children.Add(offBox);
+        wrap.Children.Add(lenBox);
         wrap.Children.Add(beToggle);
         wrap.Children.Add(scaleBox);
         wrap.Children.Add(unitBox);
@@ -1179,6 +1347,7 @@ public partial class TemplateViewPanel : UserControl, IDisposable
         if (next < 0 || next >= t.Fields.Count) return;
         (t.Fields[idx], t.Fields[next]) = (t.Fields[next], t.Fields[idx]);
         _openSubFieldAddIdx = -1;
+        _editingSubFieldIdx = -1;
         RenderFields();
         NotifyLiveSync();
     }
@@ -1402,15 +1571,59 @@ public partial class TemplateViewPanel : UserControl, IDisposable
             3 => "timeout",
             _ => "length",
         };
+
+        string? notice = null;
+        if (Current.FramingMode is "fixed" or "footer" or "timeout")
+        {
+            int removedLen = Current.Fields.RemoveAll(f => f.Kind == "length");
+            if (Current.Fields.Count == 0)
+            {
+                Current.Fields.Add(new FrameField
+                {
+                    Kind = "data",
+                    Label = "载荷数据",
+                    DataFixedSize = 4,
+                    ScanToFooter = Current.FramingMode == "footer",
+                });
+            }
+            if (removedLen > 0)
+            {
+                _openSubFieldAddIdx = -1;
+                _editingSubFieldIdx = -1;
+                var modeLabel = Current.FramingMode switch
+                {
+                    "fixed" => "固定总长",
+                    "footer" => "帧尾定界",
+                    "timeout" => "超时分帧",
+                    _ => "长度域",
+                };
+                notice = $"已切换至「{modeLabel}」，自动移除冲突的长度域段";
+            }
+        }
+        else if (!Current.Fields.Any(f => f.Kind == "length"))
+        {
+            var lenField = new FrameField { Kind = "length", Label = "长度", Size = 1, LengthScope = "payload" };
+            int dataIdx = Current.Fields.FindIndex(f => f.Kind == "data");
+            if (dataIdx >= 0) Current.Fields.Insert(dataIdx, lenField);
+            else Current.Fields.Add(lenField);
+            _openSubFieldAddIdx = -1;
+            _editingSubFieldIdx = -1;
+            notice = "已切换至「长度域」，自动补入 1B 长度域段";
+        }
+
         var dataField = Current.Fields.FirstOrDefault(f => f.Kind == "data");
         if (dataField is not null)
+        {
             dataField.ScanToFooter = Current.FramingMode == "footer";
+            if (Current.FramingMode == "fixed" && dataField.DataFixedSize < 0)
+                dataField.DataFixedSize = 4;
+        }
 
         _syncingUi = true;
         try { UpdateBound2Field(Current); }
         finally { _syncingUi = false; }
         RenderFields();
-        NotifyLiveSync();
+        NotifyLiveSync(notice);
     }
 
     private void EndianSeg_SelectionChanged(object? sender, int index)
@@ -1554,7 +1767,7 @@ public partial class TemplateViewPanel : UserControl, IDisposable
 
     private StackPanel MakeInlineLabeledInput(
         string label, string value, double width, string? suffix, bool mono,
-        Action<string> onChanged, string? placeholder = null)
+        Action<string> onChanged, string? placeholder = null, bool hexMode = false)
     {
         var sp = new StackPanel
         {
@@ -1582,6 +1795,7 @@ public partial class TemplateViewPanel : UserControl, IDisposable
         };
         if (mono) tb.SetResourceReference(Control.FontFamilyProperty, "MonoFont");
         if (!string.IsNullOrEmpty(placeholder)) UiProps.SetPlaceholder(tb, placeholder);
+        if (hexMode) HexEditBehavior.SetIsEnabled(tb, true);
         tb.TextChanged += (_, _) => onChanged(tb.Text);
         sp.Children.Add(tb);
 

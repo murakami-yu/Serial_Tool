@@ -1,7 +1,7 @@
 namespace SerialTool.Core;
 
 /// <summary>
-/// 接收区视图层过滤：命中 = 规范化 HEX 串包含 或 显示文本包含。
+/// 接收区视图层过滤：命中 = 字节对齐 HEX 子序列匹配 或 显示文本包含。
 /// 只影响视图渲染，数据缓冲与日志始终全量。
 /// </summary>
 public static class RxFilter
@@ -25,12 +25,56 @@ public static class RxFilter
     {
         if (string.IsNullOrWhiteSpace(needle)) return true;
         if (hay is null || hay.Length == 0) return false;
+        return CompiledRxFilter.Compile(needle).IsMatch(hay);
+    }
+}
 
-        if (Hex.TryParse(needle, out var needleBytes) && needleBytes.Length > 0)
-        {
-            if (hay.AsSpan().IndexOf(needleBytes.AsSpan()) >= 0) return true;
-        }
+/// <summary>
+/// 预编译接收过滤器：一次性解析 HEX 目标字节与文本过滤词，供高频刷屏与增量计数零重复解析复用。
+/// </summary>
+public sealed class CompiledRxFilter
+{
+    private static readonly CompiledRxFilter EmptyInstance = new(string.Empty, null);
 
-        return TextDecode.ToDisplay(hay).Contains(needle.Trim(), StringComparison.OrdinalIgnoreCase);
+    private readonly string _needleText;
+    private readonly byte[]? _needleBytes;
+
+    private CompiledRxFilter(string needleText, byte[]? needleBytes)
+    {
+        _needleText = needleText;
+        _needleBytes = needleBytes;
+    }
+
+    /// <summary>过滤词是否为空（为空时恒命中）。</summary>
+    public bool IsEmpty => _needleText.Length == 0;
+
+    /// <summary>编译过滤词（空或全空白返回共享空实例）。</summary>
+    public static CompiledRxFilter Compile(string? needle)
+    {
+        if (string.IsNullOrWhiteSpace(needle))
+            return EmptyInstance;
+
+        var trimmed = needle.Trim();
+        var hexBytes = Hex.TryParse(needle, out var parsed) && parsed.Length > 0 ? parsed : null;
+        return new CompiledRxFilter(trimmed, hexBytes);
+    }
+
+    /// <summary>
+    /// 判定原始字节（与可选已解码文本）是否命中当前过滤词。
+    /// 若调用方已缓存 <paramref name="predecodedText"/> 则直接复用，避免重复文本解码。
+    /// </summary>
+    public bool IsMatch(ReadOnlySpan<byte> raw, string? predecodedText = null)
+    {
+        if (IsEmpty) return true;
+
+        if (raw.IsEmpty)
+            return !string.IsNullOrEmpty(predecodedText)
+                && predecodedText.Contains(_needleText, StringComparison.OrdinalIgnoreCase);
+
+        if (_needleBytes is { Length: > 0 } nb && raw.IndexOf(nb.AsSpan()) >= 0)
+            return true;
+
+        var text = predecodedText ?? TextDecode.ToDisplay(raw);
+        return text.Contains(_needleText, StringComparison.OrdinalIgnoreCase);
     }
 }

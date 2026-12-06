@@ -189,6 +189,7 @@
                                 <StackPanel Grid.Column="0">
                                     <TextBlock x:Name="HeaderLabel" Text="帧头 Sync (HEX)" Style="{StaticResource FieldLabelStyle}"/>
                                     <TextBox x:Name="HeaderInput" Height="30" Style="{StaticResource Mono}"
+                                             ctl:HexEditBehavior.IsEnabled="True"
                                              TextChanged="HeaderInput_TextChanged"/>
                                 </StackPanel>
 
@@ -343,6 +344,7 @@
                                      Style="{StaticResource LeftTextBox}"
                                      FontFamily="{DynamicResource MonoFont}"
                                      Padding="10,2"
+                                     ctl:HexEditBehavior.IsEnabled="True"
                                      ctl:UiProps.Placeholder="粘贴或编辑原始报文 HEX（如 AA 55 06 81 ...）实时验证解析与校验和"
                                      TextChanged="TestInput_TextChanged"/>
 

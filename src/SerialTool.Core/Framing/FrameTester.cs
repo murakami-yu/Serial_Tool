@@ -142,6 +142,9 @@ public static class FrameTester
                 afterDataLen += Math.Max(1, fields[i].Size);
         }
 
+        var framingMode = string.IsNullOrEmpty(template.FramingMode) ? "length" : template.FramingMode;
+        var honorLengthField = framingMode == "length";
+
         long? declaredLen = null;
         string declaredScope = "payload";
         int declaredOffset = 0;
@@ -178,7 +181,7 @@ public static class FrameTester
                 if (f.Kind == "cmd")
                     cmdBytesTotal += sz;
 
-                if (f.Kind == "length")
+                if (f.Kind == "length" && honorLengthField)
                 {
                     var val = ReadUnsignedInt(slice, f.BigEndian);
                     declaredLen = val;
@@ -190,7 +193,7 @@ public static class FrameTester
                 else
                 {
                     bool matchErr = false;
-                    if (!string.IsNullOrWhiteSpace(f.MatchHex) && Hex.TryParse(f.MatchHex, out var mb) && mb.Length > 0)
+                    if (f.Kind != "length" && !string.IsNullOrWhiteSpace(f.MatchHex) && Hex.TryParse(f.MatchHex, out var mb) && mb.Length > 0)
                     {
                         if (mb.Length > slice.Length || !slice.AsSpan(0, mb.Length).SequenceEqual(mb))
                         {
@@ -208,7 +211,6 @@ public static class FrameTester
         }
 
         // 5. 长度一致性校验
-        var framingMode = string.IsNullOrEmpty(template.FramingMode) ? "length" : template.FramingMode;
         if (declaredLen.HasValue)
         {
             var actualScopeLen = declaredScope switch
@@ -330,6 +332,39 @@ public static class FrameTester
         return result;
     }
 
+    /// <summary>
+    /// 将已解析成功帧的载荷子字段格式化为紧凑物理量摘要（如 "温度=25.60℃  电压=3.31V"），
+    /// 供调试接收区行尾实时联动展示；模板无 SubFields 或帧校验未通过时返回空串。
+    /// </summary>
+    public static string FormatSubFieldSummary(FrameTemplate template, ParsedFrame frame)
+    {
+        if (template is null || frame is null || !frame.Ok)
+            return string.Empty;
+
+        var dataField = template.Fields?.FirstOrDefault(f => f.Kind == "data");
+        if (dataField?.SubFields is not { Count: > 0 })
+            return string.Empty;
+
+        if (frame.PayloadOffset < 0 || frame.PayloadLength <= 0 ||
+            frame.PayloadOffset + frame.PayloadLength > frame.Raw.Length)
+            return string.Empty;
+
+        var decoded = DecodeSubFields(dataField.SubFields, frame.Raw.AsSpan(frame.PayloadOffset, frame.PayloadLength));
+        if (decoded.Count == 0)
+            return string.Empty;
+
+        var sb = new StringBuilder(decoded.Count * 18);
+        for (var i = 0; i < decoded.Count; i++)
+        {
+            if (i > 0) sb.Append("  ");
+            var sf = decoded[i];
+            sb.Append(sf.Name).Append('=').Append(sf.ValueText);
+            if (!string.IsNullOrWhiteSpace(sf.Unit))
+                sb.Append(sf.Unit);
+        }
+        return sb.ToString();
+    }
+
     /// <summary>为给定模板自动构造一条合法的规范示例帧（返回大写空格分隔 HEX）。</summary>
     public static string BuildSampleHex(
         FrameTemplate template, byte[]? payloadOverride = null, byte[]? cmdOverride = null)
@@ -355,13 +390,14 @@ public static class FrameTester
         else
         {
             var dataField = fields.FirstOrDefault(x => x.Kind == "data");
-            var hasLength = fields.Any(x => x.Kind == "length");
+            var mode = string.IsNullOrEmpty(template.FramingMode) ? "length" : template.FramingMode;
+            var hasLength = mode == "length" && fields.Any(x => x.Kind == "length");
             int targetLen;
             if (dataField is null)
             {
                 targetLen = 0;
             }
-            else if (!hasLength && !dataField.ScanToFooter && template.FramingMode is not ("footer" or "timeout"))
+            else if (mode == "fixed" || (!hasLength && !dataField.ScanToFooter && mode is not ("footer" or "timeout")))
             {
                 targetLen = Math.Max(0, dataField.DataFixedSize);
             }

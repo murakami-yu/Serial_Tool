@@ -1,11 +1,12 @@
 using CommunityToolkit.Mvvm.ComponentModel;
+using SerialTool.Core;
 using SerialTool.Core.Framing;
 
 namespace SerialTool.App.ViewModels;
 
 /// <summary>
-/// 一条自动应答规则（可编辑）+ 命中计数（运行时统计）。
-/// Snapshot 为配置不可变副本：匹配逻辑只读快照，与 UI 编辑解耦；命中计数变化不触发保存。
+/// 一条自动应答规则（可编辑）+ 命中计数（运行时统计）+ 实时 HEX 校验状态。
+/// Snapshot 为配置不可变副本：匹配逻辑只读快照，与 UI 编辑解耦；命中计数与校验派生属性变化不触发保存。
 /// </summary>
 public partial class AutoReplyViewModel : ObservableObject
 {
@@ -43,20 +44,82 @@ public partial class AutoReplyViewModel : ObservableObject
     [ObservableProperty]
     private long _hitCount;
 
-    /// <summary>配置快照：任意配置属性变更后重建（命中计数除外）。</summary>
+    /// <summary>回复 HEX 存在非法字符或已启用但回复为空时为 true（奇数未补齐仅划下划线，不触发整框红警）。</summary>
+    public bool IsInvalidReplyHex { get; private set; }
+
+    /// <summary>回复 HEX 校验失败或待补齐的中文原因，合法时为空串。</summary>
+    public string ValidationError { get; private set; } = string.Empty;
+
+    /// <summary>规则是否真正处于有效激活态（已启用且回复/过滤 HEX 全部合法且回复非空）。</summary>
+    public bool IsEffectivelyActive { get; private set; }
+
+    /// <summary>配置快照：任意配置属性变更后重建（命中计数与派生校验态除外）。</summary>
     public AutoReplyRule Snapshot { get; private set; }
 
     /// <summary>配置变化通知（MainViewModel 订阅：HEX 合法性提示 + 自动保存）。</summary>
     public event Action<AutoReplyViewModel>? ConfigChanged;
 
-    public AutoReplyViewModel() => Snapshot = BuildSnapshot();
+    public AutoReplyViewModel()
+    {
+        Snapshot = BuildSnapshot();
+        RecomputeValidation(notify: false);
+    }
+
+    /// <summary>清空命中计数（不触发配置落盘）。</summary>
+    public void ResetHitCount() => HitCount = 0;
 
     protected override void OnPropertyChanged(System.ComponentModel.PropertyChangedEventArgs e)
     {
         base.OnPropertyChanged(e);
-        if (e.PropertyName == nameof(HitCount)) return; // 运行时统计不算配置变化
+        if (e.PropertyName is nameof(HitCount)
+            or nameof(IsInvalidReplyHex)
+            or nameof(ValidationError)
+            or nameof(IsEffectivelyActive))
+            return; // 运行时统计与派生校验态不算配置变化
+
+        RecomputeValidation(notify: true);
         Snapshot = BuildSnapshot();
         ConfigChanged?.Invoke(this);
+    }
+
+    private void RecomputeValidation(bool notify)
+    {
+        var replyDiag = Hex.Diagnose(ReplyHex);
+        var cmdDiag = string.IsNullOrWhiteSpace(CommandHex)
+            ? new HexDiagnostic(true, false, false, 0, null, Array.Empty<HexErrorSpan>())
+            : Hex.Diagnose(CommandHex);
+        var matchDiag = string.IsNullOrWhiteSpace(MatchHex)
+            ? new HexDiagnostic(true, false, false, 0, null, Array.Empty<HexErrorSpan>())
+            : Hex.Diagnose(MatchHex);
+
+        var replyEmpty = string.IsNullOrWhiteSpace(ReplyHex) || replyDiag.ByteCount == 0 && !replyDiag.HasInvalidChar && !replyDiag.HasOddNibble;
+        var replyRedWarn = replyDiag.HasInvalidChar || (Enabled && replyEmpty);
+
+        string errText;
+        if (replyDiag.HasInvalidChar)
+            errText = $"回复 HEX 无效：{replyDiag.ErrorMessage}";
+        else if (replyDiag.HasOddNibble)
+            errText = "回复 HEX 末尾奇数位，请再输入 1 位补齐字节";
+        else if (replyEmpty)
+            errText = "回复 HEX 不能为空";
+        else
+            errText = string.Empty;
+
+        var allValid = replyDiag.IsValid && !replyEmpty && cmdDiag.IsValid && matchDiag.IsValid;
+        var active = Enabled && allValid;
+
+        var invalidChanged = IsInvalidReplyHex != replyRedWarn;
+        var errChanged = ValidationError != errText;
+        var activeChanged = IsEffectivelyActive != active;
+
+        IsInvalidReplyHex = replyRedWarn;
+        ValidationError = errText;
+        IsEffectivelyActive = active;
+
+        if (!notify) return;
+        if (invalidChanged) OnPropertyChanged(nameof(IsInvalidReplyHex));
+        if (errChanged) OnPropertyChanged(nameof(ValidationError));
+        if (activeChanged) OnPropertyChanged(nameof(IsEffectivelyActive));
     }
 
     private AutoReplyRule BuildSnapshot() => new()

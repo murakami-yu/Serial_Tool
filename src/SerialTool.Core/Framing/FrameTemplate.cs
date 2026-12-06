@@ -188,11 +188,13 @@ public sealed class FrameTemplate
         }
         var data = Fields.FirstOrDefault(f => f.Kind == "data");
         var hasLength = Fields.Any(f => f.Kind == "length");
+        if (FramingMode == "footer" && string.IsNullOrWhiteSpace(Footer))
+            throw new FormatException("帧尾定界模式需要配置帧尾");
         if (data is not null)
         {
             if (data.ScanToFooter && string.IsNullOrWhiteSpace(Footer))
                 throw new FormatException("帧尾扫描模式需要配置帧尾");
-            if (!hasLength && !data.ScanToFooter && data.DataFixedSize < 0)
+            if (!hasLength && !data.ScanToFooter && FramingMode is not ("footer" or "timeout") && data.DataFixedSize < 0)
                 throw new FormatException("无长度域时数据域需定长或扫描帧尾");
         }
         if (MaxFrameLength is < 16 or > 4096)

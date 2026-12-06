@@ -23,6 +23,7 @@ public partial class ChartViewPanel : UserControl, IDisposable
     private const double WaveYMin = -0.9, WaveYMax = 2.35;
     private const double FollowWindowSec = 0.1;         // 时序图跟随窗口：100 ms
     private const double FieldFollowWindowSec = 60.0;   // 字段曲线跟随窗口：60 s
+    private const int WaveThrottleMs = 100;             // 时序图渲染节流：最高 10 Hz
     private const int MaxVisibleAnnotatedBytes = 120;
     private const int MaxVisibleFeRects = 200;
     private const int MaxResultChipCount = 160;
@@ -31,6 +32,7 @@ public partial class ChartViewPanel : UserControl, IDisposable
 
     private readonly MainViewModel _vm;
     private readonly DispatcherTimer _keepAlive;
+    private readonly DispatcherTimer _waveThrottle;
 
     private Window? _hostWindow;
     private bool _disposed;
@@ -38,6 +40,8 @@ public partial class ChartViewPanel : UserControl, IDisposable
     private bool _themeRefreshPending;
     private bool _waveInteractPending;
     private bool _fieldInteractPending;
+    private bool _waveDirty;
+    private long _lastWaveRenderTick;
     private long _helpClosedTick;
     private Point? _waveDragStart;
     private Point? _fieldDragStart;
@@ -89,10 +93,38 @@ public partial class ChartViewPanel : UserControl, IDisposable
             _vm.WaveHexMode = idx == 0;
         };
 
-        WaveBaudBox.BaudCommitted += (_, _) => FlashWaveResultsBox();
+        WaveBaudBox.BaudCommitted += (_, _) =>
+        {
+            _lastWaveRenderTick = 0;
+            FlashWaveResultsBox();
+        };
 
         InitWavePlot();
         InitFieldPlot();
+
+        // 100ms（10Hz）时序图渲染节流定时器：高频吞吐下合并重绘，空窗后自动停止
+        _waveThrottle = new DispatcherTimer(DispatcherPriority.Background)
+        {
+            Interval = TimeSpan.FromMilliseconds(WaveThrottleMs),
+        };
+        _waveThrottle.Tick += (_, _) =>
+        {
+            if (_disposed || !IsVisible || ChartTabSeg.SelectedIndex != 0)
+            {
+                _waveDirty = false;
+                _waveThrottle.Stop();
+                return;
+            }
+            if (_waveDirty)
+            {
+                _waveDirty = false;
+                RenderWaveNow();
+            }
+            else
+            {
+                _waveThrottle.Stop();
+            }
+        };
 
         _vm.WaveRendered += OnWaveRendered;
         _vm.FieldPlotsRendered += OnFieldPlotsRendered;
@@ -118,6 +150,13 @@ public partial class ChartViewPanel : UserControl, IDisposable
             if (!_disposed && IsVisible)
                 RefreshAllDeferred();
         };
+
+        UpdateWaveViewActive();
+    }
+
+    private void UpdateWaveViewActive()
+    {
+        _vm.IsWaveViewActive = !_disposed && IsVisible && ChartTabSeg.SelectedIndex == 0;
     }
 
     private void OnLoaded(object sender, RoutedEventArgs e)
@@ -133,6 +172,7 @@ public partial class ChartViewPanel : UserControl, IDisposable
                 _hostWindow.Activated += OnHostWindowActivated;
         }
 
+        UpdateWaveViewActive();
         if (IsVisible)
         {
             if (!_keepAlive.IsEnabled) _keepAlive.Start();
@@ -143,6 +183,9 @@ public partial class ChartViewPanel : UserControl, IDisposable
     private void OnUnloaded(object sender, RoutedEventArgs e)
     {
         _keepAlive.Stop();
+        _waveThrottle.Stop();
+        _waveDirty = false;
+        _vm.IsWaveViewActive = false;
         if (_hostWindow is not null)
         {
             _hostWindow.Activated -= OnHostWindowActivated;
@@ -159,6 +202,7 @@ public partial class ChartViewPanel : UserControl, IDisposable
     private void OnPanelIsVisibleChanged(object sender, DependencyPropertyChangedEventArgs e)
     {
         if (_disposed) return;
+        UpdateWaveViewActive();
         if (IsVisible)
         {
             if (!_keepAlive.IsEnabled) _keepAlive.Start();
@@ -169,6 +213,8 @@ public partial class ChartViewPanel : UserControl, IDisposable
         else
         {
             _keepAlive.Stop();
+            _waveThrottle.Stop();
+            _waveDirty = false;
             HelpPopup.IsOpen = false;
             CurveColorPop.Close();
         }
@@ -181,12 +227,14 @@ public partial class ChartViewPanel : UserControl, IDisposable
                 RefreshAll();
         }), DispatcherPriority.Background);
 
-    /// <summary>按当前快照刷新两块画布。</summary>
+    /// <summary>按当前快照刷新当前可见画布。</summary>
     public void RefreshAll()
     {
         if (_disposed || !IsVisible) return;
-        OnWaveRendered(this, EventArgs.Empty);
-        OnFieldPlotsRendered(this, EventArgs.Empty);
+        if (ChartTabSeg.SelectedIndex == 0)
+            RenderWaveNow();
+        else
+            OnFieldPlotsRendered(this, EventArgs.Empty);
     }
 
     public void Dispose()
@@ -194,7 +242,10 @@ public partial class ChartViewPanel : UserControl, IDisposable
         if (_disposed) return;
         _disposed = true;
 
+        _vm.IsWaveViewActive = false;
         _keepAlive.Stop();
+        _waveThrottle.Stop();
+        _waveDirty = false;
         _flashTimer?.Stop();
         HelpPopup.IsOpen = false;
         CurveColorPop.Close();
@@ -217,6 +268,12 @@ public partial class ChartViewPanel : UserControl, IDisposable
     {
         WavePane.Visibility = idx == 0 ? Visibility.Visible : Visibility.Collapsed;
         FieldPane.Visibility = idx == 1 ? Visibility.Visible : Visibility.Collapsed;
+        if (idx != 0)
+        {
+            _waveThrottle.Stop();
+            _waveDirty = false;
+        }
+        UpdateWaveViewActive();
 
         if (HelpPopup.IsOpen)
             PopulateHelpContent(idx);
@@ -266,7 +323,7 @@ public partial class ChartViewPanel : UserControl, IDisposable
             : new[]
             {
                 ("协议帧采样来源", "仅从主窗口「帧解析」校验通过的帧中提取物理量；请先开启帧解析并启用对应协议模板。"),
-                ("灵活字段映射", "在下方配置表中按模板名与命令 HEX 过滤，设置偏移 / 字节宽（1/2/4B）、大端/符号与缩放系数（原始值 × 缩放）。"),
+                ("灵活字段映射与一键导入", "可在配置表按模板下拉与命令 HEX 过滤，支持 1/2/4B 整数及 IEEE 754 单精度浮点（勾选「浮点」自动锁定 4B）；也可点击「从模板导入」直接同步模板载荷子字段。"),
                 ("实时滚动与回看", "「跟随最新」自动锁定最近 60 秒；鼠标滚轮缩放或左键拖动平移时自动暂停跟随，双击恢复全量历史。"),
                 ("命名建议", "曲线名称建议使用英文或数字简写（如 temp / humi / vbat），保证跨平台图例清晰一致。"),
             };
@@ -463,7 +520,26 @@ public partial class ChartViewPanel : UserControl, IDisposable
 
     private void OnWaveRendered(object? sender, EventArgs e)
     {
+        if (_disposed || !IsVisible || WavePlot is null || ChartTabSeg.SelectedIndex != 0) return;
+
+        var now = Environment.TickCount64;
+        if (now - _lastWaveRenderTick >= WaveThrottleMs && !_waveThrottle.IsEnabled)
+        {
+            RenderWaveNow();
+        }
+        else
+        {
+            _waveDirty = true;
+            if (!_waveThrottle.IsEnabled)
+                _waveThrottle.Start();
+        }
+    }
+
+    private void RenderWaveNow()
+    {
         if (_disposed || !IsVisible || WavePlot is null) return;
+        _waveDirty = false;
+        _lastWaveRenderTick = Environment.TickCount64;
 
         var (rxEdges, txEdges, rxDec, txDec) = _vm.WaveDecodeSnapshot();
         _lastRxEdges = rxEdges;
@@ -691,7 +767,11 @@ public partial class ChartViewPanel : UserControl, IDisposable
         WavePlot.Refresh();
     }
 
-    private void WaveRedecode_Click(object sender, RoutedEventArgs e) => FlashWaveResultsBox();
+    private void WaveRedecode_Click(object sender, RoutedEventArgs e)
+    {
+        _lastWaveRenderTick = 0;
+        FlashWaveResultsBox();
+    }
 
     private void FlashWaveResultsBox()
     {
@@ -831,7 +911,7 @@ public partial class ChartViewPanel : UserControl, IDisposable
 
     private void OnFieldPlotsRendered(object? sender, EventArgs e)
     {
-        if (_disposed || !IsVisible || FieldPlotCtl is null) return;
+        if (_disposed || !IsVisible || FieldPlotCtl is null || ChartTabSeg.SelectedIndex != 1) return;
 
         var snap = _vm.FieldPlotSeriesSnapshot();
 
@@ -958,6 +1038,9 @@ public partial class ChartViewPanel : UserControl, IDisposable
             UpdateFieldInfoText();
         }), DispatcherPriority.Background);
     }
+
+    /// <summary>字段曲线顶部引导条：一键开启主窗「帧解析」。</summary>
+    private void EnableParseFromChart_Click(object sender, RoutedEventArgs e) => _vm.ParseEnabled = true;
 
     /// <summary>清空全部曲线配置规则（需二次确认，防止误把「清配置」当「清数据」）。</summary>
     private void ClearPlotConfigs_Click(object sender, RoutedEventArgs e)

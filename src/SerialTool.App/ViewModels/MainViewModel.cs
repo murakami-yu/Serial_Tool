@@ -41,6 +41,7 @@ public enum RxSegKind
 /// <param name="IsSystem">true = 连接/热切换系统分隔行。</param>
 /// <param name="IsError">系统分隔行是否为错误样式。</param>
 /// <param name="SystemText">系统分隔行正文。</param>
+/// <param name="DecodedText">预解码的文本显示内容（原始 RX 经流式解码器生成，TX 直接按当前编码解码，避免过滤/重绘重复解码）。</param>
 public sealed record RxItem(
     DateTime Ts,
     byte[] Bytes,
@@ -49,7 +50,8 @@ public sealed record RxItem(
     string? Tag = null,
     bool IsSystem = false,
     bool IsError = false,
-    string SystemText = "");
+    string SystemText = "",
+    string? DecodedText = null);
 
 /// <summary>接收框渲染指令（事件驱动，视图直接操作文本以保留滚动位置）。</summary>
 public enum RxRenderKind
@@ -93,19 +95,39 @@ public sealed record SendHistoryItem(string Content, bool IsHex)
     }
 }
 
+/// <summary>主窗口与关键面板几何持久化状态（由 UiSettings 载入并由 MainWindow 启动恢复/退出写回）。</summary>
+public sealed class WindowGeometryState
+{
+    public double? WindowLeft { get; set; }
+    public double? WindowTop { get; set; }
+    public double? WindowWidth { get; set; }
+    public double? WindowHeight { get; set; }
+    public bool WindowMaximized { get; set; }
+    public double? ToolsPanelWidth { get; set; }
+    public double? ComposerHeight { get; set; }
+    public double? MultiFrameContentWeight { get; set; }
+    public double? MultiFrameNoteWeight { get; set; }
+}
+
 /// <summary>主窗口视图模型：端口管理 + 全配置热切换 + SSCOM 超时分帧 + 波形物理重解码 + 26 令牌外观持久化。</summary>
 public partial class MainViewModel : ObservableObject, IDisposable
 {
-    private const int MaxLines = 2000;            // 行缓冲上限（超出丢弃最旧行）
-    private const int FlushIntervalMs = 50;       // 未启用超时分帧时的 UI 刷新周期
-    private const int FastFlushIntervalMs = 16;   // 启用超时分帧时的高频轮询周期（确保 20ms 及时刷出）
-    private const int CyclicTickMs = 50;          // 循环发送调度粒度（也是最小周期）
-    private const int MaxWavePoints = 60_000;     // 波形物理边沿上限（超出丢最旧一半）
+    private const int MaxLines = 2000;               // 行缓冲上限（超出丢弃最旧行）
+    private const int FlushIntervalMs = 50;          // 未启用超时分帧时的 UI 刷新周期
+    private const int FastFlushIntervalMs = 16;      // 启用超时分帧时的高频轮询周期（确保 20ms 及时刷出）
+    private const int MaxFlushPacketsPerTick = 200;  // 单 tick 最大消费包数（防止高波特率突发卡死 UI）
+    private const int MaxFlushBytesPerTick = 64 * 1024; // 单 tick 最大消费字节预算
+    private const int CyclicTickMs = 50;             // 循环发送调度粒度（也是最小周期）
+    private const int MaxWavePoints = 60_000;        // 波形物理边沿上限（超出丢最旧一半）
     private const int WaveTrimKeep = 30_000;
-    private const int MaxSendHistory = 50;        // 发送历史条数上限
-    private const int TcpNominalBaud = 115200;    // TCP/SSH 无物理波特率，按标称值编码位宽
+    private const int MaxWaveRecentPackets = 512;    // 按需波形最近包环形缓冲上限（包数）
+    private const int MaxWaveRecentBytes = 16 * 1024; // 按需波形最近包环形缓冲上限（字节）
+    private const int MaxSendHistory = 50;           // 发送历史条数上限
+    private const int TcpNominalBaud = 115200;       // TCP/SSH 无物理波特率，按标称值编码位宽
     private const int MinCustomBaud = 50;
     private const int MaxCustomBaud = 12_000_000;
+
+    private readonly record struct WavePacket(bool IsTx, DateTime Timestamp, byte[] Bytes, int Baud);
 
     /// <summary>左侧「会话配置」5 张可拖拽卡片的默认顺序。</summary>
     public static readonly string[] DefaultSidebarCardOrder = { "conn", "pins", "rxcfg", "parse", "log" };
@@ -114,10 +136,14 @@ public partial class MainViewModel : ObservableObject, IDisposable
     private readonly DispatcherTimer _flushTimer;
     private readonly DispatcherTimer _hotHintTimer;
 
-    // 物理 UART 电平边沿波形：RX/TX 双通道（读/写线程写入、UI 线程拉快照并按 WaveDecodeBaud 重解码）
+    // 物理 UART 电平边沿波形：轻量最近包环形缓冲常驻，仅时序图可见时实时编码物理边沿，切入时按需补齐
     private readonly object _waveLock = new();
     private readonly List<WaveEdge> _rxEdges = new();
     private readonly List<WaveEdge> _txEdges = new();
+    private readonly Queue<WavePacket> _recentWavePackets = new(MaxWaveRecentPackets);
+    private int _recentWaveBytes;
+    private volatile bool _isWaveViewActive;
+    private bool _waveNeedsRebuild;
     private int _rxPrevLevel = 1; // 空闲高电平
     private int _txPrevLevel = 1;
     private double _rxLastEndSec;
@@ -127,6 +153,18 @@ public partial class MainViewModel : ObservableObject, IDisposable
     // SSCOM 超时分帧聚合器（读线程 Feed / UI 线程 FlushIfDue）
     private readonly object _rxAsmLock = new();
     private readonly RxTimeoutAssembler _rxAssembler = new();
+
+    // 多模板协议解析器互斥锁（读线程 Feed / UI 线程 FlushTimeout & RebuildParser）
+    private readonly object _parserLock = new();
+    private Dictionary<string, FrameTemplate> _templateLookup = new(StringComparer.Ordinal);
+
+    // 跨包流式文本解码器与预编译过滤词（UI 线程访问）
+    private readonly StreamTextDecoder _rxTextDecoder = new();
+    private CompiledRxFilter _compiledFilter = CompiledRxFilter.Compile(null);
+    private int _cachedFilteredCount;
+
+    /// <summary>窗口与面板几何持久化状态（供 MainWindow 启动恢复与关闭写回）。</summary>
+    public WindowGeometryState SavedWindowGeometry { get; } = new();
 
     // 字段曲线：读线程写点 / UI 线程拉快照
     private const int MaxPlotPoints = 20_000;
@@ -186,7 +224,11 @@ public partial class MainViewModel : ObservableObject, IDisposable
     private DateTime? _connectedSince;
 
     [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(HasSerialPorts))]
     private ObservableCollection<DeviceInfo> _portItems = new();
+
+    /// <summary>当前是否检测到至少一个可用串口（无串口时下拉框展示柔和占位水印）。</summary>
+    public bool HasSerialPorts => PortItems.Count > 0;
 
     [ObservableProperty]
     private DeviceInfo? _selectedDevice;
@@ -273,11 +315,20 @@ public partial class MainViewModel : ObservableObject, IDisposable
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(IsPortClosed))]
     [NotifyPropertyChangedFor(nameof(CanSendNow))]
+    [NotifyPropertyChangedFor(nameof(IsHotSwitching))]
     private bool _isPortOpen;
 
     /// <summary>是否正在连接或热切换中。</summary>
     [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(IsHotSwitching))]
     private bool _isBusyConnecting;
+
+    /// <summary>已连接状态下正在执行端口/端点/模式热切换（主按钮切换为主题色「正在切换…」而非红底断插头）。</summary>
+    public bool IsHotSwitching => IsPortOpen && IsBusyConnecting;
+
+    /// <summary>跨视图主连接指示胶囊文本（供 AppTitleBar 在非调试视图显示）。</summary>
+    [ObservableProperty]
+    private string _mainLinkBadgeText = string.Empty;
 
     /// <summary>连接状态胶囊文案：未连接 / 连接中 / 切换中 / 已连接。</summary>
     [ObservableProperty]
@@ -427,6 +478,31 @@ public partial class MainViewModel : ObservableObject, IDisposable
     private static bool IsValidFontSize(string text)
         => double.TryParse(text.Trim(), out var v) && v is >= 6 and <= 72;
 
+    /// <summary>接收文本流编码模式：0 = 自动（优先 UTF-8，否则 GBK），1 = UTF-8，2 = GBK（持久化，不影响 HEX 模式）。</summary>
+    [ObservableProperty]
+    private int _rxEncodingModeIndex;
+
+    public IReadOnlyList<string> RxEncodingOptions { get; } = new[] { "自动", "UTF-8", "GBK" };
+
+    public TextEncodingMode CurrentTextEncodingMode => (TextEncodingMode)Math.Clamp(RxEncodingModeIndex, 0, 2);
+
+    /// <summary>图表视图且「时序图」子页是否处于激活可见态（false 跳过物理边沿编码，切回 true 时按需重建最近波形）。</summary>
+    public bool IsWaveViewActive
+    {
+        get => _isWaveViewActive;
+        set
+        {
+            if (_isWaveViewActive == value) return;
+            _isWaveViewActive = value;
+            OnPropertyChanged();
+            if (value)
+            {
+                RebuildWaveEdgesFromRecentIfNeeded();
+                WaveRendered?.Invoke(this, EventArgs.Empty);
+            }
+        }
+    }
+
     // ---------- 时序图配置（手动解码波特率 + HEX/文本统一格式） ----------
 
     /// <summary>时序图是否跟随最新（持久化；取消后可自由缩放平移）。</summary>
@@ -465,6 +541,9 @@ public partial class MainViewModel : ObservableObject, IDisposable
     /// <summary>协议模板列表（持久化到 Config/frame_templates.json）。</summary>
     public ObservableCollection<FrameTemplate> Templates { get; } = new();
 
+    /// <summary>可供自动应答 / 字段曲线下拉绑定的模板名称列表（首项固定 "" 表示任意模板）。</summary>
+    public ObservableCollection<string> TemplateNameOptions { get; } = new() { string.Empty };
+
     /// <summary>模板启用状态或内容变化通知（供主窗仲裁胶囊与模板编辑器刷新）。</summary>
     public event EventHandler? TemplatesChanged;
 
@@ -501,9 +580,13 @@ public partial class MainViewModel : ObservableObject, IDisposable
     [NotifyPropertyChangedFor(nameof(CanSendNow))]
     private bool _isTxValid;
 
-    /// <summary>HEX 模式下当前输入是否存在非法字符或奇数位。</summary>
+    /// <summary>HEX 模式下当前输入是否存在非法字符（如 G-Z、符号；仅此时触发整框红色警告）。</summary>
     [ObservableProperty]
     private bool _isTxInvalidHex;
+
+    /// <summary>HEX 模式下当前输入仅末尾奇数位未补齐（无非法字符，仅划下划线并温和提示，不整框标红）。</summary>
+    [ObservableProperty]
+    private bool _isTxIncompleteHex;
 
     /// <summary>AGY 发送键就绪态：已连接且输入有效。</summary>
     public bool CanSendNow => IsPortOpen && IsTxValid;
@@ -617,9 +700,24 @@ public partial class MainViewModel : ObservableObject, IDisposable
     [ObservableProperty]
     private AutoReplyViewModel? _selectedReply;
 
-    /// <summary>当前已启用的自动应答规则数（驱动右侧「自动应答」页签蓝色计数角标）。</summary>
+    /// <summary>当前生效中的自动应答规则数（仅统计已启用且配置合法的规则，驱动右侧页签蓝角标与顶栏后台提示）。</summary>
     [ObservableProperty]
     private int _activeReplyCount;
+
+    /// <summary>当前正在运行的定时循环发送项数（主发送区定时 + 多帧合法循环项）。</summary>
+    [ObservableProperty]
+    private int _activeCyclicCount;
+
+    /// <summary>是否存在后台运行的循环发送或有效自动应答规则（供收起右侧工具面板时在顶栏显示微角标）。</summary>
+    [ObservableProperty]
+    private bool _hasBackgroundActivity;
+
+    /// <summary>顶栏工具面板后台运行状态悬停提示。</summary>
+    [ObservableProperty]
+    private string _backgroundActivityTooltip = string.Empty;
+
+    /// <summary>是否至少存在一条自动应答规则（空态引导切换用）。</summary>
+    public bool HasAutoReplies => AutoReplies.Count > 0;
 
     private readonly List<(DateTime Due, byte[] Bytes, string Label)> _pendingReplies = new();
 
@@ -663,6 +761,8 @@ public partial class MainViewModel : ObservableObject, IDisposable
 
         SendFrames.CollectionChanged += OnSendFramesChanged;
         FieldPlots.CollectionChanged += OnFieldPlotsChanged;
+        Templates.CollectionChanged += (_, _) => SyncTemplateNameOptions();
+        AutoReplies.CollectionChanged += (_, _) => OnPropertyChanged(nameof(HasAutoReplies));
 
         try { Directory.CreateDirectory(System.IO.Path.GetDirectoryName(LogFilePath)!); }
         catch { /* 目录创建失败时打开按钮会提示 */ }
@@ -683,6 +783,9 @@ public partial class MainViewModel : ObservableObject, IDisposable
         LoadFrames();
         LoadPlots();
         LoadReplies();
+        UpdateFlushTimerInterval();
+        UpdateBackgroundActivitySummary();
+        UpdateMainLinkBadgeText();
         if (!string.IsNullOrWhiteSpace(_startupConfigWarning))
             StatusText = _startupConfigWarning;
     }
@@ -775,14 +878,70 @@ public partial class MainViewModel : ObservableObject, IDisposable
     }
 
     /// <summary>通知外部视图模板列表或单个模板元数据发生更新。</summary>
-    public void NotifyTemplatesChanged() => TemplatesChanged?.Invoke(this, EventArgs.Empty);
+    public void NotifyTemplatesChanged()
+    {
+        SyncTemplateNameOptions();
+        RebuildTemplateLookup();
+        UpdateFlushTimerInterval();
+        TemplatesChanged?.Invoke(this, EventArgs.Empty);
+    }
+
+    private void SyncTemplateNameOptions()
+    {
+        var desired = new List<string>(Templates.Count + 1) { string.Empty };
+        foreach (var t in Templates)
+        {
+            if (!string.IsNullOrWhiteSpace(t.Name) && !desired.Contains(t.Name, StringComparer.Ordinal))
+                desired.Add(t.Name);
+        }
+        if (desired.Count == TemplateNameOptions.Count && desired.SequenceEqual(TemplateNameOptions, StringComparer.Ordinal))
+            return;
+        TemplateNameOptions.Clear();
+        foreach (var name in desired)
+            TemplateNameOptions.Add(name);
+    }
+
+    private void RebuildTemplateLookup()
+    {
+        var map = new Dictionary<string, FrameTemplate>(StringComparer.Ordinal);
+        foreach (var t in Templates)
+        {
+            if (!string.IsNullOrWhiteSpace(t.Name) && !map.ContainsKey(t.Name))
+                map[t.Name] = t;
+        }
+        _templateLookup = map;
+    }
+
+    /// <summary>按已解析帧的来源模板计算载荷子字段物理量摘要（无子字段或校验失败返回空串）。</summary>
+    public string GetFrameSubFieldSummary(ParsedFrame frame)
+    {
+        if (!frame.Ok || string.IsNullOrEmpty(frame.TemplateName))
+            return string.Empty;
+        if (!_templateLookup.TryGetValue(frame.TemplateName, out var tpl))
+            return string.Empty;
+        return FrameTester.FormatSubFieldSummary(tpl, frame);
+    }
+
+    private void UpdateFlushTimerInterval()
+    {
+        var needFast = RxTimeoutMs > 0 || (ParseEnabled && Templates.Any(t =>
+            t.Enabled && string.Equals(t.FramingMode, "timeout", StringComparison.OrdinalIgnoreCase) && t.TimeoutMs > 0));
+        var target = TimeSpan.FromMilliseconds(needFast ? FastFlushIntervalMs : FlushIntervalMs);
+        if (_flushTimer.Interval != target)
+            _flushTimer.Interval = target;
+    }
 
     /// <summary>按启用模板集合重建多模板解析器（编辑器保存后亦调用）。</summary>
     public void RebuildParser()
     {
-        if (_parser != null)
-            _parser.FrameEmitted -= OnFrameEmitted;
-        _parser = null;
+        RebuildTemplateLookup();
+        lock (_parserLock)
+        {
+            if (_parser != null)
+                _parser.FrameEmitted -= OnFrameEmitted;
+            _parser = null;
+        }
+        UpdateFlushTimerInterval();
         if (!ParseEnabled) return;
 
         var active = Templates.Where(t => t.Enabled).ToList();
@@ -793,8 +952,13 @@ public partial class MainViewModel : ObservableObject, IDisposable
         }
         try
         {
-            _parser = new MultiFrameParser(active);
-            _parser.FrameEmitted += OnFrameEmitted;
+            var next = new MultiFrameParser(active);
+            next.FrameEmitted += OnFrameEmitted;
+            lock (_parserLock)
+            {
+                _parser = next;
+            }
+            UpdateFlushTimerInterval();
             AppLog.Info($"帧解析仲裁就绪：{active.Count} 个模板（{string.Join("、", active.Select(t => t.Name))}）");
             StatusText = $"帧解析开启: {active.Count} 个模板并行仲裁";
         }
@@ -939,6 +1103,8 @@ public partial class MainViewModel : ObservableObject, IDisposable
     /// <summary>保存模板列表（编辑窗口调用）。</summary>
     public void SaveTemplates()
     {
+        SyncTemplateNameOptions();
+        RebuildTemplateLookup();
         try
         {
             ConfigStorage.WriteJsonAtomic(TemplatesPath, Templates.ToList());
@@ -1086,6 +1252,35 @@ public partial class MainViewModel : ObservableObject, IDisposable
             ConnPillText = IsPortOpen ? "切换中" : "连接中";
         else
             ConnPillText = IsPortOpen ? "已连接" : "未连接";
+        UpdateMainLinkBadgeText();
+    }
+
+    private void UpdateMainLinkBadgeText()
+    {
+        if (IsPortOpen)
+        {
+            if (IsSerial)
+            {
+                var port = _activeSerialPortId ?? SelectedDevice?.Id ?? "串口";
+                MainLinkBadgeText = $"{port} · {SelectedBaud}";
+            }
+            else if (IsTcp)
+            {
+                MainLinkBadgeText = $"TCP {TcpHost.Trim()}:{TcpPort}";
+            }
+            else
+            {
+                MainLinkBadgeText = $"SSH {SshHost.Trim()}:{SshPort}";
+            }
+        }
+        else if (LogEnabled)
+        {
+            MainLinkBadgeText = "日志录制中";
+        }
+        else
+        {
+            MainLinkBadgeText = string.Empty;
+        }
     }
 
     private void ShowHotHint(string text, bool isError = false, bool isBusy = false, int autoClearMs = 3500)
@@ -1157,6 +1352,7 @@ public partial class MainViewModel : ObservableObject, IDisposable
         }
         catch (Exception ex)
         {
+            var errMsg = BackendErrors.Format(ex, targetDesc);
             _active = null;
             _activeSerialPortId = null;
             _activeTcpEndpoint = null;
@@ -1164,9 +1360,9 @@ public partial class MainViewModel : ObservableObject, IDisposable
             IsPortOpen = false;
             OnLinkClosed();
             AppLog.Warn($"连接方式热切换失败：{fromDesc} → {targetDesc}", ex);
-            EmitSystemLine($"从 {fromDesc} 热切换到 {targetDesc} 失败：{ex.Message}", isError: true);
-            ShowHotHint($"切换失败：{ex.Message}", isError: true);
-            StatusText = $"热切换失败: {ex.Message}";
+            EmitSystemLine($"从 {fromDesc} 热切换到 {targetDesc} 失败：{errMsg}", isError: true);
+            ShowHotHint($"切换失败：{errMsg}", isError: true);
+            StatusText = $"热切换失败: {errMsg}";
         }
         finally
         {
@@ -1221,11 +1417,12 @@ public partial class MainViewModel : ObservableObject, IDisposable
         }
         catch (Exception ex)
         {
+            var errMsg = BackendErrors.Format(ex, nextDevice.Id);
             RollbackDevice(prevDevice, fromPort);
             AppLog.Warn($"串口热切换失败（{fromPort} → {nextDevice.Id}），保持原连接", ex);
-            EmitSystemLine($"切换到 {nextDevice.Id} 失败：{ex.Message}，仍保持 {fromPort}", isError: true);
+            EmitSystemLine($"切换到 {nextDevice.Id} 失败：{errMsg}，仍保持 {fromPort}", isError: true);
             ShowHotHint($"切换到 {nextDevice.Id} 失败，仍保持 {fromPort}", isError: true);
-            StatusText = $"热切换失败（保持 {fromPort}）: {ex.Message}";
+            StatusText = $"热切换失败（保持 {fromPort}）: {errMsg}";
         }
         finally
         {
@@ -1268,6 +1465,7 @@ public partial class MainViewModel : ObservableObject, IDisposable
                 (SerialStopBits)SelectedStopBitsIndex);
             var portName = oldCfg.PortName;
             _activeDesc = $"串口 {portName} @ {newStr}";
+            UpdateMainLinkBadgeText();
             AppLog.Info($"串口参数热更新：{portName} {oldStr} → {newStr}");
             EmitSystemLine($"{portName} 参数已即时更新：{oldStr} → {newStr}（端口保持打开）");
             ShowHotHint($"参数已实时更新：{newStr}");
@@ -1275,13 +1473,14 @@ public partial class MainViewModel : ObservableObject, IDisposable
         }
         catch (Exception ex)
         {
+            var errMsg = BackendErrors.Format(ex, oldCfg.PortName);
             _suppressHotSwitch = true;
             try { revert(); }
             finally { _suppressHotSwitch = false; }
             AppLog.Warn($"串口参数热更新失败（保持 {oldStr}）", ex);
-            EmitSystemLine($"参数更新失败：{ex.Message}（仍保持 {oldStr}）", isError: true);
-            ShowHotHint($"参数更新失败：{ex.Message}", isError: true);
-            StatusText = $"参数更新失败: {ex.Message}";
+            EmitSystemLine($"参数更新失败：{errMsg}（仍保持 {oldStr}）", isError: true);
+            ShowHotHint($"参数更新失败：{errMsg}", isError: true);
+            StatusText = $"参数更新失败: {errMsg}";
         }
     }
 
@@ -1342,6 +1541,7 @@ public partial class MainViewModel : ObservableObject, IDisposable
         }
         catch (Exception ex)
         {
+            var errMsg = BackendErrors.Format(ex, targetDesc);
             _active = null;
             _activeSerialPortId = null;
             _activeTcpEndpoint = null;
@@ -1349,9 +1549,9 @@ public partial class MainViewModel : ObservableObject, IDisposable
             IsPortOpen = false;
             OnLinkClosed();
             AppLog.Warn($"端点热切换失败：{fromDesc} → {targetDesc}", ex);
-            EmitSystemLine($"热切换到 {targetDesc} 失败：{ex.Message}", isError: true);
-            ShowHotHint($"切换失败：{ex.Message}", isError: true);
-            StatusText = $"热切换失败: {ex.Message}";
+            EmitSystemLine($"热切换到 {targetDesc} 失败：{errMsg}", isError: true);
+            ShowHotHint($"切换失败：{errMsg}", isError: true);
+            StatusText = $"热切换失败: {errMsg}";
         }
         finally
         {
@@ -1604,11 +1804,12 @@ public partial class MainViewModel : ObservableObject, IDisposable
         }
         catch (Exception ex)
         {
+            var errMsg = BackendErrors.Format(ex, portId);
             AppLog.Warn($"串口自动重连失败：{targetDesc}", ex);
             if (AutoReconnect)
                 _pendingReconnectPortId = portId;
-            ShowHotHint($"自动重连 {portId} 失败：{ex.Message}", isError: true);
-            StatusText = $"自动重连失败: {ex.Message}";
+            ShowHotHint($"自动重连 {portId} 失败：{errMsg}", isError: true);
+            StatusText = $"自动重连失败: {errMsg}";
         }
         finally
         {
@@ -1675,9 +1876,10 @@ public partial class MainViewModel : ObservableObject, IDisposable
         }
         catch (Exception ex)
         {
+            var errMsg = BackendErrors.Format(ex, targetDesc);
             AppLog.Warn($"连接失败：{targetDesc}", ex);
-            StatusText = $"连接失败: {ex.Message}";
-            ShowHotHint($"连接失败：{ex.Message}", isError: true);
+            StatusText = $"连接失败: {errMsg}";
+            ShowHotHint($"连接失败：{errMsg}", isError: true);
         }
         finally
         {
@@ -1690,12 +1892,14 @@ public partial class MainViewModel : ObservableObject, IDisposable
     {
         _connectedSince = null;
         _rateWindow.Clear();
+        _rxTextDecoder.Reset();
         RxRateText = "0 B/s";
         ElapsedText = string.Empty;
         RtsOn = false;
         DtrOn = false;
         CtsOn = false;
         DsrOn = false;
+        UpdateMainLinkBadgeText();
     }
 
     private bool CanTogglePort()
@@ -1851,18 +2055,32 @@ public partial class MainViewModel : ObservableObject, IDisposable
                 TxInfoText = "0 字节";
                 IsTxValid = false;
                 IsTxInvalidHex = false;
-            }
-            else if (Hex.TryParse(text, out var bytes, out var err))
-            {
-                TxInfoText = $"{bytes.Length} 字节 (HEX)";
-                IsTxValid = bytes.Length > 0;
-                IsTxInvalidHex = false;
+                IsTxIncompleteHex = false;
             }
             else
             {
-                TxInfoText = string.IsNullOrWhiteSpace(err) ? "HEX 格式错误" : err;
-                IsTxValid = false;
-                IsTxInvalidHex = true;
+                var diag = Hex.Diagnose(text);
+                if (diag.HasInvalidChar)
+                {
+                    TxInfoText = string.IsNullOrWhiteSpace(diag.ErrorMessage) ? "HEX 格式错误" : diag.ErrorMessage;
+                    IsTxValid = false;
+                    IsTxInvalidHex = true;
+                    IsTxIncompleteHex = false;
+                }
+                else if (diag.HasOddNibble)
+                {
+                    TxInfoText = $"{diag.ByteCount} 字节 (HEX) · 末尾需补齐 1 位";
+                    IsTxValid = false;
+                    IsTxInvalidHex = false;
+                    IsTxIncompleteHex = true;
+                }
+                else
+                {
+                    TxInfoText = $"{diag.ByteCount} 字节 (HEX)";
+                    IsTxValid = diag.ByteCount > 0;
+                    IsTxInvalidHex = false;
+                    IsTxIncompleteHex = false;
+                }
             }
         }
         else
@@ -1874,6 +2092,7 @@ public partial class MainViewModel : ObservableObject, IDisposable
             TxInfoText = textCount > 0 ? $"{total} 字节 (UTF-8){leHint}" : "0 字节";
             IsTxValid = textCount > 0;
             IsTxInvalidHex = false;
+            IsTxIncompleteHex = false;
         }
         OnPropertyChanged(nameof(CanSendNow));
         SendCommand.NotifyCanExecuteChanged();
@@ -1962,11 +2181,12 @@ public partial class MainViewModel : ObservableObject, IDisposable
         }
         catch (Exception ex)
         {
+            var errMsg = BackendErrors.Format(ex, _activeDesc);
             AppLog.Warn($"终端发送失败（{bytes.Length} 字节）", ex);
-            StatusText = $"发送失败: {ex.Message}";
+            StatusText = $"发送失败: {errMsg}";
             return;
         }
-        AppendWaveEdges(_txEdges, bytes, DateTime.Now, ref _txPrevLevel, ref _txLastEndSec);
+        RecordWavePacket(isTx: true, bytes, DateTime.Now);
         TxCount += bytes.Length;
     }
 
@@ -1984,12 +2204,14 @@ public partial class MainViewModel : ObservableObject, IDisposable
         }
         catch (Exception ex)
         {
+            var errMsg = BackendErrors.Format(ex, _activeDesc);
             AppLog.Warn($"发送失败（{bytes.Length} 字节{(label is null ? "" : $"，{label}")}）", ex);
-            StatusText = $"发送失败: {ex.Message}";
+            StatusText = $"发送失败: {errMsg}";
             return false;
         }
-        _rxQueue.Enqueue(new RxItem(DateTime.Now, bytes, IsTx: true, Tag: tag));
-        AppendWaveEdges(_txEdges, bytes, DateTime.Now, ref _txPrevLevel, ref _txLastEndSec);
+        var now = DateTime.Now;
+        _rxQueue.Enqueue(new RxItem(now, bytes, IsTx: true, Tag: tag));
+        RecordWavePacket(isTx: true, bytes, now);
         TxCount += bytes.Length;
         if (!silent)
         {
@@ -2101,12 +2323,19 @@ public partial class MainViewModel : ObservableObject, IDisposable
         if (_loadingFrames) return;
         for (var i = 0; i < SendFrames.Count; i++)
             SendFrames[i].Index = i + 1;
+        UpdateBackgroundActivitySummary();
         SaveFrames();
     }
 
     private void OnFramePropertyChanged(object? sender, System.ComponentModel.PropertyChangedEventArgs e)
     {
         if (_loadingFrames) return;
+        if (e.PropertyName is nameof(SendFrameViewModel.Content)
+            or nameof(SendFrameViewModel.IsHex)
+            or nameof(SendFrameViewModel.IsCyclic)
+            or nameof(SendFrameViewModel.IsInvalidHex)
+            or nameof(SendFrameViewModel.IsIncompleteHex))
+            UpdateBackgroundActivitySummary();
         if (e.PropertyName is nameof(SendFrameViewModel.Content)
             or nameof(SendFrameViewModel.Note)
             or nameof(SendFrameViewModel.IsHex)
@@ -2199,7 +2428,7 @@ public partial class MainViewModel : ObservableObject, IDisposable
     private sealed record PlotDto(
         bool Enabled, string Name, string Template, string CommandHex,
         int Offset, int Width, bool BigEndian, bool Signed, double Scale, string Unit,
-        string? ColorHex = null);
+        string? ColorHex = null, bool IsFloat = false);
 
     private static string PlotsConfigPath => ConfigStorage.GetPath("field_plots.json");
 
@@ -2247,9 +2476,10 @@ public partial class MainViewModel : ObservableObject, IDisposable
         Template = d.Template ?? string.Empty,
         CommandHex = d.CommandHex ?? string.Empty,
         Offset = d.Offset,
-        Width = d.Width,
+        Width = d.IsFloat ? 4 : d.Width,
         BigEndian = d.BigEndian,
-        Signed = d.Signed,
+        Signed = d.IsFloat ? false : d.Signed,
+        IsFloat = d.IsFloat,
         Scale = d.Scale,
         Unit = d.Unit ?? string.Empty,
     };
@@ -2260,7 +2490,7 @@ public partial class MainViewModel : ObservableObject, IDisposable
         {
             var dto = FieldPlots.Select(p => new PlotDto(
                 p.Enabled, p.Name, p.Template, p.CommandHex,
-                p.Offset, p.Width, p.BigEndian, p.Signed, p.Scale, p.Unit, p.ColorHex)).ToList();
+                p.Offset, p.Width, p.BigEndian, p.Signed, p.Scale, p.Unit, p.ColorHex, p.IsFloat)).ToList();
             ConfigStorage.WriteJsonAtomic(PlotsConfigPath, dto);
         }
         catch (Exception ex)
@@ -2289,6 +2519,82 @@ public partial class MainViewModel : ObservableObject, IDisposable
         SelectedPlot = FieldPlots[^1];
         SavePlots();
         AppLog.Info($"新增字段曲线 curve{n}（共 {FieldPlots.Count} 条）");
+    }
+
+    /// <summary>从已启用协议模板（若无启用则遍历全部模板）的载荷子字段一键导入数值曲线配置。</summary>
+    [RelayCommand]
+    private void ImportPlotsFromTemplates()
+    {
+        var source = Templates.Where(t => t.Enabled).ToList();
+        if (source.Count == 0)
+            source = Templates.ToList();
+
+        var added = 0;
+        foreach (var tpl in source)
+        {
+            var dataField = tpl.Fields?.FirstOrDefault(f => f.Kind == "data");
+            if (dataField?.SubFields is not { Count: > 0 }) continue;
+
+            var cmdMatch = tpl.Fields?
+                .FirstOrDefault(f => f.Kind == "cmd" && !string.IsNullOrWhiteSpace(f.MatchHex))?
+                .MatchHex?.Trim() ?? string.Empty;
+
+            foreach (var sf in dataField.SubFields)
+            {
+                int width;
+                bool signed;
+                bool isFloat;
+                switch (sf.DataType)
+                {
+                    case "u8":  width = 1; signed = false; isFloat = false; break;
+                    case "i8":  width = 1; signed = true;  isFloat = false; break;
+                    case "u16": width = 2; signed = false; isFloat = false; break;
+                    case "i16": width = 2; signed = true;  isFloat = false; break;
+                    case "u32": width = 4; signed = false; isFloat = false; break;
+                    case "i32": width = 4; signed = true;  isFloat = false; break;
+                    case "f32": width = 4; signed = false; isFloat = true;  break;
+                    default: continue;
+                }
+
+                var name = string.IsNullOrWhiteSpace(sf.Name) ? $"field_{sf.Offset}" : sf.Name.Trim();
+                var dup = FieldPlots.Any(p =>
+                    string.Equals(p.Name, name, StringComparison.OrdinalIgnoreCase) ||
+                    (string.Equals(p.Template, tpl.Name, StringComparison.OrdinalIgnoreCase) && p.Offset == sf.Offset));
+                if (dup) continue;
+
+                var color = FieldPlotViewModel.DefaultPalette[FieldPlots.Count % FieldPlotViewModel.DefaultPalette.Length];
+                var plot = new FieldPlotViewModel
+                {
+                    Enabled = true,
+                    Name = name,
+                    ColorHex = color,
+                    Template = tpl.Name,
+                    CommandHex = cmdMatch,
+                    Offset = sf.Offset,
+                    Width = width,
+                    BigEndian = sf.BigEndian,
+                    Signed = signed,
+                    IsFloat = isFloat,
+                    Scale = double.IsFinite(sf.Scale) ? sf.Scale : 1.0,
+                    Unit = sf.Unit ?? string.Empty,
+                };
+                AddPlotCore(plot);
+                added++;
+            }
+        }
+
+        if (added > 0)
+        {
+            SelectedPlot = FieldPlots[^1];
+            SavePlots();
+            FieldPlotsRendered?.Invoke(this, EventArgs.Empty);
+            AppLog.Info($"从协议模板一键导入 {added} 条字段曲线（当前共 {FieldPlots.Count} 条）");
+            StatusText = $"已从协议模板导入 {added} 条字段曲线";
+        }
+        else
+        {
+            StatusText = "未发现可导入的新数值子字段（已存在或模板未定义载荷子字段）";
+        }
     }
 
     [RelayCommand(CanExecute = nameof(CanRemovePlot))]
@@ -2404,7 +2710,7 @@ public partial class MainViewModel : ObservableObject, IDisposable
         {
             for (var i = 0; i < 2; i++)
             {
-                var r = new AutoReplyViewModel { Name = $"reply{i + 1}" };
+                var r = new AutoReplyViewModel { Enabled = false, Name = $"reply{i + 1}" };
                 AddReplyCore(r);
                 AutoReplies.Add(r);
             }
@@ -2431,7 +2737,45 @@ public partial class MainViewModel : ObservableObject, IDisposable
 
     private void AddReplyCore(AutoReplyViewModel rule) => rule.ConfigChanged += OnReplyConfigChanged;
 
-    private void UpdateActiveReplyCount() => ActiveReplyCount = AutoReplies.Count(r => r.Enabled);
+    private void UpdateActiveReplyCount()
+    {
+        ActiveReplyCount = AutoReplies.Count(r => r.IsEffectivelyActive);
+        UpdateBackgroundActivitySummary();
+    }
+
+    private void UpdateBackgroundActivitySummary()
+    {
+        var frameCyclic = SendFrames.Count(f =>
+            f.IsCyclic && !string.IsNullOrWhiteSpace(f.Content) && (!f.IsHex || (!f.IsInvalidHex && !f.IsIncompleteHex)));
+        var cyclic = frameCyclic + (TxCyclic ? 1 : 0);
+        ActiveCyclicCount = cyclic;
+
+        var reply = ActiveReplyCount;
+        HasBackgroundActivity = cyclic > 0 || reply > 0;
+        if (!HasBackgroundActivity)
+        {
+            BackgroundActivityTooltip = string.Empty;
+            return;
+        }
+
+        var parts = new List<string>(2);
+        if (cyclic > 0) parts.Add($"定时发送 {cyclic} 项运行中");
+        if (reply > 0) parts.Add($"自动应答 {reply} 条生效中");
+        BackgroundActivityTooltip = "后台运行中：" + string.Join(" · ", parts);
+    }
+
+    [RelayCommand]
+    private void ResetAutoReplyHits()
+    {
+        var hadHits = false;
+        foreach (var r in AutoReplies)
+        {
+            if (r.HitCount > 0) hadHits = true;
+            r.ResetHitCount();
+        }
+        if (hadHits)
+            StatusText = "已重置全部自动应答命中计数";
+    }
 
     [RelayCommand]
     private void AddReply()
@@ -2480,13 +2824,13 @@ public partial class MainViewModel : ObservableObject, IDisposable
     {
         UpdateActiveReplyCount();
         SaveReplies();
-        if (!r.Enabled) return;
-        var bad = !Hex.TryParse(r.CommandHex, out _)
-                  || !Hex.TryParse(r.MatchHex, out _)
-                  || !Hex.TryParse(r.ReplyHex, out var rep)
-                  || rep.Length == 0;
-        if (bad)
-            StatusText = $"应答规则[{r.Name}] HEX 非法或回复为空，该规则不生效";
+        if (r.Enabled && !r.IsEffectivelyActive)
+        {
+            var reason = !string.IsNullOrWhiteSpace(r.ValidationError)
+                ? r.ValidationError
+                : "HEX 非法或回复为空";
+            StatusText = $"应答规则[{r.Name}] {reason}，该规则暂不生效";
+        }
     }
 
     // ---------- UI 设置持久化（兼容旧版 ui_settings.json + 全量 28 令牌 + 连接/显示/历史完整恢复） ----------
@@ -2503,10 +2847,22 @@ public partial class MainViewModel : ObservableObject, IDisposable
         public string? TcpHost { get; set; }
         public int? TcpPort { get; set; }
         public bool? ShowHex { get; set; }
+        public int? RxEncodingModeIndex { get; set; }
         public bool? TxHexMode { get; set; }
         public int? TxLineEndingIndex { get; set; }
         public bool? AutoReconnect { get; set; }
         public List<SendHistoryDto>? SendHistory { get; set; }
+
+        // 主窗口与关键面板几何状态持久化
+        public double? WindowLeft { get; set; }
+        public double? WindowTop { get; set; }
+        public double? WindowWidth { get; set; }
+        public double? WindowHeight { get; set; }
+        public bool WindowMaximized { get; set; }
+        public double? ToolsPanelWidth { get; set; }
+        public double? ComposerHeight { get; set; }
+        public double? MultiFrameContentWeight { get; set; }
+        public double? MultiFrameNoteWeight { get; set; }
 
         public bool ShowFramesPanel { get; set; } = true;
         public bool ShowWavePanel { get; set; }
@@ -2603,12 +2959,24 @@ public partial class MainViewModel : ObservableObject, IDisposable
                         TcpPort = s.TcpPort.Value;
                     if (s.ShowHex.HasValue)
                         ShowHex = s.ShowHex.Value;
+                    if (s.RxEncodingModeIndex is >= 0 and <= 2)
+                        RxEncodingModeIndex = s.RxEncodingModeIndex.Value;
                     if (s.TxHexMode.HasValue)
                         TxHexMode = s.TxHexMode.Value;
                     if (s.TxLineEndingIndex is >= 0 and <= 3)
                         TxLineEndingIndex = s.TxLineEndingIndex.Value;
                     if (s.AutoReconnect.HasValue)
                         AutoReconnect = s.AutoReconnect.Value;
+
+                    SavedWindowGeometry.WindowLeft = s.WindowLeft;
+                    SavedWindowGeometry.WindowTop = s.WindowTop;
+                    SavedWindowGeometry.WindowWidth = s.WindowWidth;
+                    SavedWindowGeometry.WindowHeight = s.WindowHeight;
+                    SavedWindowGeometry.WindowMaximized = s.WindowMaximized;
+                    SavedWindowGeometry.ToolsPanelWidth = s.ToolsPanelWidth;
+                    SavedWindowGeometry.ComposerHeight = s.ComposerHeight;
+                    SavedWindowGeometry.MultiFrameContentWeight = s.MultiFrameContentWeight;
+                    SavedWindowGeometry.MultiFrameNoteWeight = s.MultiFrameNoteWeight;
 
                     if (s.SendHistory is { Count: > 0 })
                     {
@@ -2763,10 +3131,21 @@ public partial class MainViewModel : ObservableObject, IDisposable
                 TcpHost = TcpHost,
                 TcpPort = TcpPort,
                 ShowHex = ShowHex,
+                RxEncodingModeIndex = RxEncodingModeIndex,
                 TxHexMode = TxHexMode,
                 TxLineEndingIndex = TxLineEndingIndex,
                 AutoReconnect = AutoReconnect,
                 SendHistory = SendHistory.Take(MaxSendHistory).Select(h => new SendHistoryDto(h.Content, h.IsHex)).ToList(),
+
+                WindowLeft = SavedWindowGeometry.WindowLeft,
+                WindowTop = SavedWindowGeometry.WindowTop,
+                WindowWidth = SavedWindowGeometry.WindowWidth,
+                WindowHeight = SavedWindowGeometry.WindowHeight,
+                WindowMaximized = SavedWindowGeometry.WindowMaximized,
+                ToolsPanelWidth = SavedWindowGeometry.ToolsPanelWidth,
+                ComposerHeight = SavedWindowGeometry.ComposerHeight,
+                MultiFrameContentWeight = SavedWindowGeometry.MultiFrameContentWeight,
+                MultiFrameNoteWeight = SavedWindowGeometry.MultiFrameNoteWeight,
 
                 ShowFramesPanel = ShowFramesPanel,
                 ShowWavePanel = ShowWavePanel,
@@ -2840,6 +3219,63 @@ public partial class MainViewModel : ObservableObject, IDisposable
         }
     }
 
+    /// <summary>更新并持久化主窗口与关键面板几何状态（关闭或调整完成时调用）。</summary>
+    public void SaveWindowGeometry(
+        double left, double top, double width, double height, bool maximized,
+        double toolsPanelWidth, double composerHeight,
+        double multiFrameContentWeight, double multiFrameNoteWeight)
+    {
+        if (double.IsFinite(left)) SavedWindowGeometry.WindowLeft = Math.Round(left, 1);
+        if (double.IsFinite(top)) SavedWindowGeometry.WindowTop = Math.Round(top, 1);
+        if (double.IsFinite(width) && width >= 680) SavedWindowGeometry.WindowWidth = Math.Round(width, 1);
+        if (double.IsFinite(height) && height >= 480) SavedWindowGeometry.WindowHeight = Math.Round(height, 1);
+        SavedWindowGeometry.WindowMaximized = maximized;
+        if (double.IsFinite(toolsPanelWidth) && toolsPanelWidth >= 320)
+            SavedWindowGeometry.ToolsPanelWidth = Math.Round(toolsPanelWidth, 1);
+        if (double.IsFinite(composerHeight) && composerHeight >= 100)
+            SavedWindowGeometry.ComposerHeight = Math.Round(composerHeight, 1);
+        if (double.IsFinite(multiFrameContentWeight) && multiFrameContentWeight > 0.05)
+            SavedWindowGeometry.MultiFrameContentWeight = Math.Round(multiFrameContentWeight, 3);
+        if (double.IsFinite(multiFrameNoteWeight) && multiFrameNoteWeight > 0.05)
+            SavedWindowGeometry.MultiFrameNoteWeight = Math.Round(multiFrameNoteWeight, 3);
+        SaveUiSettings();
+    }
+
+    partial void OnRxEncodingModeIndexChanged(int value)
+    {
+        if (value is < 0 or > 2)
+        {
+            RxEncodingModeIndex = Math.Clamp(value, 0, 2);
+            return;
+        }
+        if (!_loadingSettings)
+        {
+            ReDecodeLinesForCurrentEncoding();
+            RecountFilteredLines();
+            if (!ShowHex)
+                RxRendered?.Invoke(this, new RxRender(RxRenderKind.Full, BuildFullSegs()));
+            SaveUiSettings();
+            var label = RxEncodingOptions[value];
+            AppLog.Info($"接收文本编码切换：{label}");
+            StatusText = $"接收文本编码：{label}";
+        }
+    }
+
+    private void ReDecodeLinesForCurrentEncoding()
+    {
+        var mode = CurrentTextEncodingMode;
+        _rxTextDecoder.Reset();
+        for (var i = 0; i < _lines.Count; i++)
+        {
+            var item = _lines[i];
+            if (item.IsSystem || item.Frame is not null) continue;
+            var decoded = item.IsTx
+                ? TextDecode.ToDisplay(item.Bytes, mode, preserveNewlines: true)
+                : _rxTextDecoder.Decode(item.Bytes, mode, preserveNewlines: true);
+            _lines[i] = item with { DecodedText = decoded };
+        }
+    }
+
     /// <summary>更新左侧会话配置卡片顺序并持久化（自动补全缺失项并去重）。</summary>
     public void SetSidebarCardOrder(IEnumerable<string> order)
     {
@@ -2876,6 +3312,7 @@ public partial class MainViewModel : ObservableObject, IDisposable
 
     partial void OnTxCyclicChanged(bool value)
     {
+        UpdateBackgroundActivitySummary();
         if (_loadingSettings) return;
         AppLog.Info(value ? $"主发送区定时发送开启（周期 {Math.Max(TxPeriodMs, CyclicTickMs)} ms）" : "主发送区定时发送关闭");
         if (value)
@@ -2932,7 +3369,7 @@ public partial class MainViewModel : ObservableObject, IDisposable
             RxTimeoutMs = Math.Clamp(value, 0, 5000);
             return;
         }
-        _flushTimer.Interval = TimeSpan.FromMilliseconds(value > 0 ? FastFlushIntervalMs : FlushIntervalMs);
+        UpdateFlushTimerInterval();
         if (value <= 0)
         {
             FlushAssemblerIntoQueue();
@@ -3075,12 +3512,16 @@ public partial class MainViewModel : ObservableObject, IDisposable
         AppLog.Info($"清空接收区（原 {_lines.Count} 行）");
         lock (_rxAsmLock)
             _rxAssembler.Clear();
+        while (_rxQueue.TryDequeue(out _)) { }
+        _rxTextDecoder.Reset();
         _lines.Clear();
+        _cachedFilteredCount = 0;
         RxCount = 0;
         TxCount = 0;
         FrameOkCount = 0;
         FrameErrCount = 0;
-        _parser?.Reset();
+        lock (_parserLock)
+            _parser?.Reset();
         _rateWindow.Clear();
         RxRateText = "0 B/s";
         lock (_plotLock)
@@ -3090,6 +3531,9 @@ public partial class MainViewModel : ObservableObject, IDisposable
         }
         lock (_waveLock)
         {
+            _recentWavePackets.Clear();
+            _recentWaveBytes = 0;
+            _waveNeedsRebuild = false;
             _rxEdges.Clear();
             _txEdges.Clear();
             _rxPrevLevel = 1;
@@ -3098,7 +3542,7 @@ public partial class MainViewModel : ObservableObject, IDisposable
             _txLastEndSec = 0;
         }
         _waveStart = DateTime.Now;
-        UpdateRxLineStats();
+        ApplyRxLineStatsFromCache();
         RxRendered?.Invoke(this, new RxRender(RxRenderKind.Clear, Array.Empty<RxSeg>()));
         WaveRendered?.Invoke(this, EventArgs.Empty);
         FieldPlotsRendered?.Invoke(this, EventArgs.Empty);
@@ -3116,6 +3560,9 @@ public partial class MainViewModel : ObservableObject, IDisposable
         }
         lock (_waveLock)
         {
+            _recentWavePackets.Clear();
+            _recentWaveBytes = 0;
+            _waveNeedsRebuild = false;
             _rxEdges.Clear();
             _txEdges.Clear();
             _rxPrevLevel = 1;
@@ -3189,7 +3636,11 @@ public partial class MainViewModel : ObservableObject, IDisposable
             _logger.WriteLine($"===== Serial Tool 会话 {DateTime.Now:yyyy-MM-dd HH:mm:ss} | {BuildCurrentTargetDesc()} =====");
             // 始终从全量未过滤缓冲 _lines 倾倒历史，确保与视图过滤状态彻底解耦
             foreach (var item in _lines)
-                _logger.WriteLine(FormatLine(item));
+            {
+                var line = FormatLine(item);
+                if (!string.IsNullOrEmpty(line))
+                    _logger.WriteLine(line);
+            }
             AppLog.Info($"会话数据日志开启：{LogFilePath}");
         }
         catch (Exception ex)
@@ -3210,22 +3661,33 @@ public partial class MainViewModel : ObservableObject, IDisposable
     {
         RawRxTap?.Invoke(this, e.Bytes);
         Interlocked.Add(ref _pendingRxBytes, e.Bytes.Length);
-        AppendWaveEdges(_rxEdges, e.Bytes, e.Timestamp, ref _rxPrevLevel, ref _rxLastEndSec);
+        RecordWavePacket(isTx: false, e.Bytes, e.Timestamp);
 
-        if (_parser != null)
+        MultiFrameParser? parser;
+        lock (_parserLock)
+            parser = _parser;
+        if (parser is not null)
         {
-            try
+            var handled = false;
+            lock (_parserLock)
             {
-                _parser.Feed(e.Bytes);
+                if (ReferenceEquals(_parser, parser))
+                {
+                    try
+                    {
+                        parser.Feed(e.Bytes, DateTime.UtcNow);
+                    }
+                    catch (Exception ex)
+                    {
+                        AppLog.Error("帧解析器异常（已自动关闭解析，转为原始显示）", ex);
+                        parser.FrameEmitted -= OnFrameEmitted;
+                        _parser = null;
+                        _rxQueue.Enqueue(new RxItem(e.Timestamp, e.Bytes, IsTx: false));
+                    }
+                    handled = true;
+                }
             }
-            catch (Exception ex)
-            {
-                AppLog.Error("帧解析器异常（已自动关闭解析，转为原始显示）", ex);
-                _parser.FrameEmitted -= OnFrameEmitted;
-                _parser = null;
-                _rxQueue.Enqueue(new RxItem(e.Timestamp, e.Bytes, IsTx: false));
-            }
-            return;
+            if (handled) return;
         }
 
         RxPacket? pkt;
@@ -3244,6 +3706,17 @@ public partial class MainViewModel : ObservableObject, IDisposable
             _rxQueue.Enqueue(new RxItem(pending.Timestamp, pending.Bytes, IsTx: false));
     }
 
+    private RxItem PrepareDecodedItem(RxItem rawItem)
+    {
+        if (rawItem.IsSystem || rawItem.Frame is not null || rawItem.DecodedText is not null)
+            return rawItem;
+        var mode = CurrentTextEncodingMode;
+        var decoded = rawItem.IsTx
+            ? TextDecode.ToDisplay(rawItem.Bytes, mode, preserveNewlines: true)
+            : _rxTextDecoder.Decode(rawItem.Bytes, mode, preserveNewlines: true);
+        return rawItem with { DecodedText = decoded };
+    }
+
     private void FlushRx(object? sender, EventArgs e)
     {
         var now = DateTime.Now;
@@ -3254,7 +3727,27 @@ public partial class MainViewModel : ObservableObject, IDisposable
         }
         ProcessDueReplies();
 
-        if (_parser is null)
+        MultiFrameParser? activeParser;
+        lock (_parserLock)
+        {
+            activeParser = _parser;
+            if (activeParser is not null)
+            {
+                try
+                {
+                    activeParser.FlushTimeout(DateTime.UtcNow);
+                }
+                catch (Exception ex)
+                {
+                    AppLog.Error("模板超时分帧刷新异常（已自动关闭解析）", ex);
+                    activeParser.FrameEmitted -= OnFrameEmitted;
+                    _parser = null;
+                    activeParser = null;
+                }
+            }
+        }
+
+        if (activeParser is null)
         {
             RxPacket? due;
             lock (_rxAsmLock)
@@ -3265,14 +3758,29 @@ public partial class MainViewModel : ObservableObject, IDisposable
 
         if (_rxQueue.IsEmpty) return;
 
-        var newItems = new List<RxItem>();
-        while (_rxQueue.TryDequeue(out var item))
+        // 单 tick 处理预算（200 包 / 64 KB），防止高波特率突发持续阻塞 UI 渲染
+        var newItems = new List<RxItem>(64);
+        var processedBytes = 0;
+        while (newItems.Count < MaxFlushPacketsPerTick && processedBytes < MaxFlushBytesPerTick && _rxQueue.TryDequeue(out var rawItem))
         {
+            processedBytes += Math.Max(1, rawItem.Bytes.Length);
+            var item = PrepareDecodedItem(rawItem);
             _lines.Add(item);
             newItems.Add(item);
         }
-        while (_lines.Count > MaxLines)
-            _lines.RemoveAt(0);
+        if (newItems.Count == 0) return;
+
+        var filtering = IsFilteringActive;
+        var excess = _lines.Count - MaxLines;
+        if (excess > 0)
+        {
+            if (filtering)
+            {
+                for (var i = 0; i < excess; i++)
+                    if (PassFilter(_lines[i])) _cachedFilteredCount--;
+            }
+            _lines.RemoveRange(0, excess);
+        }
 
         long ok = 0, err = 0;
         foreach (var item in newItems)
@@ -3283,7 +3791,7 @@ public partial class MainViewModel : ObservableObject, IDisposable
         if (ok > 0) FrameOkCount += ok;
         if (err > 0) FrameErrCount += err;
 
-        if (AutoReplies.Count > 0)
+        if (AutoReplies.Count > 0 && ok > 0)
         {
             foreach (var item in newItems)
             {
@@ -3296,20 +3804,30 @@ public partial class MainViewModel : ObservableObject, IDisposable
         foreach (var item in newItems)
         {
             var line = FormatLine(item);
-            if (_logger.IsActive)
+            if (_logger.IsActive && !string.IsNullOrEmpty(line))
                 _logger.WriteLine(line);
-            if (PassFilter(item))
+            var matched = !filtering || PassFilter(item);
+            if (filtering && matched)
+                _cachedFilteredCount++;
+            if (matched && !string.IsNullOrEmpty(line))
                 segs.Add(line, item);
         }
+        if (!filtering)
+            _cachedFilteredCount = _lines.Count;
 
-        UpdateRxLineStats();
-        RxRendered?.Invoke(this, new RxRender(RxRenderKind.Append, segs.ToList()));
-        WaveRendered?.Invoke(this, EventArgs.Empty);
-        FieldPlotsRendered?.Invoke(this, EventArgs.Empty);
+        ApplyRxLineStatsFromCache();
+        var segList = segs.ToList();
+        if (segList.Count > 0)
+            RxRendered?.Invoke(this, new RxRender(RxRenderKind.Append, segList));
+        if (_isWaveViewActive)
+            WaveRendered?.Invoke(this, EventArgs.Empty);
+        if (ok > 0 && FieldPlots.Count > 0)
+            FieldPlotsRendered?.Invoke(this, EventArgs.Empty);
     }
 
     partial void OnRxFilterTextChanged(string value)
     {
+        _compiledFilter = CompiledRxFilter.Compile(value);
         if (!_clearingFilter && !string.IsNullOrWhiteSpace(value) && !FilterEnabled)
         {
             _filterAutoEnabled = true;
@@ -3334,19 +3852,37 @@ public partial class MainViewModel : ObservableObject, IDisposable
             _filterAutoEnabled = false;
         }
         if (!wasFiltering)
-            UpdateRxLineStats();
+            RecountFilteredLines();
     }
 
-    private void UpdateRxLineStats()
+    private bool IsFilteringActive => FilterEnabled && !_compiledFilter.IsEmpty;
+
+    private void UpdateRxLineStats() => RecountFilteredLines();
+
+    private void RecountFilteredLines()
     {
-        var total = _lines.Count;
-        RxLineCount = total;
-        HasRxLines = total > 0;
-        if (FilterEnabled && !string.IsNullOrWhiteSpace(RxFilterText))
+        if (IsFilteringActive)
         {
             var vis = 0;
             foreach (var it in _lines)
                 if (PassFilter(it)) vis++;
+            _cachedFilteredCount = vis;
+        }
+        else
+        {
+            _cachedFilteredCount = _lines.Count;
+        }
+        ApplyRxLineStatsFromCache();
+    }
+
+    private void ApplyRxLineStatsFromCache()
+    {
+        var total = _lines.Count;
+        RxLineCount = total;
+        HasRxLines = total > 0;
+        if (IsFilteringActive)
+        {
+            var vis = Math.Clamp(_cachedFilteredCount, 0, total);
             FilteredRxCount = vis;
             IsFilterNoMatch = total > 0 && vis == 0;
             RxLineCountText = $"{vis} / {total} 行";
@@ -3455,11 +3991,11 @@ public partial class MainViewModel : ObservableObject, IDisposable
 
     private bool PassFilter(RxItem it)
     {
-        if (!FilterEnabled || string.IsNullOrWhiteSpace(RxFilterText))
+        if (!IsFilteringActive)
             return true;
         if (it.IsSystem)
             return it.SystemText.Contains(RxFilterText.Trim(), StringComparison.OrdinalIgnoreCase);
-        return RxFilter.IsMatch(RxFilterText, it.Bytes);
+        return _compiledFilter.IsMatch(it.Bytes, it.DecodedText);
     }
 
     // ---------- 自动应答调度 ----------
@@ -3493,21 +4029,79 @@ public partial class MainViewModel : ObservableObject, IDisposable
         }
     }
 
-    // ---------- 物理 UART 电平边沿波形与重解码 ----------
+    // ---------- 物理 UART 电平边沿波形与按需重解码 ----------
 
-    private void AppendWaveEdges(List<WaveEdge> edges, byte[] data, DateTime t0, ref int prevLevel, ref double lastEndSec)
+    private void RecordWavePacket(bool isTx, byte[] data, DateTime ts)
     {
         if (data.Length == 0) return;
         var actualBaud = IsSerial ? Math.Max(SelectedBaud, MinCustomBaud) : TcpNominalBaud;
-        var t = (t0 - _waveStart).TotalSeconds;
+        var stored = data.Length > MaxWaveRecentBytes
+            ? data.AsSpan(data.Length - MaxWaveRecentBytes).ToArray()
+            : data;
+
         lock (_waveLock)
         {
-            if (edges.Count > 0 && t < lastEndSec)
-                t = lastEndSec;
-            lastEndSec = UartWaveDecoder.EncodeBytes(data, t, actualBaud, ref prevLevel, edges, gapBits: 0.25);
-            if (edges.Count > MaxWavePoints)
-                edges.RemoveRange(0, edges.Count - WaveTrimKeep);
+            _recentWavePackets.Enqueue(new WavePacket(isTx, ts, stored, actualBaud));
+            _recentWaveBytes += stored.Length;
+            while (_recentWavePackets.Count > MaxWaveRecentPackets ||
+                   (_recentWaveBytes > MaxWaveRecentBytes && _recentWavePackets.Count > 1))
+            {
+                var dropped = _recentWavePackets.Dequeue();
+                _recentWaveBytes -= dropped.Bytes.Length;
+            }
+
+            if (_isWaveViewActive)
+            {
+                if (_waveNeedsRebuild)
+                    RebuildWaveEdgesLocked();
+                else
+                    EncodeWavePacketLocked(isTx, stored, ts, actualBaud);
+            }
+            else
+            {
+                _waveNeedsRebuild = true;
+            }
         }
+    }
+
+    private void RebuildWaveEdgesFromRecentIfNeeded()
+    {
+        lock (_waveLock)
+        {
+            if (_waveNeedsRebuild)
+                RebuildWaveEdgesLocked();
+        }
+    }
+
+    private void RebuildWaveEdgesLocked()
+    {
+        _rxEdges.Clear();
+        _txEdges.Clear();
+        _rxPrevLevel = 1;
+        _txPrevLevel = 1;
+        _rxLastEndSec = 0;
+        _txLastEndSec = 0;
+        foreach (var pkt in _recentWavePackets)
+            EncodeWavePacketLocked(pkt.IsTx, pkt.Bytes, pkt.Timestamp, pkt.Baud);
+        _waveNeedsRebuild = false;
+    }
+
+    private void EncodeWavePacketLocked(bool isTx, byte[] data, DateTime t0, int actualBaud)
+    {
+        var edges = isTx ? _txEdges : _rxEdges;
+        var t = (t0 - _waveStart).TotalSeconds;
+        if (isTx)
+        {
+            if (edges.Count > 0 && t < _txLastEndSec) t = _txLastEndSec;
+            _txLastEndSec = UartWaveDecoder.EncodeBytes(data, t, actualBaud, ref _txPrevLevel, edges, gapBits: 0.25);
+        }
+        else
+        {
+            if (edges.Count > 0 && t < _rxLastEndSec) t = _rxLastEndSec;
+            _rxLastEndSec = UartWaveDecoder.EncodeBytes(data, t, actualBaud, ref _rxPrevLevel, edges, gapBits: 0.25);
+        }
+        if (edges.Count > MaxWavePoints)
+            edges.RemoveRange(0, edges.Count - WaveTrimKeep);
     }
 
     /// <summary>RX 波形快照（兼容旧版图窗）。</summary>
@@ -3515,6 +4109,7 @@ public partial class MainViewModel : ObservableObject, IDisposable
     {
         lock (_waveLock)
         {
+            if (_waveNeedsRebuild) RebuildWaveEdgesLocked();
             var xs = new double[_rxEdges.Count];
             var ys = new double[_rxEdges.Count];
             for (var i = 0; i < _rxEdges.Count; i++) { xs[i] = _rxEdges[i].TimeSec; ys[i] = _rxEdges[i].Level; }
@@ -3527,6 +4122,7 @@ public partial class MainViewModel : ObservableObject, IDisposable
     {
         lock (_waveLock)
         {
+            if (_waveNeedsRebuild) RebuildWaveEdgesLocked();
             var xs = new double[_txEdges.Count];
             var ys = new double[_txEdges.Count];
             for (var i = 0; i < _txEdges.Count; i++) { xs[i] = _txEdges[i].TimeSec; ys[i] = _txEdges[i].Level; }
@@ -3541,6 +4137,7 @@ public partial class MainViewModel : ObservableObject, IDisposable
         List<WaveEdge> txCopy;
         lock (_waveLock)
         {
+            if (_waveNeedsRebuild) RebuildWaveEdgesLocked();
             rxCopy = new List<WaveEdge>(_rxEdges);
             txCopy = new List<WaveEdge>(_txEdges);
         }
@@ -3591,12 +4188,46 @@ public partial class MainViewModel : ObservableObject, IDisposable
         if (item.Frame is { } f)
             return FormatFrameLine(item.Ts, f);
 
-        var sb = new StringBuilder(48 + item.Bytes.Length * 3);
-        if (ShowTimestamp)
-            sb.Append('[').Append(item.Ts.ToString("HH:mm:ss.fff")).Append("] ");
-        sb.Append(item.Tag ?? (item.IsTx ? "→ " : "← "));
-        sb.Append(ShowHex ? Hex.Encode(item.Bytes) : TextDecode.ToDisplay(item.Bytes));
-        return sb.ToString();
+        if (ShowHex)
+        {
+            var sb = new StringBuilder(48 + item.Bytes.Length * 3);
+            if (ShowTimestamp)
+                sb.Append('[').Append(item.Ts.ToString("HH:mm:ss.fff")).Append("] ");
+            sb.Append(item.Tag ?? (item.IsTx ? "→ " : "← "));
+            sb.Append(Hex.Encode(item.Bytes));
+            return sb.ToString();
+        }
+
+        var decoded = item.DecodedText ?? TextDecode.ToDisplay(item.Bytes, CurrentTextEncodingMode, preserveNewlines: true);
+        if (decoded.Length == 0)
+            return string.Empty;
+
+        var prefix = (ShowTimestamp ? $"[{item.Ts:HH:mm:ss.fff}] " : string.Empty)
+                     + (item.Tag ?? (item.IsTx ? "→ " : "← "));
+
+        var nlIdx = decoded.IndexOf('\n');
+        if (nlIdx < 0)
+            return prefix + decoded;
+        if (nlIdx == decoded.Length - 1)
+            return nlIdx == 0 ? string.Empty : prefix + decoded[..nlIdx];
+
+        var sbLines = new StringBuilder(decoded.Length + prefix.Length * 2);
+        var segStart = 0;
+        var emitted = 0;
+        for (var i = 0; i <= decoded.Length; i++)
+        {
+            if (i != decoded.Length && decoded[i] != '\n') continue;
+            var len = i - segStart;
+            if (len > 0)
+            {
+                if (emitted > 0) sbLines.Append('\n');
+                sbLines.Append(prefix);
+                sbLines.Append(decoded, segStart, len);
+                emitted++;
+            }
+            segStart = i + 1;
+        }
+        return sbLines.ToString();
     }
 
     private string FormatFrameLine(DateTime ts, ParsedFrame f)
@@ -3617,7 +4248,15 @@ public partial class MainViewModel : ObservableObject, IDisposable
         if (tail.Length > 0)
             sb.Append(" | ").Append(tail);
         if (!f.Ok)
+        {
             sb.Append("   ← ").Append(f.Error);
+        }
+        else
+        {
+            var sub = GetFrameSubFieldSummary(f);
+            if (!string.IsNullOrEmpty(sub))
+                sb.Append(" | ").Append(sub);
+        }
         return sb.ToString();
     }
 
@@ -3625,8 +4264,12 @@ public partial class MainViewModel : ObservableObject, IDisposable
     {
         var segs = new SegBuilder();
         foreach (var item in _lines)
-            if (PassFilter(item))
-                segs.Add(FormatLine(item), item);
+        {
+            if (!PassFilter(item)) continue;
+            var line = FormatLine(item);
+            if (!string.IsNullOrEmpty(line))
+                segs.Add(line, item);
+        }
         return segs.ToList();
     }
 
@@ -3718,16 +4361,20 @@ public partial class MainViewModel : ObservableObject, IDisposable
                     break;
                 }
                 if (!FilterEnabled) break;
-                UpdateRxLineStats();
+                RecountFilteredLines();
+                RxRendered?.Invoke(this, new RxRender(RxRenderKind.Full, BuildFullSegs()));
+                break;
+            case nameof(FilterEnabled):
+                RecountFilteredLines();
                 RxRendered?.Invoke(this, new RxRender(RxRenderKind.Full, BuildFullSegs()));
                 break;
             case nameof(ShowHex):
                 if (!_loadingSettings) SaveUiSettings();
-                UpdateRxLineStats();
+                ApplyRxLineStatsFromCache();
                 RxRendered?.Invoke(this, new RxRender(RxRenderKind.Full, BuildFullSegs()));
                 break;
-            case nameof(ShowTimestamp) or nameof(FilterEnabled) or nameof(TxColorHex) or nameof(RxColorHex):
-                UpdateRxLineStats();
+            case nameof(ShowTimestamp) or nameof(TxColorHex) or nameof(RxColorHex):
+                ApplyRxLineStatsFromCache();
                 RxRendered?.Invoke(this, new RxRender(RxRenderKind.Full, BuildFullSegs()));
                 break;
             case nameof(LogEnabled):
@@ -3746,6 +4393,7 @@ public partial class MainViewModel : ObservableObject, IDisposable
                     AppLog.Info("会话数据日志停止");
                     StatusText = "日志已停止";
                 }
+                UpdateMainLinkBadgeText();
                 break;
         }
     }

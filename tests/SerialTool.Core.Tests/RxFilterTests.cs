@@ -76,4 +76,23 @@ public class RxFilterTests
     [Fact]
     public void HexLikeAsciiWord_MatchesCaseInsensitiveText()
         => Assert.True(RxFilter.IsMatch("dead", System.Text.Encoding.ASCII.GetBytes("DeadBeef")));
+
+    [Fact]
+    public void CompiledRxFilter_PredecodedAndByteAlignedBehavior()
+    {
+        var empty = CompiledRxFilter.Compile("   ");
+        Assert.True(empty.IsEmpty);
+        Assert.True(empty.IsMatch(ReadOnlySpan<byte>.Empty));
+
+        var hexFilter = CompiledRxFilter.Compile("AA 55");
+        Assert.False(hexFilter.IsEmpty);
+        Assert.True(hexFilter.IsMatch(Hay));
+        Assert.False(CompiledRxFilter.Compile("A5").IsMatch(Hay));
+
+        // 复用预解码文本，支持空原始字节（系统分隔行）匹配
+        var textFilter = CompiledRxFilter.Compile("热切换");
+        Assert.True(textFilter.IsMatch(ReadOnlySpan<byte>.Empty, predecodedText: "已从 COM1 热切换到 COM2"));
+        Assert.False(textFilter.IsMatch(ReadOnlySpan<byte>.Empty, predecodedText: "已断开"));
+        Assert.False(textFilter.IsMatch(ReadOnlySpan<byte>.Empty));
+    }
 }

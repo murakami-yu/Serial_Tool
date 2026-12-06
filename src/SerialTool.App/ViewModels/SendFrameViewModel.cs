@@ -1,5 +1,6 @@
 using CommunityToolkit.Mvvm.ComponentModel;
 using CommunityToolkit.Mvvm.Input;
+using SerialTool.Core;
 
 namespace SerialTool.App.ViewModels;
 
@@ -29,10 +30,62 @@ public partial class SendFrameViewModel : ObservableObject
     [ObservableProperty]
     private int _index;
 
+    /// <summary>HEX 模式下存在非法字符（如 G-Z、符号）时为 true，触发红框警告。</summary>
+    public bool IsInvalidHex { get; private set; }
+
+    /// <summary>HEX 模式下仅末尾奇数位未补齐（无非法字符）时为 true，不触发红框警告。</summary>
+    public bool IsIncompleteHex { get; private set; }
+
+    /// <summary>HEX 校验失败或待补齐的中文原因，合法或非 HEX 模式时为空串。</summary>
+    public string ValidationError { get; private set; } = string.Empty;
+
     /// <summary>下次应发送时刻（循环调度用，不通知 UI）。</summary>
     public DateTime NextDue;
 
-    public SendFrameViewModel(MainViewModel owner) => _owner = owner;
+    public SendFrameViewModel(MainViewModel owner)
+    {
+        _owner = owner;
+        RecomputeValidation(notify: false);
+    }
+
+    partial void OnContentChanged(string value) => RecomputeValidation(notify: true);
+
+    partial void OnIsHexChanged(bool value) => RecomputeValidation(notify: true);
+
+    private void RecomputeValidation(bool notify)
+    {
+        var invalid = false;
+        var incomplete = false;
+        var errText = string.Empty;
+
+        if (IsHex && !string.IsNullOrWhiteSpace(Content))
+        {
+            var diag = Hex.Diagnose(Content);
+            if (diag.HasInvalidChar)
+            {
+                invalid = true;
+                errText = diag.ErrorMessage ?? "HEX 格式无效";
+            }
+            else if (diag.HasOddNibble)
+            {
+                incomplete = true;
+                errText = "末尾奇数位，请再输入 1 位 HEX 补齐字节";
+            }
+        }
+
+        var invalidChanged = IsInvalidHex != invalid;
+        var incompleteChanged = IsIncompleteHex != incomplete;
+        var errChanged = ValidationError != errText;
+
+        IsInvalidHex = invalid;
+        IsIncompleteHex = incomplete;
+        ValidationError = errText;
+
+        if (!notify) return;
+        if (invalidChanged) OnPropertyChanged(nameof(IsInvalidHex));
+        if (incompleteChanged) OnPropertyChanged(nameof(IsIncompleteHex));
+        if (errChanged) OnPropertyChanged(nameof(ValidationError));
+    }
 
     [RelayCommand]
     private void Send() => _owner.SendFrame(this);

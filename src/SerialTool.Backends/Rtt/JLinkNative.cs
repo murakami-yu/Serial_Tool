@@ -446,6 +446,7 @@ internal sealed class JLinkNative
             var segger = Path.Combine(root, "SEGGER");
             if (!Directory.Exists(segger)) continue;
             foreach (var hit in Directory.GetDirectories(segger, "JLink*")
+                .OrderByDescending(d => d, StringComparer.OrdinalIgnoreCase)
                 .SelectMany(d => new[] { Path.Combine(d, DllName), Path.Combine(d, DllNameAlt) })
                 .Where(File.Exists))
                 candidates.Add(hit);

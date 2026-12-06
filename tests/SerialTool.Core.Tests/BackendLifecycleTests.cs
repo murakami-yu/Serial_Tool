@@ -1,6 +1,8 @@
 using System.Net;
 using System.Net.Sockets;
 using System.Text;
+using Renci.SshNet.Common;
+using SerialTool.Backends;
 using SerialTool.Backends.Rtt;
 using SerialTool.Backends.Ssh;
 using SerialTool.Backends.Tcp;
@@ -207,5 +209,39 @@ public class BackendLifecycleTests
         Assert.Throws<InvalidOperationException>(() => rtt.Write(new byte[] { 0x41 }));
         rtt.Close();
         rtt.Close();
+    }
+
+    [Fact]
+    public void BackendErrors_MapsCommonEnglishExceptionsToChineseDiagnostics()
+    {
+        var refused = BackendErrors.Format(new SocketException((int)SocketError.ConnectionRefused), "TCP 连接失败");
+        Assert.StartsWith("TCP 连接失败：", refused);
+        Assert.Contains("拒绝连接", refused);
+
+        var dns = BackendErrors.Format(new SocketException((int)SocketError.HostNotFound));
+        Assert.Contains("无法解析", dns);
+
+        var denied = BackendErrors.Format(new UnauthorizedAccessException("Access to the port 'COM3' is denied."));
+        Assert.Contains("占用", denied);
+
+        var badParam = BackendErrors.Format(new IOException("The parameter is incorrect.", unchecked((int)0x80070057)));
+        Assert.Contains("参数不被", badParam);
+
+        var auth = BackendErrors.Format(new AggregateException(new SshAuthenticationException("Permission denied (password).")));
+        Assert.Contains("SSH 认证失败", auth);
+
+        // 已有中文消息保留原文
+        var cnTimeout = BackendErrors.Format(new TimeoutException("连接 1.2.3.4:8899 超时（3000ms）"), "TCP");
+        Assert.Equal("TCP：连接 1.2.3.4:8899 超时（3000ms）", cnTimeout);
+    }
+
+    [Fact]
+    public void RttBackend_ScanDetailed_ReturnsStructuredDiagnosticWithoutThrowing()
+    {
+        using var rtt = new RttBackend();
+        var res = rtt.ScanDetailed();
+        Assert.NotNull(res);
+        Assert.NotNull(res.Probes);
+        Assert.False(string.IsNullOrWhiteSpace(res.DiagnosticMessage));
     }
 }

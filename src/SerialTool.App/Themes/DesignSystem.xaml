@@ -662,6 +662,10 @@
                             <Setter TargetName="Bd" Property="BorderBrush" Value="{DynamicResource AccentBrush}"/>
                             <Setter TargetName="Bd" Property="BorderThickness" Value="1.5"/>
                         </Trigger>
+                        <Trigger Property="ctl:HexEditBehavior.ShowInvalidBorder" Value="True">
+                            <Setter TargetName="Bd" Property="BorderBrush" Value="{DynamicResource DangerBrush}"/>
+                            <Setter TargetName="Bd" Property="Background" Value="{DynamicResource DangerBgBrush}"/>
+                        </Trigger>
                         <Trigger Property="IsEnabled" Value="False">
                             <Setter Property="Opacity" Value="0.50"/>
                         </Trigger>

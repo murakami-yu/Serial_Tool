@@ -4,6 +4,7 @@ using System.Windows.Controls;
 using System.Windows.Input;
 using System.Windows.Media;
 using SerialTool.App.Services;
+using SerialTool.App.ViewModels;
 
 namespace SerialTool.App.Controls;
 
@@ -28,10 +29,20 @@ public partial class AppTitleBar : UserControl
         DependencyProperty.Register(nameof(ShowSubtitle), typeof(bool), typeof(AppTitleBar),
             new FrameworkPropertyMetadata(true, OnShowSubtitleChanged));
 
+    public static readonly DependencyProperty IsNotDebugViewProperty =
+        DependencyProperty.Register(nameof(IsNotDebugView), typeof(bool), typeof(AppTitleBar),
+            new FrameworkPropertyMetadata(false));
+
     public AppWindowKind CurrentWindow
     {
         get => (AppWindowKind)GetValue(CurrentWindowProperty);
         set => SetValue(CurrentWindowProperty, value);
+    }
+
+    public bool IsNotDebugView
+    {
+        get => (bool)GetValue(IsNotDebugViewProperty);
+        private set => SetValue(IsNotDebugViewProperty, value);
     }
 
     public object? ExtraContent
@@ -98,11 +109,15 @@ public partial class AppTitleBar : UserControl
 
     private static void OnCurrentWindowChanged(DependencyObject d, DependencyPropertyChangedEventArgs e)
     {
-        if (d is AppTitleBar bar && e.NewValue is AppWindowKind kind && !bar._syncingSwitcher)
+        if (d is AppTitleBar bar && e.NewValue is AppWindowKind kind)
         {
-            bar._syncingSwitcher = true;
-            try { bar.WinSwitcher.SelectedIndex = (int)kind; }
-            finally { bar._syncingSwitcher = false; }
+            bar.IsNotDebugView = kind != AppWindowKind.Debug;
+            if (!bar._syncingSwitcher)
+            {
+                bar._syncingSwitcher = true;
+                try { bar.WinSwitcher.SelectedIndex = (int)kind; }
+                finally { bar._syncingSwitcher = false; }
+            }
         }
     }
 
@@ -204,6 +219,19 @@ public partial class AppTitleBar : UserControl
     }
 
     private void PaletteBtn_Click(object sender, RoutedEventArgs e) => PaletteStudio.Toggle(PaletteBtn);
+
+    private void CrossViewLinkBtn_Click(object sender, RoutedEventArgs e)
+    {
+        PaletteStudio.Close();
+        WindowCoordinator.Instance.NavigateTo(AppWindowKind.Debug);
+    }
+
+    private void BgActivityBadge_MouseLeftButtonUp(object sender, MouseButtonEventArgs e)
+    {
+        e.Handled = true;
+        if (DataContext is MainViewModel vm)
+            vm.ShowFramesPanel = true;
+    }
 
     private void MinBtn_Click(object sender, RoutedEventArgs e)
     {

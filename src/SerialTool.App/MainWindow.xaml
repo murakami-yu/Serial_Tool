@@ -120,10 +120,10 @@
             </Setter>
         </Style>
 
-        <!-- 接收过滤栏左侧漏斗切换按钮 -->
+        <!-- 接收过滤栏左侧同心圆形漏斗切换按钮（22×22 完美贴合 28px 胶囊左侧半圆弧：r=11 + 2px 均匀留白 = 外内径 13） -->
         <Style x:Key="FilterToggleIconStyle" TargetType="ToggleButton">
-            <Setter Property="Width" Value="24"/>
-            <Setter Property="Height" Value="24"/>
+            <Setter Property="Width" Value="22"/>
+            <Setter Property="Height" Value="22"/>
             <Setter Property="Background" Value="Transparent"/>
             <Setter Property="Foreground" Value="{DynamicResource MutedBrush}"/>
             <Setter Property="BorderThickness" Value="0"/>
@@ -132,8 +132,10 @@
             <Setter Property="Template">
                 <Setter.Value>
                     <ControlTemplate TargetType="ToggleButton">
-                        <Border x:Name="Bd" CornerRadius="6" Background="{TemplateBinding Background}">
-                            <ctl:LineIcon Data="{StaticResource IcoFilter}" Size="13.5"
+                        <Border x:Name="Bd" CornerRadius="11" Background="{TemplateBinding Background}"
+                                SnapsToDevicePixels="True">
+                            <ctl:LineIcon x:Name="Ico" Data="{StaticResource IcoFilter}" Size="12.5"
+                                          StrokeThickness="1.75"
                                           Foreground="{TemplateBinding Foreground}"/>
                         </Border>
                         <ControlTemplate.Triggers>
@@ -142,8 +144,20 @@
                                 <Setter Property="Foreground" Value="{DynamicResource TextBrush}"/>
                             </Trigger>
                             <Trigger Property="IsChecked" Value="True">
-                                <Setter TargetName="Bd" Property="Background" Value="{DynamicResource TintBgBrush}"/>
-                                <Setter Property="Foreground" Value="{DynamicResource TintTextBrush}"/>
+                                <Setter TargetName="Bd" Property="Background" Value="{DynamicResource AccentBrush}"/>
+                                <Setter Property="Foreground" Value="{DynamicResource AccentFgBrush}"/>
+                            </Trigger>
+                            <MultiTrigger>
+                                <MultiTrigger.Conditions>
+                                    <Condition Property="IsChecked" Value="True"/>
+                                    <Condition Property="IsMouseOver" Value="True"/>
+                                </MultiTrigger.Conditions>
+                                <Setter TargetName="Bd" Property="Background" Value="{DynamicResource AccentBrush}"/>
+                                <Setter TargetName="Bd" Property="Opacity" Value="0.88"/>
+                                <Setter Property="Foreground" Value="{DynamicResource AccentFgBrush}"/>
+                            </MultiTrigger>
+                            <Trigger Property="IsPressed" Value="True">
+                                <Setter TargetName="Bd" Property="Opacity" Value="0.76"/>
                             </Trigger>
                         </ControlTemplate.Triggers>
                     </ControlTemplate>
@@ -151,7 +165,7 @@
             </Setter>
         </Style>
 
-        <!-- 多帧表格内自适应换行文本框（内容左对齐、备注居中） -->
+        <!-- 多帧表格内自适应换行文本框（内容左对齐、备注居中，支持 Placeholder 水印与 HEX 错误态覆盖） -->
         <Style x:Key="FrameCellContentBox" TargetType="TextBox">
             <Setter Property="Background" Value="{DynamicResource InputBgBrush}"/>
             <Setter Property="Foreground" Value="{DynamicResource TextBrush}"/>
@@ -176,27 +190,199 @@
                                 BorderBrush="{TemplateBinding BorderBrush}"
                                 BorderThickness="{TemplateBinding BorderThickness}"
                                 SnapsToDevicePixels="True">
-                            <ScrollViewer x:Name="PART_ContentHost"
-                                          SnapsToDevicePixels="{TemplateBinding SnapsToDevicePixels}"
-                                          Focusable="False"/>
+                            <Grid>
+                                <TextBlock x:Name="Watermark"
+                                           Text="{TemplateBinding ctl:UiProps.Placeholder}"
+                                           Foreground="{DynamicResource MutedBrush}"
+                                           Opacity="0.62"
+                                           FontFamily="{DynamicResource UiFontFamily}"
+                                           FontSize="11.5"
+                                           Margin="{TemplateBinding Padding}"
+                                           Padding="2,0,2,0"
+                                           HorizontalAlignment="{TemplateBinding HorizontalContentAlignment}"
+                                           VerticalAlignment="Center"
+                                           TextTrimming="CharacterEllipsis"
+                                           TextWrapping="NoWrap"
+                                           IsHitTestVisible="False"
+                                           Visibility="Collapsed"/>
+                                <ScrollViewer x:Name="PART_ContentHost"
+                                              SnapsToDevicePixels="{TemplateBinding SnapsToDevicePixels}"
+                                              Focusable="False"/>
+                            </Grid>
                         </Border>
                         <ControlTemplate.Triggers>
-                            <Trigger Property="IsMouseOver" Value="True">
-                                <Setter TargetName="Bd" Property="BorderBrush" Value="{DynamicResource AccentBrush}"/>
+                            <Trigger Property="Text" Value="">
+                                <Setter TargetName="Watermark" Property="Visibility" Value="Visible"/>
                             </Trigger>
-                            <Trigger Property="IsKeyboardFocusWithin" Value="True">
-                                <Setter TargetName="Bd" Property="BorderBrush" Value="{DynamicResource AccentBrush}"/>
-                                <Setter TargetName="Bd" Property="BorderThickness" Value="1.4"/>
+                            <Trigger Property="ctl:UiProps.Placeholder" Value="">
+                                <Setter TargetName="Watermark" Property="Visibility" Value="Collapsed"/>
                             </Trigger>
                         </ControlTemplate.Triggers>
                     </ControlTemplate>
                 </Setter.Value>
             </Setter>
+            <Style.Triggers>
+                <Trigger Property="IsMouseOver" Value="True">
+                    <Setter Property="BorderBrush" Value="{DynamicResource AccentBrush}"/>
+                </Trigger>
+                <Trigger Property="IsKeyboardFocusWithin" Value="True">
+                    <Setter Property="BorderBrush" Value="{DynamicResource AccentBrush}"/>
+                    <Setter Property="BorderThickness" Value="1.4"/>
+                </Trigger>
+            </Style.Triggers>
+        </Style>
+
+        <!-- 多帧内容框：按 HEX/文本切换占位提示与实时自动分组格式化；非法字符整框标红，奇数未补齐仅下划线 + ToolTip -->
+        <Style x:Key="MultiFrameContentInputStyle" TargetType="TextBox" BasedOn="{StaticResource FrameCellContentBox}">
+            <Setter Property="ctl:UiProps.Placeholder" Value="文本（支持 \r\n\t）"/>
+            <Setter Property="ctl:HexEditBehavior.IsEnabled" Value="{Binding IsHex}"/>
+            <Setter Property="ctl:HexEditBehavior.HighlightOnInvalid" Value="False"/>
+            <Setter Property="ctl:HexEditBehavior.AutoToolTip" Value="False"/>
+            <Style.Triggers>
+                <DataTrigger Binding="{Binding IsHex}" Value="True">
+                    <Setter Property="ctl:UiProps.Placeholder" Value="HEX 字节（如 AA 55 01）"/>
+                </DataTrigger>
+                <DataTrigger Binding="{Binding IsIncompleteHex}" Value="True">
+                    <Setter Property="ToolTip" Value="{Binding ValidationError}"/>
+                </DataTrigger>
+                <DataTrigger Binding="{Binding IsInvalidHex}" Value="True">
+                    <Setter Property="BorderBrush" Value="{DynamicResource DangerBrush}"/>
+                    <Setter Property="Background" Value="{DynamicResource DangerBgBrush}"/>
+                    <Setter Property="ToolTip" Value="{Binding ValidationError}"/>
+                </DataTrigger>
+            </Style.Triggers>
         </Style>
 
         <Style x:Key="FrameCellNoteBox" TargetType="TextBox" BasedOn="{StaticResource FrameCellContentBox}">
             <Setter Property="FontFamily" Value="{DynamicResource UiFontFamily}"/>
             <Setter Property="HorizontalContentAlignment" Value="Center"/>
+        </Style>
+
+        <!-- 自动应答可编辑模板下拉框（内建 PART_EditableTextBox + PART_Popup + 水印 + 右侧独立下拉箭头） -->
+        <Style x:Key="EditableTemplateComboStyle" TargetType="ComboBox">
+            <Setter Property="IsEditable" Value="True"/>
+            <Setter Property="StaysOpenOnEdit" Value="True"/>
+            <Setter Property="IsTextSearchEnabled" Value="False"/>
+            <Setter Property="Background" Value="{DynamicResource InputBgBrush}"/>
+            <Setter Property="Foreground" Value="{DynamicResource TextBrush}"/>
+            <Setter Property="BorderBrush" Value="{DynamicResource ControlBorderBrush}"/>
+            <Setter Property="MinWidth" Value="0"/>
+            <Setter Property="MinHeight" Value="26"/>
+            <Setter Property="Height" Value="26"/>
+            <Setter Property="MaxDropDownHeight" Value="240"/>
+            <Setter Property="FontSize" Value="11.5"/>
+            <Setter Property="FocusVisualStyle" Value="{x:Null}"/>
+            <Setter Property="ctl:UiProps.CornerRadius" Value="8"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="ComboBox">
+                        <Grid>
+                            <Border x:Name="Bd"
+                                    CornerRadius="{TemplateBinding ctl:UiProps.CornerRadius}"
+                                    Background="{TemplateBinding Background}"
+                                    BorderBrush="{TemplateBinding BorderBrush}"
+                                    BorderThickness="1"
+                                    SnapsToDevicePixels="True">
+                                <Grid>
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="*"/>
+                                        <ColumnDefinition Width="22"/>
+                                    </Grid.ColumnDefinitions>
+                                    <Grid Grid.Column="0" Margin="6,0,2,0">
+                                        <TextBlock x:Name="Watermark"
+                                                   Text="{TemplateBinding ctl:UiProps.Placeholder}"
+                                                   Foreground="{DynamicResource MutedBrush}"
+                                                   Opacity="0.72"
+                                                   Padding="1,0,0,0"
+                                                   HorizontalAlignment="Left"
+                                                   VerticalAlignment="Center"
+                                                   TextTrimming="CharacterEllipsis"
+                                                   TextWrapping="NoWrap"
+                                                   IsHitTestVisible="False"
+                                                   Visibility="Collapsed"/>
+                                        <TextBox x:Name="PART_EditableTextBox"
+                                                 Style="{x:Null}"
+                                                 Background="Transparent"
+                                                 Foreground="{TemplateBinding Foreground}"
+                                                 CaretBrush="{DynamicResource TextBrush}"
+                                                 SelectionBrush="{DynamicResource SelectedBrush}"
+                                                 BorderThickness="0"
+                                                 Padding="0"
+                                                 Margin="0"
+                                                 MinHeight="0"
+                                                 HorizontalContentAlignment="Left"
+                                                 VerticalContentAlignment="Center"
+                                                 VerticalAlignment="Center"
+                                                 FocusVisualStyle="{x:Null}"
+                                                 IsReadOnly="{TemplateBinding IsReadOnly}">
+                                            <TextBox.Template>
+                                                <ControlTemplate TargetType="TextBox">
+                                                    <ScrollViewer x:Name="PART_ContentHost"
+                                                                  VerticalAlignment="Center"
+                                                                  HorizontalScrollBarVisibility="Hidden"
+                                                                  VerticalScrollBarVisibility="Hidden"
+                                                                  SnapsToDevicePixels="{TemplateBinding SnapsToDevicePixels}"
+                                                                  Focusable="False"/>
+                                                </ControlTemplate>
+                                            </TextBox.Template>
+                                        </TextBox>
+                                    </Grid>
+                                    <Grid Grid.Column="1" Cursor="Hand">
+                                        <ToggleButton Focusable="False" ClickMode="Press"
+                                                      Template="{StaticResource TransparentToggle}"
+                                                      IsChecked="{Binding IsDropDownOpen, Mode=TwoWay, RelativeSource={RelativeSource TemplatedParent}}"/>
+                                        <ctl:LineIcon x:Name="Chevron"
+                                                      Data="{StaticResource IcoChevronDown}"
+                                                      Size="11" StrokeThickness="1.8"
+                                                      Foreground="{DynamicResource MutedBrush}"
+                                                      IsHitTestVisible="False"
+                                                      HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                                    </Grid>
+                                </Grid>
+                            </Border>
+                            <Popup x:Name="PART_Popup"
+                                   IsOpen="{TemplateBinding IsDropDownOpen}" AllowsTransparency="True"
+                                   Placement="Bottom" Focusable="False" PopupAnimation="Fade">
+                                <Border CornerRadius="10"
+                                        Background="{DynamicResource PopBgBrush}"
+                                        BorderBrush="{DynamicResource BorderBrush}"
+                                        BorderThickness="1"
+                                        Margin="4,4,4,8" Padding="4"
+                                        MinWidth="{TemplateBinding ActualWidth}"
+                                        SnapsToDevicePixels="True">
+                                    <Border.Effect>
+                                        <DropShadowEffect Color="#000000" Opacity="0.16" BlurRadius="14" ShadowDepth="4"/>
+                                    </Border.Effect>
+                                    <ScrollViewer MaxHeight="{TemplateBinding MaxDropDownHeight}"
+                                                  SnapsToDevicePixels="True"
+                                                  VerticalScrollBarVisibility="Auto">
+                                        <StackPanel IsItemsHost="True"
+                                                    KeyboardNavigation.DirectionalNavigation="Contained"/>
+                                    </ScrollViewer>
+                                </Border>
+                            </Popup>
+                        </Grid>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="Text" Value="">
+                                <Setter TargetName="Watermark" Property="Visibility" Value="Visible"/>
+                            </Trigger>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter TargetName="Bd" Property="BorderBrush" Value="{DynamicResource AccentBrush}"/>
+                                <Setter TargetName="Chevron" Property="Foreground" Value="{DynamicResource TextBrush}"/>
+                            </Trigger>
+                            <Trigger Property="IsKeyboardFocusWithin" Value="True">
+                                <Setter TargetName="Bd" Property="BorderBrush" Value="{DynamicResource AccentBrush}"/>
+                                <Setter TargetName="Bd" Property="BorderThickness" Value="1.4"/>
+                            </Trigger>
+                            <Trigger Property="IsDropDownOpen" Value="True">
+                                <Setter TargetName="Bd" Property="BorderBrush" Value="{DynamicResource AccentBrush}"/>
+                                <Setter TargetName="Bd" Property="BorderThickness" Value="1.4"/>
+                                <Setter TargetName="Chevron" Property="Foreground" Value="{DynamicResource AccentBrush}"/>
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
         </Style>
 
         <!-- 侧栏卡片标题栏标签 -->
@@ -206,15 +392,15 @@
             <Setter Property="Margin" Value="2,0,0,4"/>
         </Style>
 
-        <!-- 接收过滤胶囊内无边框单行输入框（聚焦不画内框，由外层胶囊统一高亮） -->
+        <!-- 接收过滤胶囊内无边框单行输入框（左对齐紧跟圆形漏斗徽标，聚焦由外层胶囊统一高亮） -->
         <Style x:Key="FilterPillTextBox" TargetType="TextBox">
             <Setter Property="Background" Value="Transparent"/>
             <Setter Property="Foreground" Value="{DynamicResource TextBrush}"/>
             <Setter Property="CaretBrush" Value="{DynamicResource TextBrush}"/>
             <Setter Property="SelectionBrush" Value="{DynamicResource SelectedBrush}"/>
             <Setter Property="BorderThickness" Value="0"/>
-            <Setter Property="Padding" Value="4,1"/>
-            <Setter Property="HorizontalContentAlignment" Value="Center"/>
+            <Setter Property="Padding" Value="5,0,2,0"/>
+            <Setter Property="HorizontalContentAlignment" Value="Left"/>
             <Setter Property="VerticalContentAlignment" Value="Center"/>
             <Setter Property="Template">
                 <Setter.Value>
@@ -225,9 +411,9 @@
                                        Foreground="{DynamicResource MutedBrush}"
                                        Opacity="0.72"
                                        Margin="{TemplateBinding Padding}"
-                                       Padding="2,0,2,0"
+                                       Padding="1,0,2,0"
                                        HorizontalAlignment="Stretch"
-                                       TextAlignment="Center"
+                                       TextAlignment="Left"
                                        TextTrimming="CharacterEllipsis"
                                        TextWrapping="NoWrap"
                                        VerticalAlignment="{TemplateBinding VerticalContentAlignment}"
@@ -437,21 +623,27 @@
                 </ctl:AppTitleBar.ExtraContent>
             </ctl:AppTitleBar>
 
-            <!-- ==================== 单窗四视图统一宿主（调试 / 终端 / 图表 / 模板 原地切换） ==================== -->
-            <Grid x:Name="ViewHostGrid" Grid.Row="1">
+            <!-- ==================== 单窗四视图统一宿主（调试 / 终端 / 图表 / 模板 方向滑入滑出切换） ==================== -->
+            <Grid x:Name="ViewHostGrid" Grid.Row="1" ClipToBounds="True">
                 <!-- View 0: 调试视图（左配置侧栏 + 中收发区 + 右多帧工具 + 底状态条） -->
-                <Grid x:Name="DebugViewHost">
-                    <Grid.RowDefinitions>
-                        <RowDefinition Height="*"/>
-                        <RowDefinition Height="Auto"/>
-                    </Grid.RowDefinitions>
+                <Border x:Name="DebugViewHost"
+                        Background="{Binding Source={x:Static s:Appearance.Instance}, Path=MainBgHex, Converter={StaticResource HexToBrush}}">
+                    <Border.RenderTransform>
+                        <TranslateTransform x:Name="DebugViewTranslate"/>
+                    </Border.RenderTransform>
+                    <AdornerDecorator>
+                        <Grid>
+                            <Grid.RowDefinitions>
+                                <RowDefinition Height="*"/>
+                                <RowDefinition Height="Auto"/>
+                            </Grid.RowDefinitions>
 
                     <!-- ==================== 主体三栏工作区（左右 8px 对称边距，侧栏右通道 6px + 2px = 8px 紧凑留白） ==================== -->
                     <Grid x:Name="RootGrid" Grid.Row="0" Margin="8,6,8,6">
                 <Grid.ColumnDefinitions>
                     <ColumnDefinition x:Name="SidebarColDef" Width="272"/>
                     <ColumnDefinition Width="2"/>
-                    <ColumnDefinition x:Name="CenterColDef" Width="*" MinWidth="420"/>
+                    <ColumnDefinition x:Name="CenterColDef" Width="*" MinWidth="360"/>
                     <ColumnDefinition x:Name="SplitterColDef" Width="6"/>
                     <ColumnDefinition x:Name="ToolsColDef" Width="444" MinWidth="404"/>
                 </Grid.ColumnDefinitions>
@@ -508,8 +700,17 @@
                         <StackPanel x:Name="SidebarRailButtons" HorizontalAlignment="Center">
                             <Button x:Name="RailBtnConn" Tag="conn"
                                     Style="{StaticResource BorderlessIconButton}" Width="36" Height="36" Margin="0,0,0,6"
-                                    ctl:UiProps.IconData="{StaticResource IcoPlug}" ctl:UiProps.IconSize="17"
-                                    ToolTip="展开 · 连接配置" Click="ExpandSidebarFromRail_Click"/>
+                                    ToolTip="展开 · 连接配置" Click="ExpandSidebarFromRail_Click">
+                                <Grid Width="36" Height="36" IsHitTestVisible="False">
+                                    <ctl:LineIcon Data="{StaticResource IcoPlug}" Size="17"
+                                                  Foreground="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}"/>
+                                    <Ellipse Width="7.5" Height="7.5"
+                                             HorizontalAlignment="Right" VerticalAlignment="Top" Margin="0,5,5,0"
+                                             Fill="{DynamicResource OkBrush}"
+                                             Stroke="{DynamicResource PanelBrush}" StrokeThickness="1.3"
+                                             Visibility="{Binding IsPortOpen, Converter={StaticResource BoolToVis}}"/>
+                                </Grid>
+                            </Button>
                             <Button x:Name="RailBtnPins" Tag="pins"
                                     Style="{StaticResource BorderlessIconButton}" Width="36" Height="36" Margin="0,0,0,6"
                                     ctl:UiProps.IconData="{StaticResource IcoCpu}" ctl:UiProps.IconSize="17"
@@ -521,12 +722,30 @@
                                     ToolTip="展开 · 接收设置" Click="ExpandSidebarFromRail_Click"/>
                             <Button x:Name="RailBtnParse" Tag="parse"
                                     Style="{StaticResource BorderlessIconButton}" Width="36" Height="36" Margin="0,0,0,6"
-                                    ctl:UiProps.IconData="{StaticResource IcoLayers}" ctl:UiProps.IconSize="17"
-                                    ToolTip="展开 · 帧解析" Click="ExpandSidebarFromRail_Click"/>
+                                    ToolTip="展开 · 帧解析" Click="ExpandSidebarFromRail_Click">
+                                <Grid Width="36" Height="36" IsHitTestVisible="False">
+                                    <ctl:LineIcon Data="{StaticResource IcoLayers}" Size="17"
+                                                  Foreground="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}"/>
+                                    <Ellipse Width="7.5" Height="7.5"
+                                             HorizontalAlignment="Right" VerticalAlignment="Top" Margin="0,5,5,0"
+                                             Fill="{DynamicResource AccentBrush}"
+                                             Stroke="{DynamicResource PanelBrush}" StrokeThickness="1.3"
+                                             Visibility="{Binding ParseEnabled, Converter={StaticResource BoolToVis}}"/>
+                                </Grid>
+                            </Button>
                             <Button x:Name="RailBtnLog" Tag="log"
                                     Style="{StaticResource BorderlessIconButton}" Width="36" Height="36" Margin="0,0,0,6"
-                                    ctl:UiProps.IconData="{StaticResource IcoLog}" ctl:UiProps.IconSize="17"
-                                    ToolTip="展开 · 会话日志" Click="ExpandSidebarFromRail_Click"/>
+                                    ToolTip="展开 · 会话日志" Click="ExpandSidebarFromRail_Click">
+                                <Grid Width="36" Height="36" IsHitTestVisible="False">
+                                    <ctl:LineIcon Data="{StaticResource IcoLog}" Size="17"
+                                                  Foreground="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}"/>
+                                    <Ellipse Width="7.5" Height="7.5"
+                                             HorizontalAlignment="Right" VerticalAlignment="Top" Margin="0,5,5,0"
+                                             Fill="{DynamicResource DangerBrush}"
+                                             Stroke="{DynamicResource PanelBrush}" StrokeThickness="1.3"
+                                             Visibility="{Binding LogEnabled, Converter={StaticResource BoolToVis}}"/>
+                                </Grid>
+                            </Button>
                         </StackPanel>
                     </Border>
 
@@ -700,10 +919,13 @@
                                                                   IsLive="{Binding IsPortOpen}"
                                                                   Margin="0,0,0,9"/>
 
-                                            <!-- 固定等高表单区（MinHeight=202，保证 串口/TCP/SSH 三模式切换零弹动） -->
-                                            <Grid MinHeight="202">
+                                            <!-- 等高表单区（MinHeight=202，串口/TCP/SSH 切换带方向滑入滑出与平滑高度过渡） -->
+                                            <Grid x:Name="ConnFormHost" MinHeight="202" Margin="-4,0" ClipToBounds="True">
                                                 <!-- 串口表单 -->
-                                                <StackPanel Visibility="{Binding IsSerial, Converter={StaticResource BoolToVis}}">
+                                                <StackPanel x:Name="ConnSerialForm" Margin="4,0">
+                                                    <StackPanel.RenderTransform>
+                                                        <TranslateTransform x:Name="ConnSerialTranslate"/>
+                                                    </StackPanel.RenderTransform>
                                                     <StackPanel Orientation="Horizontal" Margin="2,0,0,4">
                                                         <TextBlock Text="端口" FontSize="11.5" Foreground="{DynamicResource MutedBrush}" VerticalAlignment="Center"/>
                                                         <Ellipse Width="6" Height="6" Margin="6,0,0,0" VerticalAlignment="Center"
@@ -717,20 +939,31 @@
                                                             <ColumnDefinition Width="4"/>
                                                             <ColumnDefinition Width="30"/>
                                                         </Grid.ColumnDefinitions>
-                                                        <ComboBox Grid.Column="0"
-                                                                  ItemsSource="{Binding PortItems}"
-                                                                  SelectedItem="{Binding SelectedDevice, Mode=TwoWay}"
-                                                                  ctl:UiProps.AlignLeft="True"
-                                                                  ctl:UiProps.IsLive="{Binding IsPortOpen}"
-                                                                  ToolTip="{Binding SelectedDevice.DisplayName}">
-                                                            <ComboBox.ItemTemplate>
-                                                                <DataTemplate>
-                                                                    <TextBlock Text="{Binding DisplayName}"
-                                                                               TextTrimming="CharacterEllipsis"
-                                                                               TextWrapping="NoWrap"/>
-                                                                </DataTemplate>
-                                                            </ComboBox.ItemTemplate>
-                                                        </ComboBox>
+                                                        <Grid Grid.Column="0">
+                                                            <ComboBox ItemsSource="{Binding PortItems}"
+                                                                      SelectedItem="{Binding SelectedDevice, Mode=TwoWay}"
+                                                                      ctl:UiProps.AlignLeft="True"
+                                                                      ctl:UiProps.IsLive="{Binding IsPortOpen}"
+                                                                      ToolTip="{Binding SelectedDevice.DisplayName}">
+                                                                <ComboBox.ItemTemplate>
+                                                                    <DataTemplate>
+                                                                        <TextBlock Text="{Binding DisplayName}"
+                                                                                   TextTrimming="CharacterEllipsis"
+                                                                                   TextWrapping="NoWrap"/>
+                                                                    </DataTemplate>
+                                                                </ComboBox.ItemTemplate>
+                                                            </ComboBox>
+                                                            <TextBlock Text="未检测到串口"
+                                                                       Foreground="{DynamicResource MutedBrush}"
+                                                                       Opacity="0.72"
+                                                                       FontSize="12"
+                                                                       Margin="11,0,26,0"
+                                                                       VerticalAlignment="Center"
+                                                                       HorizontalAlignment="Left"
+                                                                       TextTrimming="CharacterEllipsis"
+                                                                       IsHitTestVisible="False"
+                                                                       Visibility="{Binding HasSerialPorts, Converter={StaticResource InverseBoolToVis}}"/>
+                                                        </Grid>
                                                         <!-- 30×30 无边框放大刷新按钮（20×20 细线旋转反馈） -->
                                                         <Button x:Name="RefreshPortsBtn" Grid.Column="2"
                                                                 Style="{StaticResource BorderlessIconButton}"
@@ -805,7 +1038,10 @@
                                                 </StackPanel>
 
                                                 <!-- TCP 表单（等高 3 行） -->
-                                                <Grid Visibility="{Binding IsTcp, Converter={StaticResource BoolToVis}}">
+                                                <Grid x:Name="ConnTcpForm" Margin="4,0" Visibility="Collapsed">
+                                                    <Grid.RenderTransform>
+                                                        <TranslateTransform x:Name="ConnTcpTranslate"/>
+                                                    </Grid.RenderTransform>
                                                     <Grid.RowDefinitions>
                                                         <RowDefinition Height="Auto"/>
                                                         <RowDefinition Height="Auto"/>
@@ -854,7 +1090,10 @@
                                                 </Grid>
 
                                                 <!-- SSH 表单（等高 3 行） -->
-                                                <StackPanel Visibility="{Binding IsSsh, Converter={StaticResource BoolToVis}}">
+                                                <StackPanel x:Name="ConnSshForm" Margin="4,0" Visibility="Collapsed">
+                                                    <StackPanel.RenderTransform>
+                                                        <TranslateTransform x:Name="ConnSshTranslate"/>
+                                                    </StackPanel.RenderTransform>
                                                     <Grid Margin="0,0,0,8">
                                                         <Grid.ColumnDefinitions>
                                                             <ColumnDefinition Width="1.9*"/>
@@ -902,52 +1141,61 @@
                                                         </StackPanel>
                                                     </Grid>
 
-                                                    <!-- 密码认证 -->
-                                                    <StackPanel Visibility="{Binding IsSshPasswordAuth, Converter={StaticResource BoolToVis}}">
-                                                        <TextBlock Text="密码（仅内存，不落盘）" Style="{StaticResource CardFieldLabel}"/>
-                                                        <PasswordBox x:Name="SshPasswordBox"
-                                                                     ctl:UiProps.IsLive="{Binding IsPortOpen}"
-                                                                     PasswordChanged="SshPasswordBox_PasswordChanged"
-                                                                     KeyDown="HotEndpoint_KeyDown"
-                                                                     LostKeyboardFocus="HotEndpoint_LostFocus"/>
-                                                    </StackPanel>
+                                                    <!-- 密码 / 私钥认证方式滑入滑出区 -->
+                                                    <Grid x:Name="SshAuthFormHost" Margin="-4,0" ClipToBounds="True">
+                                                        <!-- 密码认证 -->
+                                                        <StackPanel x:Name="SshPwdForm" Margin="4,0">
+                                                            <StackPanel.RenderTransform>
+                                                                <TranslateTransform x:Name="SshPwdTranslate"/>
+                                                            </StackPanel.RenderTransform>
+                                                            <TextBlock Text="密码（仅内存，不落盘）" Style="{StaticResource CardFieldLabel}"/>
+                                                            <PasswordBox x:Name="SshPasswordBox"
+                                                                         ctl:UiProps.IsLive="{Binding IsPortOpen}"
+                                                                         PasswordChanged="SshPasswordBox_PasswordChanged"
+                                                                         KeyDown="HotEndpoint_KeyDown"
+                                                                         LostKeyboardFocus="HotEndpoint_LostFocus"/>
+                                                        </StackPanel>
 
-                                                    <!-- 私钥认证 -->
-                                                    <Grid Visibility="{Binding IsSshKeyAuth, Converter={StaticResource BoolToVis}}">
-                                                        <Grid.ColumnDefinitions>
-                                                            <ColumnDefinition Width="1.45*"/>
-                                                            <ColumnDefinition Width="6"/>
-                                                            <ColumnDefinition Width="*"/>
-                                                        </Grid.ColumnDefinitions>
-                                                        <StackPanel Grid.Column="0">
-                                                            <TextBlock Text="私钥文件" Style="{StaticResource CardFieldLabel}"/>
-                                                            <Grid>
-                                                                <Grid.ColumnDefinitions>
-                                                                    <ColumnDefinition Width="*"/>
-                                                                    <ColumnDefinition Width="4"/>
-                                                                    <ColumnDefinition Width="28"/>
-                                                                </Grid.ColumnDefinitions>
-                                                                <TextBox Grid.Column="0" Style="{StaticResource LeftTextBox}"
-                                                                         Text="{Binding SshKeyPath, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}"
-                                                                         Padding="6,2"
-                                                                         ctl:UiProps.Placeholder="id_ed25519…"
-                                                                         KeyDown="HotEndpoint_KeyDown"
-                                                                         LostKeyboardFocus="HotEndpoint_LostFocus"/>
-                                                                <Button Grid.Column="2" Style="{StaticResource BorderlessIconButton}"
-                                                                        Width="28" Height="30"
-                                                                        ctl:UiProps.IconData="{StaticResource IcoFolder}"
-                                                                        ctl:UiProps.IconSize="14.5"
-                                                                        ToolTip="选择私钥文件…"
-                                                                        Click="BrowseSshKey_Click"/>
-                                                            </Grid>
-                                                        </StackPanel>
-                                                        <StackPanel Grid.Column="2">
-                                                            <TextBlock Text="口令" Style="{StaticResource CardFieldLabel}"/>
-                                                            <PasswordBox x:Name="SshKeyPassBox"
-                                                                         PasswordChanged="SshKeyPassBox_PasswordChanged"
-                                                                         KeyDown="HotEndpoint_KeyDown"
-                                                                         LostKeyboardFocus="HotEndpoint_LostFocus"/>
-                                                        </StackPanel>
+                                                        <!-- 私钥认证 -->
+                                                        <Grid x:Name="SshKeyForm" Margin="4,0" Visibility="Collapsed">
+                                                            <Grid.RenderTransform>
+                                                                <TranslateTransform x:Name="SshKeyTranslate"/>
+                                                            </Grid.RenderTransform>
+                                                            <Grid.ColumnDefinitions>
+                                                                <ColumnDefinition Width="1.45*"/>
+                                                                <ColumnDefinition Width="6"/>
+                                                                <ColumnDefinition Width="*"/>
+                                                            </Grid.ColumnDefinitions>
+                                                            <StackPanel Grid.Column="0">
+                                                                <TextBlock Text="私钥文件" Style="{StaticResource CardFieldLabel}"/>
+                                                                <Grid>
+                                                                    <Grid.ColumnDefinitions>
+                                                                        <ColumnDefinition Width="*"/>
+                                                                        <ColumnDefinition Width="4"/>
+                                                                        <ColumnDefinition Width="28"/>
+                                                                    </Grid.ColumnDefinitions>
+                                                                    <TextBox Grid.Column="0" Style="{StaticResource LeftTextBox}"
+                                                                             Text="{Binding SshKeyPath, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}"
+                                                                             Padding="6,2"
+                                                                             ctl:UiProps.Placeholder="id_ed25519…"
+                                                                             KeyDown="HotEndpoint_KeyDown"
+                                                                             LostKeyboardFocus="HotEndpoint_LostFocus"/>
+                                                                    <Button Grid.Column="2" Style="{StaticResource BorderlessIconButton}"
+                                                                            Width="28" Height="30"
+                                                                            ctl:UiProps.IconData="{StaticResource IcoFolder}"
+                                                                            ctl:UiProps.IconSize="14.5"
+                                                                            ToolTip="选择私钥文件…"
+                                                                            Click="BrowseSshKey_Click"/>
+                                                                </Grid>
+                                                            </StackPanel>
+                                                            <StackPanel Grid.Column="2">
+                                                                <TextBlock Text="口令" Style="{StaticResource CardFieldLabel}"/>
+                                                                <PasswordBox x:Name="SshKeyPassBox"
+                                                                             PasswordChanged="SshKeyPassBox_PasswordChanged"
+                                                                             KeyDown="HotEndpoint_KeyDown"
+                                                                             LostKeyboardFocus="HotEndpoint_LostFocus"/>
+                                                            </StackPanel>
+                                                        </Grid>
                                                     </Grid>
                                                 </StackPanel>
                                             </Grid>
@@ -971,7 +1219,7 @@
                                                 </TextBlock.Style>
                                             </TextBlock>
 
-                                            <!-- 全宽连接 / 断开主按钮（断开采用经典双插头分离图标 IcoPlugOff） -->
+                                            <!-- 全宽连接 / 断开 / 热切换主按钮（热切换态显示主题色与「正在切换…」而非红底断插头） -->
                                             <Button Height="35" Margin="0,10,0,0"
                                                     Command="{Binding TogglePortCommand}">
                                                 <Button.Style>
@@ -981,6 +1229,10 @@
                                                             <DataTrigger Binding="{Binding IsPortOpen}" Value="True">
                                                                 <Setter Property="Background" Value="{DynamicResource DangerBrush}"/>
                                                                 <Setter Property="Foreground" Value="#FFFFFF"/>
+                                                            </DataTrigger>
+                                                            <DataTrigger Binding="{Binding IsHotSwitching}" Value="True">
+                                                                <Setter Property="Background" Value="{DynamicResource AccentBrush}"/>
+                                                                <Setter Property="Foreground" Value="{DynamicResource AccentFgBrush}"/>
                                                             </DataTrigger>
                                                         </Style.Triggers>
                                                     </Style>
@@ -996,6 +1248,9 @@
                                                                     <DataTrigger Binding="{Binding IsPortOpen}" Value="True">
                                                                         <Setter Property="Data" Value="{StaticResource IcoPlugOff}"/>
                                                                     </DataTrigger>
+                                                                    <DataTrigger Binding="{Binding IsHotSwitching}" Value="True">
+                                                                        <Setter Property="Data" Value="{StaticResource IcoSwap}"/>
+                                                                    </DataTrigger>
                                                                 </Style.Triggers>
                                                             </Style>
                                                         </ctl:LineIcon.Style>
@@ -1010,6 +1265,9 @@
                                                                     </DataTrigger>
                                                                     <DataTrigger Binding="{Binding IsBusyConnecting}" Value="True">
                                                                         <Setter Property="Text" Value="正在连接…"/>
+                                                                    </DataTrigger>
+                                                                    <DataTrigger Binding="{Binding IsHotSwitching}" Value="True">
+                                                                        <Setter Property="Text" Value="正在切换…"/>
                                                                     </DataTrigger>
                                                                 </Style.Triggers>
                                                             </Style>
@@ -1206,7 +1464,26 @@
                                                 </Grid>
                                             </Border>
 
-                                            <!-- Row 3: 收发颜色（与第 2 行共享 52px / * 列宽，等分双胶囊 + 清晰西文字体垂直居中） -->
+                                            <!-- Row 3: 文本编码（自动 UTF-8/GBK、UTF-8、GBK；跨包续字节无乱码，不影响 HEX 模式） -->
+                                            <Border BorderBrush="{DynamicResource SeparatorBrush}" BorderThickness="0,1,0,0" Padding="0,7,0,0" Margin="0,0,0,7">
+                                                <Grid>
+                                                    <Grid.ColumnDefinitions>
+                                                        <ColumnDefinition Width="52"/>
+                                                        <ColumnDefinition Width="10"/>
+                                                        <ColumnDefinition Width="*"/>
+                                                    </Grid.ColumnDefinitions>
+                                                    <TextBlock Grid.Column="0" Text="文本编码" FontSize="12"
+                                                               Foreground="{DynamicResource MutedBrush}" VerticalAlignment="Center"/>
+                                                    <ComboBox Grid.Column="2"
+                                                              ItemsSource="{Binding RxEncodingOptions}"
+                                                              SelectedIndex="{Binding RxEncodingModeIndex, Mode=TwoWay}"
+                                                              MinWidth="0" MinHeight="26" Height="26"
+                                                              ctl:UiProps.CornerRadius="8"
+                                                              ToolTip="接收文本流解码编码（自动优先 UTF-8 否则 GBK；跨包汉字自动续接无乱码，不影响 HEX 模式）"/>
+                                                </Grid>
+                                            </Border>
+
+                                            <!-- Row 4: 收发颜色（与第 2/3 行共享 52px / * 列宽，等分双胶囊 + 清晰西文字体垂直居中） -->
                                             <Border BorderBrush="{DynamicResource SeparatorBrush}" BorderThickness="0,1,0,0" Padding="0,7,0,0">
                                                 <Grid>
                                                     <Grid.ColumnDefinitions>
@@ -1470,54 +1747,248 @@
                                                               SelectedIndex="{Binding ShowHex, Converter={StaticResource BoolToIndex}, Mode=TwoWay}"/>
                                     </StackPanel>
 
-                                    <!-- 弹性过滤胶囊条（宽屏封顶 186px 贴右，窄屏同步收缩永不挤出右侧「清空」） -->
+                                    <!-- 弹性过滤胶囊条 + 使用说明图标按钮（宽屏封顶 186px 贴右，窄屏同步收缩永不挤出右侧「清空」） -->
                                     <Grid x:Name="RxFilterSlot" Grid.Column="1" Margin="8,0,0,0"
                                           VerticalAlignment="Center"
                                           SizeChanged="RxFilterSlot_SizeChanged">
-                                        <Border x:Name="RxFilterPill"
-                                                HorizontalAlignment="Right"
-                                                Width="186" MaxWidth="186"
-                                                CornerRadius="14" MinHeight="28" Padding="4,1,5,1"
-                                                Background="{DynamicResource FillBrush}"
-                                                BorderThickness="1">
-                                            <Border.Style>
-                                                <Style TargetType="Border">
-                                                    <Setter Property="BorderBrush" Value="Transparent"/>
-                                                    <Style.Triggers>
-                                                        <Trigger Property="IsKeyboardFocusWithin" Value="True">
-                                                            <Setter Property="BorderBrush" Value="{DynamicResource AccentBrush}"/>
-                                                        </Trigger>
-                                                        <DataTrigger Binding="{Binding FilterEnabled}" Value="True">
-                                                            <Setter Property="BorderBrush" Value="{DynamicResource AccentBrush}"/>
-                                                        </DataTrigger>
-                                                    </Style.Triggers>
-                                                </Style>
-                                            </Border.Style>
-                                            <Grid VerticalAlignment="Center">
-                                                <Grid.ColumnDefinitions>
-                                                    <ColumnDefinition Width="Auto"/>
-                                                    <ColumnDefinition Width="*"/>
-                                                    <ColumnDefinition Width="Auto"/>
-                                                </Grid.ColumnDefinitions>
-                                                <ToggleButton Grid.Column="0"
-                                                              Style="{StaticResource FilterToggleIconStyle}"
-                                                              IsChecked="{Binding FilterEnabled, Mode=TwoWay}"
-                                                              ToolTip="启用/关闭接收视图过滤（不影响日志与原始缓冲）"/>
-                                                <TextBox x:Name="RxFilterBox" Grid.Column="1"
-                                                         MinWidth="32" MinHeight="24"
-                                                         Style="{StaticResource FilterPillTextBox}"
-                                                         ctl:UiProps.Placeholder="过滤 HEX / 文本…"
-                                                         Text="{Binding RxFilterText, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}"/>
-                                                <Button Grid.Column="2"
-                                                        Style="{StaticResource BorderlessIconButton}"
-                                                        Width="20" Height="20"
-                                                        ctl:UiProps.IconData="{StaticResource IcoXmarkCircle}"
-                                                        ctl:UiProps.IconSize="13"
-                                                        ToolTip="清空过滤词"
-                                                        Visibility="{Binding RxFilterText, Converter={StaticResource StringNotEmptyToVis}}"
-                                                        Click="ClearFilter_Click"/>
-                                            </Grid>
-                                        </Border>
+                                        <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" VerticalAlignment="Center">
+                                            <Border x:Name="RxFilterPill"
+                                                    Width="186" MaxWidth="186"
+                                                    Height="28"
+                                                    CornerRadius="14" Padding="2,0,4,0"
+                                                    BorderThickness="1"
+                                                    SnapsToDevicePixels="True">
+                                                <Border.Style>
+                                                    <Style TargetType="Border">
+                                                        <Setter Property="Background" Value="{DynamicResource FillBrush}"/>
+                                                        <Setter Property="BorderBrush" Value="Transparent"/>
+                                                        <Style.Triggers>
+                                                            <Trigger Property="IsMouseOver" Value="True">
+                                                                <Setter Property="BorderBrush" Value="{DynamicResource ControlBorderBrush}"/>
+                                                            </Trigger>
+                                                            <DataTrigger Binding="{Binding FilterEnabled}" Value="True">
+                                                                <Setter Property="Background" Value="{DynamicResource TintBgBrush}"/>
+                                                                <Setter Property="BorderBrush" Value="{DynamicResource AccentBrush}"/>
+                                                            </DataTrigger>
+                                                            <Trigger Property="IsKeyboardFocusWithin" Value="True">
+                                                                <Setter Property="Background" Value="{DynamicResource InputBgBrush}"/>
+                                                                <Setter Property="BorderBrush" Value="{DynamicResource AccentBrush}"/>
+                                                            </Trigger>
+                                                        </Style.Triggers>
+                                                    </Style>
+                                                </Border.Style>
+                                                <Grid VerticalAlignment="Center">
+                                                    <Grid.ColumnDefinitions>
+                                                        <ColumnDefinition Width="Auto"/>
+                                                        <ColumnDefinition Width="*"/>
+                                                        <ColumnDefinition Width="Auto"/>
+                                                    </Grid.ColumnDefinitions>
+                                                    <ToggleButton Grid.Column="0"
+                                                                  Style="{StaticResource FilterToggleIconStyle}"
+                                                                  IsChecked="{Binding FilterEnabled, Mode=TwoWay}"
+                                                                  VerticalAlignment="Center"
+                                                                  ToolTip="启用/关闭接收视图过滤（不影响日志与原始缓冲）"/>
+                                                    <TextBox x:Name="RxFilterBox" Grid.Column="1"
+                                                             MinWidth="32" MinHeight="22"
+                                                             FontSize="12"
+                                                             Style="{StaticResource FilterPillTextBox}"
+                                                             ctl:UiProps.Placeholder="过滤 HEX / 文本…"
+                                                             Text="{Binding RxFilterText, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}"/>
+                                                    <Button Grid.Column="2"
+                                                            Style="{StaticResource BorderlessIconButton}"
+                                                            Width="20" Height="20"
+                                                            ctl:UiProps.CornerRadius="10"
+                                                            ctl:UiProps.IconData="{StaticResource IcoXmarkCircle}"
+                                                            ctl:UiProps.IconSize="13"
+                                                            ToolTip="清空过滤词"
+                                                            Visibility="{Binding RxFilterText, Converter={StaticResource StringNotEmptyToVis}}"
+                                                            Click="ClearFilter_Click"/>
+                                                </Grid>
+                                            </Border>
+
+                                            <Button x:Name="RxFilterHelpBtn"
+                                                    Width="26" Height="26"
+                                                    Margin="4,0,0,0"
+                                                    VerticalAlignment="Center"
+                                                    ctl:UiProps.CornerRadius="13"
+                                                    ctl:UiProps.IconData="{StaticResource IcoInfo}"
+                                                    ctl:UiProps.IconSize="14.5"
+                                                    ToolTip="接收过滤使用说明"
+                                                    Click="RxFilterHelpBtn_Click">
+                                                <Button.Style>
+                                                    <Style TargetType="Button" BasedOn="{StaticResource BorderlessIconButton}">
+                                                        <Style.Triggers>
+                                                            <Trigger Property="ctl:UiProps.IsLive" Value="True">
+                                                                <Setter Property="Background" Value="{DynamicResource TintBgBrush}"/>
+                                                                <Setter Property="Foreground" Value="{DynamicResource TintTextBrush}"/>
+                                                            </Trigger>
+                                                        </Style.Triggers>
+                                                    </Style>
+                                                </Button.Style>
+                                            </Button>
+
+                                            <Popup x:Name="RxFilterHelpPopup"
+                                                   PlacementTarget="{Binding ElementName=RxFilterHelpBtn}"
+                                                   Placement="Bottom"
+                                                   VerticalOffset="6"
+                                                   StaysOpen="False"
+                                                   AllowsTransparency="True"
+                                                   PopupAnimation="Fade"
+                                                   Opened="RxFilterHelpPopup_Opened"
+                                                   Closed="RxFilterHelpPopup_Closed">
+                                                <Border Width="384"
+                                                        CornerRadius="14"
+                                                        Background="{DynamicResource PopBgBrush}"
+                                                        BorderBrush="{DynamicResource ControlBorderBrush}"
+                                                        BorderThickness="1"
+                                                        Margin="8,2,10,14"
+                                                        TextElement.FontSize="12.5"
+                                                        SnapsToDevicePixels="True">
+                                                    <Border.Effect>
+                                                        <DropShadowEffect Color="#000000" Opacity="0.20" BlurRadius="24" ShadowDepth="6"/>
+                                                    </Border.Effect>
+                                                    <StackPanel>
+                                                        <!-- 顶栏 -->
+                                                        <Border BorderBrush="{DynamicResource SeparatorBrush}"
+                                                                BorderThickness="0,0,0,1"
+                                                                Padding="12,9,10,9">
+                                                            <Grid>
+                                                                <Grid.ColumnDefinitions>
+                                                                    <ColumnDefinition Width="Auto"/>
+                                                                    <ColumnDefinition Width="*"/>
+                                                                    <ColumnDefinition Width="Auto"/>
+                                                                </Grid.ColumnDefinitions>
+                                                                <ctl:LineIcon Grid.Column="0" Data="{StaticResource IcoInfo}" Size="15"
+                                                                              Foreground="{DynamicResource TintTextBrush}" Margin="0,0,7,0"/>
+                                                                <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
+                                                                    <TextBlock Text="接收过滤 · 使用说明"
+                                                                               FontWeight="SemiBold" FontSize="13"
+                                                                               Foreground="{DynamicResource TextBrush}" VerticalAlignment="Center"/>
+                                                                    <Border Style="{StaticResource PillBadge}" Margin="8,0,0,0">
+                                                                        <TextBlock Text="仅影响显示"
+                                                                                   FontSize="11" FontWeight="SemiBold"
+                                                                                   Foreground="{DynamicResource MutedBrush}"/>
+                                                                    </Border>
+                                                                </StackPanel>
+                                                                <Button Grid.Column="2" Style="{StaticResource BorderlessIconButton}"
+                                                                        Width="26" Height="26"
+                                                                        ctl:UiProps.IconData="{StaticResource IcoXmark}"
+                                                                        ctl:UiProps.IconSize="12.5"
+                                                                        ToolTip="关闭说明"
+                                                                        Click="RxFilterHelpClose_Click"/>
+                                                            </Grid>
+                                                        </Border>
+
+                                                        <!-- 4 条编号说明 -->
+                                                        <StackPanel Margin="13,11,13,10">
+                                                            <Grid>
+                                                                <Grid.ColumnDefinitions>
+                                                                    <ColumnDefinition Width="Auto"/>
+                                                                    <ColumnDefinition Width="*"/>
+                                                                </Grid.ColumnDefinitions>
+                                                                <Border Width="19" Height="19" CornerRadius="9.5" Margin="0,1,9,0"
+                                                                        VerticalAlignment="Top" Background="{DynamicResource TintBgBrush}">
+                                                                    <TextBlock Text="1" FontSize="11" FontWeight="Bold"
+                                                                               Foreground="{DynamicResource TintTextBrush}"
+                                                                               HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                                                                </Border>
+                                                                <StackPanel Grid.Column="1">
+                                                                    <TextBlock Text="输入即生效 · 无损视图过滤" FontSize="12.5" FontWeight="SemiBold"
+                                                                               Foreground="{DynamicResource TextBrush}"/>
+                                                                    <TextBlock Text="键入关键词会自动开启过滤；点击左侧圆形漏斗可随时暂停或恢复，点右侧 × 清空并复位。原始缓冲与会话日志始终全量保存。"
+                                                                               FontSize="11.5" LineHeight="18" Margin="0,2,0,0" TextWrapping="Wrap"
+                                                                               Foreground="{DynamicResource MutedBrush}"/>
+                                                                </StackPanel>
+                                                            </Grid>
+
+                                                            <Grid Margin="0,9,0,0">
+                                                                <Grid.ColumnDefinitions>
+                                                                    <ColumnDefinition Width="Auto"/>
+                                                                    <ColumnDefinition Width="*"/>
+                                                                </Grid.ColumnDefinitions>
+                                                                <Border Width="19" Height="19" CornerRadius="9.5" Margin="0,1,9,0"
+                                                                        VerticalAlignment="Top" Background="{DynamicResource TintBgBrush}">
+                                                                    <TextBlock Text="2" FontSize="11" FontWeight="Bold"
+                                                                               Foreground="{DynamicResource TintTextBrush}"
+                                                                               HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                                                                </Border>
+                                                                <StackPanel Grid.Column="1">
+                                                                    <TextBlock Text="HEX 字节对齐匹配（自动识别）" FontSize="12.5" FontWeight="SemiBold"
+                                                                               Foreground="{DynamicResource TextBrush}"/>
+                                                                    <TextBlock Text="输入偶数位合法 HEX（支持空格、逗号、短横或冒号分隔，如 AA 55、0103、0D-0A）时，自动在原始字节中按整字节对齐匹配，避免跨字节半字节误命中。"
+                                                                               FontSize="11.5" LineHeight="18" Margin="0,2,0,0" TextWrapping="Wrap"
+                                                                               Foreground="{DynamicResource MutedBrush}"/>
+                                                                </StackPanel>
+                                                            </Grid>
+
+                                                            <Grid Margin="0,9,0,0">
+                                                                <Grid.ColumnDefinitions>
+                                                                    <ColumnDefinition Width="Auto"/>
+                                                                    <ColumnDefinition Width="*"/>
+                                                                </Grid.ColumnDefinitions>
+                                                                <Border Width="19" Height="19" CornerRadius="9.5" Margin="0,1,9,0"
+                                                                        VerticalAlignment="Top" Background="{DynamicResource TintBgBrush}">
+                                                                    <TextBlock Text="3" FontSize="11" FontWeight="Bold"
+                                                                               Foreground="{DynamicResource TintTextBrush}"
+                                                                               HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                                                                </Border>
+                                                                <StackPanel Grid.Column="1">
+                                                                    <TextBlock Text="纯文本包含匹配（不区分大小写）" FontSize="12.5" FontWeight="SemiBold"
+                                                                               Foreground="{DynamicResource TextBrush}"/>
+                                                                    <TextBlock Text="输入普通关键字（如 OK、ERROR、temp、中文）或奇数位字符时，自动对接收区解码文本执行不区分大小写的包含匹配。"
+                                                                               FontSize="11.5" LineHeight="18" Margin="0,2,0,0" TextWrapping="Wrap"
+                                                                               Foreground="{DynamicResource MutedBrush}"/>
+                                                                </StackPanel>
+                                                            </Grid>
+
+                                                            <Grid Margin="0,9,0,0">
+                                                                <Grid.ColumnDefinitions>
+                                                                    <ColumnDefinition Width="Auto"/>
+                                                                    <ColumnDefinition Width="*"/>
+                                                                </Grid.ColumnDefinitions>
+                                                                <Border Width="19" Height="19" CornerRadius="9.5" Margin="0,1,9,0"
+                                                                        VerticalAlignment="Top" Background="{DynamicResource TintBgBrush}">
+                                                                    <TextBlock Text="4" FontSize="11" FontWeight="Bold"
+                                                                               Foreground="{DynamicResource TintTextBrush}"
+                                                                               HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                                                                </Border>
+                                                                <StackPanel Grid.Column="1">
+                                                                    <TextBlock Text="实时命中计数与零命中复位" FontSize="12.5" FontWeight="SemiBold"
+                                                                               Foreground="{DynamicResource TextBrush}"/>
+                                                                    <TextBlock Text="过滤生效时，标题旁胶囊实时显示「命中 / 总行数」；无匹配记录时可在接收区直接一键清除过滤恢复全部报文。"
+                                                                               FontSize="11.5" LineHeight="18" Margin="0,2,0,0" TextWrapping="Wrap"
+                                                                               Foreground="{DynamicResource MutedBrush}"/>
+                                                                </StackPanel>
+                                                            </Grid>
+                                                        </StackPanel>
+
+                                                        <!-- 快捷示例填入条 -->
+                                                        <Border Background="{DynamicResource SubCardBrush}"
+                                                                BorderBrush="{DynamicResource SeparatorBrush}"
+                                                                BorderThickness="0,1,0,0"
+                                                                CornerRadius="0,0,13,13"
+                                                                Padding="12,8">
+                                                            <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                                                <TextBlock Text="快捷示例：" FontSize="11.5" Foreground="{DynamicResource MutedBrush}"
+                                                                           VerticalAlignment="Center" Margin="0,0,6,0"/>
+                                                                <Button Style="{StaticResource TintedButton}" Height="22" Padding="8,0" Margin="0,0,5,0"
+                                                                        FontFamily="{DynamicResource MonoFont}" FontSize="11"
+                                                                        Content="AA 55" Tag="AA 55" Click="RxFilterExampleChip_Click"/>
+                                                                <Button Style="{StaticResource TintedButton}" Height="22" Padding="8,0" Margin="0,0,5,0"
+                                                                        FontFamily="{DynamicResource MonoFont}" FontSize="11"
+                                                                        Content="01 03" Tag="01 03" Click="RxFilterExampleChip_Click"/>
+                                                                <Button Style="{StaticResource TintedButton}" Height="22" Padding="8,0" Margin="0,0,5,0"
+                                                                        FontFamily="{DynamicResource MonoFont}" FontSize="11"
+                                                                        Content="OK" Tag="OK" Click="RxFilterExampleChip_Click"/>
+                                                                <Button Style="{StaticResource TintedButton}" Height="22" Padding="8,0"
+                                                                        FontFamily="{DynamicResource MonoFont}" FontSize="11"
+                                                                        Content="ERROR" Tag="ERROR" Click="RxFilterExampleChip_Click"/>
+                                                            </StackPanel>
+                                                        </Border>
+                                                    </StackPanel>
+                                                </Border>
+                                            </Popup>
+                                        </StackPanel>
                                     </Grid>
 
                                     <StackPanel Grid.Column="2" Orientation="Horizontal" VerticalAlignment="Center">
@@ -1618,8 +2089,9 @@
                     </Border>
 
                     <!-- 横向分隔条 -->
-                    <GridSplitter Grid.Row="1" HorizontalAlignment="Stretch" VerticalAlignment="Stretch"
-                                  Style="{StaticResource RowGridSplitter}" ResizeDirection="Rows"/>
+                    <GridSplitter x:Name="ComposerSplitter" Grid.Row="1" HorizontalAlignment="Stretch" VerticalAlignment="Stretch"
+                                  Style="{StaticResource RowGridSplitter}" ResizeDirection="Rows"
+                                  DragCompleted="ComposerSplitter_DragCompleted"/>
 
                     <!-- AGY 一体化主发送卡片 -->
                     <Border Grid.Row="2" Style="{StaticResource CardBorder}" ClipToBounds="True">
@@ -1643,19 +2115,29 @@
                                                 SizeChanged="SendHeaderGrid_SizeChanged">
                                         <TextBlock Text="发送" FontWeight="SemiBold" FontSize="13.5"
                                                    Foreground="{DynamicResource TextBrush}" VerticalAlignment="Center" Margin="0,0,8,0"/>
-                                        <ctl:SegmentedControl x:Name="TxFmtSeg" Compact="True" UniformWidth="False"
+                                        <ctl:SegmentedControl x:Name="TxFmtSeg" Panel.ZIndex="2" Compact="True" UniformWidth="False"
                                                               ItemPadding="10,0"
                                                               SelectedIndex="{Binding TxHexMode, Converter={StaticResource BoolToIndex}, Mode=TwoWay}"/>
-                                        <!-- 仅文本模式显示自动行尾选择（HEX 模式自动隐藏） -->
-                                        <ComboBox x:Name="TxLineEndingCombo"
-                                                  ItemsSource="{Binding LineEndingOptions}"
-                                                  SelectedIndex="{Binding TxLineEndingIndex, Mode=TwoWay}"
-                                                  Visibility="{Binding TxHexMode, Converter={StaticResource InverseBoolToVis}}"
-                                                  MinWidth="64" Height="26" MinHeight="26"
-                                                  Margin="6,0,0,0"
-                                                  ctl:UiProps.CornerRadius="8"
-                                                  VerticalAlignment="Center"
-                                                  ToolTip="文本模式发送自动追加行尾（多帧文本同步生效，支持 \r \n \t \\ 转义）"/>
+                                        <!-- 仅文本模式显示自动行尾选择：从滑块右侧滑出并右挤定时发送组，HEX 模式滑回并左拉 -->
+                                        <Border x:Name="TxLineEndingHost"
+                                                Panel.ZIndex="1"
+                                                ClipToBounds="True"
+                                                VerticalAlignment="Center"
+                                                Visibility="Collapsed">
+                                            <StackPanel x:Name="TxLineEndingInner" Orientation="Horizontal" VerticalAlignment="Center">
+                                                <StackPanel.RenderTransform>
+                                                    <TranslateTransform x:Name="TxLineEndingTranslate" X="0"/>
+                                                </StackPanel.RenderTransform>
+                                                <ComboBox x:Name="TxLineEndingCombo"
+                                                          ItemsSource="{Binding LineEndingOptions}"
+                                                          SelectedIndex="{Binding TxLineEndingIndex, Mode=TwoWay}"
+                                                          MinWidth="64" Height="26" MinHeight="26"
+                                                          Margin="6,0,0,0"
+                                                          ctl:UiProps.CornerRadius="8"
+                                                          VerticalAlignment="Center"
+                                                          ToolTip="文本模式发送自动追加行尾（多帧文本同步生效，支持 \r \n \t \\ 转义）"/>
+                                            </StackPanel>
+                                        </Border>
                                         <Border Width="1" Height="16" Background="{DynamicResource SeparatorBrush}" Margin="8,0"/>
                                         <ToggleButton Style="{StaticResource AgyToggleChipStyle}"
                                                       IsChecked="{Binding TxCyclic, Mode=TwoWay}"
@@ -1710,10 +2192,22 @@
                                     </Grid.RowDefinitions>
 
                                     <TextBox x:Name="TxInputBox" Grid.Row="0"
-                                             Style="{StaticResource ComposerTextBox}"
-                                             ctl:UiProps.Placeholder="输入要发送的 HEX 字节（如 01 03 00 00 00 02 C4 0B）或文本…"
+                                             ctl:HexEditBehavior.IsEnabled="{Binding TxHexMode}"
+                                             ctl:HexEditBehavior.HighlightOnInvalid="False"
+                                             ctl:HexEditBehavior.AutoToolTip="False"
                                              Text="{Binding TxInput, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}"
-                                             PreviewKeyDown="TxInput_KeyDown"/>
+                                             PreviewKeyDown="TxInput_KeyDown">
+                                        <TextBox.Style>
+                                            <Style TargetType="TextBox" BasedOn="{StaticResource ComposerTextBox}">
+                                                <Setter Property="ctl:UiProps.Placeholder" Value="输入要发送的文本内容（如 AT+RST）…"/>
+                                                <Style.Triggers>
+                                                    <DataTrigger Binding="{Binding TxHexMode}" Value="True">
+                                                        <Setter Property="ctl:UiProps.Placeholder" Value="输入要发送的 HEX 字节（如 01 03 00 00 00 02 C4 0B）…"/>
+                                                    </DataTrigger>
+                                                </Style.Triggers>
+                                            </Style>
+                                        </TextBox.Style>
+                                    </TextBox>
 
                                     <!-- 底部内嵌信息与 AGY 圆形操作条（两列防长错误提示挤压操作按钮） -->
                                     <Grid Grid.Row="1" Margin="12,0,8,4">
@@ -1728,6 +2222,9 @@
                                                 <Style TargetType="TextBlock">
                                                     <Setter Property="Foreground" Value="{DynamicResource MutedBrush}"/>
                                                     <Style.Triggers>
+                                                        <DataTrigger Binding="{Binding IsTxIncompleteHex}" Value="True">
+                                                            <Setter Property="Foreground" Value="{DynamicResource WarnBrush}"/>
+                                                        </DataTrigger>
                                                         <DataTrigger Binding="{Binding IsTxInvalidHex}" Value="True">
                                                             <Setter Property="Foreground" Value="{DynamicResource DangerBrush}"/>
                                                             <Setter Property="FontWeight" Value="SemiBold"/>
@@ -2037,10 +2534,11 @@
                                                                    HorizontalAlignment="Center" VerticalAlignment="Center"
                                                                    FontSize="11.5" Foreground="{DynamicResource MutedBrush}"/>
 
-                                                        <TextBox Grid.Column="1" Style="{StaticResource FrameCellContentBox}" Margin="2,3"
+                                                        <TextBox Grid.Column="1" Style="{StaticResource MultiFrameContentInputStyle}" Margin="2,3"
                                                                  Text="{Binding Content, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}"/>
 
                                                         <TextBox Grid.Column="2" Style="{StaticResource FrameCellNoteBox}" Margin="2,3"
+                                                                 ctl:UiProps.Placeholder="备注"
                                                                  Text="{Binding Note, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}"/>
                                                     </Grid>
 
@@ -2131,8 +2629,12 @@
                             <!-- AGY 胶囊工具条 -->
                             <Border Grid.Row="1" Padding="10,8" BorderBrush="{DynamicResource SeparatorBrush}" BorderThickness="0,0,0,1">
                                 <Grid>
-                                    <StackPanel Orientation="Horizontal" VerticalAlignment="Center" HorizontalAlignment="Left">
-                                        <Button Style="{StaticResource AgyEmphasisButton}" Margin="0,0,6,0"
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="Auto"/>
+                                        <ColumnDefinition Width="*"/>
+                                    </Grid.ColumnDefinitions>
+                                    <StackPanel Grid.Column="0" Orientation="Horizontal" VerticalAlignment="Center" HorizontalAlignment="Left">
+                                        <Button Style="{StaticResource AgyEmphasisButton}" Padding="9,0" Margin="0,0,6,0"
                                                 Command="{Binding AddReplyCommand}">
                                             <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
                                                 <ctl:LineIcon Data="{StaticResource IcoPlus}" Size="12.5"
@@ -2140,7 +2642,16 @@
                                                 <TextBlock Text="添加规则" VerticalAlignment="Center"/>
                                             </StackPanel>
                                         </Button>
-                                        <Button Style="{StaticResource AgyPillButton}" Click="ClearRepliesBtn_Click">
+                                        <Button Style="{StaticResource AgyPillButton}" Padding="9,0" Margin="0,0,6,0"
+                                                Command="{Binding ResetAutoReplyHitsCommand}"
+                                                ToolTip="将全部自动应答规则的命中计数归零">
+                                            <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                                <ctl:LineIcon Data="{StaticResource IcoRefresh}" Size="12"
+                                                              Foreground="{DynamicResource MutedBrush}" Margin="0,0,4,0"/>
+                                                <TextBlock Text="重置计数" VerticalAlignment="Center"/>
+                                            </StackPanel>
+                                        </Button>
+                                        <Button Style="{StaticResource AgyPillButton}" Padding="9,0" Click="ClearRepliesBtn_Click">
                                             <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
                                                 <ctl:LineIcon Data="{StaticResource IcoEraser}" Size="12.5"
                                                               Foreground="{DynamicResource MutedBrush}" Margin="0,0,4,0"/>
@@ -2148,111 +2659,204 @@
                                             </StackPanel>
                                         </Button>
                                     </StackPanel>
-                                    <TextBlock Text="条件取「与」· 延迟粒度 50 ms" FontSize="11"
+                                    <TextBlock Grid.Column="1" Text="条件取「与」· 50 ms" FontSize="11"
                                                Foreground="{DynamicResource MutedBrush}"
-                                               HorizontalAlignment="Right" VerticalAlignment="Center"/>
+                                               HorizontalAlignment="Right" VerticalAlignment="Center"
+                                               Margin="6,0,0,0" TextTrimming="CharacterEllipsis"/>
                                 </Grid>
                             </Border>
 
-                            <!-- 自动应答规则卡片列表 -->
-                            <ScrollViewer Grid.Row="2" VerticalScrollBarVisibility="Auto" Padding="10,8">
-                                <ItemsControl ItemsSource="{Binding AutoReplies}">
-                                    <ItemsControl.ItemTemplate>
-                                        <DataTemplate>
-                                            <Border Style="{StaticResource SubCardBorder}" Padding="10,8" Margin="0,0,0,8">
-                                                <StackPanel>
-                                                    <!-- 规则头：开关 + 名称 + 命中计数 + 仅一次 + 删除 -->
-                                                    <Grid Margin="0,0,0,7">
-                                                        <Grid.ColumnDefinitions>
-                                                            <ColumnDefinition Width="Auto"/>
-                                                            <ColumnDefinition Width="*"/>
-                                                            <ColumnDefinition Width="Auto"/>
-                                                            <ColumnDefinition Width="Auto"/>
-                                                            <ColumnDefinition Width="Auto"/>
-                                                        </Grid.ColumnDefinitions>
-                                                        <CheckBox Grid.Column="0" Style="{StaticResource ToggleSwitchXsStyle}"
-                                                                  IsChecked="{Binding Enabled, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}"
-                                                                  Margin="0,0,8,0"/>
-                                                        <TextBox Grid.Column="1" Style="{StaticResource LeftTextBox}"
-                                                                 MinHeight="25" FontWeight="SemiBold"
-                                                                 Padding="7,2" ctl:UiProps.CornerRadius="7"
-                                                                 Text="{Binding Name, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}"/>
-                                                        <Border Grid.Column="2" Style="{StaticResource PillBadge}" Margin="6,0" Padding="7,2">
-                                                            <TextBlock FontSize="11" Foreground="{DynamicResource MutedBrush}">
-                                                                <Run Text="命中 "/>
-                                                                <Run Text="{Binding HitCount, Mode=OneWay}" FontWeight="SemiBold"/>
-                                                            </TextBlock>
-                                                        </Border>
-                                                        <ToggleButton Grid.Column="3" Style="{StaticResource AgyToggleChipStyle}"
-                                                                      Height="24" Padding="8,0" FontSize="11" Margin="0,0,5,0"
-                                                                      Content="仅一次"
-                                                                      IsChecked="{Binding Once, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}"/>
-                                                        <Button Grid.Column="4" Style="{StaticResource AgyIconButton}"
-                                                                Width="25" Height="25"
-                                                                ctl:UiProps.IconData="{StaticResource IcoTrash}"
-                                                                ctl:UiProps.IconSize="12.5"
-                                                                ToolTip="删除此规则"
-                                                                Command="{Binding DataContext.RemoveReplyCommand, RelativeSource={RelativeSource AncestorType=Window}}"
-                                                                CommandParameter="{Binding}"/>
-                                                    </Grid>
+                            <!-- 自动应答规则卡片列表 + 极简空态引导 -->
+                            <Grid Grid.Row="2">
+                                <ScrollViewer VerticalScrollBarVisibility="Auto" Padding="10,8"
+                                              Visibility="{Binding HasAutoReplies, Converter={StaticResource BoolToVis}}">
+                                    <ItemsControl ItemsSource="{Binding AutoReplies}">
+                                        <ItemsControl.ItemTemplate>
+                                            <DataTemplate>
+                                                <Border Padding="10,8" Margin="0,0,0,8">
+                                                    <Border.Style>
+                                                        <Style TargetType="Border" BasedOn="{StaticResource SubCardBorder}">
+                                                            <Style.Triggers>
+                                                                <DataTrigger Binding="{Binding IsInvalidReplyHex}" Value="True">
+                                                                    <Setter Property="BorderBrush" Value="{DynamicResource DangerBrush}"/>
+                                                                    <Setter Property="ToolTip" Value="{Binding ValidationError}"/>
+                                                                </DataTrigger>
+                                                                <MultiDataTrigger>
+                                                                    <MultiDataTrigger.Conditions>
+                                                                        <Condition Binding="{Binding Enabled}" Value="False"/>
+                                                                        <Condition Binding="{Binding ReplyHex}" Value=""/>
+                                                                        <Condition Binding="{Binding CommandHex}" Value=""/>
+                                                                        <Condition Binding="{Binding MatchHex}" Value=""/>
+                                                                    </MultiDataTrigger.Conditions>
+                                                                    <Setter Property="BorderBrush" Value="{DynamicResource SeparatorBrush}"/>
+                                                                    <Setter Property="ToolTip" Value="{x:Null}"/>
+                                                                </MultiDataTrigger>
+                                                            </Style.Triggers>
+                                                        </Style>
+                                                    </Border.Style>
+                                                    <StackPanel>
+                                                        <!-- 规则头：开关 + 名称 + 命中计数 + 仅一次 + 删除 -->
+                                                        <Grid Margin="0,0,0,7">
+                                                            <Grid.ColumnDefinitions>
+                                                                <ColumnDefinition Width="Auto"/>
+                                                                <ColumnDefinition Width="*"/>
+                                                                <ColumnDefinition Width="Auto"/>
+                                                                <ColumnDefinition Width="Auto"/>
+                                                                <ColumnDefinition Width="Auto"/>
+                                                            </Grid.ColumnDefinitions>
+                                                            <CheckBox Grid.Column="0" Style="{StaticResource ToggleSwitchXsStyle}"
+                                                                      IsChecked="{Binding Enabled, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}"
+                                                                      Margin="0,0,8,0"/>
+                                                            <TextBox Grid.Column="1" Style="{StaticResource LeftTextBox}"
+                                                                     MinHeight="25" FontWeight="SemiBold"
+                                                                     Padding="7,2" ctl:UiProps.CornerRadius="7"
+                                                                     Text="{Binding Name, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}"/>
+                                                            <Border Grid.Column="2" Style="{StaticResource PillBadge}" Margin="6,0" Padding="7,2">
+                                                                <TextBlock FontSize="11" Foreground="{DynamicResource MutedBrush}">
+                                                                    <Run Text="命中 "/>
+                                                                    <Run Text="{Binding HitCount, Mode=OneWay}" FontWeight="SemiBold"/>
+                                                                </TextBlock>
+                                                            </Border>
+                                                            <ToggleButton Grid.Column="3" Style="{StaticResource AgyToggleChipStyle}"
+                                                                          Height="24" Padding="8,0" FontSize="11" Margin="0,0,5,0"
+                                                                          Content="仅一次"
+                                                                          IsChecked="{Binding Once, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}"/>
+                                                            <Button Grid.Column="4" Style="{StaticResource AgyIconButton}"
+                                                                    Width="25" Height="25"
+                                                                    ctl:UiProps.IconData="{StaticResource IcoTrash}"
+                                                                    ctl:UiProps.IconSize="12.5"
+                                                                    ToolTip="删除此规则"
+                                                                    Command="{Binding DataContext.RemoveReplyCommand, RelativeSource={RelativeSource AncestorType=Window}}"
+                                                                    CommandParameter="{Binding}"/>
+                                                        </Grid>
 
-                                                    <!-- 条件行：当 [模板 / 命令 / 含] -->
-                                                    <Grid Margin="0,0,0,6">
-                                                        <Grid.ColumnDefinitions>
-                                                            <ColumnDefinition Width="32"/>
-                                                            <ColumnDefinition Width="*"/>
-                                                            <ColumnDefinition Width="5"/>
-                                                            <ColumnDefinition Width="0.85*"/>
-                                                            <ColumnDefinition Width="5"/>
-                                                            <ColumnDefinition Width="*"/>
-                                                        </Grid.ColumnDefinitions>
-                                                        <TextBlock Grid.Column="0" Text="当" FontSize="11.5" FontWeight="SemiBold"
-                                                                   Foreground="{DynamicResource MutedBrush}" VerticalAlignment="Center"/>
-                                                        <TextBox Grid.Column="1" Style="{StaticResource CompactTextBox}"
-                                                                 ctl:UiProps.Placeholder="模板（任意）"
-                                                                 Text="{Binding Template, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}"/>
-                                                        <TextBox Grid.Column="3" Style="{StaticResource CompactTextBox}"
-                                                                 FontFamily="{DynamicResource MonoFont}"
-                                                                 ctl:UiProps.Placeholder="命令 HEX"
-                                                                 Text="{Binding CommandHex, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}"/>
-                                                        <TextBox Grid.Column="5" Style="{StaticResource CompactTextBox}"
-                                                                 FontFamily="{DynamicResource MonoFont}"
-                                                                 ctl:UiProps.Placeholder="包含 HEX"
-                                                                 Text="{Binding MatchHex, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}"/>
-                                                    </Grid>
+                                                        <!-- 条件行：当 [模板下拉 / 命令 / 含] -->
+                                                        <Grid Margin="0,0,0,6">
+                                                            <Grid.ColumnDefinitions>
+                                                                <ColumnDefinition Width="32"/>
+                                                                <ColumnDefinition Width="*"/>
+                                                                <ColumnDefinition Width="5"/>
+                                                                <ColumnDefinition Width="0.85*"/>
+                                                                <ColumnDefinition Width="5"/>
+                                                                <ColumnDefinition Width="*"/>
+                                                            </Grid.ColumnDefinitions>
+                                                            <TextBlock Grid.Column="0" Text="当" FontSize="11.5" FontWeight="SemiBold"
+                                                                       Foreground="{DynamicResource MutedBrush}" VerticalAlignment="Center"/>
+                                                            <ComboBox Grid.Column="1" Style="{StaticResource EditableTemplateComboStyle}"
+                                                                      ctl:UiProps.Placeholder="模板（任意）"
+                                                                      ItemsSource="{Binding DataContext.TemplateNameOptions, RelativeSource={RelativeSource AncestorType=Window}}"
+                                                                      Text="{Binding Template, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}"
+                                                                      ToolTip="限定来源协议模板（留空表示匹配任意模板）">
+                                                                <ComboBox.ItemTemplate>
+                                                                    <DataTemplate>
+                                                                        <TextBlock TextTrimming="CharacterEllipsis">
+                                                                            <TextBlock.Style>
+                                                                                <Style TargetType="TextBlock">
+                                                                                    <Setter Property="Text" Value="{Binding}"/>
+                                                                                    <Style.Triggers>
+                                                                                        <DataTrigger Binding="{Binding}" Value="">
+                                                                                            <Setter Property="Text" Value="（任意模板）"/>
+                                                                                            <Setter Property="Foreground" Value="{DynamicResource MutedBrush}"/>
+                                                                                        </DataTrigger>
+                                                                                    </Style.Triggers>
+                                                                                </Style>
+                                                                            </TextBlock.Style>
+                                                                        </TextBlock>
+                                                                    </DataTemplate>
+                                                                </ComboBox.ItemTemplate>
+                                                            </ComboBox>
+                                                            <TextBox Grid.Column="3" Style="{StaticResource CompactTextBox}"
+                                                                     FontFamily="{DynamicResource MonoFont}"
+                                                                     ctl:UiProps.Placeholder="命令 HEX"
+                                                                     ctl:HexEditBehavior.IsEnabled="True"
+                                                                     Text="{Binding CommandHex, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}"/>
+                                                            <TextBox Grid.Column="5" Style="{StaticResource CompactTextBox}"
+                                                                     FontFamily="{DynamicResource MonoFont}"
+                                                                     ctl:UiProps.Placeholder="包含 HEX"
+                                                                     ctl:HexEditBehavior.IsEnabled="True"
+                                                                     Text="{Binding MatchHex, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}"/>
+                                                        </Grid>
 
-                                                    <!-- 回复行：回复 [HEX / 延迟 ms] -->
-                                                    <Grid>
-                                                        <Grid.ColumnDefinitions>
-                                                            <ColumnDefinition Width="32"/>
-                                                            <ColumnDefinition Width="*"/>
-                                                            <ColumnDefinition Width="6"/>
-                                                            <ColumnDefinition Width="Auto" MinWidth="58"/>
-                                                            <ColumnDefinition Width="Auto"/>
-                                                        </Grid.ColumnDefinitions>
-                                                        <TextBlock Grid.Column="0" Text="回复" FontSize="11.5" FontWeight="SemiBold"
-                                                                   Foreground="{DynamicResource AutoBrush}" VerticalAlignment="Center"/>
-                                                        <TextBox Grid.Column="1" Style="{StaticResource LeftTextBox}"
-                                                                 MinHeight="26" Padding="7,2"
-                                                                 FontFamily="{DynamicResource MonoFont}"
-                                                                 ctl:UiProps.CornerRadius="8"
-                                                                 ctl:UiProps.Placeholder="回复帧 HEX（如 01 03 02 00 1A B8 47）"
-                                                                 Text="{Binding ReplyHex, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}"/>
-                                                        <TextBox Grid.Column="3" Style="{StaticResource CompactTextBox}"
-                                                                 FontFamily="{DynamicResource MonoFont}"
-                                                                 InputMethod.IsInputMethodEnabled="False"
-                                                                 Text="{Binding DelayMs, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}"
-                                                                 ToolTip="延迟发送（ms）"/>
-                                                        <TextBlock Grid.Column="4" Text="ms" FontSize="11"
-                                                                   Foreground="{DynamicResource MutedBrush}"
-                                                                   VerticalAlignment="Center" Margin="4,0,0,0"/>
-                                                    </Grid>
-                                                </StackPanel>
-                                            </Border>
-                                        </DataTemplate>
-                                    </ItemsControl.ItemTemplate>
-                                </ItemsControl>
-                            </ScrollViewer>
+                                                        <!-- 回复行：回复 [HEX / 延迟 ms] -->
+                                                        <Grid>
+                                                            <Grid.ColumnDefinitions>
+                                                                <ColumnDefinition Width="32"/>
+                                                                <ColumnDefinition Width="*"/>
+                                                                <ColumnDefinition Width="6"/>
+                                                                <ColumnDefinition Width="Auto" MinWidth="58"/>
+                                                                <ColumnDefinition Width="Auto"/>
+                                                            </Grid.ColumnDefinitions>
+                                                            <TextBlock Grid.Column="0" Text="回复" FontSize="11.5" FontWeight="SemiBold"
+                                                                       Foreground="{DynamicResource AutoBrush}" VerticalAlignment="Center"/>
+                                                            <TextBox Grid.Column="1"
+                                                                     MinHeight="26" Padding="7,2"
+                                                                     FontFamily="{DynamicResource MonoFont}"
+                                                                     ctl:UiProps.CornerRadius="8"
+                                                                     ctl:UiProps.Placeholder="回复帧 HEX（如 01 03 02 00 1A B8 47）"
+                                                                     ctl:HexEditBehavior.IsEnabled="True"
+                                                                     ctl:HexEditBehavior.AutoToolTip="False"
+                                                                     Text="{Binding ReplyHex, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}">
+                                                                <TextBox.Style>
+                                                                    <Style TargetType="TextBox" BasedOn="{StaticResource LeftTextBox}">
+                                                                        <Style.Triggers>
+                                                                            <Trigger Property="ctl:HexEditBehavior.HasOddNibble" Value="True">
+                                                                                <Setter Property="ToolTip" Value="{Binding ValidationError}"/>
+                                                                            </Trigger>
+                                                                            <DataTrigger Binding="{Binding IsInvalidReplyHex}" Value="True">
+                                                                                <Setter Property="BorderBrush" Value="{DynamicResource DangerBrush}"/>
+                                                                                <Setter Property="Background" Value="{DynamicResource DangerBgBrush}"/>
+                                                                                <Setter Property="ToolTip" Value="{Binding ValidationError}"/>
+                                                                            </DataTrigger>
+                                                                            <MultiDataTrigger>
+                                                                                <MultiDataTrigger.Conditions>
+                                                                                    <Condition Binding="{Binding Enabled}" Value="False"/>
+                                                                                    <Condition Binding="{Binding ReplyHex}" Value=""/>
+                                                                                    <Condition Binding="{Binding CommandHex}" Value=""/>
+                                                                                    <Condition Binding="{Binding MatchHex}" Value=""/>
+                                                                                </MultiDataTrigger.Conditions>
+                                                                                <Setter Property="BorderBrush" Value="{DynamicResource ControlBorderBrush}"/>
+                                                                                <Setter Property="Background" Value="{DynamicResource InputBgBrush}"/>
+                                                                                <Setter Property="ToolTip" Value="{x:Null}"/>
+                                                                            </MultiDataTrigger>
+                                                                        </Style.Triggers>
+                                                                    </Style>
+                                                                </TextBox.Style>
+                                                            </TextBox>
+                                                            <TextBox Grid.Column="3" Style="{StaticResource CompactTextBox}"
+                                                                     FontFamily="{DynamicResource MonoFont}"
+                                                                     InputMethod.IsInputMethodEnabled="False"
+                                                                     Text="{Binding DelayMs, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}"
+                                                                     ToolTip="延迟发送（ms）"/>
+                                                            <TextBlock Grid.Column="4" Text="ms" FontSize="11"
+                                                                       Foreground="{DynamicResource MutedBrush}"
+                                                                       VerticalAlignment="Center" Margin="4,0,0,0"/>
+                                                        </Grid>
+                                                    </StackPanel>
+                                                </Border>
+                                            </DataTemplate>
+                                        </ItemsControl.ItemTemplate>
+                                    </ItemsControl>
+                                </ScrollViewer>
+
+                                <!-- 自动应答极简空态引导 -->
+                                <StackPanel VerticalAlignment="Center" HorizontalAlignment="Center" Margin="20,0"
+                                            Visibility="{Binding HasAutoReplies, Converter={StaticResource InverseBoolToVis}}">
+                                    <Border Width="48" Height="48" CornerRadius="14"
+                                            Background="{DynamicResource FillBrush}"
+                                            HorizontalAlignment="Center" Margin="0,0,0,10">
+                                        <ctl:LineIcon Data="{StaticResource IcoRepeat}" Size="22"
+                                                      StrokeThickness="1.6"
+                                                      Foreground="{DynamicResource MutedBrush}"/>
+                                    </Border>
+                                    <TextBlock Text="暂无自动应答规则" FontSize="13.5" FontWeight="SemiBold"
+                                               Foreground="{DynamicResource TextBrush}"
+                                               HorizontalAlignment="Center" Margin="0,0,0,4"/>
+                                    <TextBlock Text="点击上方「添加规则」，收到匹配的协议帧后将按设定延迟自动回复"
+                                               FontSize="11.5" Foreground="{DynamicResource MutedBrush}"
+                                               TextWrapping="Wrap" TextAlignment="Center"
+                                               HorizontalAlignment="Center"/>
+                                </StackPanel>
+                            </Grid>
                         </Grid>
                         </Grid>
                     </Border>
@@ -2309,16 +2913,45 @@
                     </StackPanel>
                 </Grid>
             </Border>
-                </Grid>
+                        </Grid>
+                    </AdornerDecorator>
+                </Border>
 
                 <!-- View 1: 终端视图（首次访问懒加载并常驻保活） -->
-                <ContentControl x:Name="TerminalViewHost" Visibility="Collapsed"/>
+                <Border x:Name="TerminalViewWrap"
+                        Visibility="Collapsed"
+                        Background="{Binding Source={x:Static s:Appearance.Instance}, Path=TerminalBgHex, Converter={StaticResource HexToBrush}}">
+                    <Border.RenderTransform>
+                        <TranslateTransform x:Name="TerminalViewTranslate"/>
+                    </Border.RenderTransform>
+                    <AdornerDecorator>
+                        <ContentControl x:Name="TerminalViewHost"/>
+                    </AdornerDecorator>
+                </Border>
 
                 <!-- View 2: 图表视图（首次访问懒加载并常驻保活） -->
-                <ContentControl x:Name="ChartViewHost" Visibility="Collapsed"/>
+                <Border x:Name="ChartViewWrap"
+                        Visibility="Collapsed"
+                        Background="{Binding Source={x:Static s:Appearance.Instance}, Path=ChartBgHex, Converter={StaticResource HexToBrush}}">
+                    <Border.RenderTransform>
+                        <TranslateTransform x:Name="ChartViewTranslate"/>
+                    </Border.RenderTransform>
+                    <AdornerDecorator>
+                        <ContentControl x:Name="ChartViewHost"/>
+                    </AdornerDecorator>
+                </Border>
 
                 <!-- View 3: 模板编辑器视图（首次访问懒加载并常驻保活） -->
-                <ContentControl x:Name="TemplateViewHost" Visibility="Collapsed"/>
+                <Border x:Name="TemplateViewWrap"
+                        Visibility="Collapsed"
+                        Background="{Binding Source={x:Static s:Appearance.Instance}, Path=TemplateBgHex, Converter={StaticResource HexToBrush}}">
+                    <Border.RenderTransform>
+                        <TranslateTransform x:Name="TemplateViewTranslate"/>
+                    </Border.RenderTransform>
+                    <AdornerDecorator>
+                        <ContentControl x:Name="TemplateViewHost"/>
+                    </AdornerDecorator>
+                </Border>
             </Grid>
         </Grid>
     </Border>

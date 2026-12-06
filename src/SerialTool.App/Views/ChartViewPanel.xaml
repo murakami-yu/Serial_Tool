@@ -256,6 +256,181 @@
                 </Setter.Value>
             </Setter>
         </Style>
+
+        <!-- 局部可编辑模板下拉框（Style A 扁平外观 + PART_EditableTextBox；全局 ComboBox 模板不含编辑框） -->
+        <Style x:Key="EditableTemplateComboStyle" TargetType="ComboBox">
+            <Setter Property="IsEditable" Value="True"/>
+            <Setter Property="IsTextSearchEnabled" Value="False"/>
+            <Setter Property="Background" Value="{DynamicResource SelBgBrush}"/>
+            <Setter Property="Foreground" Value="{DynamicResource TextBrush}"/>
+            <Setter Property="BorderBrush" Value="{DynamicResource ControlBorderBrush}"/>
+            <Setter Property="MinWidth" Value="0"/>
+            <Setter Property="MinHeight" Value="26"/>
+            <Setter Property="MaxDropDownHeight" Value="240"/>
+            <Setter Property="FocusVisualStyle" Value="{x:Null}"/>
+            <Setter Property="ctl:UiProps.CornerRadius" Value="8"/>
+            <Setter Property="ItemTemplate">
+                <Setter.Value>
+                    <DataTemplate>
+                        <TextBlock TextTrimming="CharacterEllipsis">
+                            <TextBlock.Style>
+                                <Style TargetType="TextBlock">
+                                    <Setter Property="Text" Value="{Binding}"/>
+                                    <Setter Property="Foreground" Value="{DynamicResource TextBrush}"/>
+                                    <Style.Triggers>
+                                        <DataTrigger Binding="{Binding}" Value="">
+                                            <Setter Property="Text" Value="任意模板"/>
+                                            <Setter Property="Foreground" Value="{DynamicResource MutedBrush}"/>
+                                        </DataTrigger>
+                                    </Style.Triggers>
+                                </Style>
+                            </TextBlock.Style>
+                        </TextBlock>
+                    </DataTemplate>
+                </Setter.Value>
+            </Setter>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="ComboBox">
+                        <Grid>
+                            <Border x:Name="Bd"
+                                    CornerRadius="{TemplateBinding ctl:UiProps.CornerRadius}"
+                                    Background="{TemplateBinding Background}"
+                                    BorderBrush="{TemplateBinding BorderBrush}"
+                                    BorderThickness="1"
+                                    SnapsToDevicePixels="True">
+                                <Grid>
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="*"/>
+                                        <ColumnDefinition Width="22"/>
+                                    </Grid.ColumnDefinitions>
+                                    <Grid Grid.Column="0" Margin="6,0,2,0" ClipToBounds="True">
+                                        <TextBlock Text="{TemplateBinding ctl:UiProps.Placeholder}"
+                                                   Foreground="{DynamicResource MutedBrush}"
+                                                   FontSize="{TemplateBinding FontSize}"
+                                                   VerticalAlignment="Center"
+                                                   Opacity="0.72"
+                                                   IsHitTestVisible="False"
+                                                   Visibility="{Binding Text, ElementName=PART_EditableTextBox, Converter={StaticResource NullOrEmptyToVis}}"/>
+                                        <TextBox x:Name="PART_EditableTextBox"
+                                                 Style="{x:Null}"
+                                                 Background="Transparent"
+                                                 BorderThickness="0"
+                                                 Padding="0"
+                                                 Margin="0"
+                                                 VerticalContentAlignment="Center"
+                                                 FontSize="{TemplateBinding FontSize}"
+                                                 Foreground="{TemplateBinding Foreground}"
+                                                 CaretBrush="{DynamicResource AccentBrush}"
+                                                 SelectionBrush="{DynamicResource AccentBrush}"
+                                                 FocusVisualStyle="{x:Null}"
+                                                 IsReadOnly="{TemplateBinding IsReadOnly}">
+                                            <TextBox.Template>
+                                                <ControlTemplate TargetType="TextBox">
+                                                    <ScrollViewer x:Name="PART_ContentHost"
+                                                                  Focusable="False"
+                                                                  VerticalAlignment="Center"
+                                                                  HorizontalScrollBarVisibility="Hidden"
+                                                                  VerticalScrollBarVisibility="Hidden"/>
+                                                </ControlTemplate>
+                                            </TextBox.Template>
+                                        </TextBox>
+                                    </Grid>
+                                    <ctl:LineIcon x:Name="Chevron" Grid.Column="1"
+                                                  Data="{StaticResource IcoChevronDown}"
+                                                  Size="11.5"
+                                                  StrokeThickness="1.8"
+                                                  Foreground="{DynamicResource MutedBrush}"
+                                                  HorizontalAlignment="Center"
+                                                  VerticalAlignment="Center"
+                                                  IsHitTestVisible="False"
+                                                  RenderTransformOrigin="0.5,0.5">
+                                        <ctl:LineIcon.RenderTransform>
+                                            <RotateTransform Angle="0"/>
+                                        </ctl:LineIcon.RenderTransform>
+                                    </ctl:LineIcon>
+                                    <ToggleButton Grid.Column="1"
+                                                  Focusable="False"
+                                                  ClickMode="Press"
+                                                  Cursor="Hand"
+                                                  Template="{StaticResource TransparentToggle}"
+                                                  IsChecked="{Binding IsDropDownOpen, Mode=TwoWay, RelativeSource={RelativeSource TemplatedParent}}"/>
+                                </Grid>
+                            </Border>
+                            <Popup x:Name="PART_Popup"
+                                   IsOpen="{TemplateBinding IsDropDownOpen}"
+                                   AllowsTransparency="True"
+                                   Placement="Bottom"
+                                   Focusable="False"
+                                   PopupAnimation="Fade">
+                                <Border CornerRadius="12"
+                                        Background="{DynamicResource PopBgBrush}"
+                                        BorderBrush="{DynamicResource BorderBrush}"
+                                        BorderThickness="1"
+                                        Margin="4,4,4,8" Padding="4"
+                                        MinWidth="{TemplateBinding ActualWidth}"
+                                        SnapsToDevicePixels="True">
+                                    <Border.Effect>
+                                        <DropShadowEffect Color="#000000" Opacity="0.16" BlurRadius="16" ShadowDepth="4"/>
+                                    </Border.Effect>
+                                    <Grid>
+                                        <TextBlock x:Name="EmptyHint" Text="（无可用模板）"
+                                                   Foreground="{DynamicResource MutedBrush}"
+                                                   Padding="10,6" Visibility="Collapsed"
+                                                   HorizontalAlignment="Center"/>
+                                        <ScrollViewer MaxHeight="{TemplateBinding MaxDropDownHeight}"
+                                                      SnapsToDevicePixels="True"
+                                                      VerticalScrollBarVisibility="Auto">
+                                            <StackPanel IsItemsHost="True"
+                                                        KeyboardNavigation.DirectionalNavigation="Contained"/>
+                                        </ScrollViewer>
+                                    </Grid>
+                                </Border>
+                            </Popup>
+                        </Grid>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="HasItems" Value="False">
+                                <Setter TargetName="EmptyHint" Property="Visibility" Value="Visible"/>
+                            </Trigger>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter TargetName="Bd" Property="BorderBrush" Value="{DynamicResource AccentBrush}"/>
+                                <Setter TargetName="Chevron" Property="Foreground" Value="{DynamicResource TextBrush}"/>
+                            </Trigger>
+                            <Trigger Property="IsKeyboardFocusWithin" Value="True">
+                                <Setter TargetName="Bd" Property="BorderBrush" Value="{DynamicResource AccentBrush}"/>
+                                <Setter TargetName="Bd" Property="BorderThickness" Value="1.4"/>
+                            </Trigger>
+                            <Trigger Property="IsDropDownOpen" Value="True">
+                                <Setter TargetName="Bd" Property="BorderBrush" Value="{DynamicResource AccentBrush}"/>
+                                <Setter TargetName="Bd" Property="BorderThickness" Value="1.4"/>
+                                <Setter TargetName="Chevron" Property="Foreground" Value="{DynamicResource AccentBrush}"/>
+                                <Trigger.EnterActions>
+                                    <BeginStoryboard>
+                                        <Storyboard>
+                                            <DoubleAnimation Storyboard.TargetName="Chevron"
+                                                             Storyboard.TargetProperty="(UIElement.RenderTransform).(RotateTransform.Angle)"
+                                                             To="180" Duration="0:0:0.15"/>
+                                        </Storyboard>
+                                    </BeginStoryboard>
+                                </Trigger.EnterActions>
+                                <Trigger.ExitActions>
+                                    <BeginStoryboard>
+                                        <Storyboard>
+                                            <DoubleAnimation Storyboard.TargetName="Chevron"
+                                                             Storyboard.TargetProperty="(UIElement.RenderTransform).(RotateTransform.Angle)"
+                                                             To="0" Duration="0:0:0.15"/>
+                                        </Storyboard>
+                                    </BeginStoryboard>
+                                </Trigger.ExitActions>
+                            </Trigger>
+                            <Trigger Property="IsEnabled" Value="False">
+                                <Setter Property="Opacity" Value="0.48"/>
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
     </UserControl.Resources>
 
     <Grid Background="{Binding Source={x:Static s:Appearance.Instance}, Path=ChartBgHex, Converter={StaticResource HexToBrush}}">
@@ -616,13 +791,30 @@
                 <Grid x:Name="FieldPane" Grid.Row="1" Visibility="Collapsed">
                     <Grid.RowDefinitions>
                         <RowDefinition Height="Auto"/>
+                        <RowDefinition Height="Auto"/>
                         <RowDefinition Height="*"/>
                         <RowDefinition Height="Auto"/>
                         <RowDefinition Height="142"/>
                     </Grid.RowDefinitions>
 
+                    <!-- 未开启帧解析时的琥珀提醒条（与自动应答面板一致，一键开启帧解析） -->
+                    <Border Grid.Row="0" Margin="12,8,12,0" CornerRadius="10" Padding="10,7"
+                            Background="#1FE08200" BorderBrush="{DynamicResource WarnBrush}" BorderThickness="0.8"
+                            Visibility="{Binding ParseEnabled, Converter={StaticResource InverseBoolToVis}}">
+                        <Grid>
+                            <StackPanel Orientation="Horizontal" VerticalAlignment="Center" HorizontalAlignment="Left">
+                                <ctl:LineIcon Data="{StaticResource IcoWarn}" Size="14.5" Foreground="{DynamicResource WarnBrush}" Margin="0,0,7,0"/>
+                                <TextBlock Text="字段曲线依赖「帧解析」校验后的完整帧" FontSize="12"
+                                           Foreground="{DynamicResource TextBrush}" VerticalAlignment="Center"/>
+                            </StackPanel>
+                            <Button Content="开启帧解析" Style="{StaticResource AgyEmphasisButton}"
+                                    Height="24" Padding="10,0" FontSize="11.5" HorizontalAlignment="Right"
+                                    Click="EnableParseFromChart_Click"/>
+                        </Grid>
+                    </Border>
+
                     <!-- 字段曲线工具栏（.c-bar） -->
-                    <Border Grid.Row="0"
+                    <Border Grid.Row="1"
                             BorderBrush="{DynamicResource SeparatorBrush}"
                             BorderThickness="0,0,0,1"
                             Padding="12,8"
@@ -729,7 +921,7 @@
                     </Border>
 
                     <!-- ScottPlot 字段曲线画布 -->
-                    <Grid Grid.Row="1" MinHeight="200" Background="Transparent" ClipToBounds="True">
+                    <Grid Grid.Row="2" MinHeight="200" Background="Transparent" ClipToBounds="True">
                         <sp:WpfPlot x:Name="FieldPlotCtl"
                                     Background="Transparent"
                                     PreviewMouseWheel="FieldPlot_PreviewMouseWheel"
@@ -741,7 +933,7 @@
                     </Grid>
 
                     <!-- 曲线配置子工具条（.pane-bar） -->
-                    <Border Grid.Row="2"
+                    <Border Grid.Row="3"
                             Height="38"
                             BorderBrush="{DynamicResource SeparatorBrush}"
                             BorderThickness="0,1,0,1"
@@ -761,6 +953,16 @@
                                     <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
                                         <ctl:LineIcon Data="{StaticResource IcoPlus}" Size="12" Margin="0,0,4,0"/>
                                         <TextBlock Text="添加" VerticalAlignment="Center"/>
+                                    </StackPanel>
+                                </Button>
+                                <Button Style="{StaticResource AgyPillButton}"
+                                        Height="26"
+                                        Margin="6,0,0,0"
+                                        ToolTip="从当前协议模板的数值载荷子字段一键导入曲线配置（按模板名与偏移去重）"
+                                        Command="{Binding ImportPlotsFromTemplatesCommand}">
+                                    <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                        <ctl:LineIcon Data="{StaticResource IcoTemplate}" Size="12" Margin="0,0,4,0"/>
+                                        <TextBlock Text="从模板导入" VerticalAlignment="Center"/>
                                     </StackPanel>
                                 </Button>
                                 <Button Style="{StaticResource AgyPillButton}"
@@ -786,7 +988,7 @@
                     </Border>
 
                     <!-- 曲线配置表格（Height=136 + 底边距） -->
-                    <Border Grid.Row="3" Padding="8,2,8,6">
+                    <Border Grid.Row="4" Padding="8,2,8,6">
                         <DataGrid ItemsSource="{Binding FieldPlots}"
                                   SelectedItem="{Binding SelectedPlot}"
                                   Height="136"
@@ -830,15 +1032,17 @@
                                     </DataGridTemplateColumn.CellTemplate>
                                 </DataGridTemplateColumn>
 
-                                <DataGridTemplateColumn Header="模板" Width="*" MinWidth="96">
+                                <DataGridTemplateColumn Header="模板" Width="*" MinWidth="112">
                                     <DataGridTemplateColumn.CellTemplate>
                                         <DataTemplate>
-                                            <TextBox Style="{StaticResource CompactTextBox}"
-                                                     Text="{Binding Template, UpdateSourceTrigger=PropertyChanged}"
-                                                     Foreground="{DynamicResource MutedBrush}"
-                                                     Margin="3,3"
-                                                     ctl:UiProps.Placeholder="任意模板"
-                                                     ToolTip="限定来源模板名，留空 = 任意模板"/>
+                                            <ComboBox Style="{StaticResource EditableTemplateComboStyle}"
+                                                      ItemsSource="{Binding DataContext.TemplateNameOptions, RelativeSource={RelativeSource AncestorType=UserControl}}"
+                                                      Text="{Binding Template, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}"
+                                                      ctl:UiProps.Placeholder="任意模板"
+                                                      FontSize="12"
+                                                      Margin="3,3"
+                                                      VerticalAlignment="Center"
+                                                      ToolTip="限定来源模板名（可下拉选择已有模板或手动输入，留空 = 任意模板）"/>
                                         </DataTemplate>
                                     </DataGridTemplateColumn.CellTemplate>
                                 </DataGridTemplateColumn>
@@ -897,8 +1101,22 @@
                                         <DataTemplate>
                                             <CheckBox Style="{StaticResource RoundedCheckBoxStyle}"
                                                       IsChecked="{Binding Signed, UpdateSourceTrigger=PropertyChanged}"
+                                                      IsEnabled="{Binding CanEditSigned}"
                                                       HorizontalAlignment="Center"
-                                                      VerticalAlignment="Center"/>
+                                                      VerticalAlignment="Center"
+                                                      ToolTip="整数有符号解析（勾选「浮点」时自动禁用）"/>
+                                        </DataTemplate>
+                                    </DataGridTemplateColumn.CellTemplate>
+                                </DataGridTemplateColumn>
+
+                                <DataGridTemplateColumn Header="浮点" Width="44" CanUserResize="False">
+                                    <DataGridTemplateColumn.CellTemplate>
+                                        <DataTemplate>
+                                            <CheckBox Style="{StaticResource RoundedCheckBoxStyle}"
+                                                      IsChecked="{Binding IsFloat, UpdateSourceTrigger=PropertyChanged}"
+                                                      HorizontalAlignment="Center"
+                                                      VerticalAlignment="Center"
+                                                      ToolTip="按 IEEE 754 单精度浮点（4B float）解析；勾选自动将宽度设为 4"/>
                                         </DataTemplate>
                                     </DataGridTemplateColumn.CellTemplate>
                                 </DataGridTemplateColumn>

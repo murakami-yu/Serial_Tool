@@ -50,6 +50,10 @@ public partial class FieldPlotViewModel : ObservableObject
     [ObservableProperty]
     private bool _signed;
 
+    /// <summary>是否按 IEEE 754 单精度浮点（32-bit float）解析；开启时自动将宽度设为 4 字节。</summary>
+    [ObservableProperty]
+    private bool _isFloat;
+
     /// <summary>物理量换算：y = raw × scale。</summary>
     [ObservableProperty]
     private double _scale = 1.0;
@@ -60,6 +64,11 @@ public partial class FieldPlotViewModel : ObservableObject
 
     /// <summary>宽度下拉选项（实例属性：DataGrid 行内 ComboBox 绑定）。</summary>
     public int[] WidthChoices { get; } = { 1, 2, 4 };
+
+    /// <summary>浮点模式固定为 IEEE 754 有符号格式，此时禁止编辑整数「符号」勾选框。</summary>
+    public bool CanEditSigned => !IsFloat;
+
+    private bool _syncingFloatWidth;
 
     /// <summary>运行时点集（解析线程写 / UI 线程读，需 owner 的 _plotLock；配置变更时清空）。</summary>
     public readonly List<PlotPt> Pts = new();
@@ -75,14 +84,41 @@ public partial class FieldPlotViewModel : ObservableObject
 
     public FieldPlotViewModel() => Snapshot = BuildSnapshot();
 
+    partial void OnIsFloatChanged(bool value)
+    {
+        OnPropertyChanged(nameof(CanEditSigned));
+        if (_syncingFloatWidth) return;
+        if (value && Width != 4)
+        {
+            _syncingFloatWidth = true;
+            try { Width = 4; }
+            finally { _syncingFloatWidth = false; }
+        }
+    }
+
+    partial void OnWidthChanged(int value)
+    {
+        if (_syncingFloatWidth) return;
+        if (value != 4 && IsFloat)
+        {
+            _syncingFloatWidth = true;
+            try { IsFloat = false; }
+            finally { _syncingFloatWidth = false; }
+        }
+    }
+
     protected override void OnPropertyChanged(System.ComponentModel.PropertyChangedEventArgs e)
     {
         base.OnPropertyChanged(e);
+        if (e.PropertyName == nameof(CanEditSigned))
+            return;
         if (e.PropertyName == nameof(ColorHex))
         {
             VisualChanged?.Invoke(this);
             return;
         }
+        if (_syncingFloatWidth)
+            return; // 联动修改 Width/IsFloat 过程中暂不重复触发配置变更，外层主属性变更会统一提交一次
         Snapshot = BuildSnapshot(); // 引用原子替换：读线程要么旧快照要么新快照，不撕裂
         ConfigChanged?.Invoke(this);
     }
@@ -97,6 +133,7 @@ public partial class FieldPlotViewModel : ObservableObject
         Width = Width,
         BigEndian = BigEndian,
         Signed = Signed,
+        IsFloat = IsFloat,
         Scale = Scale,
         Unit = Unit,
     };

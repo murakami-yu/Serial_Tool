@@ -8,12 +8,21 @@ namespace SerialTool.Backends.Rtt;
 public sealed record RttConfig(string Device, int SpeedKhz = 4000, int Interface = 0,
     int Channel = 0, uint? ControlBlockAddress = null, uint? SerialNumber = null, bool ResetTarget = true);
 
+/// <summary>RTT 探针扫描详细结果：明确区分 DLL 未加载/架构不兼容与无探针场景。</summary>
+public sealed record RttProbeScanResult(
+    IReadOnlyList<DeviceInfo> Probes,
+    bool DllLoaded,
+    string? DiagnosticMessage);
+
 /// <summary>SEGGER RTT 后端接口。</summary>
 public interface IRttBackend : IBusBackend
 {
     /// <summary>连接 J-Link 探针并启动 RTT。阻塞可达数秒（探针连接 + 控制块搜索），必须后台线程调用。
     /// 失败抛异常（消息可直接展示）。同一进程同时只支持一个 J-Link 连接。</summary>
     void Open(RttConfig cfg);
+
+    /// <summary>带诊断信息的 USB 探针扫描（区分 DLL 缺失/架构不兼容与未插探针）。</summary>
+    RttProbeScanResult ScanDetailed();
 }
 
 /// <summary>
@@ -65,14 +74,31 @@ public sealed class RttBackend : IRttBackend
 
     /// <summary>枚举 USB 上的 J-Link 探针。未装 J-Link 软件/无探针返回空列表（不抛）。
     /// 单探针时 UI 会把 S/N 预填进连接框；多探针按 S/N 选择。</summary>
-    public IReadOnlyList<DeviceInfo> Scan()
+    public IReadOnlyList<DeviceInfo> Scan() => ScanDetailed().Probes;
+
+    /// <summary>带诊断信息的 USB 探针扫描：精确区分缺少/32 位 J-Link DLL、DLL 已就绪但未插探针与已检测到探针。</summary>
+    public RttProbeScanResult ScanDetailed()
     {
-        if (!JLinkNative.TryLoad(out var jlink, out _))
-            return Array.Empty<DeviceInfo>();
+        if (!JLinkNative.TryLoad(out var jlink, out var err) || jlink is null)
+        {
+            var diag = string.IsNullOrWhiteSpace(err)
+                ? "未找到可用的 64 位 SEGGER J-Link DLL（请安装 J-Link 软件或将 JLink_x64.dll 放入程序目录）"
+                : err;
+            return new RttProbeScanResult(Array.Empty<DeviceInfo>(), DllLoaded: false, DiagnosticMessage: diag);
+        }
+
         List<uint> sns;
-        lock (jlink!.Gate)
+        lock (jlink.Gate)
             sns = jlink.EnumUsbSerialNumbers();
-        return sns.Select(sn => new DeviceInfo(sn.ToString(), $"J-Link S/N {sn}")).ToList();
+
+        var probes = sns.Select(sn => new DeviceInfo(sn.ToString(), $"J-Link S/N {sn}")).ToList();
+        var msg = probes.Count switch
+        {
+            0 => $"J-Link DLL {jlink.VersionString} 已就绪，但未检测到 USB 探针（请检查探针连接或驱动）",
+            1 => $"已检测到 {probes[0].DisplayName}（J-Link DLL {jlink.VersionString}）",
+            _ => $"已检测到 {probes.Count} 个 J-Link 探针（J-Link DLL {jlink.VersionString}）",
+        };
+        return new RttProbeScanResult(probes, DllLoaded: true, DiagnosticMessage: msg);
     }
 
     public void Open(RttConfig cfg)

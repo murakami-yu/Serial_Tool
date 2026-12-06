@@ -409,4 +409,24 @@ public class FrameTesterAndExtensionsTests
         Assert.Contains(badBoth.Segments, s => s.Kind == "addr" && s.IsError);
         Assert.Contains(badBoth.Segments, s => s.Kind == "checksum" && s.IsError);
     }
+
+    [Fact]
+    public void FormatSubFieldSummary_FormatsDecodedValuesAndSkipsInvalid()
+    {
+        var telemetry = FrameTemplate.DefaultPresets()[2]; // AA55 传感器遥测帧: temp/humi/vbat
+        var parsed = ParseStream(telemetry, H(telemetry.SampleHex));
+        Assert.Single(parsed);
+
+        var summary = FrameTester.FormatSubFieldSummary(telemetry, parsed[0]);
+        Assert.Equal("temp=25.31°C  humi=58.0%  vbat=3.710V", summary);
+
+        // 校验失败帧返回空串
+        var failed = parsed[0] with { Ok = false, Error = "校验错误" };
+        Assert.Equal(string.Empty, FrameTester.FormatSubFieldSummary(telemetry, failed));
+
+        // 无 SubFields 的模板返回空串
+        var noSub = FrameTemplate.Samples()[0];
+        var pNoSub = ParseStream(noSub, H(noSub.SampleHex));
+        Assert.Equal(string.Empty, FrameTester.FormatSubFieldSummary(noSub, pNoSub[0]));
+    }
 }

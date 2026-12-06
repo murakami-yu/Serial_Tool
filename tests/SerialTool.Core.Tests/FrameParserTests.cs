@@ -393,4 +393,175 @@ public class FrameParserTests
         var v2 = JsonSerializer.Serialize(FrameTemplate.Samples()[0]);
         Assert.Null(FrameTemplate.MigrateV1(JsonDocument.Parse(v2).RootElement));
     }
+
+    // ---------- 模板级超时分帧 + 帧尾坏帧重同步 + 定界模式一致性 + 头游标压缩 ----------
+
+    [Fact]
+    public void TimeoutMode_SingleParser_FlushesOnIdleAndInterFrameGap()
+    {
+        var t = new FrameTemplate
+        {
+            Name = "超时变长帧",
+            FramingMode = "timeout",
+            TimeoutMs = 20,
+            Header = "AA 55",
+            Checksum = "xor",
+            Fields =
+            {
+                new FrameField { Kind = "cmd", Size = 1 },
+                new FrameField { Kind = "data" },
+            },
+        };
+
+        var f1 = AppendCk(t, H("AA 55 01 11 22 33"));
+        var f2 = AppendCk(t, H("AA 55 02 99"));
+
+        var parser = new FrameParser(t);
+        var emitted = new List<ParsedFrame>();
+        parser.FrameEmitted += emitted.Add;
+
+        var t0 = new DateTime(2026, 1, 1, 0, 0, 0, DateTimeKind.Utc);
+        // 半包投喂，间隔 5ms (<20ms) 不结算
+        parser.Feed(f1[..4], t0);
+        parser.Feed(f1[4..], t0.AddMilliseconds(5));
+        Assert.Empty(emitted);
+
+        // 未到超时点不结算
+        parser.FlushTimeout(t0.AddMilliseconds(15));
+        Assert.Empty(emitted);
+
+        // 下包间隔 >= 20ms 到来时自动先结算前帧，再缓存后帧
+        parser.Feed(f2, t0.AddMilliseconds(30));
+        Assert.Single(emitted);
+        Assert.True(emitted[0].Ok);
+        Assert.Equal(2, emitted[0].CommandOffset);
+        Assert.Equal(3, emitted[0].PayloadOffset);
+        Assert.Equal(3, emitted[0].PayloadLength);
+
+        // FlushTimeout 结算第二帧
+        parser.FlushTimeout(t0.AddMilliseconds(55));
+        Assert.Equal(2, emitted.Count);
+        Assert.True(emitted[1].Ok);
+        Assert.Equal(1, emitted[1].PayloadLength);
+    }
+
+    [Fact]
+    public void TimeoutMode_MultiParser_MixedWithStreamingTemplate()
+    {
+        var streaming = FrameTemplate.Samples()[2]; // Modbus 读响应（帧头 01）
+        var timeout = new FrameTemplate
+        {
+            Name = "自定义超时帧",
+            FramingMode = "timeout",
+            TimeoutMs = 25,
+            Header = "BB 66",
+            Checksum = "sum8",
+            Fields =
+            {
+                new FrameField { Kind = "cmd", Size = 1 },
+                new FrameField { Kind = "data" },
+            },
+        };
+
+        var modbus = Frame(streaming, H("01 03 02 12 34"));
+        var custom = AppendCk(timeout, H("BB 66 07 AA BB CC"));
+
+        var parser = new MultiFrameParser(new[] { streaming, timeout });
+        var emitted = new List<ParsedFrame>();
+        parser.FrameEmitted += emitted.Add;
+
+        var t0 = new DateTime(2026, 1, 1, 0, 0, 0, DateTimeKind.Utc);
+        parser.Feed(modbus, t0);
+        Assert.Single(emitted);
+        Assert.Equal(streaming.Name, emitted[0].TemplateName);
+
+        parser.Feed(custom, t0.AddMilliseconds(5));
+        Assert.Single(emitted); // 等待超时
+
+        parser.FlushTimeout(t0.AddMilliseconds(35));
+        Assert.Equal(2, emitted.Count);
+        Assert.True(emitted[1].Ok);
+        Assert.Equal(timeout.Name, emitted[1].TemplateName);
+        Assert.Equal(3, emitted[1].PayloadLength);
+    }
+
+    [Fact]
+    public void FooterScan_BadChecksumFollowedByGoodFrame_ResyncsImmediately()
+    {
+        var t = FrameTemplate.Samples()[3]; // EA [fixed2] [cmd1] data CRC ED
+        var bad = Frame(t, H("EA 01 02 05 11 22"));
+        bad[^2] ^= 0xFF; // 破坏 CRC
+        var good = Frame(t, H("EA 01 02 06 33 44 55"));
+
+        var f = Run(t, bad.Concat(good).ToArray());
+        Assert.Equal(2, f.Count);
+        Assert.False(f[0].Ok);
+        Assert.Contains("校验错误", f[0].Error);
+        Assert.True(f[1].Ok);
+        Assert.Equal(3, f[1].PayloadLength);
+    }
+
+    [Fact]
+    public void FooterScan_MissingFooterExceedingMaxFrameLength_DoesNotStall()
+    {
+        var t = FrameTemplate.Samples()[3];
+        t.MaxFrameLength = 32;
+        var truncated = new byte[40];
+        truncated[0] = 0xEA; // 假帧头/丢帧尾，后续无 ED
+        for (var i = 1; i < truncated.Length; i++) truncated[i] = 0x10;
+
+        var good = Frame(t, H("EA 01 02 05 77 88"));
+        var f = Run(t, truncated.Concat(good).ToArray());
+        Assert.Single(f);
+        Assert.True(f[0].Ok);
+        Assert.Equal(2, f[0].PayloadLength);
+    }
+
+    [Fact]
+    public void FixedMode_WithStrayLengthField_HonorsFixedSizeInParserAndTester()
+    {
+        // 旧 JSON 切换为 fixed 后残留 length 段：解析器与测试台行为须 100% 一致
+        var t = new FrameTemplate
+        {
+            Name = "定长残留长度段",
+            FramingMode = "fixed",
+            Header = "AA",
+            Checksum = "xor",
+            Fields =
+            {
+                new FrameField { Kind = "length", Size = 1 }, // 字节值 0x99 不应被当做长度
+                new FrameField { Kind = "data", DataFixedSize = 2 },
+            },
+        };
+
+        var body = H("AA 99 11 22");
+        var frame = AppendCk(t, body);
+
+        var testRes = FrameTester.Test(t, Hex.Encode(frame));
+        Assert.True(testRes.Ok, testRes.Error);
+
+        var parsed = Run(t, frame);
+        Assert.Single(parsed);
+        Assert.True(parsed[0].Ok);
+        Assert.Equal(2, parsed[0].PayloadLength);
+    }
+
+    [Fact]
+    public void HeadCursorCompaction_HeavyLeadingNoise_PreservesExactDropCount()
+    {
+        var t = FrameTemplate.Samples()[2];
+        var noise = new byte[5000];
+        Array.Fill(noise, (byte)0xEE); // 不含帧头 0x01
+        var good = Frame(t, H("01 03 02 55 AA"));
+
+        var parser = new FrameParser(t);
+        var frames = new List<ParsedFrame>();
+        parser.FrameEmitted += frames.Add;
+        parser.Feed(noise);
+        parser.Feed(good);
+
+        Assert.Single(frames);
+        Assert.True(frames[0].Ok);
+        Assert.Equal(5000, parser.DroppedBytes);
+    }
 }

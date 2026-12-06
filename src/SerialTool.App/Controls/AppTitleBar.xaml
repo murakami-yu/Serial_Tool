@@ -35,6 +35,45 @@
                 </Setter.Value>
             </Setter>
         </Style>
+
+        <!-- 非调试视图时的紧凑主连接 / 日志录制指示胶囊 -->
+        <Style x:Key="CrossViewLinkPillStyle" TargetType="Button">
+            <Setter Property="Height" Value="26"/>
+            <Setter Property="MinWidth" Value="0"/>
+            <Setter Property="MinHeight" Value="26"/>
+            <Setter Property="Padding" Value="9,0"/>
+            <Setter Property="Background" Value="{DynamicResource FillBrush}"/>
+            <Setter Property="Foreground" Value="{DynamicResource TextBrush}"/>
+            <Setter Property="BorderBrush" Value="{DynamicResource SeparatorBrush}"/>
+            <Setter Property="BorderThickness" Value="1"/>
+            <Setter Property="Cursor" Value="Hand"/>
+            <Setter Property="FocusVisualStyle" Value="{x:Null}"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="Button">
+                        <Border x:Name="Bd"
+                                CornerRadius="13"
+                                Background="{TemplateBinding Background}"
+                                BorderBrush="{TemplateBinding BorderBrush}"
+                                BorderThickness="{TemplateBinding BorderThickness}"
+                                Padding="{TemplateBinding Padding}"
+                                SnapsToDevicePixels="True">
+                            <ContentPresenter HorizontalAlignment="Center"
+                                              VerticalAlignment="Center"/>
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter TargetName="Bd" Property="Background" Value="{DynamicResource TintBgBrush}"/>
+                                <Setter TargetName="Bd" Property="BorderBrush" Value="{DynamicResource AccentBrush}"/>
+                            </Trigger>
+                            <Trigger Property="IsPressed" Value="True">
+                                <Setter TargetName="Bd" Property="Opacity" Value="0.82"/>
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
     </UserControl.Resources>
 
     <Border Background="{DynamicResource BarBgBrush}"
@@ -77,26 +116,117 @@
                            VerticalAlignment="Center"/>
             </StackPanel>
 
-            <!-- 正中（绝对 50% 居中覆盖，绝不随左右控件宽度偏移）：对称两字四窗切换器 -->
+            <!-- 正中（绝对 50% 居中覆盖，绝不随左右控件宽度偏移）：紧凑对称两字四窗切换器（高 29.5px，上下各留 6.75px 呼吸空间） -->
             <ctl:SegmentedControl x:Name="WinSwitcher"
                                   HorizontalAlignment="Center"
                                   VerticalAlignment="Center"
+                                  Compact="True"
                                   UniformWidth="True"
-                                  ItemMinWidth="76"
-                                  ItemPadding="14,0"
-                                  CornerRadius="11"
+                                  ItemMinWidth="68"
+                                  ItemPadding="11,0"
+                                  CornerRadius="10"
                                   shell:WindowChrome.IsHitTestVisibleInChrome="True"/>
 
-            <!-- 右侧：扩展区（如主窗「发送工具」） + 常驻调色盘按钮 + 窗口控制按钮 -->
+            <!-- 右侧：跨视图主连接指示胶囊 + 扩展区（主窗「发送工具」及后台任务微角标） + 常驻调色盘按钮 + 窗口控制按钮 -->
             <StackPanel Orientation="Horizontal"
                         HorizontalAlignment="Right"
                         VerticalAlignment="Center"
                         shell:WindowChrome.IsHitTestVisibleInChrome="True">
-                <ContentPresenter x:Name="ExtraHost"
-                                  Content="{Binding ExtraContent, RelativeSource={RelativeSource AncestorType=ctl:AppTitleBar}}"
-                                  Visibility="{Binding ShowExtraContent, RelativeSource={RelativeSource AncestorType=ctl:AppTitleBar}, Converter={StaticResource BoolToVis}}"
-                                  VerticalAlignment="Center"
-                                  Margin="0,0,6,0"/>
+                <!-- 仅非调试视图且主连接已打开或日志录制中显示，点击直达「调试」视图 -->
+                <Button x:Name="CrossViewLinkBtn"
+                        MaxWidth="196"
+                        Margin="0,0,6,0"
+                        VerticalAlignment="Center"
+                        ToolTip="点击切回「调试」主视图查看连接与日志状态"
+                        Click="CrossViewLinkBtn_Click">
+                    <Button.Style>
+                        <Style TargetType="Button" BasedOn="{StaticResource CrossViewLinkPillStyle}">
+                            <Setter Property="Visibility" Value="Collapsed"/>
+                            <Style.Triggers>
+                                <MultiDataTrigger>
+                                    <MultiDataTrigger.Conditions>
+                                        <Condition Binding="{Binding IsNotDebugView, RelativeSource={RelativeSource AncestorType=ctl:AppTitleBar}}" Value="True"/>
+                                        <Condition Binding="{Binding IsPortOpen}" Value="True"/>
+                                    </MultiDataTrigger.Conditions>
+                                    <Setter Property="Visibility" Value="Visible"/>
+                                </MultiDataTrigger>
+                                <MultiDataTrigger>
+                                    <MultiDataTrigger.Conditions>
+                                        <Condition Binding="{Binding IsNotDebugView, RelativeSource={RelativeSource AncestorType=ctl:AppTitleBar}}" Value="True"/>
+                                        <Condition Binding="{Binding LogEnabled}" Value="True"/>
+                                    </MultiDataTrigger.Conditions>
+                                    <Setter Property="Visibility" Value="Visible"/>
+                                </MultiDataTrigger>
+                            </Style.Triggers>
+                        </Style>
+                    </Button.Style>
+                    <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                        <Border Width="7" Height="7" CornerRadius="3.5"
+                                Background="{DynamicResource OkBrush}"
+                                VerticalAlignment="Center"
+                                Margin="0,0,5,0"
+                                Visibility="{Binding IsPortOpen, Converter={StaticResource BoolToVis}}"/>
+                        <TextBlock Text="{Binding MainLinkBadgeText}"
+                                   FontSize="11.5"
+                                   FontWeight="Medium"
+                                   Foreground="{DynamicResource TextBrush}"
+                                   MaxWidth="128"
+                                   TextTrimming="CharacterEllipsis"
+                                   VerticalAlignment="Center"
+                                   Visibility="{Binding MainLinkBadgeText, Converter={StaticResource StringNotEmptyToVis}}"/>
+                        <StackPanel Orientation="Horizontal"
+                                    VerticalAlignment="Center"
+                                    Margin="6,0,0,0"
+                                    Visibility="{Binding LogEnabled, Converter={StaticResource BoolToVis}}">
+                            <Border Width="6.5" Height="6.5" CornerRadius="3.25"
+                                    Background="{DynamicResource DangerBrush}"
+                                    VerticalAlignment="Center"
+                                    Margin="0,0,3,0"/>
+                            <TextBlock Text="REC"
+                                       FontSize="10"
+                                       FontWeight="SemiBold"
+                                       Foreground="{DynamicResource DangerBrush}"
+                                       VerticalAlignment="Center"/>
+                        </StackPanel>
+                    </StackPanel>
+                </Button>
+
+                <!-- 扩展区（「发送工具」开关）+ 收起态后台任务运行微角标 -->
+                <Grid Visibility="{Binding ShowExtraContent, RelativeSource={RelativeSource AncestorType=ctl:AppTitleBar}, Converter={StaticResource BoolToVis}}"
+                      VerticalAlignment="Center"
+                      Margin="0,0,6,0">
+                    <ContentPresenter x:Name="ExtraHost"
+                                      Content="{Binding ExtraContent, RelativeSource={RelativeSource AncestorType=ctl:AppTitleBar}}"
+                                      VerticalAlignment="Center"/>
+                    <Border x:Name="BgActivityBadge"
+                            HorizontalAlignment="Right"
+                            VerticalAlignment="Top"
+                            Margin="0,-2,-2,0"
+                            Width="10" Height="10"
+                            CornerRadius="5"
+                            Background="{DynamicResource AccentBrush}"
+                            BorderBrush="{DynamicResource BarBgBrush}"
+                            BorderThickness="1.5"
+                            Cursor="Hand"
+                            ToolTip="{Binding BackgroundActivityTooltip}"
+                            MouseLeftButtonUp="BgActivityBadge_MouseLeftButtonUp"
+                            SnapsToDevicePixels="True">
+                        <Border.Style>
+                            <Style TargetType="Border">
+                                <Setter Property="Visibility" Value="Collapsed"/>
+                                <Style.Triggers>
+                                    <MultiDataTrigger>
+                                        <MultiDataTrigger.Conditions>
+                                            <Condition Binding="{Binding ShowFramesPanel}" Value="False"/>
+                                            <Condition Binding="{Binding HasBackgroundActivity}" Value="True"/>
+                                        </MultiDataTrigger.Conditions>
+                                        <Setter Property="Visibility" Value="Visible"/>
+                                    </MultiDataTrigger>
+                                </Style.Triggers>
+                            </Style>
+                        </Border.Style>
+                    </Border>
+                </Grid>
 
                 <Button x:Name="PaletteBtn"
                         Style="{StaticResource BorderlessIconButton}"

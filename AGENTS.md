@@ -30,4 +30,4 @@
 - **dotnet CLI 路径**：本机 `dotnet` 位于 `C:\Program Files\dotnet\dotnet.exe`（部分 shell 默认 `PATH` 未包含时需显式调用；`scripts/publish.ps1` 已内置自动探测）。
 - **PowerShell 5.1 中文编码**：Windows PowerShell 5.1 的 `Set-Content` / `Out-File` / 重定向默认采用系统 ANSI（GBK），写中文或生成发布说明文件时务必使用支持 UTF-8 的编辑工具或 `[System.IO.File]::WriteAllText(..., [System.Text.UTF8Encoding]::new($false))`，严防中文乱码。
 - **WPF 禁止裁剪**：WPF 不支持 `PublishTrimmed`（开启会导致单文件 exe 启动崩溃），保持 `scripts/publish.ps1` 默认自包含压缩配置，切勿开启裁剪。
-- **验证安全**：启动自检程序前备份并在结束后恢复 `Config/`，禁止强杀用户自行打开的 `SerialTool.App.exe` 进程。
+- **验证与迭代热更新**：启动自动化自检前备份并在结束后恢复 `Config/`；构建新版时若检测到用户正在运行旧版 `SerialTool.App.exe`，直接平滑关闭旧版（超时再结束进程），构建完成后自动重新启动新版。

@@ -30,12 +30,16 @@ public partial class MainWindow : Window
     private const double SidebarIconFillExpandedOpacity = 0.24;
     private const double SidebarGapWidth = 2;
     private const double SplitterWidth = 6;
-    private const double CenterColumnMinWidth = 420;
+    private const double CenterColumnMinWidth = 360;
     private const double ToolsPanelMinWidth = 404;
     private const double DefaultToolsPanelWidth = 444;
     private const double ToolsColumnSafety = 2;
+    private const double NarrowLayoutThreshold = 1120;
 
     private double _toolsPanelWidth = DefaultToolsPanelWidth;
+    private bool _autoAdjustingPanels;
+    private bool _restoringGeometry;
+    private string? _pendingScrollCardTag;
     private bool _isDraggingToolsResize;
     private bool _isToolsResizeLoopActive;
     private bool _isAnimatingToolsResize;
@@ -166,6 +170,22 @@ public partial class MainWindow : Window
     private bool _isAnimatingSidebar;
     private int _sidebarAnimVersion;
 
+    private static readonly DependencyProperty SidebarScrollAnimOffsetProperty =
+        DependencyProperty.Register(nameof(SidebarScrollAnimOffset), typeof(double), typeof(MainWindow),
+            new PropertyMetadata(0.0, OnSidebarScrollAnimOffsetChanged));
+
+    private double SidebarScrollAnimOffset
+    {
+        get => (double)GetValue(SidebarScrollAnimOffsetProperty);
+        set => SetValue(SidebarScrollAnimOffsetProperty, value);
+    }
+
+    private static void OnSidebarScrollAnimOffsetChanged(DependencyObject d, DependencyPropertyChangedEventArgs e)
+    {
+        if (d is MainWindow win && win.SidebarScroll is not null)
+            win.SidebarScroll.ScrollToVerticalOffset((double)e.NewValue);
+    }
+
     private readonly Dictionary<string, Border> _cardMap;
     private readonly Dictionary<string, Button> _railBtnMap;
 
@@ -263,16 +283,27 @@ public partial class MainWindow : Window
 
         if (DataContext is MainViewModel vm)
         {
+            RestoreWindowGeometry(vm);
             vm.RxRendered += OnRxRendered;
             vm.HostKeyChallenge += OnHostKeyChallenge;
             vm.PropertyChanged += OnVmPropertyChanged;
             vm.TemplatesChanged += OnTemplatesChanged;
             vm.Templates.CollectionChanged += OnTemplatesCollectionChanged;
             vm.CaptureRxText = () => new TextRange(RxOutput.Document.ContentStart, RxOutput.Document.ContentEnd).Text;
+            SyncTxLineEndingImmediate(!vm.TxHexMode);
+            SyncConnFormImmediate(vm.ConnTypeIndex);
+            SyncSshAuthFormImmediate(vm.SshAuthIndex);
         }
 
         WindowCoordinator.Instance.ActiveViewChanged += OnActiveViewChanged;
         Appearance.Instance.PropertyChanged += OnAppearancePropertyChanged;
+
+        Closing += (_, _) =>
+        {
+            // Closing 时 Win32 HWND 尚存活，Window.RestoreBounds 可读取最大化/最小化前的精确正常矩形
+            if (DataContext is MainViewModel vmClosing)
+                PersistWindowGeometry(vmClosing);
+        };
 
         Closed += (_, _) =>
         {
@@ -283,6 +314,7 @@ public partial class MainWindow : Window
                 _wndHwndSource = null;
             }
             TxHistoryPopup.IsOpen = false;
+            RxFilterHelpPopup.IsOpen = false;
             StopToolsResizeLoop(finalize: false);
             WindowCoordinator.Instance.ActiveViewChanged -= OnActiveViewChanged;
             Appearance.Instance.PropertyChanged -= OnAppearancePropertyChanged;
@@ -340,11 +372,14 @@ public partial class MainWindow : Window
                 var targetW = SnapWidth(ClampToolsWidth(_dragTargetToolsW));
                 _toolsPanelWidth = targetW;
                 AnimateToolsResizeTo(targetW, durationMs: 160);
+                if (DataContext is MainViewModel vmResize)
+                    PersistWindowGeometry(vmResize);
             }
         };
 
         Dispatcher.BeginInvoke(() =>
         {
+            UpdateDynamicMinWidth();
             ApplySidebarCollapsedStateImmediate();
             ApplySidebarCardOrder();
             RebuildParseChips();
@@ -353,6 +388,9 @@ public partial class MainWindow : Window
                 SyncPinsCardImmediate(vm.IsSerial);
                 SyncCollapsibleCardImmediate(_parseCardState, ParseBodyClip, ParseBodyContent, ParseBodyTranslate, vm.ParseEnabled);
                 SyncCollapsibleCardImmediate(_logCardState, LogBodyClip, LogBodyContent, LogBodyTranslate, vm.LogEnabled);
+                SyncTxLineEndingImmediate(!vm.TxHexMode);
+                SyncConnFormImmediate(vm.ConnTypeIndex);
+                SyncSshAuthFormImmediate(vm.SshAuthIndex);
             }
             ApplyToolsPanelStateImmediate();
             UpdateMultiFramesMaxHeight();
@@ -360,7 +398,231 @@ public partial class MainWindow : Window
         }, DispatcherPriority.Loaded);
     }
 
+    // ==================== 窗口与关键面板几何恢复/持久化 + 动态 MinWidth ====================
+
+    private void RestoreWindowGeometry(MainViewModel vm)
+    {
+        var g = vm.SavedWindowGeometry;
+        _restoringGeometry = true;
+        try
+        {
+            if (g.ToolsPanelWidth is { } tw && double.IsFinite(tw) && tw >= ToolsPanelMinWidth)
+                _toolsPanelWidth = Math.Clamp(tw, ToolsPanelMinWidth, 900);
+
+            if (g.ComposerHeight is { } ch && double.IsFinite(ch) && ch >= 136)
+                ComposerRowDef.Height = new GridLength(Math.Clamp(ch, 136, 380));
+
+            if (g.MultiFrameContentWeight is { } cw && g.MultiFrameNoteWeight is { } nw &&
+                double.IsFinite(cw) && double.IsFinite(nw) && cw >= 0.1 && nw >= 0.1)
+            {
+                MultiFrameContentColWidth = new GridLength(cw, GridUnitType.Star);
+                MultiFrameNoteColWidth = new GridLength(nw, GridUnitType.Star);
+            }
+
+            var maxW = Math.Max(1040.0, SystemParameters.VirtualScreenWidth);
+            var maxH = Math.Max(640.0, SystemParameters.VirtualScreenHeight);
+            var targetW = g.WindowWidth is { } sw && double.IsFinite(sw) ? Math.Clamp(sw, 680.0, maxW) : Width;
+            var targetH = g.WindowHeight is { } sh && double.IsFinite(sh) ? Math.Clamp(sh, MinHeight, maxH) : Height;
+
+            // 若恢复的窗口宽 < 1120 且左右栏双开，启动前自动收起左栏为窄轨，支持 960px 半屏启动零裁切
+            if (targetW < NarrowLayoutThreshold && !vm.SidebarCollapsed && vm.ShowFramesPanel)
+            {
+                _autoAdjustingPanels = true;
+                try { vm.SidebarCollapsed = true; }
+                finally { _autoAdjustingPanels = false; }
+            }
+
+            UpdateDynamicMinWidth();
+            targetW = Math.Max(targetW, MinWidth);
+
+            if (g.WindowLeft is { } sl && g.WindowTop is { } st &&
+                IsWindowRectVisibleOnAnyMonitor(sl, st, targetW, targetH))
+            {
+                WindowStartupLocation = WindowStartupLocation.Manual;
+                Left = sl;
+                Top = st;
+                Width = targetW;
+                Height = targetH;
+            }
+            else if (g.WindowWidth.HasValue && g.WindowHeight.HasValue)
+            {
+                WindowStartupLocation = WindowStartupLocation.CenterScreen;
+                Width = Math.Min(targetW, Math.Max(MinWidth, SystemParameters.WorkArea.Width));
+                Height = Math.Min(targetH, Math.Max(MinHeight, SystemParameters.WorkArea.Height));
+            }
+
+            if (g.WindowMaximized)
+                WindowState = WindowState.Maximized;
+        }
+        finally
+        {
+            _restoringGeometry = false;
+        }
+    }
+
+    private void PersistWindowGeometry(MainViewModel vm)
+    {
+        var isMax = WindowState == WindowState.Maximized;
+        var bounds = WindowState == WindowState.Normal
+            ? new Rect(Left, Top, Width, Height)
+            : RestoreBounds;
+        var hasValidBounds = !bounds.IsEmpty
+                             && double.IsFinite(bounds.Left) && double.IsFinite(bounds.Top)
+                             && bounds.Left > -20000 && bounds.Top > -20000
+                             && bounds.Width >= 400 && bounds.Height >= 300;
+        if (!hasValidBounds && WindowState == WindowState.Normal)
+        {
+            bounds = new Rect(
+                Left, Top,
+                ActualWidth > 0 ? ActualWidth : Width,
+                ActualHeight > 0 ? ActualHeight : Height);
+            hasValidBounds = double.IsFinite(bounds.Left) && double.IsFinite(bounds.Top)
+                             && bounds.Left > -20000 && bounds.Top > -20000
+                             && bounds.Width >= 400 && bounds.Height >= 300;
+        }
+
+        var toolsW = !_isAnimatingToolsPanel && vm.ShowFramesPanel &&
+                     ToolsColDef.Width.IsAbsolute && ToolsColDef.Width.Value >= ToolsPanelMinWidth
+            ? ToolsColDef.Width.Value
+            : _toolsPanelWidth;
+
+        var composerH = ComposerRowDef.Height.IsAbsolute
+            ? ComposerRowDef.Height.Value
+            : (ComposerRowDef.ActualHeight > 1 ? ComposerRowDef.ActualHeight : 168.0);
+        composerH = Math.Clamp(composerH, 136, 380);
+
+        vm.SaveWindowGeometry(
+            hasValidBounds ? bounds.Left : double.NaN,
+            hasValidBounds ? bounds.Top : double.NaN,
+            hasValidBounds ? bounds.Width : double.NaN,
+            hasValidBounds ? bounds.Height : double.NaN,
+            isMax,
+            toolsW, composerH,
+            MultiFrameContentColWidth.Value, MultiFrameNoteColWidth.Value);
+    }
+
+    private void UpdateDynamicMinWidth()
+    {
+        if (DataContext is not MainViewModel vm) return;
+        var leftOpen = !vm.SidebarCollapsed;
+        var rightOpen = vm.ShowFramesPanel;
+        var targetMin = (leftOpen, rightOpen) switch
+        {
+            (true, true) => 1040.0,
+            (false, false) => 680.0,
+            _ => 860.0,
+        };
+        if (Math.Abs(MinWidth - targetMin) >= 0.5)
+            MinWidth = targetMin;
+    }
+
+    private static double GetSystemDpiScale()
+    {
+        try
+        {
+            var dpi = GetDpiForSystem();
+            if (dpi >= 96) return dpi / 96.0;
+        }
+        catch { /* 旧系统兜底 */ }
+        return 1.0;
+    }
+
+    private static bool IsWindowRectVisibleOnAnyMonitor(double leftDip, double topDip, double widthDip, double heightDip)
+    {
+        if (!double.IsFinite(leftDip) || !double.IsFinite(topDip) ||
+            !double.IsFinite(widthDip) || !double.IsFinite(heightDip) ||
+            widthDip < 400 || heightDip < 300)
+            return false;
+
+        // 1. VirtualScreen DIP 边界校验
+        var vLeft = SystemParameters.VirtualScreenLeft;
+        var vTop = SystemParameters.VirtualScreenTop;
+        var vRight = vLeft + SystemParameters.VirtualScreenWidth;
+        var vBottom = vTop + SystemParameters.VirtualScreenHeight;
+        var dipOverlapW = Math.Min(leftDip + widthDip, vRight) - Math.Max(leftDip, vLeft);
+        var dipOverlapH = Math.Min(topDip + heightDip, vBottom) - Math.Max(topDip, vTop);
+        if (dipOverlapW < 120 || dipOverlapH < 60)
+            return false;
+
+        // 2. Win32 MonitorFromRect + GetMonitorInfo 校验（防副屏拔出或异形屏空洞导致窗体离屏丢失）
+        var scale = GetSystemDpiScale();
+        var rc = new RECT
+        {
+            Left = (int)Math.Round(leftDip * scale),
+            Top = (int)Math.Round(topDip * scale),
+            Right = (int)Math.Round((leftDip + widthDip) * scale),
+            Bottom = (int)Math.Round((topDip + heightDip) * scale),
+        };
+        var hMon = MonitorFromRect(ref rc, MONITOR_DEFAULTTONULL);
+        if (hMon == IntPtr.Zero) return false;
+
+        var mi = new MONITORINFO { cbSize = Marshal.SizeOf<MONITORINFO>() };
+        if (!GetMonitorInfo(hMon, ref mi)) return true;
+
+        var overlapX = Math.Min(rc.Right, mi.rcWork.Right) - Math.Max(rc.Left, mi.rcWork.Left);
+        var titleVisible = rc.Top >= mi.rcWork.Top - (int)Math.Round(12 * scale)
+                           && rc.Top <= mi.rcWork.Bottom - (int)Math.Round(44 * scale);
+        return overlapX >= (int)Math.Round(120 * scale) && titleVisible;
+    }
+
+    private void ComposerSplitter_DragCompleted(object sender, DragCompletedEventArgs e)
+    {
+        if (DataContext is MainViewModel vm)
+            PersistWindowGeometry(vm);
+    }
+
     // ==================== 单窗四视图原地切换（零新窗口） ====================
+
+    private AppWindowKind? _displayedView;
+    private int _viewAnimVersion;
+
+    private (FrameworkElement Host, TranslateTransform Translate) GetViewSlot(AppWindowKind view) => view switch
+    {
+        AppWindowKind.Terminal => (TerminalViewWrap, TerminalViewTranslate),
+        AppWindowKind.Chart => (ChartViewWrap, ChartViewTranslate),
+        AppWindowKind.Template => (TemplateViewWrap, TemplateViewTranslate),
+        _ => (DebugViewHost, DebugViewTranslate),
+    };
+
+    private static int GetViewOrder(AppWindowKind view) => view switch
+    {
+        AppWindowKind.Debug => 0,
+        AppWindowKind.Terminal => 1,
+        AppWindowKind.Chart => 2,
+        AppWindowKind.Template => 3,
+        _ => 0,
+    };
+
+    private void ClearViewAnimation(FrameworkElement host, TranslateTransform tr)
+    {
+        host.BeginAnimation(OpacityProperty, null);
+        tr.BeginAnimation(TranslateTransform.XProperty, null);
+    }
+
+    private void EnsureViewPanelCreated(AppWindowKind view, MainViewModel vm, out bool newlyCreated)
+    {
+        newlyCreated = false;
+        switch (view)
+        {
+            case AppWindowKind.Terminal when _terminalPanel is null:
+                _terminalPanel = new TerminalViewPanel(vm);
+                TerminalViewHost.Content = _terminalPanel;
+                newlyCreated = true;
+                break;
+
+            case AppWindowKind.Chart when _chartPanel is null:
+                _chartPanel = new ChartViewPanel(vm);
+                ChartViewHost.Content = _chartPanel;
+                newlyCreated = true;
+                break;
+
+            case AppWindowKind.Template when _templatePanel is null:
+                _templatePanel = new TemplateViewPanel(vm);
+                TemplateViewHost.Content = _templatePanel;
+                newlyCreated = true;
+                break;
+        }
+    }
 
     private void OnActiveViewChanged(AppWindowKind view)
         => Dispatcher.InvokeAsync(() => SwitchActiveView(view));
@@ -373,6 +635,7 @@ public partial class MainWindow : Window
         {
             RxColorPop.Close();
             TxHistoryPopup.IsOpen = false;
+            RxFilterHelpPopup.IsOpen = false;
             if (_isDraggingToolsResize || _isToolsResizeLoopActive || _isAnimatingToolsResize)
             {
                 _isDraggingToolsResize = false;
@@ -384,32 +647,126 @@ public partial class MainWindow : Window
                 ApplySidebarCollapsedStateImmediate();
         }
 
-        switch (view)
-        {
-            case AppWindowKind.Terminal when _terminalPanel is null:
-                _terminalPanel = new TerminalViewPanel(vm);
-                TerminalViewHost.Content = _terminalPanel;
-                break;
+        EnsureViewPanelCreated(view, vm, out var newlyCreated);
 
-            case AppWindowKind.Chart when _chartPanel is null:
-                _chartPanel = new ChartViewPanel(vm);
-                ChartViewHost.Content = _chartPanel;
-                break;
-
-            case AppWindowKind.Template when _templatePanel is null:
-                _templatePanel = new TemplateViewPanel(vm);
-                TemplateViewHost.Content = _templatePanel;
-                break;
-        }
-
-        DebugViewHost.Visibility = view == AppWindowKind.Debug ? Visibility.Visible : Visibility.Collapsed;
-        TerminalViewHost.Visibility = view == AppWindowKind.Terminal ? Visibility.Visible : Visibility.Collapsed;
-        ChartViewHost.Visibility = view == AppWindowKind.Chart ? Visibility.Visible : Visibility.Collapsed;
-        TemplateViewHost.Visibility = view == AppWindowKind.Template ? Visibility.Visible : Visibility.Collapsed;
+        // 离开图表视图时兜底关闭按需波形实时编码
+        if (view != AppWindowKind.Chart)
+            vm.IsWaveViewActive = false;
 
         // 「发送工具」按钮仅在调试视图显示
         TitleBar.ShowExtraContent = view == AppWindowKind.Debug;
         ApplyActiveViewBackground(view);
+
+        var prevView = _displayedView;
+        _displayedView = view;
+        var version = ++_viewAnimVersion;
+
+        var canAnimate = IsLoaded
+            && prevView is AppWindowKind prev
+            && prev != view
+            && ViewHostGrid.ActualWidth > 40;
+
+        if (!canAnimate)
+        {
+            foreach (var kind in new[] { AppWindowKind.Debug, AppWindowKind.Terminal, AppWindowKind.Chart, AppWindowKind.Template })
+            {
+                var (h, tr) = GetViewSlot(kind);
+                ClearViewAnimation(h, tr);
+                tr.X = 0;
+                h.Opacity = 1;
+                h.IsHitTestVisible = kind == view;
+                Panel.SetZIndex(h, kind == view ? 2 : 0);
+                h.Visibility = kind == view ? Visibility.Visible : Visibility.Collapsed;
+            }
+        }
+        else
+        {
+            var prevKind = prevView!.Value;
+            var dir = GetViewOrder(view) > GetViewOrder(prevKind) ? 1.0 : -1.0;
+            var travel = Math.Clamp(ViewHostGrid.ActualWidth * 0.22, 120.0, 260.0);
+            var outTravel = travel * 0.65;
+
+            // 先收起既非旧视图也非新视图的残留层，防止连点多页签叠层
+            foreach (var kind in new[] { AppWindowKind.Debug, AppWindowKind.Terminal, AppWindowKind.Chart, AppWindowKind.Template })
+            {
+                if (kind == view || kind == prevKind) continue;
+                var (h, tr) = GetViewSlot(kind);
+                ClearViewAnimation(h, tr);
+                tr.X = 0;
+                h.Opacity = 1;
+                h.IsHitTestVisible = false;
+                Panel.SetZIndex(h, 0);
+                h.Visibility = Visibility.Collapsed;
+            }
+
+            var (outHost, outTr) = GetViewSlot(prevKind);
+            var (inHost, inTr) = GetViewSlot(view);
+
+            var outStartX = outTr.X;
+            var outStartOp = outHost.Opacity;
+
+            var inWasVisible = inHost.Visibility == Visibility.Visible;
+            var inStartX = inWasVisible ? inTr.X : dir * travel;
+            var inStartOp = inWasVisible ? inHost.Opacity : 0.0;
+
+            ClearViewAnimation(outHost, outTr);
+            ClearViewAnimation(inHost, inTr);
+
+            outHost.IsHitTestVisible = false;
+            Panel.SetZIndex(outHost, 1);
+            outHost.Visibility = Visibility.Visible;
+            outTr.X = outStartX;
+            outHost.Opacity = outStartOp;
+
+            inHost.IsHitTestVisible = true;
+            Panel.SetZIndex(inHost, 2);
+            inHost.Visibility = Visibility.Visible;
+            inTr.X = inStartX;
+            inHost.Opacity = inStartOp;
+
+            void StartTransition()
+            {
+                if (version != _viewAnimVersion) return;
+
+                var durIn = TimeSpan.FromMilliseconds(250);
+                var durOut = TimeSpan.FromMilliseconds(230);
+                var easeOut = new CubicEase { EasingMode = EasingMode.EaseOut };
+
+                var animOutX = new DoubleAnimation(outStartX, -dir * outTravel, durOut) { EasingFunction = easeOut };
+                var animOutO = new DoubleAnimation(outStartOp, 0.0, TimeSpan.FromMilliseconds(190)) { EasingFunction = easeOut };
+
+                var animInX = new DoubleAnimation(inStartX, 0.0, durIn) { EasingFunction = easeOut };
+                var animInO = new DoubleAnimation(inStartOp, 1.0, TimeSpan.FromMilliseconds(200)) { EasingFunction = easeOut };
+
+                animOutX.Completed += (_, _) =>
+                {
+                    if (version != _viewAnimVersion) return;
+                    ClearViewAnimation(outHost, outTr);
+                    outTr.X = 0;
+                    outHost.Opacity = 1;
+                    outHost.Visibility = Visibility.Collapsed;
+                    Panel.SetZIndex(outHost, 0);
+                };
+
+                animInX.Completed += (_, _) =>
+                {
+                    if (version != _viewAnimVersion) return;
+                    ClearViewAnimation(inHost, inTr);
+                    inTr.X = 0;
+                    inHost.Opacity = 1;
+                };
+
+                outTr.BeginAnimation(TranslateTransform.XProperty, animOutX);
+                outHost.BeginAnimation(OpacityProperty, animOutO);
+                inTr.BeginAnimation(TranslateTransform.XProperty, animInX);
+                inHost.BeginAnimation(OpacityProperty, animInO);
+            }
+
+            if (newlyCreated)
+                Dispatcher.BeginInvoke(StartTransition, DispatcherPriority.Loaded);
+            else
+                StartTransition();
+        }
 
         if (view == AppWindowKind.Debug)
         {
@@ -466,15 +823,400 @@ public partial class MainWindow : Window
                 break;
             case nameof(MainViewModel.ShowFramesPanel):
                 if (DataContext is MainViewModel vmTools)
+                {
+                    if (vmTools.ShowFramesPanel && !_autoAdjustingPanels &&
+                        ActualWidth > 1 && ActualWidth < NarrowLayoutThreshold && !vmTools.SidebarCollapsed)
+                    {
+                        _autoAdjustingPanels = true;
+                        try { vmTools.SidebarCollapsed = true; }
+                        finally { _autoAdjustingPanels = false; }
+                    }
+                    UpdateDynamicMinWidth();
                     AnimateToolsPanel(vmTools.ShowFramesPanel);
+                }
                 break;
             case nameof(MainViewModel.SidebarCollapsed):
                 if (DataContext is MainViewModel vmSide)
+                {
+                    if (!vmSide.SidebarCollapsed && !_autoAdjustingPanels &&
+                        ActualWidth > 1 && ActualWidth < NarrowLayoutThreshold && vmSide.ShowFramesPanel)
+                    {
+                        _autoAdjustingPanels = true;
+                        try { vmSide.ShowFramesPanel = false; }
+                        finally { _autoAdjustingPanels = false; }
+                    }
+                    UpdateDynamicMinWidth();
                     AnimateSidebarCollapsed(vmSide.SidebarCollapsed);
+                }
                 break;
             case nameof(MainViewModel.SidebarCardOrder):
                 ApplySidebarCardOrder();
                 break;
+            case nameof(MainViewModel.TxHexMode):
+                if (DataContext is MainViewModel vmTxMode)
+                    AnimateTxLineEnding(!vmTxMode.TxHexMode);
+                break;
+            case nameof(MainViewModel.ConnTypeIndex):
+                if (DataContext is MainViewModel vmConn)
+                    AnimateConnForm(vmConn.ConnTypeIndex);
+                break;
+            case nameof(MainViewModel.SshAuthIndex):
+                if (DataContext is MainViewModel vmAuth)
+                    AnimateSshAuthForm(vmAuth.SshAuthIndex);
+                break;
+        }
+    }
+
+    // ==================== 连接卡片（串口 / TCP / SSH）与 SSH 认证方式（密码 / 私钥）同款方向滑入滑出动效 ====================
+
+    private int _displayedConnIndex = -1;
+    private int _connFormAnimVersion;
+    private int _displayedSshAuthIndex = -1;
+    private int _sshAuthAnimVersion;
+
+    private (FrameworkElement Form, TranslateTransform Translate) GetConnFormSlot(int idx) => idx switch
+    {
+        1 => (ConnTcpForm, ConnTcpTranslate),
+        2 => (ConnSshForm, ConnSshTranslate),
+        _ => (ConnSerialForm, ConnSerialTranslate),
+    };
+
+    private (FrameworkElement Form, TranslateTransform Translate) GetSshAuthFormSlot(int idx) => idx == 1
+        ? (SshKeyForm, SshKeyTranslate)
+        : (SshPwdForm, SshPwdTranslate);
+
+    private void SyncConnFormImmediate(int idx)
+    {
+        idx = Math.Clamp(idx, 0, 2);
+        _connFormAnimVersion++;
+        _displayedConnIndex = idx;
+        ConnFormHost.BeginAnimation(HeightProperty, null);
+        ConnFormHost.Height = double.NaN;
+
+        for (var i = 0; i < 3; i++)
+        {
+            var (f, tr) = GetConnFormSlot(i);
+            ClearViewAnimation(f, tr);
+            tr.X = 0;
+            f.Opacity = 1;
+            f.IsHitTestVisible = i == idx;
+            Panel.SetZIndex(f, i == idx ? 2 : 0);
+            f.Visibility = i == idx ? Visibility.Visible : Visibility.Collapsed;
+        }
+    }
+
+    private void AnimateConnForm(int nextIdx)
+    {
+        nextIdx = Math.Clamp(nextIdx, 0, 2);
+        var prevIdx = _displayedConnIndex;
+        if (prevIdx == nextIdx) return;
+
+        if (!IsLoaded || prevIdx < 0 || !DebugViewHost.IsVisible || !SidebarScroll.IsVisible || ConnFormHost.ActualWidth <= 20)
+        {
+            SyncConnFormImmediate(nextIdx);
+            return;
+        }
+
+        _displayedConnIndex = nextIdx;
+        var version = ++_connFormAnimVersion;
+        var dir = nextIdx > prevIdx ? 1.0 : -1.0;
+        var travel = Math.Clamp(ConnFormHost.ActualWidth * 0.36, 58.0, 110.0);
+        var outTravel = travel * 0.72;
+
+        // 清理既非旧页也非新页的中间层（连点 串口 → TCP → SSH 防叠层）
+        for (var i = 0; i < 3; i++)
+        {
+            if (i == prevIdx || i == nextIdx) continue;
+            var (f, tr) = GetConnFormSlot(i);
+            ClearViewAnimation(f, tr);
+            tr.X = 0;
+            f.Opacity = 1;
+            f.IsHitTestVisible = false;
+            Panel.SetZIndex(f, 0);
+            f.Visibility = Visibility.Collapsed;
+        }
+
+        var (outForm, outTr) = GetConnFormSlot(prevIdx);
+        var (inForm, inTr) = GetConnFormSlot(nextIdx);
+
+        var startH = ConnFormHost.ActualHeight > 1 ? ConnFormHost.ActualHeight : ConnFormHost.MinHeight;
+        var outStartX = outTr.X;
+        var outStartOp = outForm.Opacity;
+
+        var inWasVisible = inForm.Visibility == Visibility.Visible;
+        var inStartX = inWasVisible ? inTr.X : dir * travel;
+        var inStartOp = inWasVisible ? inForm.Opacity : 0.0;
+
+        ConnFormHost.BeginAnimation(HeightProperty, null);
+        ClearViewAnimation(outForm, outTr);
+        ClearViewAnimation(inForm, inTr);
+
+        outForm.IsHitTestVisible = false;
+        Panel.SetZIndex(outForm, 1);
+        outForm.Visibility = Visibility.Visible;
+        outTr.X = outStartX;
+        outForm.Opacity = outStartOp;
+
+        inForm.IsHitTestVisible = true;
+        Panel.SetZIndex(inForm, 2);
+        inForm.Visibility = Visibility.Visible;
+        inForm.Measure(new Size(ConnFormHost.ActualWidth, double.PositiveInfinity));
+        var targetH = Math.Max(ConnFormHost.MinHeight, inForm.DesiredSize.Height);
+        inTr.X = inStartX;
+        inForm.Opacity = inStartOp;
+
+        var durIn = TimeSpan.FromMilliseconds(220);
+        var durOut = TimeSpan.FromMilliseconds(200);
+        var easeOut = new CubicEase { EasingMode = EasingMode.EaseOut };
+
+        ConnFormHost.Height = startH;
+        var animH = new DoubleAnimation(startH, targetH, durIn) { EasingFunction = easeOut };
+        var animOutX = new DoubleAnimation(outStartX, -dir * outTravel, durOut) { EasingFunction = easeOut };
+        var animOutO = new DoubleAnimation(outStartOp, 0.0, TimeSpan.FromMilliseconds(165)) { EasingFunction = easeOut };
+        var animInX = new DoubleAnimation(inStartX, 0.0, durIn) { EasingFunction = easeOut };
+        var animInO = new DoubleAnimation(inStartOp, 1.0, TimeSpan.FromMilliseconds(185)) { EasingFunction = easeOut };
+
+        animOutX.Completed += (_, _) =>
+        {
+            if (version != _connFormAnimVersion) return;
+            ClearViewAnimation(outForm, outTr);
+            outTr.X = 0;
+            outForm.Opacity = 1;
+            outForm.Visibility = Visibility.Collapsed;
+            Panel.SetZIndex(outForm, 0);
+        };
+
+        animInX.Completed += (_, _) =>
+        {
+            if (version != _connFormAnimVersion) return;
+            ClearViewAnimation(inForm, inTr);
+            inTr.X = 0;
+            inForm.Opacity = 1;
+            ConnFormHost.BeginAnimation(HeightProperty, null);
+            ConnFormHost.Height = double.NaN;
+        };
+
+        ConnFormHost.BeginAnimation(HeightProperty, animH);
+        outTr.BeginAnimation(TranslateTransform.XProperty, animOutX);
+        outForm.BeginAnimation(OpacityProperty, animOutO);
+        inTr.BeginAnimation(TranslateTransform.XProperty, animInX);
+        inForm.BeginAnimation(OpacityProperty, animInO);
+    }
+
+    private void SyncSshAuthFormImmediate(int idx)
+    {
+        idx = idx == 1 ? 1 : 0;
+        _sshAuthAnimVersion++;
+        _displayedSshAuthIndex = idx;
+
+        for (var i = 0; i < 2; i++)
+        {
+            var (f, tr) = GetSshAuthFormSlot(i);
+            ClearViewAnimation(f, tr);
+            tr.X = 0;
+            f.Opacity = 1;
+            f.IsHitTestVisible = i == idx;
+            Panel.SetZIndex(f, i == idx ? 2 : 0);
+            f.Visibility = i == idx ? Visibility.Visible : Visibility.Collapsed;
+        }
+    }
+
+    private void AnimateSshAuthForm(int nextIdx)
+    {
+        nextIdx = nextIdx == 1 ? 1 : 0;
+        var prevIdx = _displayedSshAuthIndex;
+        if (prevIdx == nextIdx) return;
+
+        if (!IsLoaded || prevIdx < 0 || !ConnSshForm.IsVisible || SshAuthFormHost.ActualWidth <= 20)
+        {
+            SyncSshAuthFormImmediate(nextIdx);
+            return;
+        }
+
+        _displayedSshAuthIndex = nextIdx;
+        var version = ++_sshAuthAnimVersion;
+        var dir = nextIdx > prevIdx ? 1.0 : -1.0;
+        var travel = Math.Clamp(SshAuthFormHost.ActualWidth * 0.34, 48.0, 96.0);
+        var outTravel = travel * 0.72;
+
+        var (outForm, outTr) = GetSshAuthFormSlot(prevIdx);
+        var (inForm, inTr) = GetSshAuthFormSlot(nextIdx);
+
+        var outStartX = outTr.X;
+        var outStartOp = outForm.Opacity;
+        var inWasVisible = inForm.Visibility == Visibility.Visible;
+        var inStartX = inWasVisible ? inTr.X : dir * travel;
+        var inStartOp = inWasVisible ? inForm.Opacity : 0.0;
+
+        ClearViewAnimation(outForm, outTr);
+        ClearViewAnimation(inForm, inTr);
+
+        outForm.IsHitTestVisible = false;
+        Panel.SetZIndex(outForm, 1);
+        outForm.Visibility = Visibility.Visible;
+        outTr.X = outStartX;
+        outForm.Opacity = outStartOp;
+
+        inForm.IsHitTestVisible = true;
+        Panel.SetZIndex(inForm, 2);
+        inForm.Visibility = Visibility.Visible;
+        inTr.X = inStartX;
+        inForm.Opacity = inStartOp;
+
+        var durIn = TimeSpan.FromMilliseconds(220);
+        var durOut = TimeSpan.FromMilliseconds(195);
+        var easeOut = new CubicEase { EasingMode = EasingMode.EaseOut };
+
+        var animOutX = new DoubleAnimation(outStartX, -dir * outTravel, durOut) { EasingFunction = easeOut };
+        var animOutO = new DoubleAnimation(outStartOp, 0.0, TimeSpan.FromMilliseconds(160)) { EasingFunction = easeOut };
+        var animInX = new DoubleAnimation(inStartX, 0.0, durIn) { EasingFunction = easeOut };
+        var animInO = new DoubleAnimation(inStartOp, 1.0, TimeSpan.FromMilliseconds(180)) { EasingFunction = easeOut };
+
+        animOutX.Completed += (_, _) =>
+        {
+            if (version != _sshAuthAnimVersion) return;
+            ClearViewAnimation(outForm, outTr);
+            outTr.X = 0;
+            outForm.Opacity = 1;
+            outForm.Visibility = Visibility.Collapsed;
+            Panel.SetZIndex(outForm, 0);
+        };
+
+        animInX.Completed += (_, _) =>
+        {
+            if (version != _sshAuthAnimVersion) return;
+            ClearViewAnimation(inForm, inTr);
+            inTr.X = 0;
+            inForm.Opacity = 1;
+        };
+
+        outTr.BeginAnimation(TranslateTransform.XProperty, animOutX);
+        outForm.BeginAnimation(OpacityProperty, animOutO);
+        inTr.BeginAnimation(TranslateTransform.XProperty, animInX);
+        inForm.BeginAnimation(OpacityProperty, animInO);
+    }
+
+    // ==================== 文本模式行尾下拉框：从文本/HEX 滑块右侧滑出（右挤） / 滑入（左拉）动效 ====================
+
+    private bool _txLineEndingShownState;
+    private int _txLineEndingAnimVersion;
+    private double _lastTxLineEndingWidth = 70.0;
+
+    private void ClearTxLineEndingAnimations()
+    {
+        TxLineEndingHost.BeginAnimation(WidthProperty, null);
+        TxLineEndingTranslate.BeginAnimation(TranslateTransform.XProperty, null);
+        TxLineEndingInner.BeginAnimation(OpacityProperty, null);
+    }
+
+    private void SyncTxLineEndingImmediate(bool show)
+    {
+        _txLineEndingAnimVersion++;
+        _txLineEndingShownState = show;
+        ClearTxLineEndingAnimations();
+        TxLineEndingCombo.IsDropDownOpen = false;
+        TxLineEndingHost.Width = show ? double.NaN : 0;
+        TxLineEndingTranslate.X = 0;
+        TxLineEndingInner.Opacity = show ? 1 : 0;
+        TxLineEndingHost.IsHitTestVisible = show;
+        TxLineEndingHost.Visibility = show ? Visibility.Visible : Visibility.Collapsed;
+        if (show && TxLineEndingInner.ActualWidth > 1)
+            _lastTxLineEndingWidth = TxLineEndingInner.ActualWidth;
+    }
+
+    private void AnimateTxLineEnding(bool show)
+    {
+        if (_txLineEndingShownState == show) return;
+        if (!IsLoaded || !SendHeaderGrid.IsVisible)
+        {
+            SyncTxLineEndingImmediate(show);
+            return;
+        }
+
+        _txLineEndingShownState = show;
+        var version = ++_txLineEndingAnimVersion;
+        var dur = TimeSpan.FromMilliseconds(220);
+        var easeOut = new CubicEase { EasingMode = EasingMode.EaseOut };
+
+        if (show)
+        {
+            // HEX → 文本：从滑块右侧边缘滑出，右缘与 Host.Width 同步推进，平滑右挤「定时发送」等元素
+            var wasVisible = TxLineEndingHost.Visibility == Visibility.Visible;
+            var startW = wasVisible && TxLineEndingHost.ActualWidth > 0.5 ? TxLineEndingHost.ActualWidth : 0.0;
+            var startOpacity = wasVisible ? TxLineEndingInner.Opacity : 0.0;
+
+            TxLineEndingHost.Visibility = Visibility.Visible;
+            TxLineEndingHost.IsHitTestVisible = true;
+            TxLineEndingCombo.ApplyTemplate();
+            TxLineEndingInner.Measure(new Size(double.PositiveInfinity, double.PositiveInfinity));
+            var targetW = TxLineEndingInner.DesiredSize.Width;
+            if (targetW < 10) targetW = _lastTxLineEndingWidth;
+            else _lastTxLineEndingWidth = targetW;
+
+            var startX = wasVisible ? TxLineEndingTranslate.X : -targetW;
+
+            ClearTxLineEndingAnimations();
+            TxLineEndingHost.Width = startW;
+            TxLineEndingTranslate.X = startX;
+            TxLineEndingInner.Opacity = startOpacity;
+
+            var animW = new DoubleAnimation(startW, targetW, dur) { EasingFunction = easeOut };
+            var animX = new DoubleAnimation(startX, 0, dur) { EasingFunction = easeOut };
+            var animO = new DoubleAnimation(startOpacity, 1.0, TimeSpan.FromMilliseconds(190)) { EasingFunction = easeOut };
+
+            animW.Completed += (_, _) =>
+            {
+                if (version != _txLineEndingAnimVersion) return;
+                ClearTxLineEndingAnimations();
+                TxLineEndingHost.Width = double.NaN;
+                TxLineEndingTranslate.X = 0;
+                TxLineEndingInner.Opacity = 1;
+                if (TxLineEndingInner.ActualWidth > 1)
+                    _lastTxLineEndingWidth = TxLineEndingInner.ActualWidth;
+            };
+
+            TxLineEndingHost.BeginAnimation(WidthProperty, animW);
+            TxLineEndingTranslate.BeginAnimation(TranslateTransform.XProperty, animX);
+            TxLineEndingInner.BeginAnimation(OpacityProperty, animO);
+        }
+        else
+        {
+            // 文本 → HEX：先收起下拉菜单，完整宽度滑回滑块内部，同步左拉右侧「定时发送」等元素
+            TxLineEndingCombo.IsDropDownOpen = false;
+            TxLineEndingHost.IsHitTestVisible = false;
+
+            var fullW = TxLineEndingInner.ActualWidth > 1 ? TxLineEndingInner.ActualWidth : _lastTxLineEndingWidth;
+            if (fullW > 1) _lastTxLineEndingWidth = fullW;
+
+            var startW = TxLineEndingHost.ActualWidth > 0.5 ? TxLineEndingHost.ActualWidth : fullW;
+            var startX = TxLineEndingTranslate.X;
+            var startOpacity = TxLineEndingInner.Opacity;
+
+            ClearTxLineEndingAnimations();
+            TxLineEndingHost.Width = startW;
+            TxLineEndingTranslate.X = startX;
+            TxLineEndingInner.Opacity = startOpacity;
+
+            var animW = new DoubleAnimation(startW, 0, dur) { EasingFunction = easeOut };
+            var animX = new DoubleAnimation(startX, -fullW, dur) { EasingFunction = easeOut };
+            var animO = new DoubleAnimation(startOpacity, 0.0, TimeSpan.FromMilliseconds(160))
+            {
+                EasingFunction = new QuadraticEase { EasingMode = EasingMode.EaseIn }
+            };
+
+            animW.Completed += (_, _) =>
+            {
+                if (version != _txLineEndingAnimVersion) return;
+                ClearTxLineEndingAnimations();
+                TxLineEndingHost.Visibility = Visibility.Collapsed;
+                TxLineEndingHost.Width = 0;
+                TxLineEndingTranslate.X = 0;
+                TxLineEndingInner.Opacity = 0;
+            };
+
+            TxLineEndingHost.BeginAnimation(WidthProperty, animW);
+            TxLineEndingTranslate.BeginAnimation(TranslateTransform.XProperty, animX);
+            TxLineEndingInner.BeginAnimation(OpacityProperty, animO);
         }
     }
 
@@ -784,8 +1526,61 @@ public partial class MainWindow : Window
 
     private void ExpandSidebarFromRail_Click(object sender, RoutedEventArgs e)
     {
+        if (sender is FrameworkElement { Tag: string tag })
+            _pendingScrollCardTag = tag;
         if (DataContext is MainViewModel vm)
-            vm.SidebarCollapsed = false;
+        {
+            if (vm.SidebarCollapsed)
+                vm.SidebarCollapsed = false;
+            else
+                TryConsumePendingRailScroll();
+        }
+    }
+
+    private void TryConsumePendingRailScroll()
+    {
+        var tag = _pendingScrollCardTag;
+        _pendingScrollCardTag = null;
+        if (!string.IsNullOrEmpty(tag))
+            Dispatcher.BeginInvoke(() => ScrollSidebarCardIntoView(tag), DispatcherPriority.Loaded);
+    }
+
+    private void ScrollSidebarCardIntoView(string tag)
+    {
+        if (SidebarScroll is null || !SidebarScroll.IsVisible) return;
+        if (!_cardMap.TryGetValue(tag, out var card) || card.Visibility != Visibility.Visible) return;
+        SidebarScroll.UpdateLayout();
+        if (SidebarScroll.ScrollableHeight <= 0.5) return;
+
+        var cardTop = card.TranslatePoint(new Point(0, 0), SideCards).Y;
+        var cardBottom = cardTop + card.ActualHeight;
+        var curOff = SidebarScroll.VerticalOffset;
+        var viewH = SidebarScroll.ViewportHeight;
+        if (viewH <= 1) return;
+
+        double targetOff;
+        if (cardTop < curOff)
+            targetOff = Math.Max(0, cardTop - 4);
+        else if (cardBottom > curOff + viewH)
+            targetOff = Math.Min(SidebarScroll.ScrollableHeight, cardBottom - viewH + 8);
+        else
+            return;
+
+        targetOff = Math.Clamp(targetOff, 0, SidebarScroll.ScrollableHeight);
+        if (Math.Abs(targetOff - curOff) < 1.0) return;
+
+        BeginAnimation(SidebarScrollAnimOffsetProperty, null);
+        SidebarScrollAnimOffset = curOff;
+        var anim = new DoubleAnimation(curOff, targetOff, TimeSpan.FromMilliseconds(220))
+        {
+            EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut },
+        };
+        anim.Completed += (_, _) =>
+        {
+            BeginAnimation(SidebarScrollAnimOffsetProperty, null);
+            SidebarScroll.ScrollToVerticalOffset(targetOff);
+        };
+        BeginAnimation(SidebarScrollAnimOffsetProperty, anim);
     }
 
     private static void OnSidebarAnimWidthChanged(DependencyObject d, DependencyPropertyChangedEventArgs e)
@@ -816,6 +1611,7 @@ public partial class MainWindow : Window
     private void ClearSidebarAnimations()
     {
         BeginAnimation(SidebarAnimWidthProperty, null);
+        BeginAnimation(SidebarScrollAnimOffsetProperty, null);
         SidebarScroll.BeginAnimation(OpacityProperty, null);
         SidebarCollapsedRail.BeginAnimation(OpacityProperty, null);
         SidebarRailTranslate.BeginAnimation(TranslateTransform.XProperty, null);
@@ -867,6 +1663,8 @@ public partial class MainWindow : Window
         }
 
         ClampToolsColumnOnLayoutChange();
+        if (!collapsed)
+            TryConsumePendingRailScroll();
     }
 
     private void AnimateSidebarCollapsed(bool collapsed)
@@ -1023,6 +1821,7 @@ public partial class MainWindow : Window
                 SidebarTitleText.Opacity = 1.0;
                 SidebarTitleTranslate.X = 0.0;
                 ClampToolsColumnOnLayoutChange();
+                TryConsumePendingRailScroll();
             };
 
             BeginAnimation(SidebarAnimWidthProperty, animW);
@@ -1682,6 +2481,45 @@ public partial class MainWindow : Window
             vm.ClearFilter();
     }
 
+    private long _rxFilterHelpClosedTick;
+
+    private void RxFilterHelpBtn_Click(object sender, RoutedEventArgs e)
+    {
+        if (RxFilterHelpPopup.IsOpen)
+        {
+            RxFilterHelpPopup.IsOpen = false;
+            return;
+        }
+        if (Environment.TickCount64 - _rxFilterHelpClosedTick < 180)
+            return;
+
+        RxFilterHelpPopup.HorizontalOffset = RxFilterHelpBtn.ActualWidth - 392;
+        RxFilterHelpPopup.IsOpen = true;
+    }
+
+    private void RxFilterHelpPopup_Opened(object? sender, EventArgs e)
+        => UiProps.SetIsLive(RxFilterHelpBtn, true);
+
+    private void RxFilterHelpPopup_Closed(object? sender, EventArgs e)
+    {
+        _rxFilterHelpClosedTick = Environment.TickCount64;
+        UiProps.SetIsLive(RxFilterHelpBtn, false);
+    }
+
+    private void RxFilterHelpClose_Click(object sender, RoutedEventArgs e)
+        => RxFilterHelpPopup.IsOpen = false;
+
+    private void RxFilterExampleChip_Click(object sender, RoutedEventArgs e)
+    {
+        if (sender is FrameworkElement fe && fe.Tag is string sample && DataContext is MainViewModel vm)
+        {
+            vm.RxFilterText = sample;
+            RxFilterHelpPopup.IsOpen = false;
+            RxFilterBox.Focus();
+            RxFilterBox.CaretIndex = RxFilterBox.Text.Length;
+        }
+    }
+
     private void ClearRepliesBtn_Click(object sender, RoutedEventArgs e)
     {
         if (DataContext is not MainViewModel vm || vm.AutoReplies.Count == 0) return;
@@ -1715,8 +2553,8 @@ public partial class MainWindow : Window
         if (!e.WidthChanged || RxFilterPill is null) return;
         var slotW = e.NewSize.Width;
         if (slotW <= 0) return;
-        // 宽屏保持 186px 视觉舒适宽度，窄屏同步收缩确保右侧「清空」按钮始终 100% 可见
-        var nextW = Math.Max(60.0, Math.Min(186.0, Math.Floor(slotW)));
+        // 宽屏保持 186px 视觉舒适宽度，窄屏同步扣除右侧 30px 帮助按钮并收缩，确保「清空」始终 100% 可见
+        var nextW = Math.Max(60.0, Math.Min(186.0, Math.Floor(slotW - 30.0)));
         if (Math.Abs(RxFilterPill.Width - nextW) >= 0.5)
             RxFilterPill.Width = nextW;
     }
@@ -1942,6 +2780,14 @@ public partial class MainWindow : Window
     private void MainWindow_SizeChanged(object sender, SizeChangedEventArgs e)
     {
         if (!e.WidthChanged) return;
+        if (IsLoaded && !_restoringGeometry && !_autoAdjustingPanels &&
+            e.NewSize.Width > 1 && e.NewSize.Width < NarrowLayoutThreshold &&
+            DataContext is MainViewModel vm && !vm.SidebarCollapsed && vm.ShowFramesPanel)
+        {
+            _autoAdjustingPanels = true;
+            try { vm.SidebarCollapsed = true; }
+            finally { _autoAdjustingPanels = false; }
+        }
         ClampToolsColumnOnLayoutChange();
     }
 
@@ -1978,8 +2824,22 @@ public partial class MainWindow : Window
         return RootGrid.ActualWidth;
     }
 
+    private const uint MONITOR_DEFAULTTONULL = 0;
+
     [StructLayout(LayoutKind.Sequential)]
     private struct CLIENTRECT { public int Left, Top, Right, Bottom; }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct RECT { public int Left, Top, Right, Bottom; }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct MONITORINFO
+    {
+        public int cbSize;
+        public RECT rcMonitor;
+        public RECT rcWork;
+        public uint dwFlags;
+    }
 
     [StructLayout(LayoutKind.Sequential)]
     private struct POINT { public int X, Y; }
@@ -1989,6 +2849,15 @@ public partial class MainWindow : Window
 
     [DllImport("user32.dll")]
     private static extern bool GetCursorPos(out POINT pt);
+
+    [DllImport("user32.dll")]
+    private static extern IntPtr MonitorFromRect([In] ref RECT lprc, uint dwFlags);
+
+    [DllImport("user32.dll")]
+    private static extern bool GetMonitorInfo(IntPtr hMonitor, ref MONITORINFO lpmi);
+
+    [DllImport("user32.dll")]
+    private static extern uint GetDpiForSystem();
 
     private static void OnToolsAnimWidthChanged(DependencyObject d, DependencyPropertyChangedEventArgs e)
     {
@@ -2526,6 +3395,19 @@ public partial class MainWindow : Window
                 FontWeight = FontWeights.SemiBold
             });
         }
+        else if (frame.Ok)
+        {
+            var summary = vm.GetFrameSubFieldSummary(frame);
+            if (!string.IsNullOrEmpty(summary))
+            {
+                p.Inlines.Add(new Run("  │ ") { Foreground = mutedBrush });
+                p.Inlines.Add(new Run(summary)
+                {
+                    Foreground = ResBrush("TintTextBrush", okBrush),
+                    FontWeight = FontWeights.Medium
+                });
+            }
+        }
 
         return p;
     }
@@ -2624,8 +3506,15 @@ public partial class MainWindow : Window
         if (key is Key.Enter or Key.Return && mods != ModifierKeys.Shift)
         {
             e.Handled = true;
-            if (DataContext is MainViewModel vm && vm.SendCommand.CanExecute(null))
-                vm.SendCommand.Execute(null);
+            if (DataContext is MainViewModel vm)
+            {
+                if (vm.SendCommand.CanExecute(null))
+                    vm.SendCommand.Execute(null);
+                else if (vm.IsTxInvalidHex)
+                    vm.StatusText = vm.TxInfoText;
+                else if (vm.IsTxIncompleteHex)
+                    vm.StatusText = "HEX 末尾还差 1 位（奇数位），请补齐后再发送";
+            }
             return;
         }
 
