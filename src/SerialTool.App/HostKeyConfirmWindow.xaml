@@ -4,7 +4,7 @@
         xmlns:ctl="clr-namespace:SerialTool.App.Controls"
         xmlns:s="clr-namespace:SerialTool.App.Services"
         Title="主机指纹确认" SizeToContent="WidthAndHeight"
-        Background="{Binding Source={x:Static s:Appearance.Instance}, Path=MainBgHex, Converter={StaticResource HexToBrush}}"
+        Background="{DynamicResource BgBrush}"
         WindowStartupLocation="CenterOwner"
         FontFamily="{DynamicResource UiFontFamily}" FontSize="{DynamicResource UiFontSize}"
         Foreground="{DynamicResource TextBrush}"

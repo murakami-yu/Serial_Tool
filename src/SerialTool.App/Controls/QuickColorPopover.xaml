@@ -11,18 +11,21 @@
            Focusable="True"
            Placement="Custom"
            Closed="HostPopup_Closed">
-        <Border Width="256"
-                CornerRadius="14"
-                Background="{DynamicResource PopBgBrush}"
-                BorderBrush="{DynamicResource BorderBrush}"
-                BorderThickness="1"
-                Margin="6,6,10,12"
-                Padding="12"
-                TextElement.FontSize="13"
-                SnapsToDevicePixels="True">
-            <Border.Effect>
-                <DropShadowEffect Color="#000000" Opacity="0.18" BlurRadius="20" ShadowDepth="5"/>
-            </Border.Effect>
+        <Grid Width="256"
+              Margin="6,6,10,12"
+              TextElement.FontSize="13"
+              SnapsToDevicePixels="True">
+            <Border CornerRadius="14"
+                    Background="{DynamicResource PopBgBrush}"
+                    Effect="{StaticResource PopupShadow20}"
+                    IsHitTestVisible="False"
+                    SnapsToDevicePixels="True"/>
+            <Border CornerRadius="14"
+                    Background="{DynamicResource PopBgBrush}"
+                    BorderBrush="{DynamicResource BorderBrush}"
+                    BorderThickness="1"
+                    Padding="12"
+                    SnapsToDevicePixels="True">
             <StackPanel>
                 <!-- 顶栏：标题 + 色点预览 + 关闭 -->
                 <Grid Margin="0,0,0,10">
@@ -78,12 +81,12 @@
                         </Border>
                         <Border CornerRadius="8" BorderBrush="{DynamicResource ControlBorderBrush}" BorderThickness="0.8" IsHitTestVisible="False"/>
                         <Canvas IsHitTestVisible="False">
-                            <Ellipse x:Name="SvThumb" Width="14" Height="14" Fill="#007AFF"
-                                     Stroke="#FFFFFF" StrokeThickness="2.2">
-                                <Ellipse.Effect>
-                                    <DropShadowEffect Color="#000000" Opacity="0.45" BlurRadius="4" ShadowDepth="0"/>
-                                </Ellipse.Effect>
-                            </Ellipse>
+                            <Grid x:Name="SvThumbWrap" Width="16" Height="16" IsHitTestVisible="False">
+                                <Ellipse Width="16" Height="16" Stroke="#42000000" StrokeThickness="1.1" Fill="Transparent"/>
+                                <Ellipse x:Name="SvThumb" Width="14" Height="14"
+                                         HorizontalAlignment="Center" VerticalAlignment="Center"
+                                         Fill="#007AFF" Stroke="#FFFFFF" StrokeThickness="2.2"/>
+                            </Grid>
                         </Canvas>
                     </Grid>
                 </Border>
@@ -110,12 +113,12 @@
                             </Border.Background>
                         </Border>
                         <Canvas IsHitTestVisible="False">
-                            <Ellipse x:Name="HueThumb" Width="14" Height="14" Fill="#007AFF"
-                                     Stroke="#FFFFFF" StrokeThickness="2.2">
-                                <Ellipse.Effect>
-                                    <DropShadowEffect Color="#000000" Opacity="0.38" BlurRadius="4" ShadowDepth="0"/>
-                                </Ellipse.Effect>
-                            </Ellipse>
+                            <Grid x:Name="HueThumbWrap" Width="16" Height="16" IsHitTestVisible="False">
+                                <Ellipse Width="16" Height="16" Stroke="#38000000" StrokeThickness="1.1" Fill="Transparent"/>
+                                <Ellipse x:Name="HueThumb" Width="14" Height="14"
+                                         HorizontalAlignment="Center" VerticalAlignment="Center"
+                                         Fill="#007AFF" Stroke="#FFFFFF" StrokeThickness="2.2"/>
+                            </Grid>
                         </Canvas>
                     </Grid>
                 </Border>
@@ -168,6 +171,7 @@
                             Click="Reset_Click"/>
                 </Grid>
             </StackPanel>
-        </Border>
+            </Border>
+        </Grid>
     </Popup>
 </UserControl>

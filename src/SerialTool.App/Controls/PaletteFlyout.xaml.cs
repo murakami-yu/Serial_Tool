@@ -15,6 +15,33 @@ namespace SerialTool.App.Controls;
 public partial class PaletteFlyout : UserControl
 {
     private static readonly int[] QuickFontPresets = { 12, 13, 14, 16 };
+    private static readonly SolidColorBrush SwatchInnerBorderBrush = CreateFrozenBrush(Color.FromArgb(48, 128, 128, 128));
+    private static readonly SolidColorBrush ChipDotBorderBrush = CreateFrozenBrush(Color.FromArgb(64, 128, 128, 128));
+    private static readonly SolidColorBrush MiniDotRedBrush = CreateFrozenBrush(Color.FromRgb(255, 95, 86));
+    private static readonly SolidColorBrush MiniDotYellowBrush = CreateFrozenBrush(Color.FromRgb(255, 189, 46));
+    private static readonly SolidColorBrush MiniDotGreenBrush = CreateFrozenBrush(Color.FromRgb(39, 201, 63));
+
+    private static SolidColorBrush CreateFrozenBrush(Color c, double opacity = 1.0)
+    {
+        var b = new SolidColorBrush(c);
+        if (opacity < 0.999) b.Opacity = opacity;
+        b.Freeze();
+        return b;
+    }
+
+    private sealed class TokenChipSlot
+    {
+        public required Border Chip { get; init; }
+        public required SolidColorBrush DotBrush { get; init; }
+        public required TextBlock Label { get; init; }
+        public PaletteTokenItem? Item { get; set; }
+    }
+
+    private readonly SolidColorBrush _editPreviewBrush = new(Color.FromRgb(0, 122, 255));
+    private readonly SolidColorBrush _svThumbBrush = new(Color.FromRgb(0, 122, 255));
+    private readonly SolidColorBrush _hueThumbBrush = new(Color.FromRgb(0, 122, 255));
+    private readonly SolidColorBrush _activeAccentRingBrush = new(Color.FromRgb(0, 122, 255));
+    private readonly List<TokenChipSlot> _tokenChipSlots = new(8);
 
     private int _catIndex;
     private string _activeTokenProp = nameof(Appearance.MainBgHex);
@@ -25,6 +52,10 @@ public partial class PaletteFlyout : UserControl
     private bool _draggingSv;
     private bool _draggingHue;
     private bool _inLivePreview;
+    private bool _vsyncHooked;
+    private string? _pendingTokenProp;
+    private string? _pendingTokenHex;
+    private TimeSpan _lastVsyncTime = TimeSpan.MinValue;
     private long _closedTick;
     private long _fontMenuClosedTick;
 
@@ -35,6 +66,11 @@ public partial class PaletteFlyout : UserControl
     public PaletteFlyout()
     {
         InitializeComponent();
+
+        EditPreviewDot.Background = _editPreviewBrush;
+        SvThumb.Fill = _svThumbBrush;
+        HueThumb.Fill = _hueThumbBrush;
+        InitTokenChipPool();
 
         MainTabSeg.ItemsSource = new[]
         {
@@ -78,7 +114,11 @@ public partial class PaletteFlyout : UserControl
         HueArea.SizeChanged += (_, _) => UpdateHsvThumbs();
 
         Loaded += (_, _) => Appearance.Instance.PropertyChanged += OnAppearancePropertyChanged;
-        Unloaded += (_, _) => Appearance.Instance.PropertyChanged -= OnAppearancePropertyChanged;
+        Unloaded += (_, _) =>
+        {
+            Appearance.Instance.PropertyChanged -= OnAppearancePropertyChanged;
+            UnhookVsync();
+        };
     }
 
     public void Toggle(FrameworkElement anchor)
@@ -128,9 +168,71 @@ public partial class PaletteFlyout : UserControl
 
     private void FinishLivePreview()
     {
+        FlushPendingVsyncToken();
+        UnhookVsync();
         if (!_inLivePreview) return;
         _inLivePreview = false;
         Appearance.Instance.EndLivePreview();
+    }
+
+    private void ScheduleVsyncTokenApply(string propName, string hex)
+    {
+        _pendingTokenProp = propName;
+        _pendingTokenHex = hex;
+        if (_vsyncHooked) return;
+        _vsyncHooked = true;
+        _lastVsyncTime = TimeSpan.MinValue;
+        CompositionTarget.Rendering += OnLivePreviewRendering;
+    }
+
+    private void UnhookVsync()
+    {
+        if (!_vsyncHooked) return;
+        _vsyncHooked = false;
+        _lastVsyncTime = TimeSpan.MinValue;
+        CompositionTarget.Rendering -= OnLivePreviewRendering;
+    }
+
+    private void OnLivePreviewRendering(object? sender, EventArgs e)
+    {
+        if (e is RenderingEventArgs re)
+        {
+            if (re.RenderingTime == _lastVsyncTime) return;
+            _lastVsyncTime = re.RenderingTime;
+        }
+
+        if (_pendingTokenHex is null)
+        {
+            if (!_draggingSv && !_draggingHue)
+                UnhookVsync();
+            return;
+        }
+
+        FlushPendingVsyncToken();
+        if (!_draggingSv && !_draggingHue && _pendingTokenHex is null)
+            UnhookVsync();
+    }
+
+    private void FlushPendingVsyncToken()
+    {
+        var prop = _pendingTokenProp;
+        var hex = _pendingTokenHex;
+        _pendingTokenProp = null;
+        _pendingTokenHex = null;
+        if (prop is null || hex is null) return;
+
+        bool prevSync = _syncing;
+        _syncing = true;
+        try
+        {
+            Appearance.Instance.SetTokenHex(prop, hex);
+            RefreshTokenChipSwatches();
+            RefreshPresetAndRingHighlights();
+        }
+        finally
+        {
+            _syncing = prevSync;
+        }
     }
 
     private void OnAppearancePropertyChanged(object? sender, PropertyChangedEventArgs e)
@@ -161,13 +263,12 @@ public partial class PaletteFlyout : UserControl
         foreach (var preset in Appearance.Presets)
         {
             var p = preset;
-            var mainBg = new SolidColorBrush(Appearance.ParseColorOrDefault(p.MainBg, Colors.White));
-            var panelBg = new SolidColorBrush(Appearance.ParseColorOrDefault(p.Panel, Colors.White));
-            var barBg = new SolidColorBrush(Appearance.ParseColorOrDefault(p.BarBg, Colors.White));
-            var accBg = new SolidColorBrush(Appearance.ParseColorOrDefault(p.Accent, Colors.DodgerBlue));
-            var borderBrush = new SolidColorBrush(Appearance.ParseColorOrDefault(p.Border, Colors.Gray));
-            var mutedBg = new SolidColorBrush(Appearance.ParseColorOrDefault(p.Muted, Colors.Gray));
-            mutedBg.Opacity = 0.35;
+            var mainBg = CreateFrozenBrush(Appearance.ParseColorOrDefault(p.MainBg, Colors.White));
+            var panelBg = CreateFrozenBrush(Appearance.ParseColorOrDefault(p.Panel, Colors.White));
+            var barBg = CreateFrozenBrush(Appearance.ParseColorOrDefault(p.BarBg, Colors.White));
+            var accBg = CreateFrozenBrush(Appearance.ParseColorOrDefault(p.Accent, Colors.DodgerBlue));
+            var borderBrush = CreateFrozenBrush(Appearance.ParseColorOrDefault(p.Border, Colors.Gray));
+            var mutedBg = CreateFrozenBrush(Appearance.ParseColorOrDefault(p.Muted, Colors.Gray), opacity: 0.35);
 
             // 迷你窗口预览图
             var miniWin = new Border
@@ -187,9 +288,9 @@ public partial class PaletteFlyout : UserControl
 
             var titleStrip = new Border { Background = barBg, Padding = new Thickness(4, 0, 4, 0) };
             var dots = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
-            dots.Children.Add(new Ellipse { Width = 3.5, Height = 3.5, Fill = new SolidColorBrush(Color.FromRgb(255, 95, 86)), Margin = new Thickness(0, 0, 2, 0) });
-            dots.Children.Add(new Ellipse { Width = 3.5, Height = 3.5, Fill = new SolidColorBrush(Color.FromRgb(255, 189, 46)), Margin = new Thickness(0, 0, 2, 0) });
-            dots.Children.Add(new Ellipse { Width = 3.5, Height = 3.5, Fill = new SolidColorBrush(Color.FromRgb(39, 201, 63)) });
+            dots.Children.Add(new Ellipse { Width = 3.5, Height = 3.5, Fill = MiniDotRedBrush, Margin = new Thickness(0, 0, 2, 0) });
+            dots.Children.Add(new Ellipse { Width = 3.5, Height = 3.5, Fill = MiniDotYellowBrush, Margin = new Thickness(0, 0, 2, 0) });
+            dots.Children.Add(new Ellipse { Width = 3.5, Height = 3.5, Fill = MiniDotGreenBrush });
             titleStrip.Child = dots;
             Grid.SetRow(titleStrip, 0);
 
@@ -291,7 +392,7 @@ public partial class PaletteFlyout : UserControl
                 Child = new Border
                 {
                     CornerRadius = new CornerRadius(11),
-                    Background = new SolidColorBrush(Appearance.ParseColorOrDefault(h, Colors.DodgerBlue))
+                    Background = CreateFrozenBrush(Appearance.ParseColorOrDefault(h, Colors.DodgerBlue))
                 }
             };
             ring.MouseLeftButtonDown += (_, e) =>
@@ -325,8 +426,8 @@ public partial class PaletteFlyout : UserControl
                 Child = new Border
                 {
                     CornerRadius = new CornerRadius(10),
-                    Background = new SolidColorBrush(Appearance.ParseColorOrDefault(h, Colors.DodgerBlue)),
-                    BorderBrush = new SolidColorBrush(Color.FromArgb(48, 128, 128, 128)),
+                    Background = CreateFrozenBrush(Appearance.ParseColorOrDefault(h, Colors.DodgerBlue)),
+                    BorderBrush = SwatchInnerBorderBrush,
                     BorderThickness = new Thickness(0.75)
                 }
             };
@@ -493,33 +594,39 @@ public partial class PaletteFlyout : UserControl
         {
             if (child is not Border ring || ring.Tag is not string h) continue;
             var active = string.Equals(h, ap.AccentHex, StringComparison.OrdinalIgnoreCase);
-            ring.BorderBrush = active
-                ? new SolidColorBrush(Appearance.ParseColorOrDefault(h, Colors.DodgerBlue))
-                : Brushes.Transparent;
+            if (active)
+            {
+                _activeAccentRingBrush.Color = Appearance.ParseColorOrDefault(h, Colors.DodgerBlue);
+                ring.BorderBrush = _activeAccentRingBrush;
+            }
+            else
+            {
+                ring.BorderBrush = Brushes.Transparent;
+            }
         }
     }
 
-    private void BuildTokenChips()
+    private void InitTokenChipPool()
     {
         TokenChipsGrid.Children.Clear();
-        var cat = Appearance.PaletteCategories[_catIndex];
-        foreach (var item in cat.Items)
+        _tokenChipSlots.Clear();
+        int maxCount = Appearance.PaletteCategories.Max(c => c.Items.Length);
+        for (int i = 0; i < maxCount; i++)
         {
-            var tk = item;
+            var dotBrush = new SolidColorBrush(Colors.DodgerBlue);
             var dot = new Border
             {
                 Width = 14,
                 Height = 14,
                 CornerRadius = new CornerRadius(7),
-                BorderBrush = new SolidColorBrush(Color.FromArgb(64, 128, 128, 128)),
+                BorderBrush = ChipDotBorderBrush,
                 BorderThickness = new Thickness(0.8),
                 VerticalAlignment = VerticalAlignment.Center,
                 Margin = new Thickness(0, 0, 7, 0),
-                Background = new SolidColorBrush(Appearance.Instance.ResolveOpaqueColor(Appearance.Instance.GetTokenHex(tk.PropertyName)))
+                Background = dotBrush
             };
             var lbl = new TextBlock
             {
-                Text = tk.Label,
                 FontSize = 12,
                 VerticalAlignment = VerticalAlignment.Center,
                 TextTrimming = TextTrimming.CharacterEllipsis
@@ -532,39 +639,82 @@ public partial class PaletteFlyout : UserControl
 
             var chip = new Border
             {
-                Tag = (tk, dot, lbl),
                 CornerRadius = new CornerRadius(8),
                 Padding = new Thickness(8, 5.5, 8, 5.5),
                 Margin = new Thickness(3),
                 BorderThickness = new Thickness(1.2),
                 Cursor = Cursors.Hand,
-                Child = sp
+                Child = sp,
+                Visibility = Visibility.Collapsed
+            };
+
+            var slot = new TokenChipSlot
+            {
+                Chip = chip,
+                DotBrush = dotBrush,
+                Label = lbl
             };
             chip.MouseLeftButtonDown += (_, e) =>
             {
+                if (slot.Item is null) return;
                 e.Handled = true;
-                _activeTokenProp = tk.PropertyName;
+                _activeTokenProp = slot.Item.PropertyName;
                 RefreshTokenChipSwatches();
                 LoadActiveTokenToPicker();
             };
 
+            _tokenChipSlots.Add(slot);
             TokenChipsGrid.Children.Add(chip);
+        }
+    }
+
+    private void BuildTokenChips()
+    {
+        var cat = Appearance.PaletteCategories[_catIndex];
+        for (int i = 0; i < _tokenChipSlots.Count; i++)
+        {
+            var slot = _tokenChipSlots[i];
+            if (i < cat.Items.Length)
+            {
+                var tk = cat.Items[i];
+                slot.Item = tk;
+                slot.Label.Text = tk.Label;
+                slot.Chip.Visibility = Visibility.Visible;
+            }
+            else
+            {
+                slot.Item = null;
+                slot.Chip.Visibility = Visibility.Collapsed;
+            }
         }
         RefreshTokenChipSwatches();
     }
 
     private void RefreshTokenChipSwatches()
     {
-        foreach (var child in TokenChipsGrid.Children)
+        for (int i = 0; i < _tokenChipSlots.Count; i++)
         {
-            if (child is not Border chip || chip.Tag is not ValueTuple<PaletteTokenItem, Border, TextBlock> tag) continue;
-            var (tk, dot, lbl) = tag;
-            dot.Background = new SolidColorBrush(Appearance.Instance.ResolveOpaqueColor(Appearance.Instance.GetTokenHex(tk.PropertyName)));
+            var slot = _tokenChipSlots[i];
+            if (slot.Item is not { } tk) continue;
+            slot.DotBrush.Color = Appearance.Instance.ResolveOpaqueColor(Appearance.Instance.GetTokenHex(tk.PropertyName));
             var active = tk.PropertyName == _activeTokenProp;
-            chip.SetResourceReference(Border.BackgroundProperty, active ? "TintBgBrush" : "SubCardBrush");
-            chip.SetResourceReference(Border.BorderBrushProperty, active ? "AccentBrush" : "SeparatorBrush");
-            lbl.SetResourceReference(TextBlock.ForegroundProperty, active ? "TintTextBrush" : "TextBrush");
-            lbl.FontWeight = active ? FontWeights.SemiBold : FontWeights.Normal;
+            slot.Chip.SetResourceReference(Border.BackgroundProperty, active ? "TintBgBrush" : "SubCardBrush");
+            slot.Chip.SetResourceReference(Border.BorderBrushProperty, active ? "AccentBrush" : "SeparatorBrush");
+            slot.Label.SetResourceReference(TextBlock.ForegroundProperty, active ? "TintTextBrush" : "TextBrush");
+            slot.Label.FontWeight = active ? FontWeights.SemiBold : FontWeights.Normal;
+        }
+    }
+
+    private void RefreshActiveTokenChipSwatchColor(Color c)
+    {
+        for (int i = 0; i < _tokenChipSlots.Count; i++)
+        {
+            var slot = _tokenChipSlots[i];
+            if (slot.Item is { } tk && tk.PropertyName == _activeTokenProp)
+            {
+                slot.DotBrush.Color = c;
+                break;
+            }
         }
     }
 
@@ -599,13 +749,16 @@ public partial class PaletteFlyout : UserControl
         try
         {
             HueStop.Color = pureHue;
-            EditPreviewDot.Background = new SolidColorBrush(c);
-            SvThumb.Fill = new SolidColorBrush(c);
-            HueThumb.Fill = new SolidColorBrush(pureHue);
-            HexBox.Text = hex;
-            RBox.Text = c.R.ToString();
-            GBox.Text = c.G.ToString();
-            BBox.Text = c.B.ToString();
+            _editPreviewBrush.Color = c;
+            _svThumbBrush.Color = c;
+            _hueThumbBrush.Color = pureHue;
+            if (HexBox.Text != hex) HexBox.Text = hex;
+            var rStr = c.R.ToString();
+            var gStr = c.G.ToString();
+            var bStr = c.B.ToString();
+            if (RBox.Text != rStr) RBox.Text = rStr;
+            if (GBox.Text != gStr) GBox.Text = gStr;
+            if (BBox.Text != bStr) BBox.Text = bStr;
 
             foreach (var child in CustomSwatchesGrid.Children)
             {
@@ -619,9 +772,17 @@ public partial class PaletteFlyout : UserControl
 
             if (applyToAppearance)
             {
-                Appearance.Instance.SetTokenHex(_activeTokenProp, hex);
-                RefreshTokenChipSwatches();
-                RefreshPresetAndRingHighlights();
+                RefreshActiveTokenChipSwatchColor(c);
+                if (_inLivePreview)
+                {
+                    ScheduleVsyncTokenApply(_activeTokenProp, hex);
+                }
+                else
+                {
+                    Appearance.Instance.SetTokenHex(_activeTokenProp, hex);
+                    RefreshTokenChipSwatches();
+                    RefreshPresetAndRingHighlights();
+                }
             }
         }
         finally
@@ -634,13 +795,13 @@ public partial class PaletteFlyout : UserControl
     {
         if (SvArea.ActualWidth > 1 && SvArea.ActualHeight > 1)
         {
-            Canvas.SetLeft(SvThumb, _s * SvArea.ActualWidth - SvThumb.Width / 2);
-            Canvas.SetTop(SvThumb, (1 - _v) * SvArea.ActualHeight - SvThumb.Height / 2);
+            Canvas.SetLeft(SvThumbWrap, _s * SvArea.ActualWidth - SvThumbWrap.Width / 2);
+            Canvas.SetTop(SvThumbWrap, (1 - _v) * SvArea.ActualHeight - SvThumbWrap.Height / 2);
         }
         if (HueArea.ActualWidth > 1)
         {
-            Canvas.SetLeft(HueThumb, (_h / 360.0) * HueArea.ActualWidth - HueThumb.Width / 2);
-            Canvas.SetTop(HueThumb, (HueArea.ActualHeight - HueThumb.Height) / 2);
+            Canvas.SetLeft(HueThumbWrap, (_h / 360.0) * HueArea.ActualWidth - HueThumbWrap.Width / 2);
+            Canvas.SetTop(HueThumbWrap, (HueArea.ActualHeight - HueThumbWrap.Height) / 2);
         }
     }
 

@@ -2,6 +2,7 @@ using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
 using System.Windows.Media;
+using System.Windows.Media.Animation;
 
 namespace SerialTool.App.Controls;
 
@@ -13,6 +14,19 @@ public partial class InlineBaudComboBox : UserControl
     public const int MaxBaud = 12_000_000;
 
     public static readonly int[] Presets = { 4800, 9600, 19200, 38400, 57600, 115200 };
+
+    private static readonly DoubleAnimation ChevronOpenAnim = CreateFrozenChevronAnim(180);
+    private static readonly DoubleAnimation ChevronCloseAnim = CreateFrozenChevronAnim(0);
+
+    private static DoubleAnimation CreateFrozenChevronAnim(double toAngle)
+    {
+        var anim = new DoubleAnimation(toAngle, TimeSpan.FromMilliseconds(150))
+        {
+            EasingFunction = ToggleSwitchBehavior.SharedCubicOut
+        };
+        anim.Freeze();
+        return anim;
+    }
 
     public static readonly DependencyProperty BaudValueProperty =
         DependencyProperty.Register(nameof(BaudValue), typeof(int), typeof(InlineBaudComboBox),
@@ -49,6 +63,7 @@ public partial class InlineBaudComboBox : UserControl
 
     private bool _syncing;
     private bool _hovered;
+    private bool _wasPopupOpen;
     private int _kbdHighlightIdx = -1;
     private long _popupClosedTick;
 
@@ -106,16 +121,29 @@ public partial class InlineBaudComboBox : UserControl
 
     private void UpdateTriggerBorder()
     {
-        if (MenuPopup.IsOpen)
+        bool isOpen = MenuPopup.IsOpen;
+        if (isOpen != _wasPopupOpen)
+        {
+            _wasPopupOpen = isOpen;
+            if (IsLoaded)
+            {
+                ChevRot.BeginAnimation(RotateTransform.AngleProperty, isOpen ? ChevronOpenAnim : ChevronCloseAnim);
+            }
+            else
+            {
+                ChevRot.BeginAnimation(RotateTransform.AngleProperty, null);
+                ChevRot.Angle = isOpen ? 180 : 0;
+            }
+        }
+
+        if (isOpen)
         {
             TriggerBd.SetResourceReference(Border.BorderBrushProperty, "AccentBrush");
             TriggerBd.BorderThickness = new Thickness(1.4);
             Chevron.SetResourceReference(ForegroundProperty, "AccentBrush");
-            ChevRot.Angle = 180;
             return;
         }
 
-        ChevRot.Angle = 0;
         TriggerBd.BorderThickness = new Thickness(1);
         if (_hovered || IsKeyboardFocused)
         {

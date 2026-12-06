@@ -4,7 +4,8 @@
              xmlns:shell="clr-namespace:System.Windows.Shell;assembly=PresentationFramework"
              xmlns:ctl="clr-namespace:SerialTool.App.Controls"
              Height="44"
-             Focusable="False">
+             Focusable="False"
+             SizeChanged="TitleBar_SizeChanged">
     <UserControl.Resources>
         <!-- 标题栏关闭按钮：悬停红底白叉 -->
         <Style x:Key="TitleCloseButton" TargetType="Button" BasedOn="{StaticResource BorderlessIconButton}">
@@ -83,7 +84,8 @@
             MouseLeftButtonDown="TitleBar_MouseLeftButtonDown">
         <Grid Margin="12,0,10,0">
             <!-- 左侧：定稿 S1 单线条双向流「S」图标 + 恒定品牌标题（四窗不跳变） -->
-            <StackPanel Orientation="Horizontal"
+            <StackPanel x:Name="BrandStack"
+                        Orientation="Horizontal"
                         HorizontalAlignment="Left"
                         VerticalAlignment="Center"
                         IsHitTestVisible="False">
@@ -103,13 +105,14 @@
                               StrokeLineJoin="Round"/>
                     </Canvas>
                 </Viewbox>
-                <TextBlock Text="Serial Tool"
+                <TextBlock x:Name="BrandTitleText"
+                           Text="Serial Tool"
                            FontWeight="SemiBold"
                            FontSize="13.5"
                            Foreground="{DynamicResource TextBrush}"
                            VerticalAlignment="Center"/>
                 <TextBlock x:Name="SubtitleText"
-                           Text="通用串口调试工具 · v1.5"
+                           Text="通用串口调试工具 · v1.6.0"
                            FontSize="11.5"
                            Foreground="{DynamicResource MutedBrush}"
                            Margin="9,1,0,0"
@@ -128,7 +131,8 @@
                                   shell:WindowChrome.IsHitTestVisibleInChrome="True"/>
 
             <!-- 右侧：跨视图主连接指示胶囊 + 扩展区（主窗「发送工具」及后台任务微角标） + 常驻调色盘按钮 + 窗口控制按钮 -->
-            <StackPanel Orientation="Horizontal"
+            <StackPanel x:Name="RightCommandsStack"
+                        Orientation="Horizontal"
                         HorizontalAlignment="Right"
                         VerticalAlignment="Center"
                         shell:WindowChrome.IsHitTestVisibleInChrome="True">

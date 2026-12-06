@@ -55,49 +55,53 @@
                Focusable="True"
                Opened="MenuPopup_Opened"
                Closed="MenuPopup_Closed">
-            <Border CornerRadius="12"
-                    Background="{DynamicResource PopBgBrush}"
-                    BorderBrush="{DynamicResource BorderBrush}"
-                    BorderThickness="1"
-                    TextElement.FontSize="{DynamicResource UiFontSize}"
-                    Margin="4,4,4,8"
-                    Padding="5"
-                    MinWidth="168"
-                    SnapsToDevicePixels="True">
-                <Border.Effect>
-                    <DropShadowEffect Color="#000000" Opacity="0.16" BlurRadius="16" ShadowDepth="4"/>
-                </Border.Effect>
-                <StackPanel>
-                    <StackPanel x:Name="PresetList"/>
-                    <Border Height="1" Background="{DynamicResource SeparatorBrush}" Margin="4,5"/>
-                    <Grid Margin="2,2,2,1">
-                        <Grid.ColumnDefinitions>
-                            <ColumnDefinition Width="*"/>
-                            <ColumnDefinition Width="6"/>
-                            <ColumnDefinition Width="Auto"/>
-                        </Grid.ColumnDefinitions>
-                        <TextBox x:Name="CustomInput" Grid.Column="0"
-                                 Style="{StaticResource CompactTextBox}"
-                                 FontFamily="{DynamicResource MonoFont}"
-                                 ctl:UiProps.Placeholder="自定义波特率…"
-                                 InputMethod.IsInputMethodEnabled="False"
-                                 PreviewKeyDown="CustomInput_PreviewKeyDown"
-                                 TextChanged="CustomInput_TextChanged"/>
-                        <Button Grid.Column="2"
-                                Content="应用"
-                                Style="{StaticResource PrimaryButton}"
-                                MinHeight="26" MinWidth="46"
-                                Padding="10,2"
-                                ctl:UiProps.CornerRadius="8"
-                                Click="ApplyCustom_Click"/>
-                    </Grid>
-                    <TextBlock x:Name="ErrorHint"
-                               Foreground="{DynamicResource DangerBrush}"
-                               FontSize="11"
-                               Margin="4,4,4,1"
-                               Visibility="Collapsed"/>
-                </StackPanel>
-            </Border>
+            <Grid Margin="4,4,4,8"
+                  MinWidth="168"
+                  TextElement.FontSize="{DynamicResource UiFontSize}"
+                  SnapsToDevicePixels="True">
+                <Border CornerRadius="12"
+                        Background="{DynamicResource PopBgBrush}"
+                        Effect="{StaticResource PopupShadow16}"
+                        IsHitTestVisible="False"
+                        SnapsToDevicePixels="True"/>
+                <Border CornerRadius="12"
+                        Background="{DynamicResource PopBgBrush}"
+                        BorderBrush="{DynamicResource BorderBrush}"
+                        BorderThickness="1"
+                        Padding="5"
+                        SnapsToDevicePixels="True">
+                    <StackPanel>
+                        <StackPanel x:Name="PresetList"/>
+                        <Border Height="1" Background="{DynamicResource SeparatorBrush}" Margin="4,5"/>
+                        <Grid Margin="2,2,2,1">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*"/>
+                                <ColumnDefinition Width="6"/>
+                                <ColumnDefinition Width="Auto"/>
+                            </Grid.ColumnDefinitions>
+                            <TextBox x:Name="CustomInput" Grid.Column="0"
+                                     Style="{StaticResource CompactTextBox}"
+                                     FontFamily="{DynamicResource MonoFont}"
+                                     ctl:UiProps.Placeholder="自定义波特率…"
+                                     InputMethod.IsInputMethodEnabled="False"
+                                     PreviewKeyDown="CustomInput_PreviewKeyDown"
+                                     TextChanged="CustomInput_TextChanged"/>
+                            <Button Grid.Column="2"
+                                    Content="应用"
+                                    Style="{StaticResource PrimaryButton}"
+                                    MinHeight="26" MinWidth="46"
+                                    Padding="10,2"
+                                    ctl:UiProps.CornerRadius="8"
+                                    Click="ApplyCustom_Click"/>
+                        </Grid>
+                        <TextBlock x:Name="ErrorHint"
+                                   Foreground="{DynamicResource DangerBrush}"
+                                   FontSize="11"
+                                   Margin="4,4,4,1"
+                                   Visibility="Collapsed"/>
+                    </StackPanel>
+                </Border>
+            </Grid>
         </Popup>
     </Grid>
 </UserControl>

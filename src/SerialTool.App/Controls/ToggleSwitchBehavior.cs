@@ -14,6 +14,35 @@ namespace SerialTool.App.Controls;
 /// </summary>
 public static class ToggleSwitchBehavior
 {
+    internal static readonly CubicEase SharedCubicOut = CreateFrozenCubicOut();
+
+    private static readonly DoubleAnimation OpOnStdAnim = CreateFrozenAnim(1.0, 160);
+    private static readonly DoubleAnimation OpOffStdAnim = CreateFrozenAnim(0.0, 150);
+    private static readonly DoubleAnimation OpOnXsAnim = CreateFrozenAnim(1.0, 150);
+    private static readonly DoubleAnimation OpOffXsAnim = CreateFrozenAnim(0.0, 140);
+
+    private static readonly DoubleAnimation SlideOn16Anim = CreateFrozenAnim(16.0, 180);
+    private static readonly DoubleAnimation SlideOff16Anim = CreateFrozenAnim(0.0, 160);
+    private static readonly DoubleAnimation SlideOn13Anim = CreateFrozenAnim(13.0, 160);
+    private static readonly DoubleAnimation SlideOff13Anim = CreateFrozenAnim(0.0, 150);
+
+    private static CubicEase CreateFrozenCubicOut()
+    {
+        var e = new CubicEase { EasingMode = EasingMode.EaseOut };
+        e.Freeze();
+        return e;
+    }
+
+    private static DoubleAnimation CreateFrozenAnim(double to, int durationMs)
+    {
+        var a = new DoubleAnimation(to, TimeSpan.FromMilliseconds(durationMs))
+        {
+            EasingFunction = SharedCubicOut
+        };
+        a.Freeze();
+        return a;
+    }
+
     public static readonly DependencyProperty SlideDistanceProperty =
         DependencyProperty.RegisterAttached(
             "SlideDistance",
@@ -202,11 +231,26 @@ public static class ToggleSwitchBehavior
         }
 
         bool isCompact = slideDist <= 14.0;
-        var opDur = TimeSpan.FromMilliseconds(isOn ? (isCompact ? 150 : 160) : (isCompact ? 140 : 150));
-        var xDur = TimeSpan.FromMilliseconds(isOn ? (isCompact ? 160 : 180) : (isCompact ? 150 : 160));
-        var ease = new CubicEase { EasingMode = EasingMode.EaseOut };
+        DoubleAnimation opAnim = isOn
+            ? (isCompact ? OpOnXsAnim : OpOnStdAnim)
+            : (isCompact ? OpOffXsAnim : OpOffStdAnim);
 
-        trackOn.BeginAnimation(UIElement.OpacityProperty, new DoubleAnimation(targetOpacity, opDur) { EasingFunction = ease });
-        knobSlide.BeginAnimation(TranslateTransform.XProperty, new DoubleAnimation(targetX, xDur) { EasingFunction = ease });
+        DoubleAnimation slideAnim;
+        if (Math.Abs(slideDist - 16.0) < 0.01)
+        {
+            slideAnim = isOn ? SlideOn16Anim : SlideOff16Anim;
+        }
+        else if (Math.Abs(slideDist - 13.0) < 0.01)
+        {
+            slideAnim = isOn ? SlideOn13Anim : SlideOff13Anim;
+        }
+        else
+        {
+            var xDur = TimeSpan.FromMilliseconds(isOn ? (isCompact ? 160 : 180) : (isCompact ? 150 : 160));
+            slideAnim = new DoubleAnimation(targetX, xDur) { EasingFunction = SharedCubicOut };
+        }
+
+        trackOn.BeginAnimation(UIElement.OpacityProperty, opAnim);
+        knobSlide.BeginAnimation(TranslateTransform.XProperty, slideAnim);
     }
 }

@@ -467,6 +467,8 @@ public static class HexEditBehavior
     {
         private readonly TextBox _tb;
         private IReadOnlyList<HexErrorSpan> _spans = Array.Empty<HexErrorSpan>();
+        private Brush? _cachedDangerBrush;
+        private Pen? _cachedErrorPen;
 
         public HexErrorAdorner(TextBox adornedElement) : base(adornedElement)
         {
@@ -492,27 +494,42 @@ public static class HexEditBehavior
             if (clipRect.Width <= 0 || clipRect.Height <= 0) return;
 
             var brush = _tb.TryFindResource("DangerBrush") as Brush ?? Brushes.Red;
-            var pen = new Pen(brush, 1.35)
+            if (!ReferenceEquals(brush, _cachedDangerBrush) || _cachedErrorPen is null)
             {
-                StartLineCap = PenLineCap.Round,
-                EndLineCap = PenLineCap.Round,
-                LineJoin = PenLineJoin.Round,
-            };
-            pen.Freeze();
+                _cachedDangerBrush = brush;
+                var p = new Pen(brush, 1.35)
+                {
+                    StartLineCap = PenLineCap.Round,
+                    EndLineCap = PenLineCap.Round,
+                    LineJoin = PenLineJoin.Round,
+                };
+                if (brush.IsFrozen && p.CanFreeze)
+                    p.Freeze();
+                _cachedErrorPen = p;
+            }
+            var pen = _cachedErrorPen;
 
-            dc.PushClip(new RectangleGeometry(clipRect));
+            var clipGeo = new RectangleGeometry(clipRect);
+            clipGeo.Freeze();
+            dc.PushClip(clipGeo);
             try
             {
+                ResolveVisibleCharRange(text.Length, clipRect, out var visStart, out var visEnd);
+
                 for (var s = 0; s < _spans.Count; s++)
                 {
                     var span = _spans[s];
                     if (span.Start >= text.Length || span.Length <= 0) continue;
-                    var end = Math.Min(span.Start + span.Length, text.Length);
+                    var scanStart = Math.Max(span.Start, visStart);
+                    var scanEnd = Math.Min(Math.Min(span.Start + span.Length, text.Length), visEnd);
+                    if (scanEnd <= scanStart) continue;
+                    if (scanEnd - scanStart > 256)
+                        scanEnd = scanStart + 256;
 
                     var hasSeg = false;
                     double segLeft = 0, segRight = 0, segBottom = 0;
 
-                    for (var i = span.Start; i < end; i++)
+                    for (var i = scanStart; i < scanEnd; i++)
                     {
                         var r0 = _tb.GetRectFromCharacterIndex(i, trailingEdge: false);
                         var r1 = _tb.GetRectFromCharacterIndex(i, trailingEdge: true);
@@ -559,6 +576,46 @@ public static class HexEditBehavior
             finally
             {
                 dc.Pop();
+            }
+        }
+
+        private void ResolveVisibleCharRange(int textLength, Rect clipRect, out int visStart, out int visEnd)
+        {
+            visStart = 0;
+            visEnd = textLength;
+            if (textLength <= 128)
+                return;
+
+            try
+            {
+                var firstLine = _tb.GetFirstVisibleLineIndex();
+                var lastLine = _tb.GetLastVisibleLineIndex();
+                if (firstLine >= 0 && lastLine >= firstLine && lastLine < _tb.LineCount)
+                {
+                    var startIdx = _tb.GetCharacterIndexFromLineIndex(firstLine);
+                    var endLineStart = _tb.GetCharacterIndexFromLineIndex(lastLine);
+                    var endLineLen = _tb.GetLineLength(lastLine);
+                    if (startIdx >= 0) visStart = Math.Max(0, startIdx - 4);
+                    if (endLineStart >= 0 && endLineLen >= 0)
+                        visEnd = Math.Min(textLength, endLineStart + endLineLen + 4);
+                }
+
+                if (visEnd - visStart > 256)
+                {
+                    var midY = clipRect.Top + clipRect.Height * 0.5;
+                    var leftChar = _tb.GetCharacterIndexFromPoint(new Point(clipRect.Left, midY), snapToText: true);
+                    var rightChar = _tb.GetCharacterIndexFromPoint(new Point(clipRect.Right, midY), snapToText: true);
+                    if (leftChar >= 0 && rightChar >= leftChar)
+                    {
+                        visStart = Math.Max(visStart, leftChar - 16);
+                        visEnd = Math.Min(visEnd, rightChar + 16);
+                    }
+                }
+            }
+            catch
+            {
+                visStart = 0;
+                visEnd = textLength;
             }
         }
 

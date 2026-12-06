@@ -1,3 +1,4 @@
+using System.ComponentModel;
 using System.Reflection;
 using System.Windows;
 using System.Windows.Controls;
@@ -66,17 +67,30 @@ public partial class AppTitleBar : UserControl
 
     private Window? _hostWindow;
     private bool _syncingSwitcher;
+    private double _cachedSubtitleWidth;
+    private Rect _cachedMaxBtnScreenRect = Rect.Empty;
+    private bool _maxBtnRectValid;
 
     public AppTitleBar()
     {
         InitializeComponent();
 
-        var v = typeof(AppTitleBar).Assembly.GetName().Version
-             ?? Assembly.GetEntryAssembly()?.GetName().Version;
-        if (v is not null)
+        var infoVer = typeof(AppTitleBar).Assembly
+            .GetCustomAttribute<AssemblyInformationalVersionAttribute>()?.InformationalVersion;
+        var cleanVer = !string.IsNullOrWhiteSpace(infoVer) ? infoVer.Split('+')[0].Trim() : null;
+        if (!string.IsNullOrEmpty(cleanVer))
         {
-            var verStr = v.Build > 0 ? $"v{v.Major}.{v.Minor}.{v.Build}" : $"v{v.Major}.{v.Minor}";
-            SubtitleText.Text = $"通用串口调试工具 · {verStr}";
+            SubtitleText.Text = $"通用串口调试工具 · v{cleanVer}";
+        }
+        else
+        {
+            var v = typeof(AppTitleBar).Assembly.GetName().Version
+                 ?? Assembly.GetEntryAssembly()?.GetName().Version;
+            if (v is not null)
+            {
+                var verStr = v.Build >= 0 ? $"v{v.Major}.{v.Minor}.{v.Build}" : $"v{v.Major}.{v.Minor}";
+                SubtitleText.Text = $"通用串口调试工具 · {verStr}";
+            }
         }
 
         WinSwitcher.ItemsSource = new[]
@@ -104,6 +118,11 @@ public partial class AppTitleBar : UserControl
             }
         };
 
+        WinSwitcher.SizeChanged += (_, _) => UpdateSubtitleVisibility();
+        MaxRestoreBtn.SizeChanged += (_, _) => InvalidateMaxBtnBounds();
+        MaxRestoreBtn.IsVisibleChanged += (_, _) => InvalidateMaxBtnBounds();
+        RightCommandsStack.SizeChanged += (_, _) => InvalidateMaxBtnBounds();
+
         Loaded += OnLoaded;
         Unloaded += OnUnloaded;
     }
@@ -124,32 +143,106 @@ public partial class AppTitleBar : UserControl
 
     private static void OnShowSubtitleChanged(DependencyObject d, DependencyPropertyChangedEventArgs e)
     {
-        if (d is AppTitleBar bar && e.NewValue is bool show)
-            bar.SubtitleText.Visibility = show ? Visibility.Visible : Visibility.Collapsed;
+        if (d is AppTitleBar bar)
+            bar.UpdateSubtitleVisibility();
     }
 
     private void OnLoaded(object sender, RoutedEventArgs e)
     {
         SyncToView(WindowCoordinator.Instance.ActiveView);
         WindowCoordinator.Instance.ActiveViewChanged += OnActiveViewChanged;
+        Appearance.Instance.PropertyChanged += OnAppearancePropertyChanged;
 
         _hostWindow = Window.GetWindow(this);
         if (_hostWindow is not null)
         {
             _hostWindow.StateChanged += OnHostStateChanged;
+            _hostWindow.LocationChanged += OnHostGeometryChanged;
+            _hostWindow.SizeChanged += OnHostSizeChanged;
+            _hostWindow.DpiChanged += OnHostDpiChanged;
             UpdateMaxRestoreIcon();
         }
+
+        InvalidateMaxBtnBounds();
+        UpdateSubtitleVisibility();
     }
 
     private void OnUnloaded(object sender, RoutedEventArgs e)
     {
         WindowCoordinator.Instance.ActiveViewChanged -= OnActiveViewChanged;
+        Appearance.Instance.PropertyChanged -= OnAppearancePropertyChanged;
         if (_hostWindow is not null)
         {
             _hostWindow.StateChanged -= OnHostStateChanged;
+            _hostWindow.LocationChanged -= OnHostGeometryChanged;
+            _hostWindow.SizeChanged -= OnHostSizeChanged;
+            _hostWindow.DpiChanged -= OnHostDpiChanged;
             _hostWindow = null;
         }
+        InvalidateMaxBtnBounds();
     }
+
+    private void OnAppearancePropertyChanged(object? sender, PropertyChangedEventArgs e)
+    {
+        if (e.PropertyName is nameof(Appearance.UiFontSize) or nameof(Appearance.UiFontFamily))
+        {
+            _cachedSubtitleWidth = 0;
+            Dispatcher.InvokeAsync(UpdateSubtitleVisibility);
+        }
+    }
+
+    private void TitleBar_SizeChanged(object sender, SizeChangedEventArgs e)
+    {
+        InvalidateMaxBtnBounds();
+        if (e.WidthChanged)
+            UpdateSubtitleVisibility();
+    }
+
+    private void UpdateSubtitleVisibility()
+    {
+        if (!ShowSubtitle)
+        {
+            if (SubtitleText.Visibility != Visibility.Collapsed)
+                SubtitleText.Visibility = Visibility.Collapsed;
+            return;
+        }
+
+        if (ActualWidth <= 1)
+        {
+            if (SubtitleText.Visibility != Visibility.Visible)
+                SubtitleText.Visibility = Visibility.Visible;
+            return;
+        }
+
+        if (SubtitleText.ActualWidth > 1)
+        {
+            _cachedSubtitleWidth = SubtitleText.ActualWidth;
+        }
+        else if (_cachedSubtitleWidth <= 1)
+        {
+            SubtitleText.Measure(new Size(double.PositiveInfinity, double.PositiveInfinity));
+            if (SubtitleText.DesiredSize.Width > 1)
+                _cachedSubtitleWidth = SubtitleText.DesiredSize.Width;
+        }
+
+        var brandTitleW = BrandTitleText.ActualWidth > 1 ? BrandTitleText.ActualWidth : 72.0;
+        var subtitleW = _cachedSubtitleWidth > 1 ? _cachedSubtitleWidth : 156.0;
+        // 左边距 12 + 图标(23+8) + "Serial Tool" + 副标题左边距 9 + 副标题宽
+        var fullLeftRightEdge = 12.0 + 31.0 + brandTitleW + 9.0 + subtitleW;
+        var switcherW = WinSwitcher.ActualWidth > 1 ? WinSwitcher.ActualWidth : 280.0;
+        var switcherLeft = (ActualWidth - switcherW) * 0.5;
+
+        var targetVis = (switcherLeft - fullLeftRightEdge) >= 16.0
+            ? Visibility.Visible
+            : Visibility.Collapsed;
+        if (SubtitleText.Visibility != targetVis)
+            SubtitleText.Visibility = targetVis;
+    }
+
+    private void OnHostGeometryChanged(object? sender, EventArgs e) => InvalidateMaxBtnBounds();
+    private void OnHostSizeChanged(object sender, SizeChangedEventArgs e) => InvalidateMaxBtnBounds();
+    private void OnHostDpiChanged(object sender, DpiChangedEventArgs e) => InvalidateMaxBtnBounds();
+    private void InvalidateMaxBtnBounds() => _maxBtnRectValid = false;
 
     private void OnActiveViewChanged(AppWindowKind view)
         => Dispatcher.InvokeAsync(() => SyncToView(view));
@@ -187,7 +280,11 @@ public partial class AppTitleBar : UserControl
         }
     }
 
-    private void OnHostStateChanged(object? sender, EventArgs e) => UpdateMaxRestoreIcon();
+    private void OnHostStateChanged(object? sender, EventArgs e)
+    {
+        InvalidateMaxBtnBounds();
+        UpdateMaxRestoreIcon();
+    }
 
     private void UpdateMaxRestoreIcon()
     {
@@ -217,21 +314,34 @@ public partial class AppTitleBar : UserControl
     private bool _maxNcHover;
     private bool _maxNcPressed;
 
-    /// <summary>获取最大化按钮在屏幕物理像素坐标系下的矩形（供主窗 WM_NCHITTEST 返回 HTMAXBUTTON 触发 Win11 Snap Layouts）。</summary>
+    /// <summary>获取最大化按钮在屏幕物理像素坐标系下的矩形（供主窗 WM_NCHITTEST 返回 HTMAXBUTTON 触发 Win11 Snap Layouts）。
+    /// 屏幕矩形按窗口移动/缩放/DPI/最大化状态缓存，消除全窗鼠标移动每秒上千次 PointToScreen 视觉树变换与 P/Invoke。</summary>
     public bool TryGetMaxButtonScreenBounds(out Rect screenRect)
     {
-        screenRect = Rect.Empty;
         if (!IsLoaded || !MaxRestoreBtn.IsVisible || MaxRestoreBtn.ActualWidth <= 0 || MaxRestoreBtn.ActualHeight <= 0)
+        {
+            screenRect = Rect.Empty;
             return false;
+        }
+
+        if (_maxBtnRectValid)
+        {
+            screenRect = _cachedMaxBtnScreenRect;
+            return !screenRect.IsEmpty;
+        }
+
         try
         {
             var tl = MaxRestoreBtn.PointToScreen(new Point(0, 0));
             var br = MaxRestoreBtn.PointToScreen(new Point(MaxRestoreBtn.ActualWidth, MaxRestoreBtn.ActualHeight));
-            screenRect = new Rect(tl, br);
+            _cachedMaxBtnScreenRect = new Rect(tl, br);
+            _maxBtnRectValid = true;
+            screenRect = _cachedMaxBtnScreenRect;
             return true;
         }
         catch
         {
+            screenRect = Rect.Empty;
             return false;
         }
     }

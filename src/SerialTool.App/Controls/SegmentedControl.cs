@@ -8,7 +8,6 @@ using System.Windows.Data;
 using System.Windows.Input;
 using System.Windows.Media;
 using System.Windows.Media.Animation;
-using System.Windows.Media.Effects;
 using System.Windows.Shapes;
 
 namespace SerialTool.App.Controls;
@@ -122,10 +121,30 @@ public sealed class SegmentedControl : ContentControl
     /// <summary>任意分段被点击时触发（即使点击已选中项或下拉扩展段也触发；若处理方将 Handled 置 true 则不自动改 SelectedIndex）。</summary>
     public event EventHandler<SegmentClickedEventArgs>? SegmentClicked;
 
+    private static readonly SolidColorBrush ThumbShadowBrush = CreateFrozenBrush(Color.FromArgb(0x18, 0, 0, 0));
+    private static readonly SolidColorBrush ThumbStrokeBrush = CreateFrozenBrush(Color.FromArgb(0x12, 0, 0, 0));
+    private static readonly CubicEase SharedCubicOut = CreateFrozenCubicOut();
+
+    private static SolidColorBrush CreateFrozenBrush(Color c)
+    {
+        var b = new SolidColorBrush(c);
+        b.Freeze();
+        return b;
+    }
+
+    private static CubicEase CreateFrozenCubicOut()
+    {
+        var e = new CubicEase { EasingMode = EasingMode.EaseOut };
+        e.Freeze();
+        return e;
+    }
+
     private readonly Border _outerBorder;
     private readonly Grid _innerGrid;
     private readonly Canvas _thumbCanvas;
-    private readonly Border _thumb;
+    private readonly Grid _thumb;
+    private readonly Border _thumbShadow;
+    private readonly Border _thumbSurface;
     private readonly TranslateTransform _thumbTranslate;
     private readonly Grid _itemsHost;
     private readonly List<SegmentSlot> _slots = new();
@@ -149,31 +168,42 @@ public sealed class SegmentedControl : ContentControl
         VerticalAlignment = VerticalAlignment.Center;
 
         _thumbTranslate = new TranslateTransform();
-        _thumb = new Border
+        _thumbShadow = new Border
         {
             CornerRadius = new CornerRadius(7),
+            Background = ThumbShadowBrush,
+            Margin = new Thickness(0, 1, 0, -1),
+            SnapsToDevicePixels = true,
+            IsHitTestVisible = false
+        };
+        _thumbSurface = new Border
+        {
+            CornerRadius = new CornerRadius(7),
+            BorderBrush = ThumbStrokeBrush,
+            BorderThickness = new Thickness(0.6),
+            SnapsToDevicePixels = true,
+            IsHitTestVisible = false
+        };
+        _thumbSurface.SetResourceReference(Border.BackgroundProperty, "SegActiveBrush");
+
+        _thumb = new Grid
+        {
             RenderTransform = _thumbTranslate,
             HorizontalAlignment = HorizontalAlignment.Left,
             VerticalAlignment = VerticalAlignment.Top,
             SnapsToDevicePixels = true,
             IsHitTestVisible = false,
-            Visibility = Visibility.Collapsed,
-            Effect = new DropShadowEffect
-            {
-                Color = Colors.Black,
-                Opacity = 0.12,
-                BlurRadius = 6,
-                ShadowDepth = 1
-            }
+            Visibility = Visibility.Collapsed
         };
-        _thumb.SetResourceReference(Border.BackgroundProperty, "SegActiveBrush");
+        _thumb.Children.Add(_thumbShadow);
+        _thumb.Children.Add(_thumbSurface);
 
-        _thumbCanvas = new Canvas { IsHitTestVisible = false, ClipToBounds = true };
+        _thumbCanvas = new Canvas { IsHitTestVisible = false };
         _thumbCanvas.Children.Add(_thumb);
 
         _itemsHost = new Grid();
 
-        _innerGrid = new Grid { ClipToBounds = true };
+        _innerGrid = new Grid();
         _innerGrid.Children.Add(_thumbCanvas);
         _innerGrid.Children.Add(_itemsHost);
 
@@ -320,7 +350,9 @@ public sealed class SegmentedControl : ContentControl
         var r = CornerRadius;
         _outerBorder.CornerRadius = Compact ? new CornerRadius(Math.Max(7, r.TopLeft - 1)) : r;
         _outerBorder.Padding = Compact ? new Thickness(2.5) : new Thickness(3);
-        _thumb.CornerRadius = Compact ? new CornerRadius(6) : new CornerRadius(Math.Max(6, r.TopLeft - 2.5));
+        var thumbCorner = Compact ? new CornerRadius(6) : new CornerRadius(Math.Max(6, r.TopLeft - 2.5));
+        _thumbShadow.CornerRadius = thumbCorner;
+        _thumbSurface.CornerRadius = thumbCorner;
     }
 
     private void RebuildItems()
@@ -423,7 +455,7 @@ public sealed class SegmentedControl : ContentControl
                 Height = rowHeight,
                 MinWidth = ItemMinWidth,
                 Padding = ItemPadding,
-                CornerRadius = _thumb.CornerRadius,
+                CornerRadius = _thumbSurface.CornerRadius,
                 Background = Brushes.Transparent,
                 Cursor = Cursors.Hand,
                 ToolTip = item.ToolTip,
@@ -552,10 +584,11 @@ public sealed class SegmentedControl : ContentControl
 
         _isAnimating = true;
         var dur = TimeSpan.FromMilliseconds(220);
-        var ease = new CubicEase { EasingMode = EasingMode.EaseOut };
 
-        var animX = new DoubleAnimation(targetX, dur) { EasingFunction = ease };
-        var animW = new DoubleAnimation(targetW, dur) { EasingFunction = ease };
+        var animX = new DoubleAnimation(targetX, dur) { EasingFunction = SharedCubicOut };
+        double currentW = _thumb.ActualWidth > 0.5 ? _thumb.ActualWidth : _thumb.Width;
+        bool animateWidth = double.IsNaN(currentW) || Math.Abs(currentW - targetW) >= 0.5;
+
         animX.Completed += (_, _) =>
         {
             _isAnimating = false;
@@ -571,7 +604,16 @@ public sealed class SegmentedControl : ContentControl
         };
 
         _thumbTranslate.BeginAnimation(TranslateTransform.XProperty, animX);
-        _thumb.BeginAnimation(WidthProperty, animW);
+        if (animateWidth)
+        {
+            var animW = new DoubleAnimation(targetW, dur) { EasingFunction = SharedCubicOut };
+            _thumb.BeginAnimation(WidthProperty, animW);
+        }
+        else
+        {
+            _thumb.BeginAnimation(WidthProperty, null);
+            _thumb.Width = targetW;
+        }
     }
 
     private sealed class SegmentSlotBorder : Border

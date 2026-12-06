@@ -15,18 +15,21 @@
                VerticalOffset="6"
                Opened="HostPopup_Opened"
                Closed="HostPopup_Closed">
-            <Border Width="404"
-                    CornerRadius="16"
-                    Background="{DynamicResource PopBgBrush}"
-                    BorderBrush="{DynamicResource BorderBrush}"
-                    BorderThickness="1"
-                    Margin="8,4,10,14"
-                    Padding="14"
-                    TextElement.FontSize="13"
-                    SnapsToDevicePixels="True">
-                <Border.Effect>
-                    <DropShadowEffect Color="#000000" Opacity="0.20" BlurRadius="24" ShadowDepth="6"/>
-                </Border.Effect>
+            <Grid Width="404"
+                  Margin="8,4,10,14"
+                  TextElement.FontSize="13"
+                  SnapsToDevicePixels="True">
+                <Border CornerRadius="16"
+                        Background="{DynamicResource PopBgBrush}"
+                        Effect="{StaticResource PopupShadow24}"
+                        IsHitTestVisible="False"
+                        SnapsToDevicePixels="True"/>
+                <Border CornerRadius="16"
+                        Background="{DynamicResource PopBgBrush}"
+                        BorderBrush="{DynamicResource BorderBrush}"
+                        BorderThickness="1"
+                        Padding="14"
+                        SnapsToDevicePixels="True">
                 <StackPanel>
                     <!-- 顶栏 -->
                     <Grid Margin="0,0,0,10">
@@ -133,12 +136,12 @@
                                 </Border>
                                 <Border CornerRadius="8" BorderBrush="{DynamicResource ControlBorderBrush}" BorderThickness="0.8" IsHitTestVisible="False"/>
                                 <Canvas IsHitTestVisible="False">
-                                    <Ellipse x:Name="SvThumb" Width="14" Height="14" Fill="#007AFF"
-                                             Stroke="#FFFFFF" StrokeThickness="2.2">
-                                        <Ellipse.Effect>
-                                            <DropShadowEffect Color="#000000" Opacity="0.45" BlurRadius="4" ShadowDepth="0"/>
-                                        </Ellipse.Effect>
-                                    </Ellipse>
+                                    <Grid x:Name="SvThumbWrap" Width="16" Height="16" IsHitTestVisible="False">
+                                        <Ellipse Width="16" Height="16" Stroke="#42000000" StrokeThickness="1.1" Fill="Transparent"/>
+                                        <Ellipse x:Name="SvThumb" Width="14" Height="14"
+                                                 HorizontalAlignment="Center" VerticalAlignment="Center"
+                                                 Fill="#007AFF" Stroke="#FFFFFF" StrokeThickness="2.2"/>
+                                    </Grid>
                                 </Canvas>
                             </Grid>
                         </Border>
@@ -165,12 +168,12 @@
                                     </Border.Background>
                                 </Border>
                                 <Canvas IsHitTestVisible="False">
-                                    <Ellipse x:Name="HueThumb" Width="14" Height="14" Fill="#007AFF"
-                                             Stroke="#FFFFFF" StrokeThickness="2.2">
-                                        <Ellipse.Effect>
-                                            <DropShadowEffect Color="#000000" Opacity="0.38" BlurRadius="4" ShadowDepth="0"/>
-                                        </Ellipse.Effect>
-                                    </Ellipse>
+                                    <Grid x:Name="HueThumbWrap" Width="16" Height="16" IsHitTestVisible="False">
+                                        <Ellipse Width="16" Height="16" Stroke="#38000000" StrokeThickness="1.1" Fill="Transparent"/>
+                                        <Ellipse x:Name="HueThumb" Width="14" Height="14"
+                                                 HorizontalAlignment="Center" VerticalAlignment="Center"
+                                                 Fill="#007AFF" Stroke="#FFFFFF" StrokeThickness="2.2"/>
+                                    </Grid>
                                 </Canvas>
                             </Grid>
                         </Border>
@@ -245,7 +248,8 @@
                         </StackPanel>
                     </Grid>
                 </StackPanel>
-            </Border>
+                </Border>
+            </Grid>
         </Popup>
 
         <!-- 第 5 段「其他 ⌄」9~24 px 字号选择弹层 -->
@@ -256,22 +260,26 @@
                Placement="Bottom"
                VerticalOffset="4"
                Closed="FontMenuPopup_Closed">
-            <Border Width="96"
-                    CornerRadius="11"
-                    Background="{DynamicResource PopBgBrush}"
-                    BorderBrush="{DynamicResource BorderBrush}"
-                    BorderThickness="1"
-                    Margin="4,2,6,8"
-                    Padding="4"
-                    TextElement.FontSize="13"
-                    SnapsToDevicePixels="True">
-                <Border.Effect>
-                    <DropShadowEffect Color="#000000" Opacity="0.16" BlurRadius="14" ShadowDepth="3"/>
-                </Border.Effect>
-                <ScrollViewer MaxHeight="220" VerticalScrollBarVisibility="Auto">
-                    <StackPanel x:Name="FontSizeList"/>
-                </ScrollViewer>
-            </Border>
+            <Grid Width="96"
+                  Margin="4,2,6,8"
+                  TextElement.FontSize="13"
+                  SnapsToDevicePixels="True">
+                <Border CornerRadius="11"
+                        Background="{DynamicResource PopBgBrush}"
+                        Effect="{StaticResource PopupShadow14}"
+                        IsHitTestVisible="False"
+                        SnapsToDevicePixels="True"/>
+                <Border CornerRadius="11"
+                        Background="{DynamicResource PopBgBrush}"
+                        BorderBrush="{DynamicResource BorderBrush}"
+                        BorderThickness="1"
+                        Padding="4"
+                        SnapsToDevicePixels="True">
+                    <ScrollViewer MaxHeight="220" VerticalScrollBarVisibility="Auto">
+                        <StackPanel x:Name="FontSizeList"/>
+                    </ScrollViewer>
+                </Border>
+            </Grid>
         </Popup>
     </Grid>
 </UserControl>

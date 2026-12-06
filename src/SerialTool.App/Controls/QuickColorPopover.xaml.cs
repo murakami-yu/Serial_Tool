@@ -12,6 +12,19 @@ namespace SerialTool.App.Controls;
 /// <summary>毛玻璃快捷 HSV 取色浮层：用于接收设置 TX/RX 配色等场景，支持屏幕边界防裁切与双向实时同步。</summary>
 public partial class QuickColorPopover : UserControl
 {
+    private static readonly SolidColorBrush SwatchInnerBorderBrush = CreateFrozenBrush(Color.FromArgb(48, 128, 128, 128));
+
+    private static SolidColorBrush CreateFrozenBrush(Color c)
+    {
+        var b = new SolidColorBrush(c);
+        b.Freeze();
+        return b;
+    }
+
+    private readonly SolidColorBrush _previewBrush = new(Color.FromRgb(0, 122, 255));
+    private readonly SolidColorBrush _svThumbBrush = new(Color.FromRgb(0, 122, 255));
+    private readonly SolidColorBrush _hueThumbBrush = new(Color.FromRgb(0, 122, 255));
+
     private double _h;
     private double _s = 1;
     private double _v = 1;
@@ -19,6 +32,9 @@ public partial class QuickColorPopover : UserControl
     private bool _draggingSv;
     private bool _draggingHue;
     private bool _inLivePreview;
+    private bool _vsyncHooked;
+    private string? _pendingHex;
+    private TimeSpan _lastVsyncTime = TimeSpan.MinValue;
     private string _defaultHex = "#007AFF";
     private Action<string>? _onColorChanged;
     private Action? _onClosed;
@@ -51,10 +67,14 @@ public partial class QuickColorPopover : UserControl
     public QuickColorPopover()
     {
         InitializeComponent();
+        PreviewDot.Background = _previewBrush;
+        SvThumb.Fill = _svThumbBrush;
+        HueThumb.Fill = _hueThumbBrush;
         HostPopup.CustomPopupPlacementCallback = ComputePlacement;
         BuildQuickSwatches();
         SvArea.SizeChanged += (_, _) => UpdateHsvThumbs();
         HueArea.SizeChanged += (_, _) => UpdateHsvThumbs();
+        Unloaded += (_, _) => UnhookVsync();
     }
 
     /// <summary>打开快捷取色浮层（同锚点再次点击自动收起并防 StaysOpen 重弹；多屏按当前显示器工作区钳制）。
@@ -198,8 +218,8 @@ public partial class QuickColorPopover : UserControl
                 Child = new Border
                 {
                     CornerRadius = new CornerRadius(9),
-                    Background = new SolidColorBrush(Appearance.ParseColorOrDefault(h, Colors.Blue)),
-                    BorderBrush = new SolidColorBrush(Color.FromArgb(48, 128, 128, 128)),
+                    Background = CreateFrozenBrush(Appearance.ParseColorOrDefault(h, Colors.Blue)),
+                    BorderBrush = SwatchInnerBorderBrush,
                     BorderThickness = new Thickness(0.75)
                 }
             };
@@ -232,13 +252,16 @@ public partial class QuickColorPopover : UserControl
         try
         {
             HueStop.Color = pureHue;
-            PreviewDot.Background = new SolidColorBrush(c);
-            SvThumb.Fill = new SolidColorBrush(c);
-            HueThumb.Fill = new SolidColorBrush(pureHue);
-            HexBox.Text = hex;
-            RBox.Text = c.R.ToString();
-            GBox.Text = c.G.ToString();
-            BBox.Text = c.B.ToString();
+            _previewBrush.Color = c;
+            _svThumbBrush.Color = c;
+            _hueThumbBrush.Color = pureHue;
+            if (HexBox.Text != hex) HexBox.Text = hex;
+            var rStr = c.R.ToString();
+            var gStr = c.G.ToString();
+            var bStr = c.B.ToString();
+            if (RBox.Text != rStr) RBox.Text = rStr;
+            if (GBox.Text != gStr) GBox.Text = gStr;
+            if (BBox.Text != bStr) BBox.Text = bStr;
             UpdateQuickSwatchRing(hex);
             UpdateHsvThumbs();
         }
@@ -248,7 +271,12 @@ public partial class QuickColorPopover : UserControl
         }
 
         if (emit)
-            _onColorChanged?.Invoke(hex);
+        {
+            if (_inLivePreview)
+                ScheduleVsyncEmit(hex);
+            else
+                _onColorChanged?.Invoke(hex);
+        }
     }
 
     private void UpdateQuickSwatchRing(string activeHex)
@@ -267,13 +295,13 @@ public partial class QuickColorPopover : UserControl
     {
         if (SvArea.ActualWidth > 1 && SvArea.ActualHeight > 1)
         {
-            Canvas.SetLeft(SvThumb, _s * SvArea.ActualWidth - SvThumb.Width / 2);
-            Canvas.SetTop(SvThumb, (1 - _v) * SvArea.ActualHeight - SvThumb.Height / 2);
+            Canvas.SetLeft(SvThumbWrap, _s * SvArea.ActualWidth - SvThumbWrap.Width / 2);
+            Canvas.SetTop(SvThumbWrap, (1 - _v) * SvArea.ActualHeight - SvThumbWrap.Height / 2);
         }
         if (HueArea.ActualWidth > 1)
         {
-            Canvas.SetLeft(HueThumb, (_h / 360.0) * HueArea.ActualWidth - HueThumb.Width / 2);
-            Canvas.SetTop(HueThumb, (HueArea.ActualHeight - HueThumb.Height) / 2);
+            Canvas.SetLeft(HueThumbWrap, (_h / 360.0) * HueArea.ActualWidth - HueThumbWrap.Width / 2);
+            Canvas.SetTop(HueThumbWrap, (HueArea.ActualHeight - HueThumbWrap.Height) / 2);
         }
     }
 
@@ -301,9 +329,56 @@ public partial class QuickColorPopover : UserControl
 
     private void FinishLivePreview()
     {
+        FlushPendingVsyncEmit();
+        UnhookVsync();
         if (!_inLivePreview) return;
         _inLivePreview = false;
         Appearance.Instance.EndLivePreview();
+    }
+
+    private void ScheduleVsyncEmit(string hex)
+    {
+        _pendingHex = hex;
+        if (_vsyncHooked) return;
+        _vsyncHooked = true;
+        _lastVsyncTime = TimeSpan.MinValue;
+        CompositionTarget.Rendering += OnLivePreviewRendering;
+    }
+
+    private void UnhookVsync()
+    {
+        if (!_vsyncHooked) return;
+        _vsyncHooked = false;
+        _lastVsyncTime = TimeSpan.MinValue;
+        CompositionTarget.Rendering -= OnLivePreviewRendering;
+    }
+
+    private void OnLivePreviewRendering(object? sender, EventArgs e)
+    {
+        if (e is RenderingEventArgs re)
+        {
+            if (re.RenderingTime == _lastVsyncTime) return;
+            _lastVsyncTime = re.RenderingTime;
+        }
+
+        if (_pendingHex is null)
+        {
+            if (!_draggingSv && !_draggingHue)
+                UnhookVsync();
+            return;
+        }
+
+        FlushPendingVsyncEmit();
+        if (!_draggingSv && !_draggingHue && _pendingHex is null)
+            UnhookVsync();
+    }
+
+    private void FlushPendingVsyncEmit()
+    {
+        var hex = _pendingHex;
+        _pendingHex = null;
+        if (hex is not null)
+            _onColorChanged?.Invoke(hex);
     }
 
     private void Sv_MouseDown(object sender, MouseButtonEventArgs e)

@@ -1,5 +1,6 @@
 <ResourceDictionary xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
                     xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+                    xmlns:po="http://schemas.microsoft.com/winfx/2006/xaml/presentation/options"
                     xmlns:sys="clr-namespace:System;assembly=mscorlib"
                     xmlns:app="clr-namespace:SerialTool.App"
                     xmlns:ctl="clr-namespace:SerialTool.App.Controls">
@@ -69,9 +70,18 @@
     <SolidColorBrush x:Key="TermTabDividerBrush" Color="#28D6D9E0"/>
     <SolidColorBrush x:Key="TermTabCloseHoverBrush" Color="#24FFFFFF"/>
 
-    <!-- 字体资源 -->
+    <!-- 字体资源（UiFontFamily 默认跟随系统消息字体，严禁硬编码字体名，消除未命中 DynamicResource 回溯） -->
+    <x:Static x:Key="UiFontFamily" Member="SystemFonts.MessageFontFamily"/>
     <FontFamily x:Key="MonoFont">Cascadia Mono, Consolas, Courier New</FontFamily>
     <sys:Double x:Key="UiFontSize">13</sys:Double>
+
+    <!-- 全局共享静态冻结浮层阴影（配合分层 Popup 底层静态阴影壳使用，交互子树更新零重算高斯模糊） -->
+    <DropShadowEffect x:Key="PopupShadow12" Color="#000000" Opacity="0.14" BlurRadius="12" ShadowDepth="2" po:Freeze="True"/>
+    <DropShadowEffect x:Key="PopupShadow14" Color="#000000" Opacity="0.16" BlurRadius="14" ShadowDepth="3" po:Freeze="True"/>
+    <DropShadowEffect x:Key="PopupShadow16" Color="#000000" Opacity="0.16" BlurRadius="16" ShadowDepth="4" po:Freeze="True"/>
+    <DropShadowEffect x:Key="PopupShadow18" Color="#000000" Opacity="0.24" BlurRadius="18" ShadowDepth="4" po:Freeze="True"/>
+    <DropShadowEffect x:Key="PopupShadow20" Color="#000000" Opacity="0.18" BlurRadius="20" ShadowDepth="5" po:Freeze="True"/>
+    <DropShadowEffect x:Key="PopupShadow24" Color="#000000" Opacity="0.20" BlurRadius="24" ShadowDepth="6" po:Freeze="True"/>
 
     <!-- 柔和主题色键盘聚焦环（仅键盘 Tab/方向键聚焦时出现，鼠标点击零视觉干扰） -->
     <Style x:Key="SoftFocusVisual">
@@ -828,6 +838,10 @@
         <Setter Property="MinWidth" Value="72"/>
         <Setter Property="MinHeight" Value="30"/>
         <Setter Property="MaxDropDownHeight" Value="320"/>
+        <Setter Property="ScrollViewer.CanContentScroll" Value="True"/>
+        <Setter Property="VirtualizingPanel.IsVirtualizing" Value="True"/>
+        <Setter Property="VirtualizingPanel.VirtualizationMode" Value="Recycling"/>
+        <Setter Property="VirtualizingPanel.ScrollUnit" Value="Pixel"/>
         <Setter Property="Cursor" Value="Hand"/>
         <Setter Property="FocusVisualStyle" Value="{StaticResource SoftFocusVisual}"/>
         <Setter Property="ctl:UiProps.CornerRadius" Value="9"/>
@@ -880,29 +894,38 @@
                                       IsChecked="{Binding IsDropDownOpen, Mode=TwoWay, RelativeSource={RelativeSource TemplatedParent}}"/>
                         <Popup IsOpen="{TemplateBinding IsDropDownOpen}" AllowsTransparency="True"
                                Placement="Bottom" Focusable="False" PopupAnimation="Fade">
-                            <Border CornerRadius="12"
-                                    Background="{DynamicResource PopBgBrush}"
-                                    BorderBrush="{DynamicResource BorderBrush}"
-                                    BorderThickness="1"
-                                    Margin="4,4,4,8" Padding="4"
-                                    MinWidth="{TemplateBinding ActualWidth}"
-                                    SnapsToDevicePixels="True">
-                                <Border.Effect>
-                                    <DropShadowEffect Color="#000000" Opacity="0.16" BlurRadius="16" ShadowDepth="4"/>
-                                </Border.Effect>
-                                <Grid>
-                                    <TextBlock x:Name="EmptyHint" Text="（空）"
-                                               Foreground="{DynamicResource MutedBrush}"
-                                               Padding="10,6" Visibility="Collapsed"
-                                               HorizontalAlignment="Center"/>
-                                    <ScrollViewer MaxHeight="{TemplateBinding MaxDropDownHeight}"
-                                                  SnapsToDevicePixels="True"
-                                                  VerticalScrollBarVisibility="Auto">
-                                        <StackPanel IsItemsHost="True"
-                                                    KeyboardNavigation.DirectionalNavigation="Contained"/>
-                                    </ScrollViewer>
-                                </Grid>
-                            </Border>
+                            <Grid Margin="4,4,4,8"
+                                  MinWidth="{TemplateBinding ActualWidth}"
+                                  SnapsToDevicePixels="True">
+                                <Border CornerRadius="12"
+                                        Background="{DynamicResource PopBgBrush}"
+                                        Effect="{StaticResource PopupShadow16}"
+                                        IsHitTestVisible="False"
+                                        SnapsToDevicePixels="True"/>
+                                <Border CornerRadius="12"
+                                        Background="{DynamicResource PopBgBrush}"
+                                        BorderBrush="{DynamicResource BorderBrush}"
+                                        BorderThickness="1"
+                                        Padding="4"
+                                        SnapsToDevicePixels="True">
+                                    <Grid>
+                                        <TextBlock x:Name="EmptyHint" Text="（空）"
+                                                   Foreground="{DynamicResource MutedBrush}"
+                                                   Padding="10,6" Visibility="Collapsed"
+                                                   HorizontalAlignment="Center"/>
+                                        <ScrollViewer MaxHeight="{TemplateBinding MaxDropDownHeight}"
+                                                      SnapsToDevicePixels="True"
+                                                      CanContentScroll="True"
+                                                      VirtualizingPanel.IsVirtualizing="True"
+                                                      VirtualizingPanel.VirtualizationMode="Recycling"
+                                                      VirtualizingPanel.ScrollUnit="Pixel"
+                                                      VerticalScrollBarVisibility="Auto">
+                                            <VirtualizingStackPanel IsItemsHost="True"
+                                                                    KeyboardNavigation.DirectionalNavigation="Contained"/>
+                                        </ScrollViewer>
+                                    </Grid>
+                                </Border>
+                            </Grid>
                         </Popup>
                     </Grid>
                     <ControlTemplate.Triggers>
@@ -1080,16 +1103,16 @@
                                         Background="{DynamicResource SwOnBrush}"
                                         Opacity="0" IsHitTestVisible="False"
                                         SnapsToDevicePixels="True"/>
-                                <Ellipse x:Name="Knob" Width="18" Height="18" Fill="#FFFFFF"
-                                         HorizontalAlignment="Left" VerticalAlignment="Center"
-                                         Margin="2,0,0,0">
-                                    <Ellipse.Effect>
-                                        <DropShadowEffect Color="#000000" Opacity="0.22" BlurRadius="4" ShadowDepth="1"/>
-                                    </Ellipse.Effect>
-                                    <Ellipse.RenderTransform>
+                                <Grid x:Name="Knob" Width="18" Height="18"
+                                      HorizontalAlignment="Left" VerticalAlignment="Center"
+                                      Margin="2,0,0,0">
+                                    <Grid.RenderTransform>
                                         <TranslateTransform x:Name="KnobSlide" X="0"/>
-                                    </Ellipse.RenderTransform>
-                                </Ellipse>
+                                    </Grid.RenderTransform>
+                                    <!-- 纯矢量柔和投影替代 GPU DropShadowEffect，消除离屏渲染目标与卡片拖拽快照软件模糊开销 -->
+                                    <Ellipse Width="18" Height="18" Fill="#20000000" Margin="0,1,0,-1" IsHitTestVisible="False"/>
+                                    <Ellipse Width="18" Height="18" Fill="#FFFFFF" Stroke="#16000000" StrokeThickness="0.6" IsHitTestVisible="False"/>
+                                </Grid>
                             </Grid>
                         </Border>
                         <ContentPresenter x:Name="Lbl" Margin="7,0,0,0" VerticalAlignment="Center"/>
@@ -1228,17 +1251,21 @@
         <Setter Property="Template">
             <Setter.Value>
                 <ControlTemplate TargetType="ToolTip">
-                    <Border CornerRadius="9"
-                            Background="{TemplateBinding Background}"
-                            BorderBrush="{TemplateBinding BorderBrush}"
-                            BorderThickness="1"
-                            Padding="10,6" Margin="4"
-                            SnapsToDevicePixels="True">
-                        <Border.Effect>
-                            <DropShadowEffect Color="#000000" Opacity="0.14" BlurRadius="12" ShadowDepth="2"/>
-                        </Border.Effect>
-                        <ContentPresenter/>
-                    </Border>
+                    <Grid Margin="4" SnapsToDevicePixels="True">
+                        <Border CornerRadius="9"
+                                Background="{TemplateBinding Background}"
+                                Effect="{StaticResource PopupShadow12}"
+                                IsHitTestVisible="False"
+                                SnapsToDevicePixels="True"/>
+                        <Border CornerRadius="9"
+                                Background="{TemplateBinding Background}"
+                                BorderBrush="{TemplateBinding BorderBrush}"
+                                BorderThickness="1"
+                                Padding="10,6"
+                                SnapsToDevicePixels="True">
+                            <ContentPresenter/>
+                        </Border>
+                    </Grid>
                 </ControlTemplate>
             </Setter.Value>
         </Setter>
@@ -1524,25 +1551,29 @@
         <Setter Property="Template">
             <Setter.Value>
                 <ControlTemplate TargetType="ContextMenu">
-                    <Border x:Name="MenuSurface"
-                            Margin="8,4,10,12"
-                            MinWidth="196"
-                            CornerRadius="12"
-                            Background="{DynamicResource PopBgBrush}"
-                            BorderBrush="{DynamicResource BorderBrush}"
-                            BorderThickness="1"
-                            Padding="5"
-                            SnapsToDevicePixels="True">
-                        <Border.Effect>
-                            <DropShadowEffect Color="#000000" Opacity="0.24" BlurRadius="18" ShadowDepth="4"/>
-                        </Border.Effect>
-                        <ScrollViewer VerticalScrollBarVisibility="Auto"
-                                      HorizontalScrollBarVisibility="Disabled"
-                                      CanContentScroll="True">
-                            <ItemsPresenter KeyboardNavigation.DirectionalNavigation="Cycle"
-                                            SnapsToDevicePixels="{TemplateBinding SnapsToDevicePixels}"/>
-                        </ScrollViewer>
-                    </Border>
+                    <Grid Margin="8,4,10,12"
+                          MinWidth="196"
+                          SnapsToDevicePixels="True">
+                        <Border CornerRadius="12"
+                                Background="{DynamicResource PopBgBrush}"
+                                Effect="{StaticResource PopupShadow18}"
+                                IsHitTestVisible="False"
+                                SnapsToDevicePixels="True"/>
+                        <Border x:Name="MenuSurface"
+                                CornerRadius="12"
+                                Background="{DynamicResource PopBgBrush}"
+                                BorderBrush="{DynamicResource BorderBrush}"
+                                BorderThickness="1"
+                                Padding="5"
+                                SnapsToDevicePixels="True">
+                            <ScrollViewer VerticalScrollBarVisibility="Auto"
+                                          HorizontalScrollBarVisibility="Disabled"
+                                          CanContentScroll="True">
+                                <ItemsPresenter KeyboardNavigation.DirectionalNavigation="Cycle"
+                                                SnapsToDevicePixels="{TemplateBinding SnapsToDevicePixels}"/>
+                            </ScrollViewer>
+                        </Border>
+                    </Grid>
                 </ControlTemplate>
             </Setter.Value>
         </Setter>

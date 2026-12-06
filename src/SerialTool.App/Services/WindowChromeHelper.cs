@@ -3,6 +3,7 @@ using System.Runtime.InteropServices;
 using System.Windows;
 using System.Windows.Interop;
 using System.Windows.Media;
+using System.Windows.Threading;
 
 namespace SerialTool.App.Services;
 
@@ -19,17 +20,39 @@ public static class WindowChromeHelper
     [DllImport("dwmapi.dll", PreserveSig = true)]
     private static extern int DwmSetWindowAttribute(IntPtr hwnd, int attribute, ref int value, int size);
 
-    /// <summary>为指定窗口启用 Windows 11 原生圆角边框，并自动跟随 Appearance 实时更新深浅模式与边框色。</summary>
+    /// <summary>为指定窗口启用 Windows 11 原生圆角边框，并自动跟随 Appearance 与当前活动视图实时更新深浅模式与边框色。</summary>
     public static void EnableRoundedCorners(Window window)
     {
         if (window is null) return;
 
-        void ApplyAll()
+        bool cornerApplied = false;
+        bool updateScheduled = false;
+        bool closed = false;
+        int lastDarkMode = -1;
+        int lastBorderColorRef = -1;
+
+        void ApplyNow()
         {
+            updateScheduled = false;
+            if (closed) return;
             var hwnd = new WindowInteropHelper(window).Handle;
             if (hwnd == IntPtr.Zero) return;
-            ApplyCornerPreference(hwnd);
-            ApplyThemeAttributes(hwnd);
+
+            if (!cornerApplied)
+            {
+                cornerApplied = true;
+                ApplyCornerPreference(hwnd);
+            }
+
+            bool trackActiveView = ReferenceEquals(window, Application.Current?.MainWindow);
+            ApplyThemeAttributes(hwnd, trackActiveView, ref lastDarkMode, ref lastBorderColorRef);
+        }
+
+        void ScheduleUpdate()
+        {
+            if (closed || updateScheduled) return;
+            updateScheduled = true;
+            window.Dispatcher.InvokeAsync(ApplyNow, DispatcherPriority.Render);
         }
 
         void OnAppearanceChanged(object? sender, PropertyChangedEventArgs e)
@@ -41,26 +64,38 @@ public static class WindowChromeHelper
                 or nameof(Appearance.TemplateBgHex)
                 or nameof(Appearance.PanelHex))
             {
-                window.Dispatcher.InvokeAsync(ApplyAll);
+                ScheduleUpdate();
             }
+        }
+
+        void OnActiveViewChanged(AppWindowKind _)
+        {
+            if (ReferenceEquals(window, Application.Current?.MainWindow))
+                ScheduleUpdate();
         }
 
         if (new WindowInteropHelper(window).Handle != IntPtr.Zero)
         {
-            ApplyAll();
+            ApplyNow();
         }
         else
         {
             void OnSourceInitialized(object? s, EventArgs a)
             {
                 window.SourceInitialized -= OnSourceInitialized;
-                ApplyAll();
+                ApplyNow();
             }
             window.SourceInitialized += OnSourceInitialized;
         }
 
         Appearance.Instance.PropertyChanged += OnAppearanceChanged;
-        window.Closed += (_, _) => Appearance.Instance.PropertyChanged -= OnAppearanceChanged;
+        WindowCoordinator.Instance.ActiveViewChanged += OnActiveViewChanged;
+        window.Closed += (_, _) =>
+        {
+            closed = true;
+            Appearance.Instance.PropertyChanged -= OnAppearanceChanged;
+            WindowCoordinator.Instance.ActiveViewChanged -= OnActiveViewChanged;
+        };
     }
 
     private static void ApplyCornerPreference(IntPtr hwnd)
@@ -76,21 +111,39 @@ public static class WindowChromeHelper
         }
     }
 
-    private static void ApplyThemeAttributes(IntPtr hwnd)
+    private static void ApplyThemeAttributes(IntPtr hwnd, bool trackActiveView, ref int lastDarkMode, ref int lastBorderColorRef)
     {
         try
         {
             var ap = Appearance.Instance;
-            var bg = Appearance.ParseColorOrDefault(ap.MainBgHex, Colors.White);
+            var bgHex = trackActiveView
+                ? WindowCoordinator.Instance.ActiveView switch
+                {
+                    AppWindowKind.Terminal => ap.TerminalBgHex,
+                    AppWindowKind.Chart => ap.ChartBgHex,
+                    AppWindowKind.Template => ap.TemplateBgHex,
+                    _ => ap.MainBgHex,
+                }
+                : ap.MainBgHex;
+
+            var bg = Appearance.ParseColorOrDefault(bgHex, Colors.White);
             double luma = (0.299 * bg.R + 0.587 * bg.G + 0.114 * bg.B) / 255.0;
             int darkMode = luma < 0.4 ? 1 : 0;
-            _ = DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, ref darkMode, sizeof(int));
+            if (darkMode != lastDarkMode)
+            {
+                lastDarkMode = darkMode;
+                _ = DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, ref darkMode, sizeof(int));
+            }
 
-            // 将含透明通道的边框色与主窗底色合成为不透明实色再转 Win32 COLORREF (0x00BBGGRR)
+            // 将含透明通道的边框色与当前窗体底色合成为不透明实色再转 Win32 COLORREF (0x00BBGGRR)
             var rawBorder = Appearance.ParseColorOrDefault(ap.BorderHex, Color.FromRgb(0xD0, 0xD0, 0xD6));
             var solidBorder = BlendOver(rawBorder, bg);
             int colorRef = solidBorder.R | (solidBorder.G << 8) | (solidBorder.B << 16);
-            _ = DwmSetWindowAttribute(hwnd, DWMWA_BORDER_COLOR, ref colorRef, sizeof(int));
+            if (colorRef != lastBorderColorRef)
+            {
+                lastBorderColorRef = colorRef;
+                _ = DwmSetWindowAttribute(hwnd, DWMWA_BORDER_COLOR, ref colorRef, sizeof(int));
+            }
         }
         catch
         {

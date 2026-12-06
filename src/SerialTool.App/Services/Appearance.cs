@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Windows;
 using System.Windows.Media;
 using CommunityToolkit.Mvvm.ComponentModel;
@@ -726,7 +727,7 @@ public sealed partial class Appearance : ObservableObject
         }
         else
         {
-            res.Remove("UiFontFamily");
+            res["UiFontFamily"] = SystemFonts.MessageFontFamily;
             res["MonoFont"] = DefaultMonoFont;
         }
 
@@ -812,8 +813,20 @@ public sealed partial class Appearance : ObservableObject
         return b;
     }
 
+    private static HashSet<string>? _knownFontSet;
+
     private static bool IsKnownFont(string name)
-        => Fonts.SystemFontFamilies.Any(f => string.Equals(f.Source, name, StringComparison.OrdinalIgnoreCase));
+    {
+        var set = _knownFontSet;
+        if (set is null)
+        {
+            set = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var f in Fonts.SystemFontFamilies)
+                set.Add(f.Source);
+            _knownFontSet = set;
+        }
+        return set.Contains(name);
+    }
 
     public static bool TryParseColor(string? hex, out Color color)
     {
@@ -822,9 +835,60 @@ public sealed partial class Appearance : ObservableObject
             color = default;
             return false;
         }
+
+        var span = hex.AsSpan().Trim();
+        if (span.Length > 0 && span[0] == '#')
+        {
+            var digits = span[1..];
+            if (digits.Length == 6 &&
+                uint.TryParse(digits, NumberStyles.AllowHexSpecifier, CultureInfo.InvariantCulture, out var rgb))
+            {
+                color = Color.FromRgb(
+                    (byte)((rgb >> 16) & 0xFF),
+                    (byte)((rgb >> 8) & 0xFF),
+                    (byte)(rgb & 0xFF));
+                return true;
+            }
+
+            if (digits.Length == 8 &&
+                uint.TryParse(digits, NumberStyles.AllowHexSpecifier, CultureInfo.InvariantCulture, out var argb))
+            {
+                color = Color.FromArgb(
+                    (byte)((argb >> 24) & 0xFF),
+                    (byte)((argb >> 16) & 0xFF),
+                    (byte)((argb >> 8) & 0xFF),
+                    (byte)(argb & 0xFF));
+                return true;
+            }
+
+            if (digits.Length == 3 &&
+                uint.TryParse(digits, NumberStyles.AllowHexSpecifier, CultureInfo.InvariantCulture, out var rgb3))
+            {
+                color = Color.FromRgb(
+                    (byte)(((rgb3 >> 8) & 0xF) * 17),
+                    (byte)(((rgb3 >> 4) & 0xF) * 17),
+                    (byte)((rgb3 & 0xF) * 17));
+                return true;
+            }
+
+            if (digits.Length == 4 &&
+                uint.TryParse(digits, NumberStyles.AllowHexSpecifier, CultureInfo.InvariantCulture, out var argb4))
+            {
+                color = Color.FromArgb(
+                    (byte)(((argb4 >> 12) & 0xF) * 17),
+                    (byte)(((argb4 >> 8) & 0xF) * 17),
+                    (byte)(((argb4 >> 4) & 0xF) * 17),
+                    (byte)((argb4 & 0xF) * 17));
+                return true;
+            }
+
+            color = default;
+            return false;
+        }
+
         try
         {
-            color = (Color)ColorConverter.ConvertFromString(hex.Trim());
+            color = (Color)ColorConverter.ConvertFromString(span.ToString());
             return true;
         }
         catch
