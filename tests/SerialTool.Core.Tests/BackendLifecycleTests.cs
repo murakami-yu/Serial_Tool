@@ -1,7 +1,9 @@
+using System.Diagnostics;
 using System.Net;
 using System.Net.Sockets;
 using System.Text;
 using Renci.SshNet.Common;
+using SerialTool.App.Services;
 using SerialTool.Backends;
 using SerialTool.Backends.Rtt;
 using SerialTool.Backends.Ssh;
@@ -243,5 +245,121 @@ public class BackendLifecycleTests
         Assert.NotNull(res);
         Assert.NotNull(res.Probes);
         Assert.False(string.IsNullOrWhiteSpace(res.DiagnosticMessage));
+    }
+
+    [Fact]
+    public void SshAndRttBackends_NullConfigThrows_AndFailedRttOpenReleasesActiveSlot()
+    {
+        using var ssh = new SshBackend();
+        Assert.Throws<ArgumentNullException>(() => ssh.Open(null!));
+
+        using var rtt1 = new RttBackend();
+        Assert.Throws<ArgumentNullException>(() => rtt1.Open(null!));
+
+        // 不存在的探针 S/N 或未装驱动：Open 抛异常后必须干净释放静态 _active 槽位，不阻塞后续新实例尝试
+        var ex1 = Record.Exception(() => rtt1.Open(new RttConfig("Cortex-M4", SerialNumber: 999_999_999u)));
+        Assert.NotNull(ex1);
+
+        using var rtt2 = new RttBackend();
+        var ex2 = Record.Exception(() => rtt2.Open(new RttConfig("Cortex-M4", SerialNumber: 999_999_998u)));
+        Assert.NotNull(ex2);
+        Assert.DoesNotContain("同一进程同时只支持一个 J-Link 连接", ex2.Message);
+    }
+
+    [Fact]
+    public void ConPtySession_InvalidCommand_ReleasesPseudoConsoleAndHandles()
+    {
+        Assert.Throws<ArgumentException>(() => new ConPtySession("   ", 80, 24));
+
+        var beforeConhosts = GetConhostPidSet();
+
+        // 预热一次：剔除首次调用 CreatePseudoConsole / GetFolderPath 时系统 DLL 一次性初始化句柄（约 27 个）
+        Assert.Throws<InvalidOperationException>(
+            () => new ConPtySession("__nonexistent_conpty_shell_binary_warmup__.exe", 80, 24));
+
+        GC.Collect();
+        GC.WaitForPendingFinalizers();
+        using var self = Process.GetCurrentProcess();
+        self.Refresh();
+        var handlesBefore = self.HandleCount;
+
+        const int iterations = 12;
+        for (int i = 0; i < iterations; i++)
+        {
+            Assert.Throws<InvalidOperationException>(
+                () => new ConPtySession("__nonexistent_conpty_shell_binary_test__.exe", 80, 24));
+        }
+
+        Thread.Sleep(150);
+        GC.Collect();
+        GC.WaitForPendingFinalizers();
+        self.Refresh();
+        var handlesAfter = self.HandleCount;
+        var leakedConhosts = GetConhostPidSet();
+        leakedConhosts.ExceptWith(beforeConhosts);
+
+        Assert.Empty(leakedConhosts);
+        // 若每次失败泄漏 _hInWrite + _hPC（3~4 句柄/次），12 次必递增 >= 36；修复后稳态增量为 0（留余量兼容并行单测瞬态线程句柄）
+        Assert.True(handlesAfter - handlesBefore < 16,
+            $"Expected no steady-state handle leak across {iterations} failed ConPtySession creations, delta={handlesAfter - handlesBefore}");
+    }
+
+    [Fact]
+    public async Task ConPtySession_DefaultWorkingDir_AndDisposeForExitAsync_ExitsFast()
+    {
+        var output = new StringBuilder();
+        using var gotDir = new ManualResetEventSlim();
+        var expectedDir = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+
+        var session = new ConPtySession("cmd.exe /Q", 100, 28);
+        var childPid = session.ProcessId;
+        Assert.True(session.IsOpen);
+        Assert.True(childPid > 0);
+
+        session.DataReceived += (_, e) =>
+        {
+            var chunk = Encoding.UTF8.GetString(e.Bytes);
+            lock (output)
+            {
+                output.Append(chunk);
+                if (!string.IsNullOrEmpty(expectedDir) &&
+                    output.ToString().Contains(expectedDir, StringComparison.OrdinalIgnoreCase))
+                {
+                    gotDir.Set();
+                }
+            }
+        };
+
+        session.Write(Encoding.ASCII.GetBytes("cd\r\n"));
+        Assert.True(gotDir.Wait(4000), $"Expected ConPTY default working directory '{expectedDir}', got: {output}");
+
+        var sw = Stopwatch.StartNew();
+        await session.DisposeForExitAsync().WaitAsync(TimeSpan.FromMilliseconds(1500));
+        sw.Stop();
+
+        Assert.False(session.IsOpen);
+        Assert.True(sw.ElapsedMilliseconds < 1200, $"DisposeForExitAsync took too long: {sw.ElapsedMilliseconds}ms");
+
+        try
+        {
+            using var proc = Process.GetProcessById(childPid);
+            Assert.True(proc.WaitForExit(500));
+        }
+        catch (ArgumentException)
+        {
+            // 进程已彻底退出回收
+        }
+    }
+
+    private static HashSet<int> GetConhostPidSet()
+    {
+        var set = new HashSet<int>();
+        foreach (var p in Process.GetProcessesByName("conhost"))
+        {
+            try { set.Add(p.Id); }
+            catch { }
+            finally { p.Dispose(); }
+        }
+        return set;
     }
 }

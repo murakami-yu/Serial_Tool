@@ -522,6 +522,32 @@ public sealed class TerminalSession : IDisposable
         }
     }
 
+    /// <summary>应用关窗退出专用：在后台快速释放后端并返回可等待任务，确保 ConPTY 在进程退出前完成拆卸。</summary>
+    public Task DisposeBackendForExitAsync()
+    {
+        _isDisconnected = true;
+        _writeChannel?.Writer.TryComplete();
+        StopLogging();
+        if (Interlocked.Exchange(ref _backendDisposed, 1) != 0)
+            return Task.CompletedTask;
+
+        var b = Interlocked.Exchange(ref _backend, null);
+        if (b is null)
+            return Task.CompletedTask;
+
+        if (_backendDataHandler is not null) b.DataReceived -= _backendDataHandler;
+        if (_backendErrorHandler is not null) b.ErrorOccurred -= _backendErrorHandler;
+
+        if (b is Services.ConPtySession con)
+            return con.DisposeForExitAsync();
+
+        return Task.Run(() =>
+        {
+            try { b.Close(); } catch { }
+            try { b.Dispose(); } catch { }
+        });
+    }
+
     /// <summary>关闭会话：独立会话断开 backend 并释放视图（主连接会话仅释放视图，连接归主面板管）。</summary>
     public void Dispose()
     {

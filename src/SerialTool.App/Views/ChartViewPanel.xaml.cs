@@ -1176,7 +1176,7 @@ public partial class ChartViewPanel : UserControl, IDisposable
         else
         {
             WresErrPill.SetResourceReference(Border.BackgroundProperty, "OkBgBrush");
-            WresErrText.SetResourceReference(TextBlock.ForegroundProperty, "OkBrush");
+            WresErrText.SetResourceReference(TextBlock.ForegroundProperty, "OkTextBrush");
             WresErrText.Text = "0 帧错误";
         }
 
@@ -2467,6 +2467,14 @@ public partial class ChartViewPanel : UserControl, IDisposable
             plot.ColorHex,
             defaultHex,
             hex => plot.ColorHex = hex);
+    }
+
+    // ---------- 字段曲线工具栏自适应宽度约束 ----------
+
+    private void FieldToolbarGrid_SizeChanged(object sender, SizeChangedEventArgs e)
+    {
+        if (e.WidthChanged && e.NewSize.Width > 0 && Math.Abs(FieldToolbarWrap.MaxWidth - e.NewSize.Width) > 0.5)
+            FieldToolbarWrap.MaxWidth = e.NewSize.Width;
     }
 
     // ---------- 时间跨度格式化 ----------

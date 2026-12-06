@@ -422,10 +422,11 @@
                            AllowsTransparency="True"
                            PopupAnimation="Fade"
                            Placement="Bottom"
-                           VerticalOffset="6"
+                           HorizontalOffset="-10"
+                           VerticalOffset="-6"
                            Closed="SaveSessPopup_Closed">
                         <Grid Width="296"
-                              Margin="6,2,10,12"
+                              Margin="16,14,22,22"
                               TextElement.FontSize="13">
                             <Border CornerRadius="12"
                                     Background="{DynamicResource PopBgBrush}"
@@ -637,10 +638,11 @@
                            AllowsTransparency="True"
                            PopupAnimation="Fade"
                            Placement="Bottom"
-                           VerticalOffset="6"
+                           HorizontalOffset="-10"
+                           VerticalOffset="-6"
                            Closed="NewSessPopup_Closed">
                         <Grid MinWidth="306"
-                              Margin="6,2,10,12"
+                              Margin="16,14,22,22"
                               TextElement.FontSize="13">
                             <Border CornerRadius="12"
                                     Background="{DynamicResource PopBgBrush}"

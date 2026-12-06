@@ -103,20 +103,22 @@ public sealed class RttBackend : IRttBackend
 
     public void Open(RttConfig cfg)
     {
+        ArgumentNullException.ThrowIfNull(cfg);
         Validate(cfg);
         Close(); // 复用实例重开：复位幂等位与残留状态
 
         lock (ActiveLock)
         {
-            if (_active is { IsOpen: true })
+            if (_active is not null && !ReferenceEquals(_active, this))
                 throw new InvalidOperationException("同一进程同时只支持一个 J-Link 连接：请先关闭现有 RTT 会话");
             _active = this;
         }
 
-        var jlink = JLinkNative.EnsureLoaded(); // 未装 J-Link 软件 → DllNotFoundException（含安装指引）
+        JLinkNative? jlink = null;
         bool dllOpened = false;
         try
         {
+            jlink = JLinkNative.EnsureLoaded(); // 未装 J-Link 软件 → DllNotFoundException（纳入 try 确保异常时释放 _active 槽位）
             lock (jlink.Gate)
             {
                 // 探针前置检查（RTT Viewer 同款策略）：**无探针绝不进 OpenEx**——
@@ -174,7 +176,7 @@ public sealed class RttBackend : IRttBackend
         }
         catch
         {
-            if (dllOpened)
+            if (dllOpened && jlink is not null)
                 jlink.CloseDll();
             ReleaseSlot();
             throw;

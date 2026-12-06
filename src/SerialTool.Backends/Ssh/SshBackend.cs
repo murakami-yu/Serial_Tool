@@ -72,6 +72,7 @@ public sealed class SshBackend : ISshBackend
 
     public void Open(SshConfig cfg)
     {
+        ArgumentNullException.ThrowIfNull(cfg);
         Close();
 
         var auth = BuildAuth(cfg);

@@ -361,9 +361,11 @@
                                    IsOpen="{TemplateBinding IsDropDownOpen}"
                                    AllowsTransparency="True"
                                    Placement="Bottom"
+                                   HorizontalOffset="-14"
+                                   VerticalOffset="-8"
                                    Focusable="False"
                                    PopupAnimation="Fade">
-                                <Grid Margin="4,4,4,8"
+                                <Grid Margin="14,12,18,18"
                                       MinWidth="{TemplateBinding ActualWidth}">
                                     <Border CornerRadius="12"
                                             Background="{DynamicResource PopBgBrush}"
@@ -748,34 +750,21 @@
                             CornerRadius="0,0,13.5,13.5"
                             SnapsToDevicePixels="True">
                         <StackPanel>
-                            <!-- 标题与统计行（34px） -->
+                            <!-- 标题与统计行（34px：三列弹性 Grid 隔离左侧统计与右侧格式切换，窄窗自动省略中间操作提示零重叠） -->
                             <Border Height="34"
                                     BorderBrush="{DynamicResource SeparatorBrush}"
                                     BorderThickness="0,0,0,1"
                                     Padding="12,0"
                                     SnapsToDevicePixels="True">
-                                <DockPanel LastChildFill="True">
-                                    <!-- 右侧：提示 + HEX / 文本 滑动切换 -->
-                                    <StackPanel DockPanel.Dock="Right"
-                                                Orientation="Horizontal"
-                                                VerticalAlignment="Center"
-                                                Margin="10,0,0,0">
-                                        <TextBlock Text="点击字节定位波形 · 滚轮缩放 / 拖动平移 / 双击适应"
-                                                   Foreground="{DynamicResource MutedBrush}"
-                                                   FontSize="11.5"
-                                                   VerticalAlignment="Center"
-                                                   Margin="0,0,10,0"
-                                                   TextTrimming="CharacterEllipsis"/>
-                                        <ctl:SegmentedControl x:Name="WresFmtSeg"
-                                                              Compact="True"
-                                                              UniformWidth="True"
-                                                              ItemMinWidth="46"
-                                                              ItemPadding="8,0"
-                                                              CornerRadius="8"/>
-                                    </StackPanel>
+                                <Grid x:Name="WaveResHeaderGrid">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="Auto"/>
+                                        <ColumnDefinition Width="*"/>
+                                        <ColumnDefinition Width="Auto"/>
+                                    </Grid.ColumnDefinitions>
 
                                     <!-- 左侧：标题 + 波特率胶囊 + 统计 + 帧错误状态 -->
-                                    <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                    <StackPanel Grid.Column="0" Orientation="Horizontal" VerticalAlignment="Center">
                                         <TextBlock Text="解析结果"
                                                    FontWeight="Bold"
                                                    FontSize="12.5"
@@ -806,10 +795,31 @@
                                                        Text="0 帧错误"
                                                        FontSize="11"
                                                        FontWeight="SemiBold"
-                                                       Foreground="{DynamicResource OkBrush}"/>
+                                                       Foreground="{DynamicResource OkTextBrush}"/>
                                         </Border>
                                     </StackPanel>
-                                </DockPanel>
+
+                                    <!-- 中间：弹性右对齐操作提示（窄窗优先省略，绝不侵入左侧统计或右侧切换器） -->
+                                    <ctl:ZeroWidthDecorator Grid.Column="1" Margin="10,0,10,0" VerticalAlignment="Center">
+                                        <TextBlock x:Name="WaveResHintText"
+                                                   Text="点击字节定位波形 · 滚轮缩放 / 拖动平移 / 双击适应"
+                                                   ToolTip="点击字节定位波形 · 滚轮缩放 / 拖动平移 / 双击适应"
+                                                   Foreground="{DynamicResource MutedBrush}"
+                                                   FontSize="11.5"
+                                                   HorizontalAlignment="Right"
+                                                   VerticalAlignment="Center"
+                                                   TextTrimming="CharacterEllipsis"/>
+                                    </ctl:ZeroWidthDecorator>
+
+                                    <!-- 右侧：HEX / 文本 滑动切换 -->
+                                    <ctl:SegmentedControl x:Name="WresFmtSeg"
+                                                          Grid.Column="2"
+                                                          Compact="True"
+                                                          UniformWidth="True"
+                                                          ItemMinWidth="46"
+                                                          ItemPadding="8,0"
+                                                          CornerRadius="8"/>
+                                </Grid>
                             </Border>
 
                             <!-- RX / TX 可点击字节流（MaxHeight=74） -->
@@ -853,14 +863,14 @@
                                         </Grid.ColumnDefinitions>
                                         <Border Grid.Column="0"
                                                 CornerRadius="5"
-                                                Background="{DynamicResource FillBrush}"
+                                                Background="{DynamicResource WarnBgBrush}"
                                                 Width="32" Height="20"
                                                 VerticalAlignment="Center"
                                                 Margin="0,0,8,0">
                                             <TextBlock Text="TX"
                                                        FontSize="10.5"
                                                        FontWeight="Bold"
-                                                       Foreground="{DynamicResource WarnBrush}"
+                                                       Foreground="{DynamicResource WarnTextBrush}"
                                                        HorizontalAlignment="Center"
                                                        VerticalAlignment="Center"/>
                                         </Border>
@@ -900,13 +910,22 @@
                             Background="#1FE08200" BorderBrush="{DynamicResource WarnBrush}" BorderThickness="0.8"
                             Visibility="{Binding ParseEnabled, Converter={StaticResource InverseBoolToVis}}">
                         <Grid>
-                            <StackPanel Orientation="Horizontal" VerticalAlignment="Center" HorizontalAlignment="Left">
-                                <ctl:LineIcon Data="{StaticResource IcoWarn}" Size="14.5" Foreground="{DynamicResource WarnBrush}" Margin="0,0,7,0"/>
-                                <TextBlock Text="字段曲线依赖「帧解析」校验后的完整帧" FontSize="12"
-                                           Foreground="{DynamicResource TextBrush}" VerticalAlignment="Center"/>
-                            </StackPanel>
-                            <Button Content="开启帧解析" Style="{StaticResource AgyEmphasisButton}"
-                                    Height="24" Padding="10,0" FontSize="11.5" HorizontalAlignment="Right"
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*"/>
+                                <ColumnDefinition Width="Auto"/>
+                            </Grid.ColumnDefinitions>
+                            <Grid Grid.Column="0" VerticalAlignment="Center" Margin="0,0,8,0">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="Auto"/>
+                                    <ColumnDefinition Width="*"/>
+                                </Grid.ColumnDefinitions>
+                                <ctl:LineIcon Grid.Column="0" Data="{StaticResource IcoWarn}" Size="14.5" Foreground="{DynamicResource WarnBrush}" Margin="0,0,7,0"/>
+                                <TextBlock Grid.Column="1" Text="字段曲线依赖「帧解析」校验后的完整帧" FontSize="12"
+                                           Foreground="{DynamicResource TextBrush}" VerticalAlignment="Center"
+                                           TextTrimming="CharacterEllipsis"/>
+                            </Grid>
+                            <Button Grid.Column="1" Content="开启帧解析" Style="{StaticResource AgyEmphasisButton}"
+                                    Height="24" Padding="10,0" FontSize="11.5" VerticalAlignment="Center"
                                     Click="EnableParseFromChart_Click"/>
                         </Grid>
                     </Border>
@@ -917,16 +936,13 @@
                             BorderThickness="0,0,0,1"
                             Padding="12,8"
                             SnapsToDevicePixels="True">
-                        <DockPanel LastChildFill="True">
-                            <TextBlock DockPanel.Dock="Right"
-                                       Text="仅从解析成功的帧采样 · 滚轮缩放 · 拖动平移 · 双击适应"
-                                       Foreground="{DynamicResource MutedBrush}"
-                                       FontSize="11.5"
-                                       VerticalAlignment="Center"
-                                       Margin="10,0,0,0"
-                                       TextTrimming="CharacterEllipsis"/>
+                        <Grid x:Name="FieldToolbarGrid" SizeChanged="FieldToolbarGrid_SizeChanged">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="Auto"/>
+                                <ColumnDefinition Width="*"/>
+                            </Grid.ColumnDefinitions>
 
-                            <WrapPanel Orientation="Horizontal" VerticalAlignment="Center">
+                            <WrapPanel x:Name="FieldToolbarWrap" Grid.Column="0" Orientation="Horizontal" VerticalAlignment="Center">
                                 <CheckBox Style="{StaticResource FollowChipStyle}"
                                           IsChecked="{Binding FieldFollow, Mode=TwoWay}"
                                           Margin="0,2,6,2"
@@ -1053,7 +1069,17 @@
                                     </ItemsControl.ItemTemplate>
                                 </ItemsControl>
                             </WrapPanel>
-                        </DockPanel>
+
+                            <ctl:ZeroWidthDecorator Grid.Column="1" Margin="10,0,0,0" VerticalAlignment="Center">
+                                <TextBlock Text="仅从解析成功的帧采样 · 滚轮缩放 · 拖动平移 · 双击适应"
+                                           ToolTip="仅从解析成功的帧采样 · 滚轮缩放 · 拖动平移 · 双击适应"
+                                           Foreground="{DynamicResource MutedBrush}"
+                                           FontSize="11.5"
+                                           HorizontalAlignment="Right"
+                                           VerticalAlignment="Center"
+                                           TextTrimming="CharacterEllipsis"/>
+                            </ctl:ZeroWidthDecorator>
+                        </Grid>
                     </Border>
 
                     <!-- ScottPlot 字段曲线画布 + 零重绘 WPF 十字游标悬停读数层（含 Shift+点击 Δt / Δy 测量） -->
@@ -1115,13 +1141,20 @@
                             Padding="12,0"
                             SnapsToDevicePixels="True">
                         <Grid>
-                            <TextBlock Text="曲线配置"
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*"/>
+                                <ColumnDefinition Width="Auto"/>
+                            </Grid.ColumnDefinitions>
+                            <TextBlock Grid.Column="0"
+                                       Text="曲线配置"
                                        FontWeight="Bold"
                                        FontSize="13"
                                        Foreground="{DynamicResource TextBrush}"
                                        HorizontalAlignment="Left"
-                                       VerticalAlignment="Center"/>
-                            <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" VerticalAlignment="Center">
+                                       VerticalAlignment="Center"
+                                       TextTrimming="CharacterEllipsis"
+                                       Margin="0,0,8,0"/>
+                            <StackPanel Grid.Column="1" Orientation="Horizontal" HorizontalAlignment="Right" VerticalAlignment="Center">
                                 <Button Style="{StaticResource AgyEmphasisButton}"
                                         Height="26"
                                         Command="{Binding AddPlotCommand}">
@@ -1177,7 +1210,7 @@
                                   HeadersVisibility="Column"
                                   RowHeaderWidth="0">
                             <DataGrid.Columns>
-                                <DataGridTemplateColumn Header="启用" Width="48" CanUserResize="False">
+                                <DataGridTemplateColumn Header="启用" Width="48" MinWidth="48" CanUserResize="False">
                                     <DataGridTemplateColumn.CellTemplate>
                                         <DataTemplate>
                                             <CheckBox Style="{StaticResource ToggleSwitchXsStyle}"
@@ -1188,7 +1221,7 @@
                                     </DataGridTemplateColumn.CellTemplate>
                                 </DataGridTemplateColumn>
 
-                                <DataGridTemplateColumn Header="色" Width="38" CanUserResize="False">
+                                <DataGridTemplateColumn Header="色" Width="38" MinWidth="38" CanUserResize="False">
                                     <DataGridTemplateColumn.CellTemplate>
                                         <DataTemplate>
                                             <Button Style="{StaticResource CurveSwatchButtonStyle}"
@@ -1201,7 +1234,7 @@
                                     </DataGridTemplateColumn.CellTemplate>
                                 </DataGridTemplateColumn>
 
-                                <DataGridTemplateColumn Header="名称" Width="*" MinWidth="78">
+                                <DataGridTemplateColumn Header="名称" Width="*" MinWidth="92">
                                     <DataGridTemplateColumn.CellTemplate>
                                         <DataTemplate>
                                             <TextBox Style="{StaticResource CompactTextBox}"
@@ -1212,7 +1245,7 @@
                                     </DataGridTemplateColumn.CellTemplate>
                                 </DataGridTemplateColumn>
 
-                                <DataGridTemplateColumn Header="模板" Width="*" MinWidth="112">
+                                <DataGridTemplateColumn Header="模板" Width="1.15*" MinWidth="108">
                                     <DataGridTemplateColumn.CellTemplate>
                                         <DataTemplate>
                                             <ComboBox Style="{StaticResource EditableTemplateComboStyle}"
@@ -1227,7 +1260,7 @@
                                     </DataGridTemplateColumn.CellTemplate>
                                 </DataGridTemplateColumn>
 
-                                <DataGridTemplateColumn Header="命令 HEX" Width="78" CanUserResize="False">
+                                <DataGridTemplateColumn Header="命令 HEX" Width="78" MinWidth="74" CanUserResize="False">
                                     <DataGridTemplateColumn.CellTemplate>
                                         <DataTemplate>
                                             <TextBox Style="{StaticResource CompactTextBox}"
@@ -1240,7 +1273,7 @@
                                     </DataGridTemplateColumn.CellTemplate>
                                 </DataGridTemplateColumn>
 
-                                <DataGridTemplateColumn Header="偏移" Width="56" CanUserResize="False">
+                                <DataGridTemplateColumn Header="偏移" Width="56" MinWidth="54" CanUserResize="False">
                                     <DataGridTemplateColumn.CellTemplate>
                                         <DataTemplate>
                                             <TextBox Style="{StaticResource CompactTextBox}"
@@ -1251,7 +1284,7 @@
                                     </DataGridTemplateColumn.CellTemplate>
                                 </DataGridTemplateColumn>
 
-                                <DataGridTemplateColumn Header="宽度" Width="64" CanUserResize="False">
+                                <DataGridTemplateColumn Header="宽度" Width="64" MinWidth="64" CanUserResize="False">
                                     <DataGridTemplateColumn.CellTemplate>
                                         <DataTemplate>
                                             <ComboBox ItemsSource="{Binding WidthChoices}"
@@ -1265,7 +1298,7 @@
                                     </DataGridTemplateColumn.CellTemplate>
                                 </DataGridTemplateColumn>
 
-                                <DataGridTemplateColumn Header="大端" Width="44" CanUserResize="False">
+                                <DataGridTemplateColumn Header="大端" Width="46" MinWidth="46" CanUserResize="False">
                                     <DataGridTemplateColumn.CellTemplate>
                                         <DataTemplate>
                                             <CheckBox Style="{StaticResource RoundedCheckBoxStyle}"
@@ -1276,7 +1309,7 @@
                                     </DataGridTemplateColumn.CellTemplate>
                                 </DataGridTemplateColumn>
 
-                                <DataGridTemplateColumn Header="符号" Width="44" CanUserResize="False">
+                                <DataGridTemplateColumn Header="符号" Width="46" MinWidth="46" CanUserResize="False">
                                     <DataGridTemplateColumn.CellTemplate>
                                         <DataTemplate>
                                             <CheckBox Style="{StaticResource RoundedCheckBoxStyle}"
@@ -1289,7 +1322,7 @@
                                     </DataGridTemplateColumn.CellTemplate>
                                 </DataGridTemplateColumn>
 
-                                <DataGridTemplateColumn Header="浮点" Width="44" CanUserResize="False">
+                                <DataGridTemplateColumn Header="浮点" Width="46" MinWidth="46" CanUserResize="False">
                                     <DataGridTemplateColumn.CellTemplate>
                                         <DataTemplate>
                                             <CheckBox Style="{StaticResource RoundedCheckBoxStyle}"
@@ -1301,7 +1334,7 @@
                                     </DataGridTemplateColumn.CellTemplate>
                                 </DataGridTemplateColumn>
 
-                                <DataGridTemplateColumn Header="缩放" Width="66" CanUserResize="False">
+                                <DataGridTemplateColumn Header="缩放" Width="68" MinWidth="64" CanUserResize="False">
                                     <DataGridTemplateColumn.CellTemplate>
                                         <DataTemplate>
                                             <TextBox Style="{StaticResource CompactTextBox}"
@@ -1312,7 +1345,7 @@
                                     </DataGridTemplateColumn.CellTemplate>
                                 </DataGridTemplateColumn>
 
-                                <DataGridTemplateColumn Header="单位" Width="60" CanUserResize="False">
+                                <DataGridTemplateColumn Header="单位" Width="60" MinWidth="54" CanUserResize="False">
                                     <DataGridTemplateColumn.CellTemplate>
                                         <DataTemplate>
                                             <TextBox Style="{StaticResource CompactTextBox}"
@@ -1333,14 +1366,15 @@
         <Popup x:Name="HelpPopup"
                PlacementTarget="{Binding ElementName=HelpBtn}"
                Placement="Bottom"
-               VerticalOffset="6"
+               HorizontalOffset="-12"
+               VerticalOffset="-10"
                StaysOpen="False"
                AllowsTransparency="True"
                PopupAnimation="Fade"
                Opened="HelpPopup_Opened"
                Closed="HelpPopup_Closed">
             <Grid Width="396"
-                  Margin="8,2,10,14"
+                  Margin="20,18,26,26"
                   TextElement.FontSize="13">
                 <Border CornerRadius="14"
                         Background="{DynamicResource PopBgBrush}"

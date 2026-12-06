@@ -464,6 +464,8 @@ public partial class PaletteFlyout : UserControl
                 Data = TryFindResource("IcoCheck") as Geometry,
                 Size = 12,
                 StrokeThickness = 2,
+                Margin = new Thickness(8, 0, 0, 0),
+                VerticalAlignment = VerticalAlignment.Center,
                 Visibility = Visibility.Collapsed
             };
             chk.SetResourceReference(ForegroundProperty, "TintTextBrush");

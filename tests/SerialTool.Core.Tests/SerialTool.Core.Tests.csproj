@@ -22,6 +22,7 @@
   <ItemGroup>
     <ProjectReference Include="..\..\src\SerialTool.Core\SerialTool.Core.csproj" />
     <ProjectReference Include="..\..\src\SerialTool.Backends\SerialTool.Backends.csproj" />
+    <Compile Include="..\..\src\SerialTool.App\Services\ConPtySession.cs" Link="ConPtySession.cs" />
   </ItemGroup>
 
 </Project>

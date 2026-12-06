@@ -23,7 +23,7 @@ public class KnownHostsTests : IDisposable
     {
         var s = NewStore();
         s.Trust("192.168.1.10", 22, "ssh-ed25519", "SHA256:abc");
-        Assert.Equal(1, s.Entries.Count);
+        Assert.Single(s.Entries);
 
         var s2 = NewStore(); // 重新加载验证落盘
         Assert.Equal(KnownHostResult.Trusted, s2.Verify("192.168.1.10", 22, "ssh-ed25519", "SHA256:abc"));

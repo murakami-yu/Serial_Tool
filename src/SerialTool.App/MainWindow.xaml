@@ -380,8 +380,9 @@
                             </Border>
                             <Popup x:Name="PART_Popup"
                                    IsOpen="{TemplateBinding IsDropDownOpen}" AllowsTransparency="True"
-                                   Placement="Bottom" Focusable="False" PopupAnimation="Fade">
-                                <Grid Margin="4,4,4,8" MinWidth="{TemplateBinding ActualWidth}">
+                                   Placement="Bottom" HorizontalOffset="-14" VerticalOffset="-8"
+                                   Focusable="False" PopupAnimation="Fade">
+                                <Grid Margin="14,12,18,18" MinWidth="{TemplateBinding ActualWidth}">
                                     <Border CornerRadius="10"
                                             Background="{DynamicResource PopBgBrush}"
                                             Effect="{StaticResource ComboPopupShadowEffect}"
@@ -1870,13 +1871,14 @@
                                         <Popup x:Name="RxFilterHelpPopup" Grid.Column="1"
                                                PlacementTarget="{Binding ElementName=RxFilterHelpBtn}"
                                                    Placement="Bottom"
-                                                   VerticalOffset="6"
+                                                   HorizontalOffset="-12"
+                                                   VerticalOffset="-10"
                                                    StaysOpen="False"
                                                    AllowsTransparency="True"
                                                    PopupAnimation="Fade"
                                                    Opened="RxFilterHelpPopup_Opened"
                                                    Closed="RxFilterHelpPopup_Closed">
-                                                <Grid Width="384" Margin="8,2,10,14">
+                                                <Grid Width="384" Margin="20,18,26,26">
                                                     <Border CornerRadius="14"
                                                             Background="{DynamicResource PopBgBrush}"
                                                             Effect="{StaticResource HelpPopupShadowEffect}"
@@ -2287,12 +2289,13 @@
                                             <Popup x:Name="TxHistoryPopup"
                                                    PlacementTarget="{Binding ElementName=TxHistoryBtn}"
                                                    Placement="Top"
-                                                   VerticalOffset="-6"
+                                                   HorizontalOffset="-8"
+                                                   VerticalOffset="14"
                                                    StaysOpen="False"
                                                    AllowsTransparency="True"
                                                    PopupAnimation="Fade"
                                                    Closed="TxHistoryPopup_Closed">
-                                                <Grid Width="340" Margin="8,10,8,4">
+                                                <Grid Width="340" Margin="18,18,24,24">
                                                     <Border CornerRadius="12"
                                                             Background="{DynamicResource PopBgBrush}"
                                                             Effect="{StaticResource HistoryPopupShadowEffect}"

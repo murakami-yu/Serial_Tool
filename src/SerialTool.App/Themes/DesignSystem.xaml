@@ -58,7 +58,10 @@
     <SolidColorBrush x:Key="LiveBorderBrush" Color="#9E28A745"/>
     <SolidColorBrush x:Key="LiveGlowBrush" Color="#2228A745"/>
     <SolidColorBrush x:Key="OkBgBrush" Color="#2028A745"/>
+    <SolidColorBrush x:Key="OkTextBrush" Color="#177A2F"/>
     <SolidColorBrush x:Key="DangerBgBrush" Color="#1EFF3B30"/>
+    <SolidColorBrush x:Key="WarnBgBrush" Color="#22E08200"/>
+    <SolidColorBrush x:Key="WarnTextBrush" Color="#965600"/>
     <SolidColorBrush x:Key="AgyBgBrush" Color="#0D767680"/>
     <SolidColorBrush x:Key="AgyHoverBrush" Color="#21767680"/>
 
@@ -887,8 +890,9 @@
                                       Template="{StaticResource TransparentToggle}"
                                       IsChecked="{Binding IsDropDownOpen, Mode=TwoWay, RelativeSource={RelativeSource TemplatedParent}}"/>
                         <Popup IsOpen="{TemplateBinding IsDropDownOpen}" AllowsTransparency="True"
-                               Placement="Bottom" Focusable="False" PopupAnimation="Fade">
-                            <Grid Margin="4,4,4,8"
+                               Placement="Bottom" HorizontalOffset="-14" VerticalOffset="-8"
+                               Focusable="False" PopupAnimation="Fade">
+                            <Grid Margin="14,12,18,18"
                                   MinWidth="{TemplateBinding ActualWidth}"
                                   SnapsToDevicePixels="True">
                                 <Border CornerRadius="12"
@@ -1542,7 +1546,7 @@
         <Setter Property="Template">
             <Setter.Value>
                 <ControlTemplate TargetType="ContextMenu">
-                    <Grid Margin="8,4,10,12"
+                    <Grid Margin="16,14,20,20"
                           MinWidth="196"
                           SnapsToDevicePixels="True">
                         <Border CornerRadius="12"

@@ -40,6 +40,8 @@ public partial class TerminalViewPanel : UserControl, IDisposable
         public required Border HoverBg { get; init; }
         public required Border LeftDivider { get; init; }
         public required Border Badge { get; init; }
+        public required TextBlock BadgeTextBlock { get; init; }
+        public required string BadgeBrushKey { get; init; }
         public required TextBlock HeaderText { get; init; }
         public required Border RecBadge { get; init; }
         public required Grid ContentRoot { get; init; }
@@ -126,6 +128,7 @@ public partial class TerminalViewPanel : UserControl, IDisposable
         _vm.MainTerminalFrameBreak += OnMainTerminalFrameBreak;
         _vm.PropertyChanged += OnVmPropertyChanged;
         Appearance.Instance.PropertyChanged += OnAppearanceChanged;
+        Appearance.Instance.BatchCommitted += OnAppearanceBatchCommitted;
 
         UpdateMainTitle();
         RefreshSavedCombo();
@@ -142,13 +145,19 @@ public partial class TerminalViewPanel : UserControl, IDisposable
         {
             UpdateToolbarAndStatus();
             if (IsVisible)
+            {
+                if (_activeTab is not null)
+                    BringTabIntoView(_activeTab);
                 Dispatcher.BeginInvoke(FocusActiveView, DispatcherPriority.Input);
+            }
         };
         IsVisibleChanged += (_, _) =>
         {
             if (IsVisible)
             {
                 UpdateToolbarAndStatus();
+                if (_activeTab is not null)
+                    BringTabIntoView(_activeTab);
                 Dispatcher.BeginInvoke(FocusActiveView, DispatcherPriority.Input);
             }
             else
@@ -660,6 +669,7 @@ public partial class TerminalViewPanel : UserControl, IDisposable
         Func<SessionTab, Task>? reconnectHandler = null)
     {
         var (badgeText, badgeBrushKey) = GetBadgeInfo(kind, saveTemplate);
+        var (badgeBgBrush, badgeFgBrush) = ResolveBadgeBrushes(badgeBrushKey);
 
         var badgeTextBlock = new TextBlock
         {
@@ -667,18 +677,18 @@ public partial class TerminalViewPanel : UserControl, IDisposable
             FontSize = 10,
             FontWeight = FontWeights.Bold,
             VerticalAlignment = VerticalAlignment.Center,
+            Foreground = badgeFgBrush,
         };
-        badgeTextBlock.SetResourceReference(TextBlock.ForegroundProperty, "AccentFgBrush");
 
         var badge = new Border
         {
             CornerRadius = new CornerRadius(5),
             Padding = new Thickness(5, 1, 5, 1),
             VerticalAlignment = VerticalAlignment.Center,
+            Background = badgeBgBrush,
             Child = badgeTextBlock,
             SnapsToDevicePixels = true,
         };
-        badge.SetResourceReference(Border.BackgroundProperty, badgeBrushKey);
 
         var headText = new TextBlock
         {
@@ -924,6 +934,8 @@ public partial class TerminalViewPanel : UserControl, IDisposable
             HoverBg = hoverBg,
             LeftDivider = leftDivider,
             Badge = badge,
+            BadgeTextBlock = badgeTextBlock,
+            BadgeBrushKey = badgeBrushKey,
             HeaderText = headText,
             RecBadge = recBadge,
             ContentRoot = contentRoot,
@@ -1249,8 +1261,11 @@ public partial class TerminalViewPanel : UserControl, IDisposable
         UpdateToolbarAndStatus();
     }
 
-    private void BringTabIntoView(SessionTab tab)
+    private void BringTabIntoView(SessionTab tab, bool allowDefer = true)
     {
+        if (_disposed || !IsLoaded || !IsVisible)
+            return;
+
         var w = tab.TabRoot.ActualWidth;
         var h = tab.TabRoot.ActualHeight;
         if (w > 0 && h > 0)
@@ -1268,13 +1283,13 @@ public partial class TerminalViewPanel : UserControl, IDisposable
                 w + (TabBottomFlareRadius + 4) * 2,
                 h));
         }
-        else
+        else if (allowDefer)
         {
-            // 新建标签首次尚未完成布局，延后到布局完成再滚动以完整露出左右内凹底角
+            // 新建标签首次尚未完成布局，至多单次延后到布局完成再滚动（禁止无上限递归以免隐藏态空转饿死 Background 队列）
             Dispatcher.BeginInvoke(() =>
             {
-                if (!_disposed && ReferenceEquals(_activeTab, tab))
-                    BringTabIntoView(tab);
+                if (!_disposed && IsLoaded && IsVisible && ReferenceEquals(_activeTab, tab))
+                    BringTabIntoView(tab, allowDefer: false);
             }, DispatcherPriority.Loaded);
         }
     }
@@ -1290,7 +1305,10 @@ public partial class TerminalViewPanel : UserControl, IDisposable
             Panel.SetZIndex(tab.TabRoot, active ? 10 : hovered ? 3 : 1);
             tab.ActiveShape.Visibility = active ? Visibility.Visible : Visibility.Collapsed;
             tab.HoverBg.Visibility = hovered ? Visibility.Visible : Visibility.Collapsed;
-            tab.Badge.Opacity = (active || hovered) ? 1.0 : 0.78;
+            var (badgeBgBrush, badgeFgBrush) = ResolveBadgeBrushes(tab.BadgeBrushKey);
+            tab.Badge.Background = badgeBgBrush;
+            tab.Badge.Opacity = (active || hovered) ? 1.0 : 0.92;
+            tab.BadgeTextBlock.Foreground = badgeFgBrush;
 
             var fgKey = (active || hovered) ? "TermTextBrush" : "TermTabMutedBrush";
             tab.HeaderText.FontWeight = active ? FontWeights.SemiBold : FontWeights.Normal;
@@ -1424,6 +1442,9 @@ public partial class TerminalViewPanel : UserControl, IDisposable
 
     private void OnAppearanceChanged(object? sender, PropertyChangedEventArgs e)
     {
+        if (_disposed || Appearance.Instance.IsBatchUpdating)
+            return;
+
         switch (e.PropertyName)
         {
             case nameof(Appearance.UiFontFamily):
@@ -1476,7 +1497,87 @@ public partial class TerminalViewPanel : UserControl, IDisposable
                     t.Session.View.RefreshSelectionVisual();
                 break;
             }
+            case nameof(Appearance.MutedHex):
+            case nameof(Appearance.OkHex):
+            case nameof(Appearance.WarnHex):
+            case nameof(Appearance.AccentHex):
+            case nameof(Appearance.CmdHex):
+            case "":
+            case null:
+            {
+                RefreshTabBadgeForegrounds();
+                break;
+            }
         }
+    }
+
+    private void OnAppearanceBatchCommitted()
+    {
+        if (_disposed) return;
+
+        void ApplyAllTerminalAppearance()
+        {
+            if (_disposed) return;
+            var (family, size) = TerminalView.ResolveFont();
+            var bg = TerminalView.ThemeBackground;
+            var fg = TerminalView.ThemeForeground;
+            var muted = TerminalView.ThemeMuted;
+            var ovBg = CreateFrozenBrush(Color.FromArgb(228, bg.R, bg.G, bg.B));
+            var iconBg = CreateFrozenBrush(Color.FromArgb(22, fg.R, fg.G, fg.B));
+
+            foreach (var t in _tabs)
+            {
+                t.Session.View.SetFont(family, size);
+                t.Session.View.SetContentBackground(bg);
+                t.Session.View.SetContentForeground(fg);
+                t.Session.View.SetContentMuted(muted);
+                t.Session.View.RefreshSelectionVisual();
+                if (t.LazyOverlay is not null) t.LazyOverlay.Background = ovBg;
+                if (t.LazyOverlayIconBox is not null) t.LazyOverlayIconBox.Background = iconBg;
+            }
+            if (_mainOverlay is not null) _mainOverlay.Background = ovBg;
+            if (_mainOverlayIconBox is not null) _mainOverlayIconBox.Background = iconBg;
+            ApplyDerivedFontSizes();
+            RefreshTabBadgeForegrounds();
+        }
+
+        if (Dispatcher.CheckAccess())
+            ApplyAllTerminalAppearance();
+        else
+            Dispatcher.BeginInvoke(ApplyAllTerminalAppearance, DispatcherPriority.Loaded);
+    }
+
+    private void RefreshTabBadgeForegrounds()
+    {
+        for (int i = 0; i < _tabs.Count; i++)
+        {
+            var tab = _tabs[i];
+            var (bgBrush, fgBrush) = ResolveBadgeBrushes(tab.BadgeBrushKey);
+            tab.Badge.Background = bgBrush;
+            tab.BadgeTextBlock.Foreground = fgBrush;
+        }
+    }
+
+    private (Brush Background, Brush Foreground) ResolveBadgeBrushes(string badgeBrushKey)
+    {
+        var hex = badgeBrushKey switch
+        {
+            "MutedBrush" => Appearance.Instance.MutedHex,
+            "OkBrush" => Appearance.Instance.OkHex,
+            "WarnBrush" => Appearance.Instance.WarnHex,
+            "AccentBrush" => Appearance.Instance.AccentHex,
+            "CmdBrush" => Appearance.Instance.CmdHex,
+            _ => null
+        };
+
+        Color bgColor = Colors.DodgerBlue;
+        if (!string.IsNullOrEmpty(hex) && Appearance.TryParseColor(hex, out var parsed))
+            bgColor = parsed;
+        else if (TryFindResource(badgeBrushKey) is SolidColorBrush scb)
+            bgColor = scb.Color;
+
+        var (adjBg, fg) = Appearance.PickHighContrastBadgeColors(bgColor, minRatio: 7.4);
+        return (CreateFrozenBrush(adjBg), CreateFrozenBrush(fg));
     }
 
     private void ApplyDerivedFontSizes()
@@ -2326,10 +2427,21 @@ public partial class TerminalViewPanel : UserControl, IDisposable
         _vm.MainTerminalFrameBreak -= OnMainTerminalFrameBreak;
         _vm.PropertyChanged -= OnVmPropertyChanged;
         Appearance.Instance.PropertyChanged -= OnAppearanceChanged;
+        Appearance.Instance.BatchCommitted -= OnAppearanceBatchCommitted;
 
+        var exitTasks = new List<Task>(_tabs.Count);
         foreach (var t in _tabs)
-            t.Session.Dispose();
+        {
+            t.Session.DisposeView();
+            exitTasks.Add(t.Session.DisposeBackendForExitAsync());
+        }
         _tabs.Clear();
         _activeTab = null;
+
+        if (exitTasks.Count > 0)
+        {
+            try { Task.WaitAll(exitTasks.ToArray(), millisecondsTimeout: 1200); }
+            catch { /* 关窗收尾期忽略异常 */ }
+        }
     }
 }

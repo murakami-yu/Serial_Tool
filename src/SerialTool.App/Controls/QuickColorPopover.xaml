@@ -12,7 +12,7 @@
            Placement="Custom"
            Closed="HostPopup_Closed">
         <Grid Width="256"
-              Margin="6,6,10,12"
+              Margin="16,14,22,22"
               TextElement.FontSize="13"
               SnapsToDevicePixels="True">
             <Border CornerRadius="14"

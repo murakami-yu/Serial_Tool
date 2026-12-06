@@ -726,10 +726,10 @@ public sealed partial class Appearance : ObservableObject
         switch (propertyName)
         {
             case nameof(MainBgHex): SetBrush(res, "BgBrush", MainBgHex); ApplyDerivedBrushes(res); break;
-            case nameof(PanelHex): SetBrush(res, "PanelBrush", PanelHex); break;
+            case nameof(PanelHex): SetBrush(res, "PanelBrush", PanelHex); ApplyDerivedBrushes(res); break;
             case nameof(InputBgHex): SetBrush(res, "InputBgBrush", InputBgHex); break;
             case nameof(SelBgHex): SetBrush(res, "SelBgBrush", SelBgHex); break;
-            case nameof(SubCardHex): SetBrush(res, "SubCardBrush", SubCardHex); break;
+            case nameof(SubCardHex): SetBrush(res, "SubCardBrush", SubCardHex); ApplyDerivedBrushes(res); break;
             case nameof(ButtonBgHex): SetBrush(res, "ButtonBgBrush", ButtonBgHex); break;
             case nameof(BorderHex):
                 SetBrush(res, "BorderBrush", BorderHex);
@@ -760,7 +760,7 @@ public sealed partial class Appearance : ObservableObject
             case nameof(PopBgHex): SetBrush(res, "PopBgBrush", PopBgHex); break;
             case nameof(OkHex): SetBrush(res, "OkBrush", OkHex); ApplyDerivedBrushes(res); break;
             case nameof(ErrHex): SetBrush(res, "DangerBrush", ErrHex); ApplyDerivedBrushes(res); break;
-            case nameof(WarnHex): SetBrush(res, "WarnBrush", WarnHex); break;
+            case nameof(WarnHex): SetBrush(res, "WarnBrush", WarnHex); ApplyDerivedBrushes(res); break;
             case nameof(TxHex): SetBrush(res, "TxBrush", TxHex); break;
             case nameof(RxHex): SetBrush(res, "RxBrush", RxHex); break;
             case nameof(CmdHex): SetBrush(res, "CmdBrush", CmdHex); break;
@@ -817,13 +817,26 @@ public sealed partial class Appearance : ObservableObject
         var acc = ParseColorOrDefault(AccentHex, Color.FromRgb(0, 122, 255));
         var ok = ParseColorOrDefault(OkHex, Color.FromRgb(40, 167, 69));
         var err = ParseColorOrDefault(ErrHex, Color.FromRgb(255, 59, 48));
+        var warn = ParseColorOrDefault(WarnHex, Color.FromRgb(224, 130, 0));
+        var panelBg = ParseColorOrDefault(PanelHex, Colors.White);
         var dark = IsDarkTheme;
+
+        var okBgAlpha = dark ? (byte)0x34 : (byte)0x20;
+        var okCompositedBg = BlendOver(Color.FromArgb(okBgAlpha, ok.R, ok.G, ok.B), panelBg);
+        var okReadableFg = EnsureContrastColor(ok, okCompositedBg, minRatio: 4.8);
+
+        var warnBgAlpha = dark ? (byte)0x32 : (byte)0x22;
+        var warnCompositedBg = BlendOver(Color.FromArgb(warnBgAlpha, warn.R, warn.G, warn.B), panelBg);
+        var warnReadableFg = EnsureContrastColor(warn, warnCompositedBg, minRatio: 4.8);
 
         res["AccentGlowBrush"] = CreateFrozenBrush(Color.FromArgb(dark ? (byte)0x42 : (byte)0x2E, acc.R, acc.G, acc.B));
         res["LiveBorderBrush"] = CreateFrozenBrush(Color.FromArgb(dark ? (byte)0xB0 : (byte)0x9E, ok.R, ok.G, ok.B));
         res["LiveGlowBrush"] = CreateFrozenBrush(Color.FromArgb(dark ? (byte)0x30 : (byte)0x22, ok.R, ok.G, ok.B));
-        res["OkBgBrush"] = CreateFrozenBrush(Color.FromArgb(dark ? (byte)0x34 : (byte)0x20, ok.R, ok.G, ok.B));
+        res["OkBgBrush"] = CreateFrozenBrush(Color.FromArgb(okBgAlpha, ok.R, ok.G, ok.B));
+        res["OkTextBrush"] = CreateFrozenBrush(okReadableFg);
         res["DangerBgBrush"] = CreateFrozenBrush(Color.FromArgb(dark ? (byte)0x34 : (byte)0x1E, err.R, err.G, err.B));
+        res["WarnBgBrush"] = CreateFrozenBrush(Color.FromArgb(warnBgAlpha, warn.R, warn.G, warn.B));
+        res["WarnTextBrush"] = CreateFrozenBrush(warnReadableFg);
         res["AgyBgBrush"] = CreateFrozenBrush(dark
             ? Color.FromArgb(0x10, 255, 255, 255)
             : Color.FromArgb(0x0D, 118, 118, 128));
@@ -869,6 +882,82 @@ public sealed partial class Appearance : ObservableObject
         var b = new SolidColorBrush(c);
         b.Freeze();
         return b;
+    }
+
+    public static Color BlendOver(Color fg, Color opaqueBg)
+    {
+        if (fg.A >= 255) return Color.FromRgb(fg.R, fg.G, fg.B);
+        double a = fg.A / 255.0;
+        return Color.FromRgb(
+            (byte)Math.Clamp(Math.Round(fg.R * a + opaqueBg.R * (1.0 - a)), 0, 255),
+            (byte)Math.Clamp(Math.Round(fg.G * a + opaqueBg.G * (1.0 - a)), 0, 255),
+            (byte)Math.Clamp(Math.Round(fg.B * a + opaqueBg.B * (1.0 - a)), 0, 255));
+    }
+
+    public static double RelativeLuminance(Color c)
+    {
+        static double Linear(byte ch)
+        {
+            double s = ch / 255.0;
+            return s <= 0.03928 ? s / 12.92 : Math.Pow((s + 0.055) / 1.055, 2.4);
+        }
+        return 0.2126 * Linear(c.R) + 0.7152 * Linear(c.G) + 0.0722 * Linear(c.B);
+    }
+
+    public static double ContrastRatio(Color a, Color b)
+    {
+        double l1 = RelativeLuminance(a);
+        double l2 = RelativeLuminance(b);
+        return l1 > l2 ? (l1 + 0.05) / (l2 + 0.05) : (l2 + 0.05) / (l1 + 0.05);
+    }
+
+    /// <summary>针对实底胶囊徽章（如终端标签 MAIN/SSH/TELNET/PS/RTT）按背景亮度动态挑选 #111827 深色或 #FFFFFF 白色前景，
+    /// 并在中等亮度区间沿原色相微调背景明暗，确保在「高对比」等全部预设与任意自定义配色下对比度恒 >= <paramref name="minRatio"/>。</summary>
+    public static (Color Background, Color Foreground) PickHighContrastBadgeColors(Color rawBg, double minRatio = 7.2)
+    {
+        var darkFg = Color.FromRgb(0x11, 0x18, 0x27);
+        var whiteFg = Colors.White;
+        var solidBg = Color.FromRgb(rawBg.R, rawBg.G, rawBg.B);
+        var fg = RelativeLuminance(solidBg) > 0.25 ? darkFg : whiteFg;
+        if (ContrastRatio(fg, solidBg) >= minRatio)
+            return (solidBg, fg);
+
+        var adjustedBg = EnsureContrastColor(solidBg, fg, minRatio);
+        return (adjustedBg, fg);
+    }
+
+    public static Color PickHighContrastBadgeForeground(Color bg)
+        => PickHighContrastBadgeColors(bg).Foreground;
+
+    /// <summary>保留原色相前提下按背景明暗加深或提亮前景色，确保 WCAG 对比度不低于 <paramref name="minRatio"/>。</summary>
+    public static Color EnsureContrastColor(Color fg, Color opaqueBg, double minRatio = 4.6)
+    {
+        var solidFg = Color.FromRgb(fg.R, fg.G, fg.B);
+        if (ContrastRatio(solidFg, opaqueBg) >= minRatio)
+            return solidFg;
+
+        bool lightBg = RelativeLuminance(opaqueBg) > 0.42;
+        var anchor = lightBg ? Colors.Black : Colors.White;
+        double lo = 0.0, hi = 1.0;
+        Color best = anchor;
+        for (int i = 0; i < 14; i++)
+        {
+            double mid = (lo + hi) * 0.5;
+            var candidate = Color.FromRgb(
+                (byte)Math.Clamp(Math.Round(solidFg.R + (anchor.R - solidFg.R) * mid), 0, 255),
+                (byte)Math.Clamp(Math.Round(solidFg.G + (anchor.G - solidFg.G) * mid), 0, 255),
+                (byte)Math.Clamp(Math.Round(solidFg.B + (anchor.B - solidFg.B) * mid), 0, 255));
+            if (ContrastRatio(candidate, opaqueBg) >= minRatio)
+            {
+                best = candidate;
+                hi = mid;
+            }
+            else
+            {
+                lo = mid;
+            }
+        }
+        return best;
     }
 
     private static HashSet<string>? _knownFontSet;

@@ -66,8 +66,7 @@ public sealed class SavedSessionsStore
     {
         try
         {
-            Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(_path))!);
-            File.WriteAllText(_path, JsonSerializer.Serialize(_items, JsonOpts));
+            ConfigStorage.WriteAllTextAtomic(_path, JsonSerializer.Serialize(_items, JsonOpts));
         }
         catch
         {

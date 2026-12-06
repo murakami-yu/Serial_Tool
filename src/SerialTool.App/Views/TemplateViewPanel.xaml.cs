@@ -163,6 +163,7 @@ public partial class TemplateViewPanel : UserControl, IDisposable
         _vm.PropertyChanged += OnVmPropertyChanged;
         _vm.TemplatesChanged += OnVmTemplatesChanged;
         Appearance.Instance.PropertyChanged += OnAppearanceChanged;
+        Appearance.Instance.BatchCommitted += OnAppearanceBatchCommitted;
 
         Loaded += (_, _) =>
         {
@@ -185,6 +186,7 @@ public partial class TemplateViewPanel : UserControl, IDisposable
         _vm.PropertyChanged -= OnVmPropertyChanged;
         _vm.TemplatesChanged -= OnVmTemplatesChanged;
         Appearance.Instance.PropertyChanged -= OnAppearanceChanged;
+        Appearance.Instance.BatchCommitted -= OnAppearanceBatchCommitted;
 
         // 退出时若所有模板均合法，自动落盘防止未点击保存的实时改动丢失
         if (_vm.Templates.All(IsTemplateValid))
@@ -310,14 +312,137 @@ public partial class TemplateViewPanel : UserControl, IDisposable
 
     private void OnAppearanceChanged(object? sender, PropertyChangedEventArgs e)
     {
+        if (_disposed || Appearance.Instance.IsBatchUpdating) return;
+        DispatchThemeVisualsRefresh();
+    }
+
+    private void OnAppearanceBatchCommitted()
+    {
         if (_disposed) return;
-        Dispatcher.BeginInvoke(() =>
+        DispatchThemeVisualsRefresh();
+    }
+
+    private void DispatchThemeVisualsRefresh()
+    {
+        void RefreshThemeVisuals()
         {
             if (_disposed) return;
             SyncTemplateList(silentSwitchSync: true, refreshBrushes: true);
             RenderStructureDiagram();
             RenderTestBench();
-        }, DispatcherPriority.Background);
+        }
+
+        if (Dispatcher.CheckAccess())
+            RefreshThemeVisuals();
+        else
+            Dispatcher.BeginInvoke(RefreshThemeVisuals, DispatcherPriority.Loaded);
+    }
+
+    private bool _isNarrowStudio;
+    private bool _isCompactBoundary;
+
+    private void TemplatePanel_SizeChanged(object sender, SizeChangedEventArgs e)
+    {
+        if (!e.WidthChanged || ActualWidth <= 1.0)
+            return;
+
+        var wantNarrow = _isNarrowStudio ? ActualWidth < 888.0 : ActualWidth < 880.0;
+        if (wantNarrow != _isNarrowStudio)
+        {
+            _isNarrowStudio = wantNarrow;
+            var listW = wantNarrow ? 196.0 : 248.0;
+            TemplateListColDef.Width = new GridLength(listW);
+
+            var kindColW = wantNarrow ? 142.0 : 166.0;
+            ChainKindHeaderCol.Width = new GridLength(kindColW);
+            foreach (var rowBd in _fieldRowBorders)
+            {
+                if (rowBd.Child is Grid rowGrid && rowGrid.ColumnDefinitions.Count >= 2)
+                    rowGrid.ColumnDefinitions[1].Width = new GridLength(kindColW);
+            }
+        }
+    }
+
+    private void SecBoundary_SizeChanged(object sender, SizeChangedEventArgs e)
+    {
+        if (!e.WidthChanged || SecBoundary.ActualWidth <= 1.0)
+            return;
+
+        // 20 DIP 迟滞带（<620 切紧凑 4 行，>=640 切回宽屏 2 行），消除纵向滚动条显隐 17px 引发的往返振荡
+        var wantCompact = _isCompactBoundary ? SecBoundary.ActualWidth < 640.0 : SecBoundary.ActualWidth < 620.0;
+        if (wantCompact != _isCompactBoundary)
+            ApplySecBoundaryLayout(wantCompact);
+    }
+
+    private void ApplySecBoundaryLayout(bool compact)
+    {
+        _isCompactBoundary = compact;
+        DetachFromParentPanel(BoundaryNameGroup);
+        DetachFromParentPanel(BoundaryFormatGroup);
+        DetachFromParentPanel(BoundaryFramingGroup);
+        DetachFromParentPanel(BoundaryHeaderGroup);
+        DetachFromParentPanel(BoundaryBound2Group);
+        DetachFromParentPanel(BoundaryEndianGroup);
+        DetachFromParentPanel(BoundaryMaxLenGroup);
+
+        if (compact)
+        {
+            Grid.SetColumn(BoundaryNameGroup, 0);
+            BoundaryCompactRow1.Children.Add(BoundaryNameGroup);
+            Grid.SetColumn(BoundaryFormatGroup, 2);
+            BoundaryCompactRow1.Children.Add(BoundaryFormatGroup);
+
+            Grid.SetColumn(BoundaryFramingGroup, 0);
+            BoundaryCompactRow2.Children.Add(BoundaryFramingGroup);
+
+            Grid.SetColumn(BoundaryHeaderGroup, 0);
+            BoundaryCompactRow3.Children.Add(BoundaryHeaderGroup);
+            Grid.SetColumn(BoundaryBound2Group, 2);
+            BoundaryCompactRow3.Children.Add(BoundaryBound2Group);
+
+            Grid.SetColumn(BoundaryEndianGroup, 0);
+            BoundaryCompactRow4.Children.Add(BoundaryEndianGroup);
+            Grid.SetColumn(BoundaryMaxLenGroup, 2);
+            BoundaryCompactRow4.Children.Add(BoundaryMaxLenGroup);
+
+            BoundaryWideHost.Visibility = Visibility.Collapsed;
+            BoundaryCompactHost.Visibility = Visibility.Visible;
+        }
+        else
+        {
+            Grid.SetColumn(BoundaryNameGroup, 0);
+            BoundaryWideRow1.Children.Add(BoundaryNameGroup);
+            Grid.SetColumn(BoundaryFormatGroup, 2);
+            BoundaryWideRow1.Children.Add(BoundaryFormatGroup);
+            Grid.SetColumn(BoundaryFramingGroup, 4);
+            BoundaryWideRow1.Children.Add(BoundaryFramingGroup);
+
+            Grid.SetColumn(BoundaryHeaderGroup, 0);
+            BoundaryWideRow2.Children.Add(BoundaryHeaderGroup);
+            Grid.SetColumn(BoundaryBound2Group, 2);
+            BoundaryWideRow2.Children.Add(BoundaryBound2Group);
+            Grid.SetColumn(BoundaryEndianGroup, 4);
+            BoundaryWideRow2.Children.Add(BoundaryEndianGroup);
+            Grid.SetColumn(BoundaryMaxLenGroup, 6);
+            BoundaryWideRow2.Children.Add(BoundaryMaxLenGroup);
+
+            BoundaryCompactHost.Visibility = Visibility.Collapsed;
+            BoundaryWideHost.Visibility = Visibility.Visible;
+        }
+
+        Dispatcher.BeginInvoke(() =>
+        {
+            if (_disposed) return;
+            FormatSeg.SetSelectedIndexImmediate(FormatSeg.SelectedIndex);
+            FramingSeg.SetSelectedIndexImmediate(FramingSeg.SelectedIndex);
+            EndianSeg.SetSelectedIndexImmediate(EndianSeg.SelectedIndex);
+        }, DispatcherPriority.Loaded);
+    }
+
+    private static void DetachFromParentPanel(UIElement el)
+    {
+        if (VisualTreeHelper.GetParent(el) is Panel p)
+            p.Children.Remove(el);
     }
 
     private void RaiseTemplatesChangedSafe()
@@ -758,7 +883,7 @@ public partial class TemplateViewPanel : UserControl, IDisposable
             cv.IsAscii = isAscii;
             cv.FmtPill.SetResourceReference(Border.BackgroundProperty, isAscii ? "OkBgBrush" : "TintBgBrush");
             cv.FmtTb.Text = isAscii ? "ASCII" : "BIN";
-            cv.FmtTb.SetResourceReference(TextBlock.ForegroundProperty, isAscii ? "OkBrush" : "TintTextBrush");
+            cv.FmtTb.SetResourceReference(TextBlock.ForegroundProperty, isAscii ? "OkTextBrush" : "TintTextBrush");
         }
 
         string modeText = FormatModeShort(t);
@@ -887,7 +1012,7 @@ public partial class TemplateViewPanel : UserControl, IDisposable
         string kind, string offsetText, string titleText, string specText,
         Action onClick, double minWidth = 84)
     {
-        var (fgKey, bgBrush, bdBrush) = ResolveBlockBrushes(kind, isError: false, isOk: false);
+        var (fgBrush, bgBrush, bdBrush) = ResolveBlockBrushes(kind, isError: false, isOk: false);
 
         var sp = new StackPanel { HorizontalAlignment = HorizontalAlignment.Center };
 
@@ -895,11 +1020,11 @@ public partial class TemplateViewPanel : UserControl, IDisposable
         {
             Text = offsetText,
             FontSize = 10,
-            Opacity = 0.78,
+            Opacity = 0.92,
+            Foreground = fgBrush,
             HorizontalAlignment = HorizontalAlignment.Center,
         };
         offTb.SetResourceReference(TextBlock.FontFamilyProperty, "MonoFont");
-        offTb.SetResourceReference(TextBlock.ForegroundProperty, fgKey);
         sp.Children.Add(offTb);
 
         var titleTb = new TextBlock
@@ -908,20 +1033,20 @@ public partial class TemplateViewPanel : UserControl, IDisposable
             FontSize = 12,
             FontWeight = FontWeights.SemiBold,
             Margin = new Thickness(0, 1, 0, 1),
+            Foreground = fgBrush,
             HorizontalAlignment = HorizontalAlignment.Center,
         };
-        titleTb.SetResourceReference(TextBlock.ForegroundProperty, fgKey);
         sp.Children.Add(titleTb);
 
         var specTb = new TextBlock
         {
             Text = specText,
             FontSize = 10.5,
-            Opacity = 0.92,
+            Opacity = 0.94,
+            Foreground = fgBrush,
             HorizontalAlignment = HorizontalAlignment.Center,
         };
         specTb.SetResourceReference(TextBlock.FontFamilyProperty, "MonoFont");
-        specTb.SetResourceReference(TextBlock.ForegroundProperty, fgKey);
         sp.Children.Add(specTb);
 
         var blk = new Border
@@ -1012,7 +1137,7 @@ public partial class TemplateViewPanel : UserControl, IDisposable
 
             var grid = new Grid();
             grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(52) });
-            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(166) });
+            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(_isNarrowStudio ? 142 : 166) });
             grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
             grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(36) });
 
@@ -1142,7 +1267,9 @@ public partial class TemplateViewPanel : UserControl, IDisposable
             var hint = new TextBlock
             {
                 Text = "用于自动应答与字段曲线过滤",
+                ToolTip = "用于自动应答与字段曲线过滤",
                 FontSize = 11.5,
+                TextTrimming = TextTrimming.CharacterEllipsis,
                 VerticalAlignment = VerticalAlignment.Center,
                 Margin = new Thickness(4, 2, 0, 2),
             };
@@ -1240,7 +1367,14 @@ public partial class TemplateViewPanel : UserControl, IDisposable
             Margin = new Thickness(0, 2, 8, 2),
         };
         badge.SetResourceReference(Border.BackgroundProperty, "FillBrush");
-        var badgeTb = new TextBlock { Text = badgeText, FontSize = 11.5, FontWeight = FontWeights.Medium };
+        var badgeTb = new TextBlock
+        {
+            Text = badgeText,
+            ToolTip = badgeText,
+            FontSize = 11.5,
+            FontWeight = FontWeights.Medium,
+            TextTrimming = TextTrimming.CharacterEllipsis,
+        };
         badgeTb.SetResourceReference(TextBlock.ForegroundProperty, "TextBrush");
         badge.Child = badgeTb;
         _dataFieldBadges.Add((f, badgeTb));
@@ -1276,7 +1410,9 @@ public partial class TemplateViewPanel : UserControl, IDisposable
             var emptyHint = new TextBlock
             {
                 Text = "可定义载荷子字段用于测试台物理量解码",
+                ToolTip = "可定义载荷子字段用于测试台物理量解码",
                 FontSize = 11,
+                TextTrimming = TextTrimming.CharacterEllipsis,
                 VerticalAlignment = VerticalAlignment.Center,
                 Margin = new Thickness(0, 2, 8, 2),
             };
@@ -1692,7 +1828,7 @@ public partial class TemplateViewPanel : UserControl, IDisposable
             foreach (var seg in res.Segments)
             {
                 bool isCkOk = seg.Kind == "checksum" && !seg.IsError;
-                var (fgKey, bgBrush, bdBrush) = ResolveBlockBrushes(seg.Kind, seg.IsError, isCkOk);
+                var (fgBrush, bgBrush, bdBrush) = ResolveBlockBrushes(seg.Kind, seg.IsError, isCkOk);
 
                 var sp = new StackPanel();
                 var lbl = new TextBlock
@@ -1701,7 +1837,10 @@ public partial class TemplateViewPanel : UserControl, IDisposable
                     FontSize = 10,
                     FontWeight = FontWeights.SemiBold,
                 };
-                lbl.SetResourceReference(TextBlock.ForegroundProperty, seg.IsError ? "DangerBrush" : "MutedBrush");
+                if (seg.IsError)
+                    lbl.Foreground = fgBrush;
+                else
+                    lbl.SetResourceReference(TextBlock.ForegroundProperty, "MutedBrush");
                 sp.Children.Add(lbl);
 
                 var code = new TextBlock
@@ -1710,9 +1849,9 @@ public partial class TemplateViewPanel : UserControl, IDisposable
                     FontSize = 11.5,
                     FontWeight = seg.Kind is "cmd" or "length" or "checksum" ? FontWeights.SemiBold : FontWeights.Normal,
                     Margin = new Thickness(0, 2, 0, 0),
+                    Foreground = fgBrush,
                 };
                 code.SetResourceReference(TextBlock.FontFamilyProperty, "MonoFont");
-                code.SetResourceReference(TextBlock.ForegroundProperty, fgKey);
                 sp.Children.Add(code);
 
                 var chip = new Border
@@ -2141,54 +2280,75 @@ public partial class TemplateViewPanel : UserControl, IDisposable
         return sp;
     }
 
-    private (string FgKey, Brush Bg, Brush Border) ResolveBlockBrushes(string kind, bool isError, bool isOk)
+    private (Brush Fg, Brush Bg, Brush Border) ResolveBlockBrushes(string kind, bool isError, bool isOk)
     {
         var ap = Appearance.Instance;
+        var panelBg = Appearance.ParseColorOrDefault(ap.PanelHex, Colors.White);
+
+        static (Brush Fg, Brush Bg, Brush Border) BuildTinted(Color baseColor, Color hostBg, byte bgAlpha, byte bdAlpha)
+        {
+            var tintColor = Color.FromArgb(bgAlpha, baseColor.R, baseColor.G, baseColor.B);
+            var compositedBg = Appearance.BlendOver(tintColor, hostBg);
+            var readableFg = Appearance.EnsureContrastColor(baseColor, compositedBg, minRatio: 5.5);
+            var fgBrush = new SolidColorBrush(readableFg);
+            fgBrush.Freeze();
+            return (fgBrush, FrozenTint(baseColor, bgAlpha), FrozenTint(baseColor, bdAlpha));
+        }
+
+        static SolidColorBrush BuildContrastFg(Color rawFg, Color rawBg, Color hostBg)
+        {
+            var compositedBg = rawBg.A == 255 ? rawBg : Appearance.BlendOver(rawBg, hostBg);
+            var readableFg = Appearance.EnsureContrastColor(rawFg, compositedBg, minRatio: 5.5);
+            var b = new SolidColorBrush(readableFg);
+            b.Freeze();
+            return b;
+        }
+
         if (isError)
         {
             var err = Appearance.ParseColorOrDefault(ap.ErrHex, Colors.Red);
-            return ("DangerBrush", FrozenTint(err, 0x1E), FrozenTint(err, 0x85));
+            return BuildTinted(err, panelBg, 0x1E, 0x85);
         }
         if (isOk)
         {
             var ok = Appearance.ParseColorOrDefault(ap.OkHex, Colors.Green);
-            return ("OkBrush", FrozenTint(ok, 0x1A), FrozenTint(ok, 0x7A));
+            return BuildTinted(ok, panelBg, 0x1A, 0x7A);
         }
 
         switch (kind)
         {
             case "addr":
-            {
-                var c = Appearance.ParseColorOrDefault(ap.WarnHex, Colors.Orange);
-                return ("WarnBrush", FrozenTint(c, 0x1A), FrozenTint(c, 0x70));
-            }
+                return BuildTinted(Appearance.ParseColorOrDefault(ap.WarnHex, Colors.Orange), panelBg, 0x1A, 0x70);
             case "cmd":
-            {
-                var c = Appearance.ParseColorOrDefault(ap.CmdHex, Colors.Purple);
-                return ("CmdBrush", FrozenTint(c, 0x1A), FrozenTint(c, 0x70));
-            }
+                return BuildTinted(Appearance.ParseColorOrDefault(ap.CmdHex, Colors.Purple), panelBg, 0x1A, 0x70);
             case "length":
-            {
-                var c = Appearance.ParseColorOrDefault(ap.AccentHex, Colors.DodgerBlue);
-                return ("TintTextBrush", FrozenTint(c, 0x1A), FrozenTint(c, 0x70));
-            }
+                return BuildTinted(Appearance.ParseColorOrDefault(ap.AccentHex, Colors.DodgerBlue), panelBg, 0x1A, 0x70);
             case "checksum":
-            {
-                var c = Appearance.ParseColorOrDefault(ap.TailHex, Colors.DarkOrange);
-                return ("TailBrush", FrozenTint(c, 0x1A), FrozenTint(c, 0x74));
-            }
+                return BuildTinted(Appearance.ParseColorOrDefault(ap.TailHex, Colors.DarkOrange), panelBg, 0x1A, 0x74);
             case "data":
-                return ("RxBrush",
+            {
+                var subCard = Appearance.ParseColorOrDefault(ap.SubCardHex, panelBg);
+                var rx = Appearance.ParseColorOrDefault(ap.RxHex, Colors.Black);
+                return (BuildContrastFg(rx, subCard, panelBg),
                     (Brush)FindResource("SubCardBrush"),
                     (Brush)FindResource("ControlBorderBrush"));
+            }
             case "fixed":
-                return ("TextBrush",
+            {
+                var subCard = Appearance.ParseColorOrDefault(ap.SubCardHex, panelBg);
+                var txt = Appearance.ParseColorOrDefault(ap.TextHex, Colors.Black);
+                return (BuildContrastFg(txt, subCard, panelBg),
                     (Brush)FindResource("SubCardBrush"),
                     (Brush)FindResource("ControlBorderBrush"));
+            }
             default:
-                return ("MutedBrush",
+            {
+                var fill = Appearance.ParseColorOrDefault(ap.FillHex, panelBg);
+                var muted = Appearance.ParseColorOrDefault(ap.MutedHex, Colors.Gray);
+                return (BuildContrastFg(muted, fill, panelBg),
                     (Brush)FindResource("FillBrush"),
                     (Brush)FindResource("ControlBorderBrush"));
+            }
         }
     }
 

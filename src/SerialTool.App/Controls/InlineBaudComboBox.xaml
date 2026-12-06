@@ -49,13 +49,15 @@
         <Popup x:Name="MenuPopup"
                PlacementTarget="{Binding ElementName=TriggerBd}"
                Placement="Bottom"
+               HorizontalOffset="-14"
+               VerticalOffset="-8"
                StaysOpen="False"
                AllowsTransparency="True"
                PopupAnimation="Fade"
                Focusable="True"
                Opened="MenuPopup_Opened"
                Closed="MenuPopup_Closed">
-            <Grid Margin="4,4,4,8"
+            <Grid Margin="14,12,18,18"
                   MinWidth="168"
                   TextElement.FontSize="{DynamicResource UiFontSize}"
                   SnapsToDevicePixels="True">

@@ -128,14 +128,16 @@ public sealed class ConPtySession : SerialTool.Backends.IBusBackend
         }
     }
 
+    private readonly object _teardownSync = new();
     private IntPtr _hPC, _hInWrite, _hOutRead, _hProc, _hThread, _attrList, _heap;
-    private IntPtr _hInRead, _hOutWrite; // 交给 ConPTY 的管道端（会话销毁时收）
     private Thread? _readThread;
+    private System.Threading.Tasks.Task? _teardownTask;
     private UnownedProcessWaitHandle? _procWaitHandle;
     private RegisteredWaitHandle? _exitWaitRegistration;
     private uint _readTid;              // 读线程 TID（Teardown 里 CancelSynchronousIo 用）
     private volatile bool _running;
     private int _tornDown;              // Close/Dispose 双调用只生效一次
+    private int _immediateExit;         // 应用关窗退出态：缩短等待立即回收，避免卡入 LdrShutdownProcess Loader Lock
     private int _exitNotified;          // 进程退出 / 读管 EOF 仅触发一次 ErrorOccurred
 
     private const uint INFINITE = 0xFFFFFFFF;
@@ -143,6 +145,7 @@ public sealed class ConPtySession : SerialTool.Backends.IBusBackend
     public string Name => "Local";
     public bool IsOpen => _running;
     public string CommandLine { get; }
+    public int ProcessId { get; }
 
     public event EventHandler<SerialTool.Backends.TimedData>? DataReceived;
     public event EventHandler<string>? ErrorOccurred;
@@ -157,30 +160,39 @@ public sealed class ConPtySession : SerialTool.Backends.IBusBackend
             ? "pwsh.exe -NoLogo"
             : "powershell.exe -NoLogo";
 
-    public ConPtySession(int cols, int rows) : this(PreferredShell(), cols, rows)
+    public ConPtySession(int cols, int rows, string? workingDirectory = null)
+        : this(PreferredShell(), cols, rows, workingDirectory)
     {
     }
 
-    public ConPtySession(string commandLine, int cols, int rows)
+    public ConPtySession(string commandLine, int cols, int rows, string? workingDirectory = null)
     {
+        if (string.IsNullOrWhiteSpace(commandLine))
+            throw new ArgumentException("本地终端命令行不能为空", nameof(commandLine));
+
         CommandLine = commandLine;
         var size = new COORD { X = (short)Math.Max(10, cols), Y = (short)Math.Max(2, rows) };
 
         var sa = new SECURITY_ATTRIBUTES { nLength = Marshal.SizeOf<SECURITY_ATTRIBUTES>() };
-        if (!CreatePipe(out var inRead, out _hInWrite, ref sa, 0) ||
-            !CreatePipe(out _hOutRead, out var outWrite, ref sa, 0))
-            throw new InvalidOperationException("ConPTY 管道创建失败");
+        if (!CreatePipe(out var inRead, out _hInWrite, ref sa, 0))
+            throw new InvalidOperationException("ConPTY 输入管道创建失败");
+        if (!CreatePipe(out _hOutRead, out var outWrite, ref sa, 0))
+        {
+            CloseAndZero(ref inRead);
+            CloseAndZero(ref _hInWrite);
+            throw new InvalidOperationException("ConPTY 输出管道创建失败");
+        }
 
         var hr = CreatePseudoConsole(size, inRead, outWrite, 0, out _hPC);
+        // 微软官方 ConPTY 规范：CreatePseudoConsole 已向 conhost 复制句柄，父进程须立即关闭副本以确保管道 EOF 正常传递
+        CloseAndZero(ref inRead);
+        CloseAndZero(ref outWrite);
         if (hr != 0)
         {
-            CloseHandle(inRead);
-            CloseHandle(outWrite);
+            CloseAndZero(ref _hInWrite);
+            CloseAndZero(ref _hOutRead);
             throw new InvalidOperationException($"CreatePseudoConsole 失败 (hr=0x{hr:X8})——需要 Windows 10 1809+");
         }
-        // 交给 ConPTY 的两个管道端保持到会话销毁（提前关闭会切断 ConPTY 通路）
-        _hInRead = inRead;
-        _hOutWrite = outWrite;
 
         try
         {
@@ -199,18 +211,25 @@ public sealed class ConPtySession : SerialTool.Backends.IBusBackend
                     IntPtr.Zero, IntPtr.Zero))
                 throw new InvalidOperationException("伪控制台属性设置失败");
 
+            var resolvedWorkDir = !string.IsNullOrWhiteSpace(workingDirectory)
+                ? workingDirectory
+                : Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+            if (string.IsNullOrWhiteSpace(resolvedWorkDir) || !Directory.Exists(resolvedWorkDir))
+                resolvedWorkDir = null;
+
             var si = new STARTUPINFOEX { StartupInfo = { cb = Marshal.SizeOf<STARTUPINFOEX>() } };
             si.StartupInfo.dwFlags = STARTF_USESTDHANDLES; // 与 Pty.Net 一致：禁止子进程回落到父控制台
             si.lpAttributeList = _attrList; // 属性列表必须经本结构体带给 CreateProcessW（空则报 87）
             if (!CreateProcessW(null, new System.Text.StringBuilder(commandLine),
                     IntPtr.Zero, IntPtr.Zero, false, EXTENDED_STARTUPINFO_PRESENT,
-                    IntPtr.Zero, null, ref si, out var pi))
+                    IntPtr.Zero, resolvedWorkDir, ref si, out var pi))
             {
                 var err = Marshal.GetLastWin32Error();
                 throw new InvalidOperationException($"启动进程失败（{commandLine}，Win32 错误 {err}）");
             }
             _hProc = pi.hProcess;
             _hThread = pi.hThread;
+            ProcessId = pi.dwProcessId;
         }
         catch
         {
@@ -244,7 +263,7 @@ public sealed class ConPtySession : SerialTool.Backends.IBusBackend
                 await System.Threading.Tasks.Task.Delay(60).ConfigureAwait(false);
                 if (!_running || Volatile.Read(ref _tornDown) != 0) return;
                 NotifyNaturalExit();
-                Teardown();
+                await EnsureTeardownTask(immediateTerminate: false).ConfigureAwait(false);
             }
             catch
             {
@@ -282,10 +301,26 @@ public sealed class ConPtySession : SerialTool.Backends.IBusBackend
     }
 
     /// <summary>关闭/释放：整套拆卸卸载到线程池——Win10 上 ClosePseudoConsole 存在死锁风险
-    ///（见 Teardown 注释），绝不能让调用线程（关窗场景 = UI 线程）承担。</summary>
-    public void Close() => System.Threading.Tasks.Task.Run(Teardown);
+    ///（见 TeardownCore 注释），绝不能让调用线程（关窗场景 = UI 线程）在无 CancelSynchronousIo 时阻塞。</summary>
+    public void Close() => _ = EnsureTeardownTask(immediateTerminate: false);
 
-    public void Dispose() => System.Threading.Tasks.Task.Run(Teardown);
+    public void Dispose() => _ = EnsureTeardownTask(immediateTerminate: false);
+
+    /// <summary>应用关窗退出专用：快速终止子进程并在后台完成 ClosePseudoConsole，供宿主在退出前有界等待，
+    /// 彻底杜绝进入 Win32 LdrShutdownProcess（持有 Loader Lock）后后台线程调用 ClosePseudoConsole 引发僵尸进程死锁。</summary>
+    public System.Threading.Tasks.Task DisposeForExitAsync() => EnsureTeardownTask(immediateTerminate: true);
+
+    private System.Threading.Tasks.Task EnsureTeardownTask(bool immediateTerminate)
+    {
+        if (immediateTerminate)
+            Volatile.Write(ref _immediateExit, 1);
+
+        lock (_teardownSync)
+        {
+            _teardownTask ??= System.Threading.Tasks.Task.Run(() => TeardownCore(Volatile.Read(ref _immediateExit) != 0));
+            return _teardownTask;
+        }
+    }
 
     private void ReadLoop()
     {
@@ -316,7 +351,7 @@ public sealed class ConPtySession : SerialTool.Backends.IBusBackend
             NotifyNaturalExit();
     }
 
-    private void Teardown()
+    private void TeardownCore(bool immediateTerminate)
     {
         // Close + Dispose 会接连入队两次，只生效一次
         if (Interlocked.Exchange(ref _tornDown, 1) == 1) return;
@@ -327,11 +362,16 @@ public sealed class ConPtySession : SerialTool.Backends.IBusBackend
         _procWaitHandle?.Dispose();
         _procWaitHandle = null;
 
-        if (_hInWrite != IntPtr.Zero) CloseHandle(_hInWrite); // EOF → ConPTY 关闭 → shell 退出
+        CloseAndZero(ref _hInWrite); // EOF → ConPTY 通知子 shell 退出
         if (_hProc != IntPtr.Zero)
         {
-            if (WaitForSingleObject(_hProc, 3000) != 0)
+            var fastExit = immediateTerminate || Volatile.Read(ref _immediateExit) != 0;
+            var waitMs = fastExit ? 40u : 250u;
+            if (WaitForSingleObject(_hProc, waitMs) != 0)
+            {
                 TerminateProcess(_hProc, 0);
+                WaitForSingleObject(_hProc, 80u);
+            }
         }
         // Win10 死锁规避（Win11 已修复，本机不复现）：
         // ClosePseudoConsole 会等管道 I/O 退出，而读线程此时仍阻塞在输出管道的同步 ReadFile 上
@@ -346,24 +386,45 @@ public sealed class ConPtySession : SerialTool.Backends.IBusBackend
                 CloseHandle(hT);
             }
         }
-        _readThread?.Join(1000);
-        if (_hPC != IntPtr.Zero) ClosePseudoConsole(_hPC);
+        _readThread?.Join(immediateTerminate ? 200 : 350);
+        if (_hPC != IntPtr.Zero)
+        {
+            var hpc = _hPC;
+            _hPC = IntPtr.Zero;
+            ClosePseudoConsole(hpc);
+        }
 
         TeardownHandles();
     }
 
     private void TeardownHandles()
     {
-        if (_hOutRead != IntPtr.Zero) CloseHandle(_hOutRead);
-        if (_hInRead != IntPtr.Zero) CloseHandle(_hInRead);
-        if (_hOutWrite != IntPtr.Zero) CloseHandle(_hOutWrite);
-        if (_hProc != IntPtr.Zero) CloseHandle(_hProc);
-        if (_hThread != IntPtr.Zero) CloseHandle(_hThread);
+        CloseAndZero(ref _hInWrite);
+        if (_hPC != IntPtr.Zero)
+        {
+            var hpc = _hPC;
+            _hPC = IntPtr.Zero;
+            ClosePseudoConsole(hpc);
+        }
+        CloseAndZero(ref _hOutRead);
+        CloseAndZero(ref _hProc);
+        CloseAndZero(ref _hThread);
         if (_attrList != IntPtr.Zero)
         {
-            DeleteProcThreadAttributeList(_attrList);
-            if (_heap != IntPtr.Zero) HeapFree(_heap, 0, _attrList);
+            var al = _attrList;
+            _attrList = IntPtr.Zero;
+            DeleteProcThreadAttributeList(al);
+            if (_heap != IntPtr.Zero) HeapFree(_heap, 0, al);
         }
-        _hInWrite = _hOutRead = _hInRead = _hOutWrite = _hProc = _hThread = _attrList = _hPC = IntPtr.Zero;
+    }
+
+    private static void CloseAndZero(ref IntPtr handle)
+    {
+        var h = handle;
+        if (h != IntPtr.Zero)
+        {
+            handle = IntPtr.Zero;
+            CloseHandle(h);
+        }
     }
 }

@@ -6,7 +6,8 @@
              FontFamily="{DynamicResource UiFontFamily}"
              FontSize="{DynamicResource UiFontSize}"
              UseLayoutRounding="True"
-             SnapsToDevicePixels="True">
+             SnapsToDevicePixels="True"
+             SizeChanged="TemplatePanel_SizeChanged">
 
     <UserControl.Resources>
         <!-- 协议工作室卡片标签（字段名） -->
@@ -30,10 +31,10 @@
             <RowDefinition Height="Auto"/>
         </Grid.RowDefinitions>
 
-        <!-- 主体：左 248px 模板列表 + 右 协议工作室 5 张功能卡 -->
-        <Grid Grid.Row="0" Margin="8,8,8,8">
+        <!-- 主体：左 248px（窄窗自适应 196px）模板列表 + 右 协议工作室 5 张功能卡 -->
+        <Grid x:Name="StudioSplitGrid" Grid.Row="0" Margin="8,8,8,8">
             <Grid.ColumnDefinitions>
-                <ColumnDefinition Width="248"/>
+                <ColumnDefinition x:Name="TemplateListColDef" Width="248"/>
                 <ColumnDefinition Width="8"/>
                 <ColumnDefinition Width="*"/>
             </Grid.ColumnDefinitions>
@@ -143,8 +144,9 @@
                         </StackPanel>
                     </Border>
 
-                    <!-- 卡片 2：帧边界与定界约定 -->
-                    <Border x:Name="SecBoundary" Style="{StaticResource CardBorder}" Padding="14,11,14,13" Margin="0,0,0,10">
+                    <!-- 卡片 2：帧边界与定界约定（宽窗 2 行紧凑排布，窄窗 <620px 自动重排为 4 行保证定界方式四段滑块完整舒展） -->
+                    <Border x:Name="SecBoundary" Style="{StaticResource CardBorder}" Padding="14,11,14,13" Margin="0,0,0,10"
+                            SizeChanged="SecBoundary_SizeChanged">
                         <StackPanel>
                             <Grid x:Name="SecBoundaryHeaderGrid" Margin="0,0,0,8">
                                 <Grid.ColumnDefinitions>
@@ -170,76 +172,106 @@
                                           Unchecked="EnableSwitch_Changed"/>
                             </Grid>
 
-                            <!-- 第 1 行：协议名称 + 编码格式 + 定界方式 -->
-                            <Grid Margin="0,0,0,10">
-                                <Grid.ColumnDefinitions>
-                                    <ColumnDefinition Width="1.15*"/>
-                                    <ColumnDefinition Width="10"/>
-                                    <ColumnDefinition Width="Auto"/>
-                                    <ColumnDefinition Width="10"/>
-                                    <ColumnDefinition Width="1.45*"/>
-                                </Grid.ColumnDefinitions>
+                            <StackPanel x:Name="BoundaryWideHost">
+                                <!-- 宽窗第 1 行：协议名称 + 编码格式 + 定界方式 -->
+                                <Grid x:Name="BoundaryWideRow1" Margin="0,0,0,10">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="1.15*"/>
+                                        <ColumnDefinition Width="10"/>
+                                        <ColumnDefinition Width="Auto"/>
+                                        <ColumnDefinition Width="10"/>
+                                        <ColumnDefinition Width="1.45*"/>
+                                    </Grid.ColumnDefinitions>
 
-                                <StackPanel Grid.Column="0">
-                                    <TextBlock Text="协议名称" Style="{StaticResource FieldLabelStyle}"/>
-                                    <TextBox x:Name="NameInput" Height="30"
-                                             Style="{StaticResource LeftTextBox}"
-                                             TextChanged="NameInput_TextChanged"/>
-                                </StackPanel>
+                                    <StackPanel x:Name="BoundaryNameGroup" Grid.Column="0">
+                                        <TextBlock Text="协议名称" Style="{StaticResource FieldLabelStyle}"/>
+                                        <TextBox x:Name="NameInput" Height="30"
+                                                 Style="{StaticResource LeftTextBox}"
+                                                 TextChanged="NameInput_TextChanged"/>
+                                    </StackPanel>
 
-                                <StackPanel Grid.Column="2">
-                                    <TextBlock Text="编码格式" Style="{StaticResource FieldLabelStyle}"/>
-                                    <ctl:SegmentedControl x:Name="FormatSeg" Compact="True"
-                                                          UniformWidth="False" ItemPadding="11,0"
-                                                          SelectionChanged="FormatSeg_SelectionChanged"/>
-                                </StackPanel>
+                                    <StackPanel x:Name="BoundaryFormatGroup" Grid.Column="2">
+                                        <TextBlock Text="编码格式" Style="{StaticResource FieldLabelStyle}"/>
+                                        <ctl:SegmentedControl x:Name="FormatSeg" Compact="True"
+                                                              UniformWidth="False" ItemPadding="11,0"
+                                                              SelectionChanged="FormatSeg_SelectionChanged"/>
+                                    </StackPanel>
 
-                                <StackPanel Grid.Column="4">
-                                    <TextBlock Text="定界方式" Style="{StaticResource FieldLabelStyle}"/>
-                                    <ctl:SegmentedControl x:Name="FramingSeg" Compact="True"
-                                                          UniformWidth="True" ItemPadding="6,0"
-                                                          SelectionChanged="FramingSeg_SelectionChanged"/>
-                                </StackPanel>
-                            </Grid>
+                                    <StackPanel x:Name="BoundaryFramingGroup" Grid.Column="4">
+                                        <TextBlock Text="定界方式" Style="{StaticResource FieldLabelStyle}"/>
+                                        <ctl:SegmentedControl x:Name="FramingSeg" Compact="True"
+                                                              UniformWidth="True" ItemPadding="6,0"
+                                                              SelectionChanged="FramingSeg_SelectionChanged"/>
+                                    </StackPanel>
+                                </Grid>
 
-                            <!-- 第 2 行：帧头 + 帧尾/超时 + 默认字节序 + 帧长上限 -->
-                            <Grid>
-                                <Grid.ColumnDefinitions>
-                                    <ColumnDefinition Width="*"/>
-                                    <ColumnDefinition Width="10"/>
-                                    <ColumnDefinition Width="*"/>
-                                    <ColumnDefinition Width="10"/>
-                                    <ColumnDefinition Width="152"/>
-                                    <ColumnDefinition Width="10"/>
-                                    <ColumnDefinition Width="110"/>
-                                </Grid.ColumnDefinitions>
+                                <!-- 宽窗第 2 行：帧头 + 帧尾/超时 + 默认字节序 + 帧长上限 -->
+                                <Grid x:Name="BoundaryWideRow2">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="*"/>
+                                        <ColumnDefinition Width="10"/>
+                                        <ColumnDefinition Width="*"/>
+                                        <ColumnDefinition Width="10"/>
+                                        <ColumnDefinition Width="152"/>
+                                        <ColumnDefinition Width="10"/>
+                                        <ColumnDefinition Width="110"/>
+                                    </Grid.ColumnDefinitions>
 
-                                <StackPanel Grid.Column="0">
-                                    <TextBlock x:Name="HeaderLabel" Text="帧头 Sync (HEX)" Style="{StaticResource FieldLabelStyle}"/>
-                                    <TextBox x:Name="HeaderInput" Height="30" Style="{StaticResource Mono}"
-                                             ctl:HexEditBehavior.IsEnabled="True"
-                                             TextChanged="HeaderInput_TextChanged"/>
-                                </StackPanel>
+                                    <StackPanel x:Name="BoundaryHeaderGroup" Grid.Column="0">
+                                        <TextBlock x:Name="HeaderLabel" Text="帧头 Sync (HEX)" Style="{StaticResource FieldLabelStyle}"
+                                                   TextTrimming="CharacterEllipsis"/>
+                                        <TextBox x:Name="HeaderInput" Height="30" Style="{StaticResource Mono}"
+                                                 ctl:HexEditBehavior.IsEnabled="True"
+                                                 TextChanged="HeaderInput_TextChanged"/>
+                                    </StackPanel>
 
-                                <StackPanel Grid.Column="2">
-                                    <TextBlock x:Name="Bound2Label" Text="帧尾 Tail (可选 · HEX)" Style="{StaticResource FieldLabelStyle}"/>
-                                    <TextBox x:Name="Bound2Input" Height="30" Style="{StaticResource Mono}"
-                                             TextChanged="Bound2Input_TextChanged"/>
-                                </StackPanel>
+                                    <StackPanel x:Name="BoundaryBound2Group" Grid.Column="2">
+                                        <TextBlock x:Name="Bound2Label" Text="帧尾 Tail (可选 · HEX)" Style="{StaticResource FieldLabelStyle}"
+                                                   TextTrimming="CharacterEllipsis"/>
+                                        <TextBox x:Name="Bound2Input" Height="30" Style="{StaticResource Mono}"
+                                                 TextChanged="Bound2Input_TextChanged"/>
+                                    </StackPanel>
 
-                                <StackPanel Grid.Column="4">
-                                    <TextBlock Text="默认字节序" Style="{StaticResource FieldLabelStyle}"/>
-                                    <ctl:SegmentedControl x:Name="EndianSeg" Compact="True"
-                                                          UniformWidth="True" ItemPadding="6,0"
-                                                          SelectionChanged="EndianSeg_SelectionChanged"/>
-                                </StackPanel>
+                                    <StackPanel x:Name="BoundaryEndianGroup" Grid.Column="4">
+                                        <TextBlock Text="默认字节序" Style="{StaticResource FieldLabelStyle}"/>
+                                        <ctl:SegmentedControl x:Name="EndianSeg" Compact="True"
+                                                              UniformWidth="True" ItemPadding="6,0"
+                                                              SelectionChanged="EndianSeg_SelectionChanged"/>
+                                    </StackPanel>
 
-                                <StackPanel Grid.Column="6">
-                                    <TextBlock Text="帧长上限 (B)" Style="{StaticResource FieldLabelStyle}"/>
-                                    <TextBox x:Name="MaxLenInput" Height="30" Style="{StaticResource Mono}"
-                                             TextChanged="MaxLenInput_TextChanged"/>
-                                </StackPanel>
-                            </Grid>
+                                    <StackPanel x:Name="BoundaryMaxLenGroup" Grid.Column="6">
+                                        <TextBlock Text="帧长上限 (B)" Style="{StaticResource FieldLabelStyle}"/>
+                                        <TextBox x:Name="MaxLenInput" Height="30" Style="{StaticResource Mono}"
+                                                 TextChanged="MaxLenInput_TextChanged"/>
+                                    </StackPanel>
+                                </Grid>
+                            </StackPanel>
+
+                            <!-- 窄窗 <620px 四行响应式宿主（定界方式独占整行完整展开） -->
+                            <StackPanel x:Name="BoundaryCompactHost" Visibility="Collapsed">
+                                <Grid x:Name="BoundaryCompactRow1" Margin="0,0,0,8">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="*"/>
+                                        <ColumnDefinition Width="10"/>
+                                        <ColumnDefinition Width="Auto"/>
+                                    </Grid.ColumnDefinitions>
+                                </Grid>
+                                <Grid x:Name="BoundaryCompactRow2" Margin="0,0,0,8"/>
+                                <Grid x:Name="BoundaryCompactRow3" Margin="0,0,0,8">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="*"/>
+                                        <ColumnDefinition Width="10"/>
+                                        <ColumnDefinition Width="*"/>
+                                    </Grid.ColumnDefinitions>
+                                </Grid>
+                                <Grid x:Name="BoundaryCompactRow4">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="156"/>
+                                        <ColumnDefinition Width="10"/>
+                                        <ColumnDefinition Width="*"/>
+                                    </Grid.ColumnDefinitions>
+                                </Grid>
+                            </StackPanel>
                         </StackPanel>
                     </Border>
 
@@ -295,7 +327,7 @@
                                         <Grid>
                                             <Grid.ColumnDefinitions>
                                                 <ColumnDefinition Width="52"/>
-                                                <ColumnDefinition Width="166"/>
+                                                <ColumnDefinition x:Name="ChainKindHeaderCol" Width="166"/>
                                                 <ColumnDefinition Width="*"/>
                                                 <ColumnDefinition Width="36"/>
                                             </Grid.ColumnDefinitions>
