@@ -1,4 +1,5 @@
 using System;
+using System.Buffers;
 using System.Collections.Generic;
 using System.Text;
 using System.Threading;
@@ -90,19 +91,64 @@ public sealed class TerminalSession : IDisposable
     /// 不触碰行内 ANSI 转义与多字节 UTF-8 序列。</summary>
     internal byte[] Transform(ReadOnlySpan<byte> data)
     {
-        if (!_timestamps) return data.ToArray();
+        if (!_timestamps || data.IsEmpty) return data.ToArray();
+        return InjectTimestamps(data);
+    }
+
+    private byte[] TransformPacket(byte[] packet)
+    {
+        if (!_timestamps || packet.Length == 0) return packet;
+        if (!_tsNeedPrefix && packet.AsSpan().IndexOfAny((byte)'\n', (byte)'\r') < 0)
+            return packet;
+        return InjectTimestamps(packet);
+    }
+
+    private byte[] InjectTimestamps(ReadOnlySpan<byte> data)
+    {
+        Span<byte> prefix = stackalloc byte[15];
+        var prefixBuilt = false;
         var result = new List<byte>(data.Length + 32);
         foreach (var b in data)
         {
             if (_tsNeedPrefix && b != (byte)'\n' && b != (byte)'\r')
             {
-                result.AddRange(System.Text.Encoding.ASCII.GetBytes($"[{DateTime.Now:HH:mm:ss.fff}] "));
+                if (!prefixBuilt)
+                {
+                    BuildTimestampPrefix(DateTime.Now, prefix);
+                    prefixBuilt = true;
+                }
+                for (var i = 0; i < prefix.Length; i++)
+                    result.Add(prefix[i]);
                 _tsNeedPrefix = false;
             }
             result.Add(b);
             if (b == (byte)'\n' || b == (byte)'\r') _tsNeedPrefix = true; // \r\n 只注入一次（\n 到达时仍处行首守卫）
         }
         return result.ToArray();
+    }
+
+    private static void BuildTimestampPrefix(DateTime now, Span<byte> dest)
+    {
+        // 固定 15 字节 ASCII: "[HH:mm:ss.fff] "
+        var h = now.Hour;
+        var m = now.Minute;
+        var s = now.Second;
+        var ms = now.Millisecond;
+        dest[0] = (byte)'[';
+        dest[1] = (byte)('0' + h / 10);
+        dest[2] = (byte)('0' + h % 10);
+        dest[3] = (byte)':';
+        dest[4] = (byte)('0' + m / 10);
+        dest[5] = (byte)('0' + m % 10);
+        dest[6] = (byte)':';
+        dest[7] = (byte)('0' + s / 10);
+        dest[8] = (byte)('0' + s % 10);
+        dest[9] = (byte)'.';
+        dest[10] = (byte)('0' + ms / 100);
+        dest[11] = (byte)('0' + (ms / 10) % 10);
+        dest[12] = (byte)('0' + ms % 10);
+        dest[13] = (byte)']';
+        dest[14] = (byte)' ';
     }
 
     /// <summary>实时日志是否开启。</summary>
@@ -153,21 +199,31 @@ public sealed class TerminalSession : IDisposable
     /// <summary>读线程回调：接收字节解码后落盘（未开启静默忽略）。</summary>
     private void LogBytes(ReadOnlySpan<byte> data)
     {
+        if (data.IsEmpty || _logger is null) return;
         lock (_logLock)
         {
             var logger = _logger;
             var decoder = _logDecoder;
             if (logger is null || decoder is null) return;
+            char[]? rented = null;
             try
             {
-                var chars = new char[decoder.GetCharCount(data, false)];
-                decoder.GetChars(data, chars, false);
-                if (chars.Length > 0)
-                    logger.Write(new string(chars));
+                var maxChars = data.Length + 4;
+                Span<char> buf = maxChars <= 512
+                    ? stackalloc char[512]
+                    : (rented = ArrayPool<char>.Shared.Rent(maxChars));
+                var written = decoder.GetChars(data, buf, false);
+                if (written > 0)
+                    logger.Write(new string(buf[..written]));
             }
             catch
             {
                 // 日志绝不影响收发
+            }
+            finally
+            {
+                if (rented is not null)
+                    ArrayPool<char>.Shared.Return(rented);
             }
         }
     }
@@ -290,7 +346,7 @@ public sealed class TerminalSession : IDisposable
         EventHandler<TimedData> dataHandler = (_, e) =>
         {
             if (!ReferenceEquals(_backend, backend)) return;
-            var t = Transform(e.Bytes);
+            var t = TransformPacket(e.Bytes);
             LogBytes(t);
             View.EnqueueBytes(t);
         };
@@ -345,6 +401,17 @@ public sealed class TerminalSession : IDisposable
 
     public void ReattachLocal(Services.ConPtySession con)
         => AttachBackendCore(con, "本地终端会话退出", "已退出", true, null, (c, r) => con.Resize(c, r), isReconnect: true);
+
+    /// <summary>待激活惰性本地终端会话：首次仅创建轻量视图占位，不派生 ConPTY / PowerShell 子进程。</summary>
+    public static TerminalSession LazyLocal(TerminalView view, string title)
+        => new(title, view, null, isMain: false);
+
+    /// <summary>为待激活惰性本地终端原位挂载真实 ConPTY 进程（不插入重连横幅提示）。</summary>
+    public void ActivateLocal(Services.ConPtySession con)
+    {
+        AttachBackendCore(con, "本地终端会话退出", "已退出", true, null, (c, r) => con.Resize(c, r), isReconnect: false);
+        StatusChanged?.Invoke();
+    }
 
     private void MarkDisconnected(string logPrefix, string statusPrefix, string msg, bool isInfo = false)
     {

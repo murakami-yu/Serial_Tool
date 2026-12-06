@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.ComponentModel;
 using System.Globalization;
 using System.IO;
+using System.Numerics;
 using System.Text;
 using System.Windows;
 using System.Windows.Controls;
@@ -27,6 +28,7 @@ public partial class ChartViewPanel : UserControl, IDisposable
     private const double TxHigh = 0.2, TxLow = -0.4;
     private const double WaveYMin = -0.9, WaveYMax = 2.35;
     private const int WaveThrottleMs = 100;             // 时序图渲染节流：最高 10 Hz
+    private const int FieldThrottleMs = 66;             // 字段曲线渲染节流：最高 ~15 Hz
     private const int MaxVisibleAnnotatedBytes = 120;
     private const int MaxVisibleFeRects = 200;
     private const int MaxResultChipCount = 160;
@@ -59,9 +61,43 @@ public partial class ChartViewPanel : UserControl, IDisposable
 
     private static readonly ScottPlot.Color PlotTransparent = ScottPlot.Color.FromARGB(0);
 
+    private sealed class WaveChannelRowSlot
+    {
+        public required Grid Root { get; init; }
+        public required TextBlock ValueTb { get; init; }
+        public bool LastIsFe { get; set; }
+    }
+
+    private sealed class FieldChannelRowSlot
+    {
+        public required Grid Root { get; init; }
+        public required Border Dot { get; init; }
+        public required TextBlock NameTb { get; init; }
+        public required TextBlock ValueTb { get; init; }
+        public required TextBlock DeltaTb { get; init; }
+    }
+
+    private sealed class ByteChipSlot
+    {
+        public string Channel = "";
+        public DecodedByte Byte;
+        public bool HasValue;
+        public bool LastFe;
+        public bool LastHexMode;
+    }
+
+    private sealed class ByteChipStripPool
+    {
+        public required StackPanel Host { get; init; }
+        public required TextBlock EmptyTb { get; init; }
+        public required TextBlock MoreTb { get; init; }
+        public readonly List<Button> Buttons = new(MaxResultChipCount);
+    }
+
     private readonly MainViewModel _vm;
     private readonly DispatcherTimer _keepAlive;
     private readonly DispatcherTimer _waveThrottle;
+    private readonly DispatcherTimer _fieldThrottle;
 
     private Window? _hostWindow;
     private bool _disposed;
@@ -71,10 +107,14 @@ public partial class ChartViewPanel : UserControl, IDisposable
     private bool _waveInteractPending;
     private bool _fieldInteractPending;
     private bool _waveDirty;
+    private bool _fieldDirty;
+    private bool _waveDataDirty = true;
+    private bool _fieldDataDirty = true;
     private int _displayedTabIndex;
     private int _tabAnimVersion;
     private bool _fieldPaneRenderedOnce;
     private long _lastWaveRenderTick;
+    private long _lastFieldRenderTick;
     private long _helpClosedTick;
     private Point? _waveDragStart;
     private Point? _fieldDragStart;
@@ -82,9 +122,15 @@ public partial class ChartViewPanel : UserControl, IDisposable
     private double? _fieldAnchorSec;
     private (string Name, string Unit, string ColorHex, bool Enabled, double[] Xs, double[] Ys)[] _lastFieldSnap = Array.Empty<(string, string, string, bool, double[], double[])>();
 
-    // 时序图缓存快照与图元引用
-    private ScottPlot.Plottables.Scatter? _waveRx;
-    private ScottPlot.Plottables.Scatter? _waveTx;
+    // 时序图常驻 SignalXY 图元与复用阶梯数组缓冲（零 LOH 分配）
+    private ScottPlot.Plottables.SignalXY? _waveRx;
+    private ScottPlot.Plottables.SignalXY? _waveTx;
+    private double[] _rxStepXs = Array.Empty<double>();
+    private double[] _rxStepYs = Array.Empty<double>();
+    private double[] _txStepXs = Array.Empty<double>();
+    private double[] _txStepYs = Array.Empty<double>();
+    private (int Count, double FirstT, double LastT, double EndT) _lastRxEdgeSig;
+    private (int Count, double FirstT, double LastT, double EndT) _lastTxEdgeSig;
     private readonly List<ScottPlot.IPlottable> _waveAnnotations = new();
     private List<WaveEdge> _lastRxEdges = new();
     private List<WaveEdge> _lastTxEdges = new();
@@ -92,12 +138,32 @@ public partial class ChartViewPanel : UserControl, IDisposable
     private List<DecodedByte> _lastTxDec = new();
     private int _lastDecodeBaud = 115200;
 
-    // 解析结果条缓存签名：避免 1Hz 保底刷新反复重建 300+ 按钮控件与重置横向滚动
+    // 解析结果条缓存签名与对象池：避免高频重建 320 个按钮控件与重置横向滚动
     private (int rxCnt, int txCnt, double rxLast, double txLast, int baud, bool hex) _lastResSig = (-1, -1, -1, -1, -1, true);
+    private ByteChipStripPool? _rxChipPool;
+    private ByteChipStripPool? _txChipPool;
+    private Style? _chipNormalStyle;
+    private Style? _chipFeStyle;
     private DispatcherTimer? _flashTimer;
 
-    // 字段曲线图元引用
-    private readonly List<ScottPlot.Plottables.Scatter> _fieldScatters = new();
+    // 字段曲线常驻 SignalXY 图元引用
+    private readonly List<ScottPlot.Plottables.SignalXY> _fieldSignals = new();
+
+    // 十字游标读数面板与吸附圆点对象池（零 MouseMove UIElement 分配）
+    private TextBlock? _waveHeaderTb;
+    private WaveChannelRowSlot? _waveRxRow;
+    private WaveChannelRowSlot? _waveTxRow;
+    private TextBlock? _waveDeltaTb;
+    private TextBlock? _waveHintTb;
+
+    private TextBlock? _fieldHeaderTb;
+    private StackPanel? _fieldRowsPanel;
+    private readonly List<FieldChannelRowSlot> _fieldRowPool = new();
+    private TextBlock? _fieldEmptyHintTb;
+    private TextBlock? _fieldDeltaTb;
+    private TextBlock? _fieldHintTb;
+    private readonly List<Ellipse> _fieldSnapDotPool = new();
+    private readonly Dictionary<string, SolidColorBrush> _curveBrushCache = new(StringComparer.OrdinalIgnoreCase);
 
     public ChartViewPanel(MainViewModel vm)
     {
@@ -131,6 +197,7 @@ public partial class ChartViewPanel : UserControl, IDisposable
 
         WaveBaudBox.BaudCommitted += (_, _) =>
         {
+            _waveDataDirty = true;
             _lastWaveRenderTick = 0;
             FlashWaveResultsBox();
         };
@@ -138,6 +205,9 @@ public partial class ChartViewPanel : UserControl, IDisposable
         InitWindowCombos();
         InitWavePlot();
         InitFieldPlot();
+        InitWaveReadoutPool();
+        InitFieldReadoutPool();
+        InitByteChipPools();
         PreviewKeyDown += ChartViewPanel_PreviewKeyDown;
 
         // 100ms（10Hz）时序图渲染节流定时器：高频吞吐下合并重绘，空窗后自动停止
@@ -164,20 +234,52 @@ public partial class ChartViewPanel : UserControl, IDisposable
             }
         };
 
+        // 66ms（~15Hz）字段曲线渲染节流定时器：高频协议帧涌入时合并重绘，隐藏或切页时立即休眠
+        _fieldThrottle = new DispatcherTimer(DispatcherPriority.Background)
+        {
+            Interval = TimeSpan.FromMilliseconds(FieldThrottleMs),
+        };
+        _fieldThrottle.Tick += (_, _) =>
+        {
+            if (_disposed || !IsVisible || ChartTabSeg.SelectedIndex != 1)
+            {
+                _fieldDirty = false;
+                _fieldThrottle.Stop();
+                return;
+            }
+            if (_fieldDirty)
+            {
+                _fieldDirty = false;
+                RenderFieldNow();
+            }
+            else
+            {
+                _fieldThrottle.Stop();
+            }
+        };
+
         _vm.WaveRendered += OnWaveRendered;
         _vm.FieldPlotsRendered += OnFieldPlotsRendered;
         _vm.PropertyChanged += OnVmPropertyChanged;
         Appearance.Instance.PropertyChanged += OnAppearanceChanged;
 
-        // 1Hz 空闲保底重绘（仅在视图可见时运行，防止 SkiaSharp 表面失效导致坐标轴消失）
+        // 首次挂载未渲染兜底检查：仅当可见且当前活动画布 RenderCount == 0 时补调一次 Refresh，随后自动停止（零空载轮询重绘）
         _keepAlive = new DispatcherTimer(DispatcherPriority.Background)
         {
             Interval = TimeSpan.FromSeconds(1),
         };
         _keepAlive.Tick += (_, _) =>
         {
-            if (!_disposed && IsVisible)
-                RefreshAll();
+            if (_disposed || !IsVisible)
+            {
+                _keepAlive.Stop();
+                return;
+            }
+            var activePlot = ChartTabSeg.SelectedIndex == 0 ? WavePlot : FieldPlotCtl;
+            if (activePlot.Plot.RenderManager.RenderCount == 0)
+                activePlot.Refresh();
+            else
+                _keepAlive.Stop();
         };
 
         Loaded += OnLoaded;
@@ -213,16 +315,25 @@ public partial class ChartViewPanel : UserControl, IDisposable
         UpdateWaveViewActive();
         if (IsVisible)
         {
-            if (!_keepAlive.IsEnabled) _keepAlive.Start();
+            EnsureInitialRenderGuard();
             RefreshAllDeferred();
         }
+    }
+
+    private void EnsureInitialRenderGuard()
+    {
+        var activePlot = ChartTabSeg.SelectedIndex == 0 ? WavePlot : FieldPlotCtl;
+        if (activePlot.Plot.RenderManager.RenderCount == 0 && !_keepAlive.IsEnabled)
+            _keepAlive.Start();
     }
 
     private void OnUnloaded(object sender, RoutedEventArgs e)
     {
         _keepAlive.Stop();
         _waveThrottle.Stop();
+        _fieldThrottle.Stop();
         _waveDirty = false;
+        _fieldDirty = false;
         _vm.IsWaveViewActive = false;
         if (_hostWindow is not null)
         {
@@ -234,7 +345,7 @@ public partial class ChartViewPanel : UserControl, IDisposable
     private void OnHostWindowActivated(object? sender, EventArgs e)
     {
         if (!_disposed && IsVisible)
-            RefreshAllDeferred();
+            EnsureInitialRenderGuard();
     }
 
     private void OnPanelIsVisibleChanged(object sender, DependencyPropertyChangedEventArgs e)
@@ -243,7 +354,9 @@ public partial class ChartViewPanel : UserControl, IDisposable
         UpdateWaveViewActive();
         if (IsVisible)
         {
-            if (!_keepAlive.IsEnabled) _keepAlive.Start();
+            _waveDataDirty = true;
+            _fieldDataDirty = true;
+            EnsureInitialRenderGuard();
             // 切换回图表页签时，在 Loaded 与 Background 双重调度刷新确保 SkiaSharp 表面稳定呈现坐标轴与曲线
             Dispatcher.BeginInvoke(new Action(RefreshAll), DispatcherPriority.Loaded);
             RefreshAllDeferred();
@@ -252,7 +365,9 @@ public partial class ChartViewPanel : UserControl, IDisposable
         {
             _keepAlive.Stop();
             _waveThrottle.Stop();
+            _fieldThrottle.Stop();
             _waveDirty = false;
+            _fieldDirty = false;
             HelpPopup.IsOpen = false;
             CurveColorPop.Close();
             SnapChartTabImmediate(ChartTabSeg.SelectedIndex);
@@ -273,7 +388,7 @@ public partial class ChartViewPanel : UserControl, IDisposable
         if (ChartTabSeg.SelectedIndex == 0)
             RenderWaveNow();
         else
-            OnFieldPlotsRendered(this, EventArgs.Empty);
+            RenderFieldNow();
     }
 
     public void Dispose()
@@ -284,10 +399,13 @@ public partial class ChartViewPanel : UserControl, IDisposable
         _vm.IsWaveViewActive = false;
         _keepAlive.Stop();
         _waveThrottle.Stop();
+        _fieldThrottle.Stop();
         _waveDirty = false;
+        _fieldDirty = false;
         _flashTimer?.Stop();
         HelpPopup.IsOpen = false;
         CurveColorPop.Close();
+        _curveBrushCache.Clear();
 
         if (_hostWindow is not null)
         {
@@ -362,6 +480,11 @@ public partial class ChartViewPanel : UserControl, IDisposable
             _waveThrottle.Stop();
             _waveDirty = false;
         }
+        if (idx != 1)
+        {
+            _fieldThrottle.Stop();
+            _fieldDirty = false;
+        }
 
         // 切换时收起悬停游标与曲线取色浮层，避免动画中途残留浮标
         CurveColorPop.Close();
@@ -371,9 +494,10 @@ public partial class ChartViewPanel : UserControl, IDisposable
         FieldVLine.Visibility = Visibility.Collapsed;
         FieldHLine.Visibility = Visibility.Collapsed;
         FieldReadoutCard.Visibility = Visibility.Collapsed;
-        FieldSnapDotsCanvas.Children.Clear();
+        HideFieldSnapDots();
 
         UpdateWaveViewActive();
+        EnsureInitialRenderGuard();
 
         if (HelpPopup.IsOpen)
             PopulateHelpContent(idx);
@@ -427,7 +551,7 @@ public partial class ChartViewPanel : UserControl, IDisposable
             else
             {
                 _fieldPaneRenderedOnce = true;
-                OnFieldPlotsRendered(this, EventArgs.Empty);
+                RenderFieldNow();
             }
 
             var durIn = TimeSpan.FromMilliseconds(250);
@@ -604,6 +728,12 @@ public partial class ChartViewPanel : UserControl, IDisposable
             _syncingFmt = true;
             WresFmtSeg.SelectedIndex = _vm.WaveHexMode ? 0 : 1;
             _syncingFmt = false;
+            if (IsVisible && ChartTabSeg.SelectedIndex == 0)
+            {
+                RebuildWaveAnnotations();
+                RebuildWaveResultsIfNeeded();
+                WavePlot.Refresh();
+            }
         }
         else if (e.PropertyName == nameof(MainViewModel.WaveFollow) && _vm.WaveFollow && IsVisible && ChartTabSeg.SelectedIndex == 0)
         {
@@ -753,62 +883,114 @@ public partial class ChartViewPanel : UserControl, IDisposable
         // 锁定纵轴范围：逻辑分析仪缩放/平移仅作用在时间轴，RX/TX 电平带始终清晰居中
         WavePlot.Plot.Axes.Rules.Add(
             new ScottPlot.AxisRules.LockedVertical(WavePlot.Plot.Axes.Left, WaveYMin, WaveYMax));
+
+        // 预挂载常驻 RX / TX 阶梯波形 SignalXY 图元（零每帧 Add/Remove 与 LOH 分配）
+        _waveRx = WavePlot.Plot.Add.SignalXY(new[] { 0.0, 1.0 }, new[] { RxHigh, RxHigh });
+        _waveRx.ConnectStyle = ScottPlot.ConnectStyle.StepHorizontal;
+        _waveRx.LineWidth = 1.6f;
+        _waveRx.MarkerSize = 0;
+        _waveRx.IsVisible = false;
+
+        _waveTx = WavePlot.Plot.Add.SignalXY(new[] { 0.0, 1.0 }, new[] { TxHigh, TxHigh });
+        _waveTx.ConnectStyle = ScottPlot.ConnectStyle.StepHorizontal;
+        _waveTx.LineWidth = 1.6f;
+        _waveTx.MarkerSize = 0;
+        _waveTx.IsVisible = false;
     }
 
-    private static void ExpandEdgesToSquare(
-        IReadOnlyList<WaveEdge> edges, double high, double low, double tailEndSec,
-        out double[] outXs, out double[] outYs)
+    private static void BuildStepSignalInPlace(
+        IReadOnlyList<WaveEdge> edges,
+        double high,
+        double low,
+        double tailEndSec,
+        ref double[] bufXs,
+        ref double[] bufYs)
     {
-        if (edges.Count == 0)
+        var neededMax = edges.Count + 3;
+        if (bufXs.Length < neededMax || (bufXs.Length > 2048 && neededMax * 4 < bufXs.Length))
         {
-            outXs = Array.Empty<double>();
-            outYs = Array.Empty<double>();
-            return;
+            var newCap = Math.Max(256, (int)BitOperations.RoundUpToPowerOf2((uint)neededMax));
+            bufXs = new double[newCap];
+            bufYs = new double[newCap];
         }
 
-        var ox = new List<double>(edges.Count * 2 + 4);
-        var oy = new List<double>(ox.Capacity);
-
+        var count = 0;
         var prevLevel = high; // UART 空闲默认高电平 (1)
-        ox.Add(edges[0].TimeSec);
-        oy.Add(prevLevel);
+        var t0 = edges[0].TimeSec;
+        var leadX = t0 - 1e-9;
+        bufXs[count] = leadX;
+        bufYs[count] = prevLevel;
+        count++;
+        var lastX = leadX;
 
         for (var i = 0; i < edges.Count; i++)
         {
             var e = edges[i];
             var lvl = e.Level > 0 ? high : low;
             if (Math.Abs(lvl - prevLevel) < 1e-6) continue;
-            ox.Add(e.TimeSec);
-            oy.Add(prevLevel);
-            ox.Add(e.TimeSec);
-            oy.Add(lvl);
+            var tx = e.TimeSec;
+            if (tx <= lastX) tx = Math.BitIncrement(lastX);
+            bufXs[count] = tx;
+            bufYs[count] = lvl;
+            count++;
             prevLevel = lvl;
+            lastX = tx;
         }
 
         var finalT = Math.Max(edges[^1].TimeSec, tailEndSec);
-        if (finalT > ox[^1])
-        {
-            ox.Add(finalT);
-            oy.Add(prevLevel);
-        }
+        if (finalT <= lastX)
+            finalT = lastX + 1e-9;
+        bufXs[count] = finalT;
+        bufYs[count] = prevLevel;
+        count++;
 
-        outXs = ox.ToArray();
-        outYs = oy.ToArray();
+        // 尾部未用槽位填充末点坐标，确保整段数组保持严格非递减且零额外渲染几何偏移
+        if (count < bufXs.Length)
+        {
+            Array.Fill(bufXs, finalT, count, bufXs.Length - count);
+            Array.Fill(bufYs, prevLevel, count, bufYs.Length - count);
+        }
     }
 
-    private ScottPlot.Plottables.Scatter AddWaveTrace(
-        IReadOnlyList<WaveEdge> edges, double high, double low, double tailEndSec, ScottPlot.Color color)
+    private static void UpdateWaveSignalTrace(
+        ScottPlot.Plottables.SignalXY? sig,
+        IReadOnlyList<WaveEdge> edges,
+        double high,
+        double low,
+        double tailEndSec,
+        ScottPlot.Color color,
+        ref double[] bufXs,
+        ref double[] bufYs,
+        ref (int Count, double FirstT, double LastT, double EndT) lastSig)
     {
-        ExpandEdgesToSquare(edges, high, low, tailEndSec, out var ox, out var oy);
-        var s = WavePlot.Plot.Add.Scatter(ox, oy);
-        s.LineWidth = 1.6f;
-        s.MarkerSize = 0;
-        s.Color = color;
-        return s;
+        if (sig is null) return;
+        sig.Color = color;
+
+        if (edges.Count == 0)
+        {
+            sig.IsVisible = false;
+            lastSig = default;
+            if (bufXs.Length > 2048)
+            {
+                bufXs = Array.Empty<double>();
+                bufYs = Array.Empty<double>();
+            }
+            return;
+        }
+
+        var curSig = (edges.Count, edges[0].TimeSec, edges[^1].TimeSec, tailEndSec);
+        if (curSig != lastSig || bufXs.Length == 0)
+        {
+            BuildStepSignalInPlace(edges, high, low, tailEndSec, ref bufXs, ref bufYs);
+            sig.Data = new ScottPlot.DataSources.SignalXYSourceDoubleArray(bufXs, bufYs);
+            lastSig = curSig;
+        }
+        sig.IsVisible = true;
     }
 
     private void OnWaveRendered(object? sender, EventArgs e)
     {
+        _waveDataDirty = true;
         if (_disposed || !IsVisible || WavePlot is null || ChartTabSeg.SelectedIndex != 0) return;
 
         var now = Environment.TickCount64;
@@ -830,28 +1012,30 @@ public partial class ChartViewPanel : UserControl, IDisposable
         _waveDirty = false;
         _lastWaveRenderTick = Environment.TickCount64;
 
-        var (rxEdges, txEdges, rxDec, txDec) = _vm.WaveDecodeSnapshot();
-        _lastRxEdges = rxEdges;
-        _lastTxEdges = txEdges;
-        _lastRxDec = rxDec;
-        _lastTxDec = txDec;
-        _lastDecodeBaud = Math.Clamp(_vm.WaveDecodeBaud, 50, 12_000_000);
+        var curBaud = Math.Clamp(_vm.WaveDecodeBaud, 50, 12_000_000);
+        if (_waveDataDirty || curBaud != _lastDecodeBaud)
+        {
+            var (rxEdges, txEdges, rxDec, txDec) = _vm.WaveDecodeSnapshot();
+            _lastRxEdges = rxEdges;
+            _lastTxEdges = txEdges;
+            _lastRxDec = rxDec;
+            _lastTxDec = txDec;
+            _lastDecodeBaud = curBaud;
+            _waveDataDirty = false;
+        }
 
         var byteSec = 10.0 / _lastDecodeBaud;
         var rxEnd = Math.Max(
-            rxEdges.Count > 0 ? rxEdges[^1].TimeSec + byteSec * 0.25 : 0.0,
-            rxDec.Count > 0 ? rxDec[^1].StartSec + byteSec : 0.0);
+            _lastRxEdges.Count > 0 ? _lastRxEdges[^1].TimeSec + byteSec * 0.25 : 0.0,
+            _lastRxDec.Count > 0 ? _lastRxDec[^1].StartSec + byteSec : 0.0);
         var txEnd = Math.Max(
-            txEdges.Count > 0 ? txEdges[^1].TimeSec + byteSec * 0.25 : 0.0,
-            txDec.Count > 0 ? txDec[^1].StartSec + byteSec : 0.0);
-
-        if (_waveRx is not null) WavePlot.Plot.Remove(_waveRx);
-        if (_waveTx is not null) WavePlot.Plot.Remove(_waveTx);
+            _lastTxEdges.Count > 0 ? _lastTxEdges[^1].TimeSec + byteSec * 0.25 : 0.0,
+            _lastTxDec.Count > 0 ? _lastTxDec[^1].StartSec + byteSec : 0.0);
 
         var rxColor = ToScottColor(Appearance.Instance.TxHex, Color.FromRgb(0x00, 0x7A, 0xFF));
         var txColor = ToScottColor(Appearance.Instance.WarnHex, Color.FromRgb(0xE0, 0x82, 0x00));
-        _waveRx = AddWaveTrace(rxEdges, RxHigh, RxLow, rxEnd, rxColor);
-        _waveTx = AddWaveTrace(txEdges, TxHigh, TxLow, txEnd, txColor);
+        UpdateWaveSignalTrace(_waveRx, _lastRxEdges, RxHigh, RxLow, rxEnd, rxColor, ref _rxStepXs, ref _rxStepYs, ref _lastRxEdgeSig);
+        UpdateWaveSignalTrace(_waveTx, _lastTxEdges, TxHigh, TxLow, txEnd, txColor, ref _txStepXs, ref _txStepYs, ref _lastTxEdgeSig);
 
         if (_vm.WaveFollow)
         {
@@ -996,57 +1180,128 @@ public partial class ChartViewPanel : UserControl, IDisposable
             WresErrText.Text = "0 帧错误";
         }
 
-        PopulateByteChips(WresRxBytes, "RX", _lastRxDec);
-        PopulateByteChips(WresTxBytes, "TX", _lastTxDec);
+        PopulateByteChips(_rxChipPool, "RX", _lastRxDec);
+        PopulateByteChips(_txChipPool, "TX", _lastTxDec);
     }
 
-    private void PopulateByteChips(StackPanel host, string ch, IReadOnlyList<DecodedByte> decs)
+    private void InitByteChipPools()
+    {
+        _chipNormalStyle = (Style)FindResource("WaveByteChipStyle");
+        _chipFeStyle = (Style)FindResource("WaveByteFeChipStyle");
+        _rxChipPool = CreateByteChipStripPool(WresRxBytes);
+        _txChipPool = CreateByteChipStripPool(WresTxBytes);
+    }
+
+    private static ByteChipStripPool CreateByteChipStripPool(StackPanel host)
     {
         host.Children.Clear();
+        var empty = new TextBlock
+        {
+            Text = "无解码数据",
+            FontSize = 11.5,
+            VerticalAlignment = VerticalAlignment.Center,
+        };
+        empty.SetResourceReference(TextBlock.ForegroundProperty, "MutedBrush");
+
+        var more = new TextBlock
+        {
+            FontSize = 11,
+            Margin = new Thickness(0, 0, 6, 0),
+            VerticalAlignment = VerticalAlignment.Center,
+            Visibility = Visibility.Collapsed,
+        };
+        more.SetResourceReference(TextBlock.ForegroundProperty, "MutedBrush");
+
+        host.Children.Add(empty);
+        host.Children.Add(more);
+        return new ByteChipStripPool
+        {
+            Host = host,
+            EmptyTb = empty,
+            MoreTb = more,
+        };
+    }
+
+    private void OnByteChipClick(object sender, RoutedEventArgs e)
+    {
+        if (sender is Button { Tag: ByteChipSlot { HasValue: true } slot })
+            JumpToDecodedByte(slot.Byte);
+    }
+
+    private void PopulateByteChips(ByteChipStripPool? pool, string ch, IReadOnlyList<DecodedByte> decs)
+    {
+        if (pool is null) return;
         if (decs.Count == 0)
         {
-            var empty = new TextBlock
-            {
-                Text = "无解码数据",
-                FontSize = 11.5,
-                VerticalAlignment = VerticalAlignment.Center,
-            };
-            empty.SetResourceReference(TextBlock.ForegroundProperty, "MutedBrush");
-            host.Children.Add(empty);
+            pool.EmptyTb.Visibility = Visibility.Visible;
+            pool.MoreTb.Visibility = Visibility.Collapsed;
+            for (var i = 0; i < pool.Buttons.Count; i++)
+                pool.Buttons[i].Visibility = Visibility.Collapsed;
             return;
         }
 
+        pool.EmptyTb.Visibility = Visibility.Collapsed;
         var start = Math.Max(0, decs.Count - MaxResultChipCount);
         if (start > 0)
         {
-            var more = new TextBlock
-            {
-                Text = $"…共 {decs.Count} B",
-                FontSize = 11,
-                Margin = new Thickness(0, 0, 6, 0),
-                VerticalAlignment = VerticalAlignment.Center,
-            };
-            more.SetResourceReference(TextBlock.ForegroundProperty, "MutedBrush");
-            host.Children.Add(more);
+            pool.MoreTb.Text = $"…共 {decs.Count} B";
+            pool.MoreTb.Visibility = Visibility.Visible;
+        }
+        else
+        {
+            pool.MoreTb.Visibility = Visibility.Collapsed;
         }
 
-        var normalStyle = (Style)FindResource("WaveByteChipStyle");
-        var feStyle = (Style)FindResource("WaveByteFeChipStyle");
+        var normalStyle = _chipNormalStyle ??= (Style)FindResource("WaveByteChipStyle");
+        var feStyle = _chipFeStyle ??= (Style)FindResource("WaveByteFeChipStyle");
         var hexMode = _vm.WaveHexMode;
+        var chipCount = decs.Count - start;
 
-        for (var i = start; i < decs.Count; i++)
+        while (pool.Buttons.Count < chipCount)
         {
-            var d = decs[i];
-            var asciiHint = UartWaveDecoder.FormatByte(d.Value, hexMode: false, framingError: false);
+            var slot = new ByteChipSlot();
             var btn = new Button
             {
-                Style = d.FramingError ? feStyle : normalStyle,
-                Content = UartWaveDecoder.FormatByte(d.Value, hexMode, d.FramingError),
-                ToolTip = $"{ch} @ {d.StartSec * 1000.0:F3} ms · 0x{d.Value:X2} ({asciiHint})"
-                        + (d.FramingError ? " · 停止位错误 (FE)" : string.Empty),
+                Style = normalStyle,
+                Tag = slot,
             };
-            btn.Click += (_, _) => JumpToDecodedByte(d);
-            host.Children.Add(btn);
+            btn.Click += OnByteChipClick;
+            pool.Buttons.Add(btn);
+            pool.Host.Children.Add(btn);
+        }
+
+        for (var idx = 0; idx < chipCount; idx++)
+        {
+            var d = decs[start + idx];
+            var btn = pool.Buttons[idx];
+            var slot = (ByteChipSlot)btn.Tag;
+
+            if (!slot.HasValue || slot.LastFe != d.FramingError)
+            {
+                btn.Style = d.FramingError ? feStyle : normalStyle;
+                slot.LastFe = d.FramingError;
+            }
+
+            if (!slot.HasValue || slot.Byte != d || slot.LastHexMode != hexMode || slot.Channel != ch)
+            {
+                var asciiHint = UartWaveDecoder.FormatByte(d.Value, hexMode: false, framingError: false);
+                btn.Content = UartWaveDecoder.FormatByte(d.Value, hexMode, d.FramingError);
+                btn.ToolTip = $"{ch} @ {d.StartSec * 1000.0:F3} ms · 0x{d.Value:X2} ({asciiHint})"
+                            + (d.FramingError ? " · 停止位错误 (FE)" : string.Empty);
+                slot.Byte = d;
+                slot.LastHexMode = hexMode;
+                slot.Channel = ch;
+                slot.HasValue = true;
+            }
+
+            if (btn.Visibility != Visibility.Visible)
+                btn.Visibility = Visibility.Visible;
+        }
+
+        for (var idx = chipCount; idx < pool.Buttons.Count; idx++)
+        {
+            if (pool.Buttons[idx].Visibility != Visibility.Collapsed)
+                pool.Buttons[idx].Visibility = Visibility.Collapsed;
         }
     }
 
@@ -1060,6 +1315,7 @@ public partial class ChartViewPanel : UserControl, IDisposable
 
     private void WaveRedecode_Click(object sender, RoutedEventArgs e)
     {
+        _waveDataDirty = true;
         _lastWaveRenderTick = 0;
         FlashWaveResultsBox();
     }
@@ -1233,33 +1489,78 @@ public partial class ChartViewPanel : UserControl, IDisposable
 
     private void OnFieldPlotsRendered(object? sender, EventArgs e)
     {
+        _fieldDataDirty = true;
         if (_disposed || !IsVisible || FieldPlotCtl is null || ChartTabSeg.SelectedIndex != 1) return;
 
-        var snap = _vm.FieldPlotSeriesSnapshot();
-        _lastFieldSnap = snap;
+        var now = Environment.TickCount64;
+        if (now - _lastFieldRenderTick >= FieldThrottleMs && !_fieldThrottle.IsEnabled)
+        {
+            RenderFieldNow();
+        }
+        else
+        {
+            _fieldDirty = true;
+            if (!_fieldThrottle.IsEnabled)
+                _fieldThrottle.Start();
+        }
+    }
 
-        foreach (var s in _fieldScatters)
-            FieldPlotCtl.Plot.Remove(s);
-        _fieldScatters.Clear();
+    private void RenderFieldNow()
+    {
+        if (_disposed || !IsVisible || FieldPlotCtl is null) return;
+        _fieldDirty = false;
+        _lastFieldRenderTick = Environment.TickCount64;
 
+        if (_fieldDataDirty)
+        {
+            _lastFieldSnap = _vm.FieldPlotSeriesSnapshot();
+            _fieldDataDirty = false;
+        }
+        var snap = _lastFieldSnap;
+
+        var activeCount = 0;
         var last = double.NaN;
         for (var i = 0; i < snap.Length; i++)
         {
             var c = snap[i];
-            if (!c.Enabled || c.Xs.Length == 0) continue;
+            if (!c.Enabled || c.Xs.Length == 0 || c.Ys.Length == 0) continue;
 
-            var s = FieldPlotCtl.Plot.Add.Scatter(c.Xs, c.Ys);
-            s.LineWidth = 1.8f;
-            s.MarkerSize = 0;
-            s.Color = ToScottColor(c.ColorHex, Color.FromRgb(0x00, 0x7A, 0xFF));
-            s.LegendText = string.IsNullOrEmpty(c.Unit) ? c.Name : $"{c.Name} ({c.Unit})";
-            _fieldScatters.Add(s);
+            var xs = c.Xs.Length == 1 ? new[] { c.Xs[0], c.Xs[0] } : c.Xs;
+            var ys = c.Ys.Length == 1 ? new[] { c.Ys[0], c.Ys[0] } : c.Ys;
+            var color = ToScottColor(c.ColorHex, Color.FromRgb(0x00, 0x7A, 0xFF));
+            var legend = string.IsNullOrEmpty(c.Unit) ? c.Name : $"{c.Name} ({c.Unit})";
+
+            ScottPlot.Plottables.SignalXY sig;
+            if (activeCount < _fieldSignals.Count)
+            {
+                sig = _fieldSignals[activeCount];
+                sig.Data = new ScottPlot.DataSources.SignalXYSourceDoubleArray(xs, ys);
+            }
+            else
+            {
+                sig = FieldPlotCtl.Plot.Add.SignalXY(xs, ys);
+                sig.LineWidth = 1.8f;
+                sig.MarkerSize = 0;
+                _fieldSignals.Add(sig);
+            }
+
+            sig.Color = color;
+            sig.LegendText = legend;
+            sig.IsVisible = true;
+            activeCount++;
 
             if (double.IsNaN(last) || c.Xs[^1] > last)
                 last = c.Xs[^1];
         }
 
-        if (_fieldScatters.Count > 0)
+        while (_fieldSignals.Count > activeCount)
+        {
+            var tailIdx = _fieldSignals.Count - 1;
+            FieldPlotCtl.Plot.Remove(_fieldSignals[tailIdx]);
+            _fieldSignals.RemoveAt(tailIdx);
+        }
+
+        if (activeCount > 0)
             FieldPlotCtl.Plot.ShowLegend();
         else
             FieldPlotCtl.Plot.HideLegend();
@@ -1267,13 +1568,63 @@ public partial class ChartViewPanel : UserControl, IDisposable
         if (_vm.FieldFollow && !double.IsNaN(last))
         {
             var win = Math.Clamp(_vm.FieldWindowSec, 1.0, 3600.0);
-            FieldPlotCtl.Plot.Axes.SetLimitsX(last - win, last + Math.Max(0.5, win * 0.02));
-            FieldPlotCtl.Plot.Axes.AutoScaleY();
+            var xLeft = last - win;
+            var xRight = last + Math.Max(0.5, win * 0.02);
+            FieldPlotCtl.Plot.Axes.SetLimitsX(xLeft, xRight);
+            AutoScaleFieldVisibleY(snap, xLeft, xRight);
         }
 
         UpdateFieldInfoText();
         FieldPlotCtl.Refresh();
         UpdateFieldAnchorVisual();
+    }
+
+    private void AutoScaleFieldVisibleY(
+        (string Name, string Unit, string ColorHex, bool Enabled, double[] Xs, double[] Ys)[] snap,
+        double xLeft,
+        double xRight)
+    {
+        var yMin = double.PositiveInfinity;
+        var yMax = double.NegativeInfinity;
+
+        for (var i = 0; i < snap.Length; i++)
+        {
+            var c = snap[i];
+            if (!c.Enabled || c.Xs.Length == 0 || c.Ys.Length == 0) continue;
+            var n = Math.Min(c.Xs.Length, c.Ys.Length);
+
+            var lo = Array.BinarySearch(c.Xs, 0, n, xLeft);
+            if (lo < 0) lo = ~lo;
+            else
+            {
+                while (lo > 0 && c.Xs[lo - 1] >= xLeft) lo--;
+            }
+            if (lo > 0) lo--;
+
+            var hi = Array.BinarySearch(c.Xs, 0, n, xRight);
+            if (hi < 0) hi = ~hi - 1;
+            else
+            {
+                while (hi + 1 < n && c.Xs[hi + 1] <= xRight) hi++;
+            }
+
+            for (var k = lo; k <= hi && k < n; k++)
+            {
+                var y = c.Ys[k];
+                if (double.IsNaN(y) || double.IsInfinity(y)) continue;
+                if (y < yMin) yMin = y;
+                if (y > yMax) yMax = y;
+            }
+        }
+
+        if (double.IsInfinity(yMin) || double.IsInfinity(yMax))
+            return;
+
+        var span = yMax - yMin;
+        var pad = span > 1e-9
+            ? span * 0.08
+            : Math.Max(Math.Abs(yMax) * 0.08, 0.5);
+        FieldPlotCtl.Plot.Axes.SetLimitsY(yMin - pad, yMax + pad);
     }
 
     private void UpdateFieldInfoText()
@@ -1380,7 +1731,16 @@ public partial class ChartViewPanel : UserControl, IDisposable
         FieldVLine.Visibility = Visibility.Collapsed;
         FieldHLine.Visibility = Visibility.Collapsed;
         FieldReadoutCard.Visibility = Visibility.Collapsed;
-        FieldSnapDotsCanvas.Children.Clear();
+        HideFieldSnapDots();
+    }
+
+    private void HideFieldSnapDots()
+    {
+        for (var i = 0; i < _fieldSnapDotPool.Count; i++)
+        {
+            if (_fieldSnapDotPool[i].Visibility != Visibility.Collapsed)
+                _fieldSnapDotPool[i].Visibility = Visibility.Collapsed;
+        }
     }
 
     private void ScheduleFieldPostInteraction()
@@ -1431,7 +1791,7 @@ public partial class ChartViewPanel : UserControl, IDisposable
         return !double.IsNaN(coords.X) && !double.IsInfinity(coords.X);
     }
 
-    private static void PositionReadoutCard(Border card, Rect dataRect, Point cursor)
+    private static void PositionReadoutCard(FrameworkElement card, Rect dataRect, Point cursor)
     {
         card.Measure(new Size(double.PositiveInfinity, double.PositiveInfinity));
         var cw = card.DesiredSize.Width;
@@ -1466,6 +1826,52 @@ public partial class ChartViewPanel : UserControl, IDisposable
         WaveAnchorLine.Visibility = Visibility.Visible;
     }
 
+    private void InitWaveReadoutPool()
+    {
+        WaveReadoutStack.Children.Clear();
+        _waveHeaderTb = MakeReadoutHeader("");
+        _waveRxRow = CreateWaveChannelRowSlot("RX", "TxBrush");
+        _waveTxRow = CreateWaveChannelRowSlot("TX", "WarnBrush");
+        _waveDeltaTb = MakeReadoutDeltaRow("");
+        _waveHintTb = MakeReadoutHint("Shift+点击 放锚点测 Δt");
+
+        WaveReadoutStack.Children.Add(_waveHeaderTb);
+        WaveReadoutStack.Children.Add(_waveRxRow.Root);
+        WaveReadoutStack.Children.Add(_waveTxRow.Root);
+        WaveReadoutStack.Children.Add(_waveDeltaTb);
+        WaveReadoutStack.Children.Add(_waveHintTb);
+    }
+
+    private void InitFieldReadoutPool()
+    {
+        FieldReadoutStack.Children.Clear();
+        _fieldHeaderTb = MakeReadoutHeader("");
+        _fieldRowsPanel = new StackPanel();
+        _fieldEmptyHintTb = MakeReadoutHint("");
+        _fieldDeltaTb = MakeReadoutDeltaRow("");
+        _fieldHintTb = MakeReadoutHint("Shift+点击 放锚点测 Δt / Δy");
+
+        FieldReadoutStack.Children.Add(_fieldHeaderTb);
+        FieldReadoutStack.Children.Add(_fieldRowsPanel);
+        FieldReadoutStack.Children.Add(_fieldEmptyHintTb);
+        FieldReadoutStack.Children.Add(_fieldDeltaTb);
+        FieldReadoutStack.Children.Add(_fieldHintTb);
+    }
+
+    private SolidColorBrush GetCachedCurveBrush(string colorHex)
+    {
+        var key = colorHex ?? string.Empty;
+        if (_curveBrushCache.TryGetValue(key, out var cached))
+            return cached;
+        if (_curveBrushCache.Count >= 128)
+            _curveBrushCache.Clear();
+        var color = Appearance.ParseColorOrDefault(key, Color.FromRgb(0x00, 0x7A, 0xFF));
+        var brush = new SolidColorBrush(color);
+        brush.Freeze();
+        _curveBrushCache[key] = brush;
+        return brush;
+    }
+
     private void UpdateWaveCrosshair(Point dipPos)
     {
         if (!TryGetPlotDataCoords(WavePlot, dipPos, out var coords, out var dataRect))
@@ -1494,21 +1900,32 @@ public partial class ChartViewPanel : UserControl, IDisposable
         var rxByte = FindDecodedByteAt(_lastRxDec, t, byteSec);
         var txByte = FindDecodedByteAt(_lastTxDec, t, byteSec);
 
-        WaveReadoutStack.Children.Clear();
-        WaveReadoutStack.Children.Add(MakeReadoutHeader($"t = {FormatTimeReadout(t)}"));
-        WaveReadoutStack.Children.Add(MakeWaveChannelRow("RX", "TxBrush", rxLevel, rxByte, hexMode));
-        WaveReadoutStack.Children.Add(MakeWaveChannelRow("TX", "WarnBrush", txLevel, txByte, hexMode));
+        if (_waveHeaderTb is not null)
+            _waveHeaderTb.Text = $"t = {FormatTimeReadout(t)}";
+        if (_waveRxRow is not null)
+            UpdateWaveChannelRowSlot(_waveRxRow, rxLevel, rxByte, hexMode);
+        if (_waveTxRow is not null)
+            UpdateWaveChannelRowSlot(_waveTxRow, txLevel, txByte, hexMode);
 
         if (_waveAnchorSec is { } t0)
         {
             var dt = t - t0;
             var absDt = Math.Abs(dt);
             var freqText = absDt >= 1e-7 ? $" · {FormatFreq(1.0 / absDt)}" : "";
-            WaveReadoutStack.Children.Add(MakeReadoutDeltaRow($"Δt = {(dt >= 0 ? "+" : "-")}{FormatSpanSec(absDt)}{freqText}"));
+            if (_waveDeltaTb is not null)
+            {
+                _waveDeltaTb.Text = $"Δt = {(dt >= 0 ? "+" : "-")}{FormatSpanSec(absDt)}{freqText}";
+                _waveDeltaTb.Visibility = Visibility.Visible;
+            }
+            if (_waveHintTb is not null)
+                _waveHintTb.Visibility = Visibility.Collapsed;
         }
         else
         {
-            WaveReadoutStack.Children.Add(MakeReadoutHint("Shift+点击 放锚点测 Δt"));
+            if (_waveDeltaTb is not null)
+                _waveDeltaTb.Visibility = Visibility.Collapsed;
+            if (_waveHintTb is not null)
+                _waveHintTb.Visibility = Visibility.Visible;
         }
 
         WaveReadoutCard.Visibility = Visibility.Visible;
@@ -1543,7 +1960,7 @@ public partial class ChartViewPanel : UserControl, IDisposable
             FieldVLine.Visibility = Visibility.Collapsed;
             FieldHLine.Visibility = Visibility.Collapsed;
             FieldReadoutCard.Visibility = Visibility.Collapsed;
-            FieldSnapDotsCanvas.Children.Clear();
+            HideFieldSnapDots();
             return;
         }
 
@@ -1558,11 +1975,11 @@ public partial class ChartViewPanel : UserControl, IDisposable
         FieldHLine.Visibility = Visibility.Visible;
 
         var t = coords.X;
-        FieldReadoutStack.Children.Clear();
-        FieldSnapDotsCanvas.Children.Clear();
-        FieldReadoutStack.Children.Add(MakeReadoutHeader($"t = {FormatTimeReadout(t)}"));
+        if (_fieldHeaderTb is not null)
+            _fieldHeaderTb.Text = $"t = {FormatTimeReadout(t)}";
 
         var shown = 0;
+        var dotCount = 0;
         for (var i = 0; i < _lastFieldSnap.Length; i++)
         {
             var c = _lastFieldSnap[i];
@@ -1571,9 +1988,7 @@ public partial class ChartViewPanel : UserControl, IDisposable
             if (idx < 0) continue;
             var xVal = c.Xs[idx];
             var yVal = c.Ys[idx];
-            var color = Appearance.ParseColorOrDefault(c.ColorHex, Color.FromRgb(0x00, 0x7A, 0xFF));
-            var brush = new SolidColorBrush(color);
-            brush.Freeze();
+            var brush = GetCachedCurveBrush(c.ColorHex);
 
             string? dyText = null;
             if (_fieldAnchorSec is { } t0)
@@ -1587,43 +2002,67 @@ public partial class ChartViewPanel : UserControl, IDisposable
             }
 
             var unitPart = string.IsNullOrWhiteSpace(c.Unit) ? "" : $" {c.Unit}";
-            FieldReadoutStack.Children.Add(MakeFieldChannelRow(c.Name, $"{yVal:G6}{unitPart}", dyText, brush));
+            var rowSlot = GetOrCreateFieldRowSlot(shown);
+            UpdateFieldRowSlot(rowSlot, c.Name, $"{yVal:G6}{unitPart}", dyText, brush);
             shown++;
 
-            // 在曲线上绘制吸附圆点
+            // 在曲线上复用池化吸附圆点
             var px = FieldPlotCtl.Plot.GetPixel(new ScottPlot.Coordinates(xVal, yVal), FieldPlotCtl.Plot.Axes.Bottom, FieldPlotCtl.Plot.Axes.Left);
             var dx = px.X / sx;
             var dyDip = px.Y / sy;
             if (dataRect.Contains(new Point(dx, dyDip)))
             {
-                var dot = new Ellipse
-                {
-                    Width = 7,
-                    Height = 7,
-                    Fill = brush,
-                    Stroke = Brushes.White,
-                    StrokeThickness = 1.5,
-                };
+                var dot = GetOrCreateSnapDot(dotCount);
+                dot.Fill = brush;
                 Canvas.SetLeft(dot, dx - 3.5);
                 Canvas.SetTop(dot, dyDip - 3.5);
-                FieldSnapDotsCanvas.Children.Add(dot);
+                if (dot.Visibility != Visibility.Visible)
+                    dot.Visibility = Visibility.Visible;
+                dotCount++;
             }
         }
 
-        if (shown == 0)
+        for (var i = shown; i < _fieldRowPool.Count; i++)
         {
-            var yTb = MakeReadoutHint($"y = {coords.Y:G5}（暂无采样点）");
-            FieldReadoutStack.Children.Add(yTb);
+            if (_fieldRowPool[i].Root.Visibility != Visibility.Collapsed)
+                _fieldRowPool[i].Root.Visibility = Visibility.Collapsed;
+        }
+        for (var i = dotCount; i < _fieldSnapDotPool.Count; i++)
+        {
+            if (_fieldSnapDotPool[i].Visibility != Visibility.Collapsed)
+                _fieldSnapDotPool[i].Visibility = Visibility.Collapsed;
+        }
+
+        if (_fieldEmptyHintTb is not null)
+        {
+            if (shown == 0)
+            {
+                _fieldEmptyHintTb.Text = $"y = {coords.Y:G5}（暂无采样点）";
+                _fieldEmptyHintTb.Visibility = Visibility.Visible;
+            }
+            else
+            {
+                _fieldEmptyHintTb.Visibility = Visibility.Collapsed;
+            }
         }
 
         if (_fieldAnchorSec is { } a0)
         {
             var dt = t - a0;
-            FieldReadoutStack.Children.Add(MakeReadoutDeltaRow($"Δt = {(dt >= 0 ? "+" : "-")}{FormatSpanSec(Math.Abs(dt))} · Esc 清锚点"));
+            if (_fieldDeltaTb is not null)
+            {
+                _fieldDeltaTb.Text = $"Δt = {(dt >= 0 ? "+" : "-")}{FormatSpanSec(Math.Abs(dt))} · Esc 清锚点";
+                _fieldDeltaTb.Visibility = Visibility.Visible;
+            }
+            if (_fieldHintTb is not null)
+                _fieldHintTb.Visibility = Visibility.Collapsed;
         }
         else
         {
-            FieldReadoutStack.Children.Add(MakeReadoutHint("Shift+点击 放锚点测 Δt / Δy"));
+            if (_fieldDeltaTb is not null)
+                _fieldDeltaTb.Visibility = Visibility.Collapsed;
+            if (_fieldHintTb is not null)
+                _fieldHintTb.Visibility = Visibility.Visible;
         }
 
         FieldReadoutCard.Visibility = Visibility.Visible;
@@ -1688,7 +2127,7 @@ public partial class ChartViewPanel : UserControl, IDisposable
         return tb;
     }
 
-    private Grid MakeWaveChannelRow(string label, string brushKey, int level, DecodedByte? db, bool hexMode)
+    private WaveChannelRowSlot CreateWaveChannelRowSlot(string label, string brushKey)
     {
         var g = new Grid { Margin = new Thickness(0, 1.5, 0, 0) };
         g.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
@@ -1703,73 +2142,135 @@ public partial class ChartViewPanel : UserControl, IDisposable
         left.Children.Add(nameTb);
         Grid.SetColumn(left, 0);
 
+        var valTb = new TextBlock
+        {
+            FontFamily = (FontFamily)FindResource("MonoFont"),
+            FontSize = 11,
+            HorizontalAlignment = HorizontalAlignment.Right,
+            VerticalAlignment = VerticalAlignment.Center,
+        };
+        valTb.SetResourceReference(TextBlock.ForegroundProperty, "TextBrush");
+        Grid.SetColumn(valTb, 1);
+
+        g.Children.Add(left);
+        g.Children.Add(valTb);
+        return new WaveChannelRowSlot { Root = g, ValueTb = valTb };
+    }
+
+    private static void UpdateWaveChannelRowSlot(WaveChannelRowSlot slot, int level, DecodedByte? db, bool hexMode)
+    {
         var valStr = level > 0 ? "高(1)" : "低(0)";
+        var isFe = false;
         if (db is { } b)
         {
+            isFe = b.FramingError;
             var fmt = UartWaveDecoder.FormatByte(b.Value, hexMode, b.FramingError);
             var alt = hexMode
                 ? UartWaveDecoder.FormatByte(b.Value, hexMode: false, framingError: false)
                 : $"0x{b.Value:X2}";
             valStr = $"{valStr} · {fmt} ({alt})";
         }
-        var valTb = new TextBlock
+        slot.ValueTb.Text = valStr;
+        if (slot.LastIsFe != isFe)
         {
-            Text = valStr,
-            FontFamily = (FontFamily)FindResource("MonoFont"),
-            FontSize = 11,
-            HorizontalAlignment = HorizontalAlignment.Right,
-            VerticalAlignment = VerticalAlignment.Center,
-        };
-        valTb.SetResourceReference(TextBlock.ForegroundProperty, db is { FramingError: true } ? "DangerBrush" : "TextBrush");
-        Grid.SetColumn(valTb, 1);
-
-        g.Children.Add(left);
-        g.Children.Add(valTb);
-        return g;
+            slot.LastIsFe = isFe;
+            slot.ValueTb.SetResourceReference(TextBlock.ForegroundProperty, isFe ? "DangerBrush" : "TextBrush");
+        }
     }
 
-    private Grid MakeFieldChannelRow(string name, string valText, string? deltaText, Brush dotBrush)
+    private FieldChannelRowSlot GetOrCreateFieldRowSlot(int index)
     {
-        var g = new Grid { Margin = new Thickness(0, 1.5, 0, 0) };
-        g.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-        g.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-
-        var left = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 10, 0) };
-        left.Children.Add(new Border { Width = 7, Height = 7, CornerRadius = new CornerRadius(3.5), Background = dotBrush, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 5, 0) });
-        var nameTb = new TextBlock { Text = name, FontSize = 11, FontWeight = FontWeights.Medium, MaxWidth = 92, TextTrimming = TextTrimming.CharacterEllipsis, VerticalAlignment = VerticalAlignment.Center };
-        nameTb.SetResourceReference(TextBlock.ForegroundProperty, "MutedBrush");
-        left.Children.Add(nameTb);
-        Grid.SetColumn(left, 0);
-
-        var right = new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Right, VerticalAlignment = VerticalAlignment.Center };
-        var valTb = new TextBlock
+        while (_fieldRowPool.Count <= index)
         {
-            Text = valText,
-            FontFamily = (FontFamily)FindResource("MonoFont"),
-            FontSize = 11,
-            FontWeight = FontWeights.SemiBold,
-            VerticalAlignment = VerticalAlignment.Center,
-        };
-        valTb.SetResourceReference(TextBlock.ForegroundProperty, "TextBrush");
-        right.Children.Add(valTb);
+            var g = new Grid { Margin = new Thickness(0, 1.5, 0, 0) };
+            g.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            g.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
 
-        if (!string.IsNullOrEmpty(deltaText))
-        {
+            var left = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 10, 0) };
+            var dot = new Border { Width = 7, Height = 7, CornerRadius = new CornerRadius(3.5), VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 5, 0) };
+            var nameTb = new TextBlock { FontSize = 11, FontWeight = FontWeights.Medium, MaxWidth = 92, TextTrimming = TextTrimming.CharacterEllipsis, VerticalAlignment = VerticalAlignment.Center };
+            nameTb.SetResourceReference(TextBlock.ForegroundProperty, "MutedBrush");
+            left.Children.Add(dot);
+            left.Children.Add(nameTb);
+            Grid.SetColumn(left, 0);
+
+            var right = new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Right, VerticalAlignment = VerticalAlignment.Center };
+            var monoFont = (FontFamily)FindResource("MonoFont");
+            var valTb = new TextBlock
+            {
+                FontFamily = monoFont,
+                FontSize = 11,
+                FontWeight = FontWeights.SemiBold,
+                VerticalAlignment = VerticalAlignment.Center,
+            };
+            valTb.SetResourceReference(TextBlock.ForegroundProperty, "TextBrush");
+            right.Children.Add(valTb);
+
             var dyTb = new TextBlock
             {
-                Text = $" ({deltaText})",
-                FontFamily = (FontFamily)FindResource("MonoFont"),
+                FontFamily = monoFont,
                 FontSize = 10.5,
                 VerticalAlignment = VerticalAlignment.Center,
+                Visibility = Visibility.Collapsed,
             };
             dyTb.SetResourceReference(TextBlock.ForegroundProperty, "TintTextBrush");
             right.Children.Add(dyTb);
-        }
-        Grid.SetColumn(right, 1);
+            Grid.SetColumn(right, 1);
 
-        g.Children.Add(left);
-        g.Children.Add(right);
-        return g;
+            g.Children.Add(left);
+            g.Children.Add(right);
+
+            var slot = new FieldChannelRowSlot
+            {
+                Root = g,
+                Dot = dot,
+                NameTb = nameTb,
+                ValueTb = valTb,
+                DeltaTb = dyTb,
+            };
+            _fieldRowPool.Add(slot);
+            _fieldRowsPanel?.Children.Add(g);
+        }
+        return _fieldRowPool[index];
+    }
+
+    private static void UpdateFieldRowSlot(FieldChannelRowSlot slot, string name, string valText, string? deltaText, Brush dotBrush)
+    {
+        if (!ReferenceEquals(slot.Dot.Background, dotBrush))
+            slot.Dot.Background = dotBrush;
+        if (slot.NameTb.Text != name)
+            slot.NameTb.Text = name;
+        slot.ValueTb.Text = valText;
+        if (!string.IsNullOrEmpty(deltaText))
+        {
+            slot.DeltaTb.Text = $" ({deltaText})";
+            if (slot.DeltaTb.Visibility != Visibility.Visible)
+                slot.DeltaTb.Visibility = Visibility.Visible;
+        }
+        else if (slot.DeltaTb.Visibility != Visibility.Collapsed)
+        {
+            slot.DeltaTb.Visibility = Visibility.Collapsed;
+        }
+        if (slot.Root.Visibility != Visibility.Visible)
+            slot.Root.Visibility = Visibility.Visible;
+    }
+
+    private Ellipse GetOrCreateSnapDot(int index)
+    {
+        while (_fieldSnapDotPool.Count <= index)
+        {
+            var dot = new Ellipse
+            {
+                Width = 7,
+                Height = 7,
+                Stroke = Brushes.White,
+                StrokeThickness = 1.5,
+                Visibility = Visibility.Collapsed,
+            };
+            _fieldSnapDotPool.Add(dot);
+            FieldSnapDotsCanvas.Children.Add(dot);
+        }
+        return _fieldSnapDotPool[index];
     }
 
     private TextBlock MakeReadoutDeltaRow(string text)

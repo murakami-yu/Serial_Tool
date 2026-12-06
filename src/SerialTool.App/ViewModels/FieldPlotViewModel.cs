@@ -112,8 +112,9 @@ public partial class FieldPlotViewModel : ObservableObject
         base.OnPropertyChanged(e);
         if (e.PropertyName == nameof(CanEditSigned))
             return;
-        if (e.PropertyName == nameof(ColorHex))
+        if (e.PropertyName is nameof(ColorHex) or nameof(Name) or nameof(Unit) or nameof(Enabled))
         {
+            Snapshot = BuildSnapshot();
             VisualChanged?.Invoke(this);
             return;
         }

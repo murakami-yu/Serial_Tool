@@ -43,6 +43,7 @@ public partial class TerminalViewPanel : UserControl, IDisposable
         public required TextBlock HeaderText { get; init; }
         public required Border RecBadge { get; init; }
         public required Grid ContentRoot { get; init; }
+        public required Grid CanvasHost { get; init; }
         public LineIcon? LockIcon { get; init; }
         public Button? CloseButton { get; init; }
         public SavedSession? SaveTemplate { get; set; }
@@ -53,12 +54,17 @@ public partial class TerminalViewPanel : UserControl, IDisposable
         public bool BannerDismissed { get; set; }
         public bool IsReconnecting { get; set; }
         public bool IsHovered { get; set; }
+        public bool IsLazyPending { get; set; }
+        public Border? LazyOverlay { get; set; }
+        public Border? LazyOverlayIconBox { get; set; }
+        public TextBlock? LazyOverlayHint { get; set; }
     }
 
     private readonly MainViewModel _vm;
     private readonly TerminalView _mainView;
     private readonly SavedSessionsStore _saved;
     private readonly List<SessionTab> _tabs = new();
+    private readonly DispatcherTimer _searchDebounceTimer;
 
     private SessionTab? _activeTab;
     private Border? _mainOverlay;
@@ -85,7 +91,26 @@ public partial class TerminalViewPanel : UserControl, IDisposable
     {
         InitializeComponent();
         _vm = vm;
-        _saved = new SavedSessionsStore(System.IO.Path.Combine(AppContext.BaseDirectory, "Config", "terminal_sessions.json"));
+
+        var sessionsPath = ConfigStorage.GetPath("terminal_sessions.json");
+        var seedSessionsPath = ConfigStorage.ResolveReadPath("terminal_sessions.json");
+        if (!string.Equals(sessionsPath, seedSessionsPath, StringComparison.OrdinalIgnoreCase)
+            && !File.Exists(sessionsPath) && File.Exists(seedSessionsPath))
+        {
+            try { ConfigStorage.WriteAllTextAtomic(sessionsPath, File.ReadAllText(seedSessionsPath)); } catch { }
+        }
+        _saved = new SavedSessionsStore(sessionsPath);
+
+        _searchDebounceTimer = new DispatcherTimer(DispatcherPriority.Background)
+        {
+            Interval = TimeSpan.FromMilliseconds(100),
+        };
+        _searchDebounceTimer.Tick += (_, _) =>
+        {
+            _searchDebounceTimer.Stop();
+            if (!_disposed && TermSearchBar.Visibility == Visibility.Visible)
+                RunActiveSearch();
+        };
 
         // 主连接固定标签：字节流经 MainViewModel.RawRxTap 旁路，输入回写 SendTerminalBytes
         _mainView = new TerminalView();
@@ -103,10 +128,10 @@ public partial class TerminalViewPanel : UserControl, IDisposable
         RefreshSavedCombo();
         ApplyDerivedFontSizes();
 
-        // 开箱即用：主连接未建立时自动开一个本地终端标签（用户可直接输命令，
-        // 不必先连串口/TCP/SSH）；用户主动关掉后不重开
+        // 按需惰性启动：主连接未建立时自动创建一个待激活本地 PowerShell 标签（不派生任何后台子进程），
+        // 用户按任意键或点击「启动终端」即刻拉起；用户主动点击顶栏 + 新建本地标签则直接启动无需确认
         if (!_vm.IsPortOpen)
-            StartLocalSession();
+            StartLazyLocalSession();
         else
             SelectTab(mainTab);
 
@@ -201,13 +226,16 @@ public partial class TerminalViewPanel : UserControl, IDisposable
 
         // 实时日志胶囊开关
         var logging = s is { Logging: true };
-        LogToggleBtn.IsEnabled = s is { IsMain: false };
+        var isLazy = tab?.IsLazyPending == true;
+        LogToggleBtn.IsEnabled = s is { IsMain: false } && !isLazy;
         UiProps.SetIsLive(LogToggleBtn, logging);
         LogToggleBtn.ToolTip = s is null || s.IsMain
             ? "选择一个独立会话标签（SSH / Telnet / 本地 / RTT）后开启实时日志"
-            : logging
-                ? $"实时记录中 → {s.LogPath}（点击停止）"
-                : "开启当前标签的实时日志（接收数据落盘 Logs/terminal/，开启即倾倒当前全部内容含滚回）";
+            : isLazy
+                ? "请先启动当前本地终端会话后再开启实时日志"
+                : logging
+                    ? $"实时记录中 → {s.LogPath}（点击停止）"
+                    : "开启当前标签的实时日志（接收数据落盘 Logs/terminal/，开启即倾倒当前全部内容含滚回）";
 
         // 时间戳胶囊开关
         var ts = s is { TimestampsEnabled: true };
@@ -219,7 +247,7 @@ public partial class TerminalViewPanel : UserControl, IDisposable
                 ? "时间戳已开启：每行行首 [HH:mm:ss.fff]（点击关闭）"
                 : "开启时间戳：每行行首注入 [HH:mm:ss.fff]（显示/日志/导出一致）";
 
-        ExportBtn.IsEnabled = s is not null;
+        ExportBtn.IsEnabled = s is not null && !isLazy;
 
         var saveTpl = ResolveActiveSaveTemplate();
         SaveCurrentBtn.IsEnabled = saveTpl is not null;
@@ -367,6 +395,7 @@ public partial class TerminalViewPanel : UserControl, IDisposable
 
     public void CloseSearchBar()
     {
+        _searchDebounceTimer.Stop();
         TermSearchBar.Visibility = Visibility.Collapsed;
         TermSearchCountText.Text = "";
         foreach (var t in _tabs)
@@ -376,6 +405,7 @@ public partial class TerminalViewPanel : UserControl, IDisposable
 
     private void RunActiveSearch()
     {
+        _searchDebounceTimer.Stop();
         var view = _activeTab?.Session.View;
         if (view is null) return;
         var q = TermSearchBox.Text;
@@ -393,7 +423,7 @@ public partial class TerminalViewPanel : UserControl, IDisposable
     {
         var view = _activeTab?.Session.View;
         if (view is null || string.IsNullOrEmpty(TermSearchBox.Text)) return;
-        if (view.SearchMatchCount == 0)
+        if (_searchDebounceTimer.IsEnabled || view.SearchMatchCount == 0)
         {
             RunActiveSearch();
             return;
@@ -430,7 +460,17 @@ public partial class TerminalViewPanel : UserControl, IDisposable
             OpenSearchBar();
     }
 
-    private void TermSearchBox_TextChanged(object sender, TextChangedEventArgs e) => RunActiveSearch();
+    private void TermSearchBox_TextChanged(object sender, TextChangedEventArgs e)
+    {
+        if (string.IsNullOrEmpty(TermSearchBox.Text))
+        {
+            _searchDebounceTimer.Stop();
+            RunActiveSearch();
+            return;
+        }
+        _searchDebounceTimer.Stop();
+        _searchDebounceTimer.Start();
+    }
 
     private void TermSearchCase_Changed(object sender, RoutedEventArgs e) => RunActiveSearch();
 
@@ -466,6 +506,9 @@ public partial class TerminalViewPanel : UserControl, IDisposable
         var baseDir = AppContext.BaseDirectory;
         if (fullPath.StartsWith(baseDir, StringComparison.OrdinalIgnoreCase))
             return fullPath[baseDir.Length..].TrimStart('\\', '/');
+        var logsDir = ConfigStorage.DefaultLogsDir;
+        if (fullPath.StartsWith(logsDir, StringComparison.OrdinalIgnoreCase))
+            return System.IO.Path.Combine("Logs", fullPath[logsDir.Length..].TrimStart('\\', '/'));
         return System.IO.Path.GetFileName(fullPath);
     }
 
@@ -492,7 +535,7 @@ public partial class TerminalViewPanel : UserControl, IDisposable
         {
             var safe = string.Join("_", s.Title.Split(System.IO.Path.GetInvalidFileNameChars())).Trim();
             if (string.IsNullOrEmpty(safe)) safe = "session";
-            var path = System.IO.Path.Combine(AppContext.BaseDirectory, "Logs", "terminal",
+            var path = System.IO.Path.Combine(ConfigStorage.DefaultLogsDir, "terminal",
                 $"{safe}_{DateTime.Now:yyyyMMdd_HHmmss}.log");
             try
             {
@@ -864,6 +907,7 @@ public partial class TerminalViewPanel : UserControl, IDisposable
             HeaderText = headText,
             RecBadge = recBadge,
             ContentRoot = contentRoot,
+            CanvasHost = canvasHost,
             LockIcon = lockIcon,
             CloseButton = closeButton,
             SaveTemplate = saveTemplate,
@@ -924,7 +968,7 @@ public partial class TerminalViewPanel : UserControl, IDisposable
             Size = 28,
             StrokeThickness = 1.6,
         };
-        plugIcon.SetResourceReference(Control.ForegroundProperty, "TermMutedBrush");
+        plugIcon.SetResourceReference(TextElement.ForegroundProperty, "TermMutedBrush");
 
         var iconBox = new Border
         {
@@ -1003,7 +1047,7 @@ public partial class TerminalViewPanel : UserControl, IDisposable
             Size = 14.5,
             Margin = new Thickness(0, 0, 7, 0),
         };
-        ico.SetResourceReference(Control.ForegroundProperty, "WarnBrush");
+        ico.SetResourceReference(TextElement.ForegroundProperty, "WarnBrush");
 
         var text = new TextBlock
         {
@@ -1023,7 +1067,7 @@ public partial class TerminalViewPanel : UserControl, IDisposable
         leftGrid.Children.Add(text);
 
         var recIco = new LineIcon { Data = (Geometry)FindResource("IcoRefresh"), Size = 12, Margin = new Thickness(0, 0, 5, 0) };
-        recIco.SetResourceReference(Control.ForegroundProperty, "AccentFgBrush");
+        recIco.SetResourceReference(TextElement.ForegroundProperty, "AccentFgBrush");
         var recStack = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
         recStack.Children.Add(recIco);
         recStack.Children.Add(new TextBlock { Text = "重新连接", VerticalAlignment = VerticalAlignment.Center });
@@ -1041,7 +1085,7 @@ public partial class TerminalViewPanel : UserControl, IDisposable
         UiProps.SetCornerRadius(reconnectBtn, new CornerRadius(8));
 
         var expIco = new LineIcon { Data = (Geometry)FindResource("IcoExport"), Size = 12, Margin = new Thickness(0, 0, 5, 0) };
-        expIco.SetResourceReference(Control.ForegroundProperty, "TermMutedBrush");
+        expIco.SetResourceReference(TextElement.ForegroundProperty, "TermMutedBrush");
         var expStack = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
         expStack.Children.Add(expIco);
         expStack.Children.Add(new TextBlock { Text = "导出日志", VerticalAlignment = VerticalAlignment.Center });
@@ -1231,7 +1275,7 @@ public partial class TerminalViewPanel : UserControl, IDisposable
             var fgKey = (active || hovered) ? "TermTextBrush" : "TermTabMutedBrush";
             tab.HeaderText.FontWeight = active ? FontWeights.SemiBold : FontWeights.Normal;
             tab.HeaderText.SetResourceReference(TextBlock.ForegroundProperty, fgKey);
-            tab.LockIcon?.SetResourceReference(Control.ForegroundProperty, active ? "TermMutedBrush" : fgKey);
+            tab.LockIcon?.SetResourceReference(TextElement.ForegroundProperty, active ? "TermMutedBrush" : fgKey);
             tab.CloseButton?.SetResourceReference(Control.ForegroundProperty, fgKey);
 
             // 左侧分隔线：首标签不显示；当前或前一个标签处于激活/悬停态时隐去
@@ -1347,6 +1391,12 @@ public partial class TerminalViewPanel : UserControl, IDisposable
     {
         if (_disposed || !IsVisible || _activeTab is null) return;
         if (_activeTab.Session.IsMain && !_vm.IsPortOpen) return;
+        if (_activeTab.IsLazyPending && _activeTab.LazyOverlay is { } lazyOv)
+        {
+            lazyOv.Focus();
+            Keyboard.Focus(lazyOv);
+            return;
+        }
         _activeTab.Session.View.Focus();
     }
 
@@ -1368,19 +1418,29 @@ public partial class TerminalViewPanel : UserControl, IDisposable
             case nameof(Appearance.TermContentBgHex):
             {
                 var bg = TerminalView.ThemeBackground;
+                var ovBg = CreateFrozenBrush(Color.FromArgb(228, bg.R, bg.G, bg.B));
                 foreach (var t in _tabs)
+                {
                     t.Session.View.SetContentBackground(bg);
+                    if (t.LazyOverlay is not null)
+                        t.LazyOverlay.Background = ovBg;
+                }
                 if (_mainOverlay is not null)
-                    _mainOverlay.Background = CreateFrozenBrush(Color.FromArgb(228, bg.R, bg.G, bg.B));
+                    _mainOverlay.Background = ovBg;
                 break;
             }
             case nameof(Appearance.TermTextHex):
             {
                 var fg = TerminalView.ThemeForeground;
+                var iconBg = CreateFrozenBrush(Color.FromArgb(22, fg.R, fg.G, fg.B));
                 foreach (var t in _tabs)
+                {
                     t.Session.View.SetContentForeground(fg);
+                    if (t.LazyOverlayIconBox is not null)
+                        t.LazyOverlayIconBox.Background = iconBg;
+                }
                 if (_mainOverlayIconBox is not null)
-                    _mainOverlayIconBox.Background = CreateFrozenBrush(Color.FromArgb(22, fg.R, fg.G, fg.B));
+                    _mainOverlayIconBox.Background = iconBg;
                 break;
             }
             case nameof(Appearance.TermMutedHex):
@@ -1393,7 +1453,7 @@ public partial class TerminalViewPanel : UserControl, IDisposable
             case nameof(Appearance.SelectedHex):
             {
                 foreach (var t in _tabs)
-                    t.Session.View.InvalidateVisual();
+                    t.Session.View.RefreshSelectionVisual();
                 break;
             }
         }
@@ -1405,6 +1465,11 @@ public partial class TerminalViewPanel : UserControl, IDisposable
         TextElement.SetFontSize(StatusBarGrid, subSize);
         if (_mainOverlayHint is not null)
             _mainOverlayHint.FontSize = subSize;
+        foreach (var t in _tabs)
+        {
+            if (t.LazyOverlayHint is not null)
+                t.LazyOverlayHint.FontSize = subSize;
+        }
     }
 
     private static SolidColorBrush CreateFrozenBrush(Color c)
@@ -1444,6 +1509,199 @@ public partial class TerminalViewPanel : UserControl, IDisposable
     {
         NewSessPopup.IsOpen = false;
         OpenRttDialog(prefill: null);
+    }
+
+    /// <summary>新建惰性待激活本地终端标签（仅探测可用 Shell 路径与展示轻量就绪提示，零后台子进程占用；
+    /// 用户在该标签按任意键或点击「启动终端」按钮时秒级拉起 ConPTY）。</summary>
+    private void StartLazyLocalSession()
+    {
+        var preferredCmd = ConPtySession.PreferredShell();
+        var title = preferredCmd.StartsWith("pwsh", StringComparison.OrdinalIgnoreCase)
+            ? "PowerShell"
+            : preferredCmd.StartsWith("powershell", StringComparison.OrdinalIgnoreCase)
+                ? "PowerShell 5"
+                : "cmd";
+
+        var view = new TerminalView();
+        var session = TerminalSession.LazyLocal(view, title);
+        var saveTpl = new SavedSession(title, "local", preferredCmd, 0, "", 0, "");
+
+        SessionTab? capturedTab = null;
+        var tab = AddTab(
+            session,
+            SessionKind.Local,
+            closable: true,
+            () => capturedTab?.IsLazyPending == true
+                ? $"本地 {title} 已就绪 · 按任意键或点击启动"
+                : $"本地 ConPTY · {preferredCmd}",
+            saveTpl);
+        capturedTab = tab;
+        tab.IsLazyPending = true;
+
+        var overlay = BuildLazyLocalOverlay(tab, title, preferredCmd);
+        tab.CanvasHost.Children.Add(overlay);
+        tab.ContentRoot.PreviewKeyDown += (_, e) =>
+        {
+            if (!tab.IsLazyPending || _disposed) return;
+            if (!ShouldActivateLazyShellOnKey(e)) return;
+            e.Handled = true;
+            ActivateLazyLocalTab(tab, preferredCmd);
+        };
+
+        SelectTab(tab);
+    }
+
+    private static bool ShouldActivateLazyShellOnKey(KeyEventArgs e)
+    {
+        if ((Keyboard.Modifiers & (ModifierKeys.Control | ModifierKeys.Alt | ModifierKeys.Windows)) != 0)
+            return false;
+
+        var key = e.Key == Key.System ? e.SystemKey : e.Key;
+        return key is not (Key.None
+            or Key.LeftCtrl or Key.RightCtrl
+            or Key.LeftShift or Key.RightShift
+            or Key.LeftAlt or Key.RightAlt
+            or Key.LWin or Key.RWin
+            or Key.Capital or Key.NumLock or Key.Scroll);
+    }
+
+    private Border BuildLazyLocalOverlay(SessionTab tab, string shellTitle, string commandLine)
+    {
+        var bg = TerminalView.ThemeBackground;
+        var fg = TerminalView.ThemeForeground;
+
+        var termIcon = new LineIcon
+        {
+            Data = (Geometry)FindResource("IcoTerminal"),
+            Size = 28,
+            StrokeThickness = 1.6,
+        };
+        termIcon.SetResourceReference(TextElement.ForegroundProperty, "AccentBrush");
+
+        var iconBox = new Border
+        {
+            Width = 54,
+            Height = 54,
+            CornerRadius = new CornerRadius(16),
+            Background = CreateFrozenBrush(Color.FromArgb(22, fg.R, fg.G, fg.B)),
+            Margin = new Thickness(0, 0, 0, 12),
+            HorizontalAlignment = HorizontalAlignment.Center,
+            SnapsToDevicePixels = true,
+            Child = termIcon,
+        };
+
+        var title = new TextBlock
+        {
+            Text = $"本地 {shellTitle} 终端已就绪",
+            FontSize = 15,
+            FontWeight = FontWeights.Bold,
+            HorizontalAlignment = HorizontalAlignment.Center,
+        };
+        title.SetResourceReference(TextBlock.ForegroundProperty, "TermTextBrush");
+
+        var hint = new TextBlock
+        {
+            Text = $"按任意键或点击「启动终端」立即开启（{commandLine}）\n未启动前不派生后台子进程，保持零额外内存占用。",
+            FontSize = Math.Max(10.0, Appearance.Instance.EffectiveFontSize - 1.0),
+            LineHeight = 19,
+            Margin = new Thickness(16, 7, 16, 16),
+            TextWrapping = TextWrapping.Wrap,
+            TextAlignment = TextAlignment.Center,
+            MaxWidth = 440,
+        };
+        hint.SetResourceReference(TextBlock.ForegroundProperty, "TermMutedBrush");
+
+        var startBtn = new Button
+        {
+            Style = (Style)FindResource("PrimaryButton"),
+            Content = "启动终端",
+            Height = 32,
+            Padding = new Thickness(20, 0, 20, 0),
+            HorizontalAlignment = HorizontalAlignment.Center,
+        };
+        UiProps.SetCornerRadius(startBtn, new CornerRadius(16));
+        startBtn.Click += (_, _) => ActivateLazyLocalTab(tab, commandLine);
+
+        var stack = new StackPanel
+        {
+            VerticalAlignment = VerticalAlignment.Center,
+            HorizontalAlignment = HorizontalAlignment.Center,
+        };
+        stack.Children.Add(iconBox);
+        stack.Children.Add(title);
+        stack.Children.Add(hint);
+        stack.Children.Add(startBtn);
+
+        var overlay = new Border
+        {
+            Background = CreateFrozenBrush(Color.FromArgb(228, bg.R, bg.G, bg.B)),
+            IsHitTestVisible = true,
+            Focusable = true,
+            FocusVisualStyle = null,
+            Child = stack,
+        };
+        overlay.MouseLeftButtonDown += (_, _) =>
+        {
+            overlay.Focus();
+            Keyboard.Focus(overlay);
+        };
+        Panel.SetZIndex(overlay, 5);
+
+        tab.LazyOverlay = overlay;
+        tab.LazyOverlayIconBox = iconBox;
+        tab.LazyOverlayHint = hint;
+        return overlay;
+    }
+
+    private void ActivateLazyLocalTab(SessionTab tab, string commandLine)
+    {
+        if (_disposed || !tab.IsLazyPending) return;
+        tab.IsLazyPending = false;
+
+        ConPtySession con;
+        try
+        {
+            con = new ConPtySession(commandLine, tab.Session.View.Terminal.Cols, tab.Session.View.Terminal.Rows);
+        }
+        catch (Exception ex)
+        {
+            tab.IsLazyPending = true;
+            AppLog.Warn("本地终端按需启动失败", ex);
+            ShowMessage($"本地终端启动失败：{ex.Message}", "终端", MessageBoxImage.Warning);
+            return;
+        }
+
+        var launchedCmd = con.CommandLine;
+        AppLog.Info($"本地终端按需开启：{launchedCmd}");
+
+        if (tab.LazyOverlay is { } ov)
+        {
+            tab.CanvasHost.Children.Remove(ov);
+            tab.LazyOverlay = null;
+            tab.LazyOverlayIconBox = null;
+            tab.LazyOverlayHint = null;
+        }
+
+        tab.ReconnectHandler = async t =>
+        {
+            try
+            {
+                var nextCon = new ConPtySession(launchedCmd, t.Session.View.Terminal.Cols, t.Session.View.Terminal.Rows);
+                AppLog.Info($"本地终端原位重连：{launchedCmd}");
+                t.Session.ReattachLocal(nextCon);
+            }
+            catch (Exception ex)
+            {
+                AppLog.Warn($"本地终端重连失败：{launchedCmd}", ex);
+                if (!_disposed)
+                    ShowMessage($"重新启动本地终端失败：{ex.Message}", "重新连接", MessageBoxImage.Warning);
+            }
+            await Task.CompletedTask;
+        };
+
+        tab.Session.ActivateLocal(con);
+        UpdateToolbarAndStatus();
+        FocusActiveView();
     }
 
     /// <summary>新建本地终端会话（ConPTY 承载 pwsh → powershell 探测兜底，或按已保存命令行拉起，支持断线原位重连）。</summary>
@@ -2041,6 +2299,7 @@ public partial class TerminalViewPanel : UserControl, IDisposable
         if (_disposed) return;
         _disposed = true;
 
+        _searchDebounceTimer.Stop();
         NewSessPopup.IsOpen = false;
         SaveSessPopup.IsOpen = false;
         _vm.RawRxTap -= OnRawRx;

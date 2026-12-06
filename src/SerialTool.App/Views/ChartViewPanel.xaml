@@ -363,29 +363,42 @@
                                    Placement="Bottom"
                                    Focusable="False"
                                    PopupAnimation="Fade">
-                                <Border CornerRadius="12"
-                                        Background="{DynamicResource PopBgBrush}"
-                                        BorderBrush="{DynamicResource BorderBrush}"
-                                        BorderThickness="1"
-                                        Margin="4,4,4,8" Padding="4"
-                                        MinWidth="{TemplateBinding ActualWidth}"
-                                        SnapsToDevicePixels="True">
-                                    <Border.Effect>
-                                        <DropShadowEffect Color="#000000" Opacity="0.16" BlurRadius="16" ShadowDepth="4"/>
-                                    </Border.Effect>
-                                    <Grid>
-                                        <TextBlock x:Name="EmptyHint" Text="（无可用模板）"
-                                                   Foreground="{DynamicResource MutedBrush}"
-                                                   Padding="10,6" Visibility="Collapsed"
-                                                   HorizontalAlignment="Center"/>
-                                        <ScrollViewer MaxHeight="{TemplateBinding MaxDropDownHeight}"
-                                                      SnapsToDevicePixels="True"
-                                                      VerticalScrollBarVisibility="Auto">
-                                            <StackPanel IsItemsHost="True"
-                                                        KeyboardNavigation.DirectionalNavigation="Contained"/>
-                                        </ScrollViewer>
-                                    </Grid>
-                                </Border>
+                                <Grid Margin="4,4,4,8"
+                                      MinWidth="{TemplateBinding ActualWidth}">
+                                    <Border CornerRadius="12"
+                                            Background="{DynamicResource PopBgBrush}"
+                                            IsHitTestVisible="False">
+                                        <Border.CacheMode>
+                                            <BitmapCache/>
+                                        </Border.CacheMode>
+                                        <Border.Effect>
+                                            <DropShadowEffect Color="#000000" Opacity="0.16" BlurRadius="16" ShadowDepth="4"/>
+                                        </Border.Effect>
+                                    </Border>
+                                    <Border CornerRadius="12"
+                                            Background="{DynamicResource PopBgBrush}"
+                                            BorderBrush="{DynamicResource BorderBrush}"
+                                            BorderThickness="1"
+                                            Padding="4"
+                                            SnapsToDevicePixels="True">
+                                        <Grid>
+                                            <TextBlock x:Name="EmptyHint" Text="（无可用模板）"
+                                                       Foreground="{DynamicResource MutedBrush}"
+                                                       Padding="10,6" Visibility="Collapsed"
+                                                       HorizontalAlignment="Center"/>
+                                            <ScrollViewer MaxHeight="{TemplateBinding MaxDropDownHeight}"
+                                                          SnapsToDevicePixels="True"
+                                                          CanContentScroll="True"
+                                                          VerticalScrollBarVisibility="Auto">
+                                                <VirtualizingStackPanel IsItemsHost="True"
+                                                                        VirtualizingPanel.IsVirtualizing="True"
+                                                                        VirtualizingPanel.VirtualizationMode="Recycling"
+                                                                        VirtualizingPanel.ScrollUnit="Pixel"
+                                                                        KeyboardNavigation.DirectionalNavigation="Contained"/>
+                                            </ScrollViewer>
+                                        </Grid>
+                                    </Border>
+                                </Grid>
                             </Popup>
                         </Grid>
                         <ControlTemplate.Triggers>
@@ -713,20 +726,28 @@
                                   StrokeDashArray="3,3"
                                   Opacity="0.45"
                                   Visibility="Collapsed"/>
-                            <Border x:Name="WaveReadoutCard"
-                                    CornerRadius="9"
-                                    Padding="9,6"
-                                    Background="{DynamicResource PopBgBrush}"
-                                    BorderBrush="{DynamicResource ControlBorderBrush}"
-                                    BorderThickness="1"
-                                    Opacity="0.96"
-                                    Visibility="Collapsed"
-                                    SnapsToDevicePixels="True">
-                                <Border.Effect>
-                                    <DropShadowEffect Color="#000000" Opacity="0.14" BlurRadius="12" ShadowDepth="3"/>
-                                </Border.Effect>
-                                <StackPanel x:Name="WaveReadoutStack" MinWidth="156"/>
-                            </Border>
+                            <Grid x:Name="WaveReadoutCard"
+                                  Opacity="0.96"
+                                  Visibility="Collapsed">
+                                <Border CornerRadius="9"
+                                        Background="{DynamicResource PopBgBrush}"
+                                        IsHitTestVisible="False">
+                                    <Border.CacheMode>
+                                        <BitmapCache/>
+                                    </Border.CacheMode>
+                                    <Border.Effect>
+                                        <DropShadowEffect Color="#000000" Opacity="0.14" BlurRadius="12" ShadowDepth="3"/>
+                                    </Border.Effect>
+                                </Border>
+                                <Border CornerRadius="9"
+                                        Padding="9,6"
+                                        Background="{DynamicResource PopBgBrush}"
+                                        BorderBrush="{DynamicResource ControlBorderBrush}"
+                                        BorderThickness="1"
+                                        SnapsToDevicePixels="True">
+                                    <StackPanel x:Name="WaveReadoutStack" MinWidth="156"/>
+                                </Border>
+                            </Grid>
                         </Canvas>
                     </Grid>
 
@@ -1079,20 +1100,28 @@
                                   Opacity="0.45"
                                   Visibility="Collapsed"/>
                             <Canvas x:Name="FieldSnapDotsCanvas" IsHitTestVisible="False"/>
-                            <Border x:Name="FieldReadoutCard"
-                                    CornerRadius="9"
-                                    Padding="9,6"
-                                    Background="{DynamicResource PopBgBrush}"
-                                    BorderBrush="{DynamicResource ControlBorderBrush}"
-                                    BorderThickness="1"
-                                    Opacity="0.96"
-                                    Visibility="Collapsed"
-                                    SnapsToDevicePixels="True">
-                                <Border.Effect>
-                                    <DropShadowEffect Color="#000000" Opacity="0.14" BlurRadius="12" ShadowDepth="3"/>
-                                </Border.Effect>
-                                <StackPanel x:Name="FieldReadoutStack" MinWidth="156"/>
-                            </Border>
+                            <Grid x:Name="FieldReadoutCard"
+                                  Opacity="0.96"
+                                  Visibility="Collapsed">
+                                <Border CornerRadius="9"
+                                        Background="{DynamicResource PopBgBrush}"
+                                        IsHitTestVisible="False">
+                                    <Border.CacheMode>
+                                        <BitmapCache/>
+                                    </Border.CacheMode>
+                                    <Border.Effect>
+                                        <DropShadowEffect Color="#000000" Opacity="0.14" BlurRadius="12" ShadowDepth="3"/>
+                                    </Border.Effect>
+                                </Border>
+                                <Border CornerRadius="9"
+                                        Padding="9,6"
+                                        Background="{DynamicResource PopBgBrush}"
+                                        BorderBrush="{DynamicResource ControlBorderBrush}"
+                                        BorderThickness="1"
+                                        SnapsToDevicePixels="True">
+                                    <StackPanel x:Name="FieldReadoutStack" MinWidth="156"/>
+                                </Border>
+                            </Grid>
                         </Canvas>
                     </Grid>
 
@@ -1156,6 +1185,11 @@
                         <DataGrid ItemsSource="{Binding FieldPlots}"
                                   SelectedItem="{Binding SelectedPlot}"
                                   Height="136"
+                                  EnableRowVirtualization="True"
+                                  EnableColumnVirtualization="False"
+                                  VirtualizingPanel.IsVirtualizing="True"
+                                  VirtualizingPanel.VirtualizationMode="Recycling"
+                                  VirtualizingPanel.ScrollUnit="Pixel"
                                   VerticalScrollBarVisibility="Auto"
                                   HorizontalScrollBarVisibility="Auto"
                                   HeadersVisibility="Column"
@@ -1323,17 +1357,24 @@
                PopupAnimation="Fade"
                Opened="HelpPopup_Opened"
                Closed="HelpPopup_Closed">
-            <Border Width="396"
-                    CornerRadius="14"
-                    Background="{DynamicResource PopBgBrush}"
-                    BorderBrush="{DynamicResource ControlBorderBrush}"
-                    BorderThickness="1"
-                    Margin="8,2,10,14"
-                    TextElement.FontSize="13"
-                    SnapsToDevicePixels="True">
-                <Border.Effect>
-                    <DropShadowEffect Color="#000000" Opacity="0.20" BlurRadius="24" ShadowDepth="6"/>
-                </Border.Effect>
+            <Grid Width="396"
+                  Margin="8,2,10,14"
+                  TextElement.FontSize="13">
+                <Border CornerRadius="14"
+                        Background="{DynamicResource PopBgBrush}"
+                        IsHitTestVisible="False">
+                    <Border.CacheMode>
+                        <BitmapCache/>
+                    </Border.CacheMode>
+                    <Border.Effect>
+                        <DropShadowEffect Color="#000000" Opacity="0.20" BlurRadius="24" ShadowDepth="6"/>
+                    </Border.Effect>
+                </Border>
+                <Border CornerRadius="14"
+                        Background="{DynamicResource PopBgBrush}"
+                        BorderBrush="{DynamicResource ControlBorderBrush}"
+                        BorderThickness="1"
+                        SnapsToDevicePixels="True">
                 <StackPanel>
                     <!-- 顶栏 -->
                     <Border BorderBrush="{DynamicResource SeparatorBrush}"
@@ -1368,7 +1409,8 @@
                     <!-- 4 条编号说明体 -->
                     <StackPanel x:Name="HelpBodyStack" Margin="13,11,13,13"/>
                 </StackPanel>
-            </Border>
+                </Border>
+            </Grid>
         </Popup>
 
         <!-- 曲线颜色自定义 HSV 取色浮层 -->

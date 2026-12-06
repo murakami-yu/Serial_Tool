@@ -5,6 +5,7 @@ using System.Windows;
 using System.Windows.Automation.Peers;
 using System.Windows.Automation.Provider;
 using System.Windows.Controls;
+using System.Windows.Documents;
 using System.Windows.Input;
 using System.Windows.Media;
 using System.Windows.Threading;
@@ -25,13 +26,19 @@ public partial class TemplateViewPanel : UserControl, IDisposable
 {
     private readonly MainViewModel _vm;
     private readonly List<Border> _fieldRowBorders = new();
+    private readonly List<(FrameField Field, TextBlock BadgeTb)> _dataFieldBadges = new();
     private readonly List<TemplateCardView> _templateCards = new();
     private readonly DispatcherTimer _pulseTimer;
+    private readonly DispatcherTimer _liveSyncDebounceTimer;
+    private readonly DispatcherTimer _benchDebounceTimer;
 
     private bool _syncingUi;
     private bool _selfNotifyingTemplates;
     private bool _selfSelectingTemplate;
     private bool _hasInitialRender;
+    private bool _liveSyncPending;
+    private bool _benchPending;
+    private string? _pendingSyncStatusOverride;
     private bool _disposed;
 
     private sealed class TemplateCardView
@@ -121,6 +128,35 @@ public partial class TemplateViewPanel : UserControl, IDisposable
         _pulseTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(950) };
         _pulseTimer.Tick += (_, _) => ClearPulse();
 
+        _liveSyncDebounceTimer = new DispatcherTimer(DispatcherPriority.Background)
+        {
+            Interval = TimeSpan.FromMilliseconds(60),
+        };
+        _benchDebounceTimer = new DispatcherTimer(DispatcherPriority.Background)
+        {
+            Interval = TimeSpan.FromMilliseconds(60),
+        };
+
+        _liveSyncDebounceTimer.Tick += (_, _) =>
+        {
+            _liveSyncDebounceTimer.Stop();
+            if (_disposed || !_liveSyncPending) return;
+            var status = _pendingSyncStatusOverride;
+            _liveSyncPending = false;
+            _benchPending = false;
+            _pendingSyncStatusOverride = null;
+            _benchDebounceTimer.Stop();
+            NotifyLiveSync(status);
+        };
+
+        _benchDebounceTimer.Tick += (_, _) =>
+        {
+            _benchDebounceTimer.Stop();
+            if (_disposed || !_benchPending) return;
+            _benchPending = false;
+            RenderTestBench();
+        };
+
         if (_vm.SelectedTemplate is null && _vm.Templates.Count > 0)
             SetSelectedTemplateSilently(_vm.Templates[0]);
 
@@ -140,8 +176,11 @@ public partial class TemplateViewPanel : UserControl, IDisposable
     public void Dispose()
     {
         if (_disposed) return;
+        FlushPendingSync();
         _disposed = true;
         _pulseTimer.Stop();
+        _liveSyncDebounceTimer.Stop();
+        _benchDebounceTimer.Stop();
         IsVisibleChanged -= OnPanelIsVisibleChanged;
         _vm.PropertyChanged -= OnVmPropertyChanged;
         _vm.TemplatesChanged -= OnVmTemplatesChanged;
@@ -166,6 +205,7 @@ public partial class TemplateViewPanel : UserControl, IDisposable
         }
         else if (e.NewValue is false)
         {
+            FlushPendingSync();
             // 切离模板页签时校验全部模板：全部合法则持久化并重建解析器；存在错误则显式红字告警，不静默跳过
             if (TryValidateTemplates(out var bad, out var err))
             {
@@ -242,6 +282,7 @@ public partial class TemplateViewPanel : UserControl, IDisposable
     private void SelectTemplateFromPanel(FrameTemplate t)
     {
         if (ReferenceEquals(_vm.SelectedTemplate, t)) return;
+        FlushPendingSync();
         SetSelectedTemplateSilently(t);
         RenderAll(resetTestInput: true);
     }
@@ -290,6 +331,7 @@ public partial class TemplateViewPanel : UserControl, IDisposable
 
     private void RenderAll(bool resetTestInput)
     {
+        CancelPendingSync();
         _openSubFieldAddIdx = -1;
         _editingSubFieldIdx = -1;
         SyncTemplateList(silentSwitchSync: true);
@@ -298,6 +340,8 @@ public partial class TemplateViewPanel : UserControl, IDisposable
         {
             StructStrip.Children.Clear();
             FieldsHost.Children.Clear();
+            _fieldRowBorders.Clear();
+            _dataFieldBadges.Clear();
             BenchSegsHost.Children.Clear();
             BenchValsHost.Children.Clear();
             return;
@@ -374,8 +418,62 @@ public partial class TemplateViewPanel : UserControl, IDisposable
         ChecksumScopeCombo.IsEnabled = ckSize > 0;
     }
 
+    private void CancelPendingSync()
+    {
+        _liveSyncDebounceTimer.Stop();
+        _benchDebounceTimer.Stop();
+        _liveSyncPending = false;
+        _benchPending = false;
+        _pendingSyncStatusOverride = null;
+    }
+
+    private void ScheduleLiveSync(string? statusOverride = null)
+    {
+        if (_disposed) return;
+        if (statusOverride is not null)
+            _pendingSyncStatusOverride = statusOverride;
+        _liveSyncPending = true;
+        _liveSyncDebounceTimer.Stop();
+        _liveSyncDebounceTimer.Start();
+    }
+
+    private void ScheduleTestBenchRender()
+    {
+        if (_disposed || _liveSyncPending) return;
+        _benchPending = true;
+        _benchDebounceTimer.Stop();
+        _benchDebounceTimer.Start();
+    }
+
+    private void FlushPendingSync()
+    {
+        _liveSyncDebounceTimer.Stop();
+        _benchDebounceTimer.Stop();
+        if (_disposed)
+        {
+            _liveSyncPending = false;
+            _benchPending = false;
+            _pendingSyncStatusOverride = null;
+            return;
+        }
+        if (_liveSyncPending)
+        {
+            var status = _pendingSyncStatusOverride;
+            _liveSyncPending = false;
+            _benchPending = false;
+            _pendingSyncStatusOverride = null;
+            NotifyLiveSync(status);
+        }
+        else if (_benchPending)
+        {
+            _benchPending = false;
+            RenderTestBench();
+        }
+    }
+
     private void NotifyLiveSync(string? statusOverride = null)
     {
+        CancelPendingSync();
         SyncTemplateList(silentSwitchSync: true);
         RenderStructureDiagram();
         RenderTestBench();
@@ -894,6 +992,7 @@ public partial class TemplateViewPanel : UserControl, IDisposable
     {
         FieldsHost.Children.Clear();
         _fieldRowBorders.Clear();
+        _dataFieldBadges.Clear();
         var t = Current;
         if (t is null) return;
 
@@ -1002,20 +1101,20 @@ public partial class TemplateViewPanel : UserControl, IDisposable
                 if (int.TryParse(txt.Trim(), out var v) && v is >= 1 and <= 4)
                 {
                     f.Size = v;
-                    NotifyLiveSync();
+                    ScheduleLiveSync();
                 }
             }));
 
             wrap.Children.Add(MakeInlineLabeledInput("固定匹配 HEX", f.MatchHex, 88, null, true, txt =>
             {
                 f.MatchHex = txt.Trim();
-                NotifyLiveSync();
+                ScheduleLiveSync();
             }, placeholder: "任意", hexMode: true));
 
             wrap.Children.Add(MakeInlineLabeledInput("标签", f.Label, 86, null, false, txt =>
             {
                 f.Label = txt.Trim();
-                NotifyLiveSync();
+                ScheduleLiveSync();
             }, placeholder: "可选"));
 
             return wrap;
@@ -1030,14 +1129,14 @@ public partial class TemplateViewPanel : UserControl, IDisposable
                 if (int.TryParse(txt.Trim(), out var v) && v is >= 1 and <= 4)
                 {
                     f.Size = v;
-                    NotifyLiveSync();
+                    ScheduleLiveSync();
                 }
             }));
 
             wrap.Children.Add(MakeInlineLabeledInput("匹配 HEX", f.MatchHex, 76, null, true, txt =>
             {
                 f.MatchHex = txt.Trim();
-                NotifyLiveSync();
+                ScheduleLiveSync();
             }, placeholder: "任意", hexMode: true));
 
             var hint = new TextBlock
@@ -1062,7 +1161,7 @@ public partial class TemplateViewPanel : UserControl, IDisposable
                 if (int.TryParse(txt.Trim(), out var v) && v is >= 1 and <= 4)
                 {
                     f.Size = v;
-                    NotifyLiveSync();
+                    ScheduleLiveSync();
                 }
             }));
 
@@ -1120,7 +1219,7 @@ public partial class TemplateViewPanel : UserControl, IDisposable
                 if (int.TryParse(txt.Trim(), out var v) && v is >= -64 and <= 64)
                 {
                     f.LengthOffset = v;
-                    NotifyLiveSync();
+                    ScheduleLiveSync();
                 }
             }));
 
@@ -1132,13 +1231,7 @@ public partial class TemplateViewPanel : UserControl, IDisposable
         var topWrap = new WrapPanel { VerticalAlignment = VerticalAlignment.Center };
 
         bool hasLength = t.Fields.Any(x => x.Kind == "length");
-        string badgeText = t.FramingMode switch
-        {
-            "fixed" => "按固定载荷长定界",
-            "footer" => string.IsNullOrWhiteSpace(t.Footer) ? "扫描至帧尾" : $"扫描至帧尾 ({t.Footer.Trim()})",
-            "timeout" => $"空闲 {t.TimeoutMs}ms 截断至校验前",
-            _ => hasLength ? "由长度域界定" : (f.ScanToFooter ? "扫描至帧尾" : "固定载荷长"),
-        };
+        string badgeText = FormatDataFramingBadgeText(t, f, hasLength);
 
         var badge = new Border
         {
@@ -1150,6 +1243,7 @@ public partial class TemplateViewPanel : UserControl, IDisposable
         var badgeTb = new TextBlock { Text = badgeText, FontSize = 11.5, FontWeight = FontWeights.Medium };
         badgeTb.SetResourceReference(TextBlock.ForegroundProperty, "TextBrush");
         badge.Child = badgeTb;
+        _dataFieldBadges.Add((f, badgeTb));
         topWrap.Children.Add(badge);
 
         if (t.FramingMode == "fixed" || (!hasLength && !f.ScanToFooter && t.FramingMode is not ("footer" or "timeout")))
@@ -1159,7 +1253,7 @@ public partial class TemplateViewPanel : UserControl, IDisposable
                 if (int.TryParse(txt.Trim(), out var v) && v is >= 0 and <= 4096)
                 {
                     f.DataFixedSize = v;
-                    NotifyLiveSync();
+                    ScheduleLiveSync();
                 }
             }));
         }
@@ -1243,7 +1337,7 @@ public partial class TemplateViewPanel : UserControl, IDisposable
         };
         var addSfStack = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
         var plusIco = new LineIcon { Data = TryFindResource("IcoPlus") as Geometry, Size = 10.5, Margin = new Thickness(0, 0, 4, 0) };
-        plusIco.SetResourceReference(Control.ForegroundProperty, "TextBrush");
+        plusIco.SetResourceReference(TextElement.ForegroundProperty, "TextBrush");
         addSfStack.Children.Add(plusIco);
         addSfStack.Children.Add(new TextBlock { Text = "解析字段", FontSize = 11 });
         addSfBtn.Content = addSfStack;
@@ -1267,6 +1361,28 @@ public partial class TemplateViewPanel : UserControl, IDisposable
             root.Children.Add(BuildAddSubFieldForm(t, f, _editingSubFieldIdx));
 
         return root;
+    }
+
+    private static string FormatDataFramingBadgeText(FrameTemplate t, FrameField f, bool hasLength) => t.FramingMode switch
+    {
+        "fixed" => "按固定载荷长定界",
+        "footer" => string.IsNullOrWhiteSpace(t.Footer) ? "扫描至帧尾" : $"扫描至帧尾 ({t.Footer.Trim()})",
+        "timeout" => $"空闲 {t.TimeoutMs}ms 截断至校验前",
+        _ => hasLength ? "由长度域界定" : (f.ScanToFooter ? "扫描至帧尾" : "固定载荷长"),
+    };
+
+    private void UpdateDataFieldBadgesInPlace()
+    {
+        var t = Current;
+        if (t is null || _dataFieldBadges.Count == 0) return;
+        bool hasLength = t.Fields.Any(x => x.Kind == "length");
+        for (var i = 0; i < _dataFieldBadges.Count; i++)
+        {
+            var (field, badgeTb) = _dataFieldBadges[i];
+            var txt = FormatDataFramingBadgeText(t, field, hasLength);
+            if (badgeTb.Text != txt)
+                badgeTb.Text = txt;
+        }
     }
 
     private Border BuildSubFieldChip(PayloadSubField sf, bool isEditing, Action onEdit, Action onRemove)
@@ -1663,6 +1779,7 @@ public partial class TemplateViewPanel : UserControl, IDisposable
 
     private void OnAddTemplate(object sender, RoutedEventArgs e)
     {
+        FlushPendingSync();
         var t = new FrameTemplate
         {
             Name = $"新协议 {_vm.Templates.Count + 1}",
@@ -1695,6 +1812,7 @@ public partial class TemplateViewPanel : UserControl, IDisposable
     private void OnDuplicateTemplate(object sender, RoutedEventArgs e)
     {
         if (Current is null) return;
+        FlushPendingSync();
         var json = JsonSerializer.Serialize(Current);
         var copy = JsonSerializer.Deserialize<FrameTemplate>(json);
         if (copy is null) return;
@@ -1710,6 +1828,7 @@ public partial class TemplateViewPanel : UserControl, IDisposable
     private void OnDeleteTemplate(object sender, RoutedEventArgs e)
     {
         if (Current is null) return;
+        FlushPendingSync();
         if (_vm.Templates.Count <= 1)
         {
             SetFooterStatus("至少需保留 1 套协议模板", isError: true);
@@ -1735,6 +1854,7 @@ public partial class TemplateViewPanel : UserControl, IDisposable
     private void EnableSwitch_Changed(object sender, RoutedEventArgs e)
     {
         if (_syncingUi || Current is null) return;
+        FlushPendingSync();
         Current.Enabled = EnableSwitch.IsChecked == true;
         _vm.SaveTemplates();
         _vm.RebuildParser();
@@ -1747,7 +1867,7 @@ public partial class TemplateViewPanel : UserControl, IDisposable
     {
         if (_syncingUi || Current is null) return;
         Current.Name = NameInput.Text;
-        NotifyLiveSync();
+        ScheduleLiveSync();
     }
 
     private void FormatSeg_SelectionChanged(object? sender, int index)
@@ -1838,7 +1958,7 @@ public partial class TemplateViewPanel : UserControl, IDisposable
     {
         if (_syncingUi || Current is null) return;
         Current.Header = HeaderInput.Text;
-        NotifyLiveSync();
+        ScheduleLiveSync();
     }
 
     private void Bound2Input_TextChanged(object sender, TextChangedEventArgs e)
@@ -1853,8 +1973,8 @@ public partial class TemplateViewPanel : UserControl, IDisposable
         {
             Current.Footer = Bound2Input.Text;
         }
-        RenderFields();
-        NotifyLiveSync();
+        UpdateDataFieldBadgesInPlace();
+        ScheduleLiveSync();
     }
 
     private void MaxLenInput_TextChanged(object sender, TextChangedEventArgs e)
@@ -1863,7 +1983,7 @@ public partial class TemplateViewPanel : UserControl, IDisposable
         if (int.TryParse(MaxLenInput.Text.Trim(), out var max) && max is >= 16 and <= 4096)
         {
             Current.MaxFrameLength = max;
-            NotifyLiveSync();
+            ScheduleLiveSync();
         }
     }
 
@@ -1900,12 +2020,13 @@ public partial class TemplateViewPanel : UserControl, IDisposable
     {
         if (_syncingUi || Current is null) return;
         Current.SampleHex = TestInput.Text;
-        RenderTestBench();
+        ScheduleTestBenchRender();
     }
 
     private void OnLoadSample(object sender, RoutedEventArgs e)
     {
         if (Current is null) return;
+        FlushPendingSync();
         var sample = SafeBuildSampleHex(Current);
         Current.SampleHex = sample;
         _syncingUi = true;
@@ -1916,10 +2037,14 @@ public partial class TemplateViewPanel : UserControl, IDisposable
     }
 
     private void OnBackToDebug(object sender, RoutedEventArgs e)
-        => WindowCoordinator.Instance.NavigateTo(AppWindowKind.Debug, AppWindowKind.Template);
+    {
+        FlushPendingSync();
+        WindowCoordinator.Instance.NavigateTo(AppWindowKind.Debug, AppWindowKind.Template);
+    }
 
     private void OnSaveAndBack(object sender, RoutedEventArgs e)
     {
+        FlushPendingSync();
         foreach (var t in _vm.Templates)
         {
             try

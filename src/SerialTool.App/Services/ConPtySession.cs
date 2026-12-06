@@ -1,5 +1,6 @@
 using System.IO;
 using System.Runtime.InteropServices;
+using Microsoft.Win32.SafeHandles;
 
 namespace SerialTool.App.Services;
 
@@ -95,7 +96,7 @@ public sealed class ConPtySession : SerialTool.Backends.IBusBackend
         out uint lpNumberOfBytesRead, IntPtr lpOverlapped);
 
     [DllImport("kernel32.dll", SetLastError = true)]
-    private static extern bool WriteFile(IntPtr hFile, byte[] lpBuffer, uint nNumberOfBytesToWrite,
+    private static extern bool WriteFile(IntPtr hFile, in byte lpBuffer, uint nNumberOfBytesToWrite,
         out uint lpNumberOfBytesWritten, IntPtr lpOverlapped);
 
     [DllImport("kernel32.dll", SetLastError = true)]
@@ -119,10 +120,19 @@ public sealed class ConPtySession : SerialTool.Backends.IBusBackend
 
     // ---------- 会话实现 ----------
 
+    private sealed class UnownedProcessWaitHandle : WaitHandle
+    {
+        public UnownedProcessWaitHandle(IntPtr processHandle)
+        {
+            SafeWaitHandle = new SafeWaitHandle(processHandle, ownsHandle: false);
+        }
+    }
+
     private IntPtr _hPC, _hInWrite, _hOutRead, _hProc, _hThread, _attrList, _heap;
     private IntPtr _hInRead, _hOutWrite; // 交给 ConPTY 的管道端（会话销毁时收）
     private Thread? _readThread;
-    private Thread? _exitWatchThread;
+    private UnownedProcessWaitHandle? _procWaitHandle;
+    private RegisteredWaitHandle? _exitWaitRegistration;
     private uint _readTid;              // 读线程 TID（Teardown 里 CancelSynchronousIo 用）
     private volatile bool _running;
     private int _tornDown;              // Close/Dispose 双调用只生效一次
@@ -213,29 +223,34 @@ public sealed class ConPtySession : SerialTool.Backends.IBusBackend
         _readThread.Start();
 
         // ConPTY 的 conhost.exe 在子 shell（pwsh/powershell/cmd）退出后仍会保活直至 ClosePseudoConsole，
-        // 单靠 ReadFile EOF 无法感知 shell 退出；显式等待子进程句柄即可在输入 exit 后毫秒级感知并释放 conhost
-        _exitWatchThread = new Thread(WatchProcessExit) { IsBackground = true, Name = "ConPtyWatch" };
-        _exitWatchThread.Start();
+        // 单靠 ReadFile EOF 无法感知 shell 退出；注册内核等待池监听子进程句柄，零专用线程栈开销
+        _procWaitHandle = new UnownedProcessWaitHandle(_hProc);
+        _exitWaitRegistration = ThreadPool.RegisterWaitForSingleObject(
+            _procWaitHandle,
+            OnProcessExited,
+            state: null,
+            millisecondsTimeOutInterval: -1,
+            executeOnlyOnce: true);
     }
 
-    private void WatchProcessExit()
+    private void OnProcessExited(object? state, bool timedOut)
     {
-        var proc = _hProc;
-        if (proc == IntPtr.Zero) return;
-        try
+        if (timedOut || !_running || Volatile.Read(ref _tornDown) != 0) return;
+        _ = System.Threading.Tasks.Task.Run(async () =>
         {
-            if (WaitForSingleObject(proc, INFINITE) != 0) return;
-            if (!_running || Volatile.Read(ref _tornDown) != 0) return;
-            // 给 ReadLoop 留出短暂窗口排空最后一批输出（如退出前打印的末尾行）
-            Thread.Sleep(60);
-            if (!_running || Volatile.Read(ref _tornDown) != 0) return;
-            NotifyNaturalExit();
-            System.Threading.Tasks.Task.Run(Teardown);
-        }
-        catch
-        {
-            // 进程句柄已被销毁时安全忽略
-        }
+            try
+            {
+                // 给 ReadLoop 留出短暂窗口排空最后一批输出（如退出前打印的末尾行）
+                await System.Threading.Tasks.Task.Delay(60).ConfigureAwait(false);
+                if (!_running || Volatile.Read(ref _tornDown) != 0) return;
+                NotifyNaturalExit();
+                Teardown();
+            }
+            catch
+            {
+                // 进程句柄已被销毁时安全忽略
+            }
+        });
     }
 
     private void NotifyNaturalExit()
@@ -255,9 +270,15 @@ public sealed class ConPtySession : SerialTool.Backends.IBusBackend
     public void Write(ReadOnlySpan<byte> data)
     {
         if (!_running) throw new InvalidOperationException("本地终端已关闭");
-        var buf = data.ToArray();
-        if (!WriteFile(_hInWrite, buf, (uint)buf.Length, out _, IntPtr.Zero))
-            throw new InvalidOperationException("写入本地终端失败");
+        if (data.IsEmpty) return;
+        var rem = data;
+        while (!rem.IsEmpty)
+        {
+            if (!WriteFile(_hInWrite, in MemoryMarshal.GetReference(rem), (uint)rem.Length, out var written, IntPtr.Zero)
+                || written == 0)
+                throw new InvalidOperationException("写入本地终端失败");
+            rem = rem[(int)written..];
+        }
     }
 
     /// <summary>关闭/释放：整套拆卸卸载到线程池——Win10 上 ClosePseudoConsole 存在死锁风险
@@ -300,6 +321,11 @@ public sealed class ConPtySession : SerialTool.Backends.IBusBackend
         // Close + Dispose 会接连入队两次，只生效一次
         if (Interlocked.Exchange(ref _tornDown, 1) == 1) return;
         _running = false;
+
+        _exitWaitRegistration?.Unregister(null);
+        _exitWaitRegistration = null;
+        _procWaitHandle?.Dispose();
+        _procWaitHandle = null;
 
         if (_hInWrite != IntPtr.Zero) CloseHandle(_hInWrite); // EOF → ConPTY 关闭 → shell 退出
         if (_hProc != IntPtr.Zero)
