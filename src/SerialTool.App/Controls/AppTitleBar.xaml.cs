@@ -3,6 +3,7 @@ using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
 using System.Windows.Media;
+using System.Windows.Shell;
 using SerialTool.App.Services;
 using SerialTool.App.ViewModels;
 
@@ -80,10 +81,10 @@ public partial class AppTitleBar : UserControl
 
         WinSwitcher.ItemsSource = new[]
         {
-            new SegmentItem("调试", TryFindResource("IcoDebug") as Geometry, "调试 · 收发与会话控制", "main"),
-            new SegmentItem("终端", TryFindResource("IcoTerminal") as Geometry, "终端 · SSH / Telnet / 本地 / RTT", "term"),
-            new SegmentItem("图表", TryFindResource("IcoWaveform") as Geometry, "图表 · 时序图与字段曲线", "chart"),
-            new SegmentItem("模板", TryFindResource("IcoTemplate") as Geometry, "模板 · 协议帧模板编辑器", "tpl"),
+            new SegmentItem("调试", TryFindResource("IcoDebug") as Geometry, "调试 · 收发与会话控制 (Alt+1)", "main"),
+            new SegmentItem("终端", TryFindResource("IcoTerminal") as Geometry, "终端 · SSH / Telnet / 本地 / RTT (Alt+2)", "term"),
+            new SegmentItem("图表", TryFindResource("IcoWaveform") as Geometry, "图表 · 时序图与字段曲线 (Alt+3)", "chart"),
+            new SegmentItem("模板", TryFindResource("IcoTemplate") as Geometry, "模板 · 协议帧模板编辑器 (Alt+4)", "tpl"),
         };
         WinSwitcher.OpenedMask = 0; // 单窗多视图模式：无多窗口蓝色圆点
         WinSwitcher.SelectedIndex = (int)WindowCoordinator.Instance.ActiveView;
@@ -199,6 +200,9 @@ public partial class AppTitleBar : UserControl
     private void TitleBar_MouseLeftButtonDown(object sender, MouseButtonEventArgs e)
     {
         if (_hostWindow is null) return;
+        // WindowChrome 已启用原生 CaptionHeight="44" 时由 Win32 接管标题栏拖拽 / 双击 / Aero Snap
+        if (WindowChrome.GetWindowChrome(_hostWindow)?.CaptionHeight > 0)
+            return;
         if (e.ClickCount == 2)
         {
             ToggleMaximize();
@@ -209,6 +213,54 @@ public partial class AppTitleBar : UserControl
             try { _hostWindow.DragMove(); } catch { }
         }
     }
+
+    private bool _maxNcHover;
+    private bool _maxNcPressed;
+
+    /// <summary>获取最大化按钮在屏幕物理像素坐标系下的矩形（供主窗 WM_NCHITTEST 返回 HTMAXBUTTON 触发 Win11 Snap Layouts）。</summary>
+    public bool TryGetMaxButtonScreenBounds(out Rect screenRect)
+    {
+        screenRect = Rect.Empty;
+        if (!IsLoaded || !MaxRestoreBtn.IsVisible || MaxRestoreBtn.ActualWidth <= 0 || MaxRestoreBtn.ActualHeight <= 0)
+            return false;
+        try
+        {
+            var tl = MaxRestoreBtn.PointToScreen(new Point(0, 0));
+            var br = MaxRestoreBtn.PointToScreen(new Point(MaxRestoreBtn.ActualWidth, MaxRestoreBtn.ActualHeight));
+            screenRect = new Rect(tl, br);
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    /// <summary>同步非客户区 HTMAXBUTTON 悬停/按压视觉反馈（因返回 HTMAXBUTTON 后 WPF 客户端 IsMouseOver 不触发）。</summary>
+    public void SetMaxButtonNcState(bool hovered, bool pressed)
+    {
+        if (_maxNcHover == hovered && _maxNcPressed == pressed) return;
+        _maxNcHover = hovered;
+        _maxNcPressed = pressed;
+        if (pressed)
+        {
+            MaxRestoreBtn.SetResourceReference(BackgroundProperty, "Fill2Brush");
+            MaxRestoreBtn.SetResourceReference(ForegroundProperty, "TextBrush");
+        }
+        else if (hovered)
+        {
+            MaxRestoreBtn.SetResourceReference(BackgroundProperty, "FillBrush");
+            MaxRestoreBtn.SetResourceReference(ForegroundProperty, "TextBrush");
+        }
+        else
+        {
+            MaxRestoreBtn.ClearValue(BackgroundProperty);
+            MaxRestoreBtn.ClearValue(ForegroundProperty);
+        }
+    }
+
+    /// <summary>供宿主主窗在 WM_NCLBUTTONUP(HTMAXBUTTON) 时切换最大化 / 还原。</summary>
+    public void ToggleMaximizeFromHost() => ToggleMaximize();
 
     private void ToggleMaximize()
     {

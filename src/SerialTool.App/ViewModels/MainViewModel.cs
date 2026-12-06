@@ -509,6 +509,18 @@ public partial class MainViewModel : ObservableObject, IDisposable
     [ObservableProperty]
     private bool _waveFollow = true;
 
+    /// <summary>字段曲线是否跟随最新（与时序图独立，互不干扰）。</summary>
+    [ObservableProperty]
+    private bool _fieldFollow = true;
+
+    /// <summary>时序图跟随视窗时长（秒，默认 0.1s = 100ms）。</summary>
+    [ObservableProperty]
+    private double _waveWindowSec = 0.1;
+
+    /// <summary>字段曲线跟随视窗时长（秒，默认 60s）。</summary>
+    [ObservableProperty]
+    private double _fieldWindowSec = 60.0;
+
     /// <summary>时序图手动解码波特率（默认 115200，可独立于主串口波特率以排查错配帧错误）。</summary>
     [ObservableProperty]
     private int _waveDecodeBaud = 115200;
@@ -2867,6 +2879,9 @@ public partial class MainViewModel : ObservableObject, IDisposable
         public bool ShowFramesPanel { get; set; } = true;
         public bool ShowWavePanel { get; set; }
         public bool WaveFollow { get; set; } = true;
+        public bool? FieldFollow { get; set; }
+        public double? WaveWindowSec { get; set; }
+        public double? FieldWindowSec { get; set; }
         public int? WaveDecodeBaud { get; set; }
         public bool? WaveHexMode { get; set; }
         public string? TxColor { get; set; }
@@ -2993,6 +3008,12 @@ public partial class MainViewModel : ObservableObject, IDisposable
                     ShowWavePanel = s.ShowWavePanel;
                     ShowTerminalPanel = s.ShowTerminalPanel;
                     WaveFollow = s.WaveFollow;
+                    if (s.FieldFollow.HasValue)
+                        FieldFollow = s.FieldFollow.Value;
+                    if (s.WaveWindowSec is >= 0.005 and <= 60.0)
+                        WaveWindowSec = s.WaveWindowSec.Value;
+                    if (s.FieldWindowSec is >= 1.0 and <= 3600.0)
+                        FieldWindowSec = s.FieldWindowSec.Value;
                     if (s.WaveDecodeBaud is >= MinCustomBaud and <= MaxCustomBaud)
                         WaveDecodeBaud = s.WaveDecodeBaud.Value;
                     if (s.WaveHexMode.HasValue)
@@ -3150,6 +3171,9 @@ public partial class MainViewModel : ObservableObject, IDisposable
                 ShowFramesPanel = ShowFramesPanel,
                 ShowWavePanel = ShowWavePanel,
                 WaveFollow = WaveFollow,
+                FieldFollow = FieldFollow,
+                WaveWindowSec = WaveWindowSec,
+                FieldWindowSec = FieldWindowSec,
                 WaveDecodeBaud = WaveDecodeBaud,
                 WaveHexMode = WaveHexMode,
                 TxColor = TxColorHex,
@@ -3347,6 +3371,22 @@ public partial class MainViewModel : ObservableObject, IDisposable
     }
 
     partial void OnWaveFollowChanged(bool value) => SaveUiSettings();
+
+    partial void OnFieldFollowChanged(bool value) => SaveUiSettings();
+
+    partial void OnWaveWindowSecChanged(double value)
+    {
+        if (value is < 0.005 or > 60.0) return;
+        SaveUiSettings();
+        WaveRendered?.Invoke(this, EventArgs.Empty);
+    }
+
+    partial void OnFieldWindowSecChanged(double value)
+    {
+        if (value is < 1.0 or > 3600.0) return;
+        SaveUiSettings();
+        FieldPlotsRendered?.Invoke(this, EventArgs.Empty);
+    }
 
     partial void OnWaveDecodeBaudChanged(int value)
     {

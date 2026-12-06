@@ -49,12 +49,16 @@ public partial class InlineBaudComboBox : UserControl
 
     private bool _syncing;
     private bool _hovered;
+    private int _kbdHighlightIdx = -1;
+    private long _popupClosedTick;
 
     public InlineBaudComboBox()
     {
         InitializeComponent();
         BuildPresetRows();
         SyncDisplay();
+        GotKeyboardFocus += (_, _) => UpdateTriggerBorder();
+        LostKeyboardFocus += (_, _) => UpdateTriggerBorder();
     }
 
     private static void OnBaudValueChanged(DependencyObject d, DependencyPropertyChangedEventArgs e)
@@ -113,7 +117,7 @@ public partial class InlineBaudComboBox : UserControl
 
         ChevRot.Angle = 0;
         TriggerBd.BorderThickness = new Thickness(1);
-        if (_hovered)
+        if (_hovered || IsKeyboardFocused)
         {
             TriggerBd.SetResourceReference(Border.BorderBrushProperty, "AccentBrush");
             Chevron.SetResourceReference(ForegroundProperty, "TextBrush");
@@ -191,16 +195,24 @@ public partial class InlineBaudComboBox : UserControl
 
     private void RefreshPresetHighlights()
     {
-        foreach (var child in PresetList.Children)
+        for (var i = 0; i < PresetList.Children.Count; i++)
         {
-            if (child is not Border row || row.Tag is not ValueTuple<int, TextBlock, LineIcon> tag) continue;
+            if (PresetList.Children[i] is not Border row || row.Tag is not ValueTuple<int, TextBlock, LineIcon> tag) continue;
             var active = tag.Item1 == BaudValue;
+            var kbdHot = _kbdHighlightIdx == i;
             if (active)
             {
                 row.SetResourceReference(Border.BackgroundProperty, "TintBgBrush");
                 tag.Item2.SetResourceReference(TextBlock.ForegroundProperty, "TintTextBrush");
                 tag.Item2.FontWeight = FontWeights.SemiBold;
                 tag.Item3.Visibility = Visibility.Visible;
+            }
+            else if (kbdHot)
+            {
+                row.SetResourceReference(Border.BackgroundProperty, "FillBrush");
+                tag.Item2.SetResourceReference(TextBlock.ForegroundProperty, "TextBrush");
+                tag.Item2.FontWeight = FontWeights.Medium;
+                tag.Item3.Visibility = Visibility.Collapsed;
             }
             else
             {
@@ -259,18 +271,86 @@ public partial class InlineBaudComboBox : UserControl
     private void Trigger_Click(object sender, MouseButtonEventArgs e)
     {
         e.Handled = true;
-        MenuPopup.IsOpen = !MenuPopup.IsOpen;
+        if (MenuPopup.IsOpen)
+        {
+            MenuPopup.IsOpen = false;
+            return;
+        }
+        // StaysOpen=False 在按下触发器瞬间刚收起弹层时，防止再点立即重弹
+        if (Environment.TickCount64 - _popupClosedTick < 180)
+            return;
+        MenuPopup.IsOpen = true;
     }
 
     private void MenuPopup_Opened(object? sender, EventArgs e)
     {
         ErrorHint.Visibility = Visibility.Collapsed;
         CustomInput.Text = Presets.Contains(BaudValue) ? "" : BaudValue.ToString();
+        _kbdHighlightIdx = Array.IndexOf(Presets, BaudValue);
         RefreshPresetHighlights();
         UpdateTriggerBorder();
     }
 
-    private void MenuPopup_Closed(object? sender, EventArgs e) => UpdateTriggerBorder();
+    private void MenuPopup_Closed(object? sender, EventArgs e)
+    {
+        _popupClosedTick = Environment.TickCount64;
+        _kbdHighlightIdx = -1;
+        UpdateTriggerBorder();
+    }
+
+    private void UserControl_PreviewKeyDown(object sender, KeyEventArgs e)
+    {
+        // 当焦点在自定义输入框内时交由 CustomInput_PreviewKeyDown 处理
+        if (CustomInput.IsKeyboardFocusWithin) return;
+
+        if (!MenuPopup.IsOpen)
+        {
+            if (e.Key is Key.Enter or Key.Space or Key.Down or Key.Up or Key.F4)
+            {
+                e.Handled = true;
+                MenuPopup.IsOpen = true;
+                return;
+            }
+            if ((e.Key >= Key.D0 && e.Key <= Key.D9) || (e.Key >= Key.NumPad0 && e.Key <= Key.NumPad9))
+            {
+                MenuPopup.IsOpen = true;
+                Dispatcher.BeginInvoke(() =>
+                {
+                    CustomInput.Focus();
+                    CustomInput.SelectAll();
+                }, System.Windows.Threading.DispatcherPriority.Input);
+            }
+            return;
+        }
+
+        switch (e.Key)
+        {
+            case Key.Escape:
+                e.Handled = true;
+                MenuPopup.IsOpen = false;
+                Focus();
+                break;
+            case Key.Down:
+                e.Handled = true;
+                _kbdHighlightIdx = _kbdHighlightIdx < 0 ? 0 : Math.Min(Presets.Length - 1, _kbdHighlightIdx + 1);
+                RefreshPresetHighlights();
+                break;
+            case Key.Up:
+                e.Handled = true;
+                _kbdHighlightIdx = _kbdHighlightIdx < 0 ? Presets.Length - 1 : Math.Max(0, _kbdHighlightIdx - 1);
+                RefreshPresetHighlights();
+                break;
+            case Key.Enter:
+            case Key.Space:
+                e.Handled = true;
+                if (_kbdHighlightIdx >= 0 && _kbdHighlightIdx < Presets.Length)
+                    CommitBaud(Presets[_kbdHighlightIdx]);
+                else
+                    MenuPopup.IsOpen = false;
+                Focus();
+                break;
+        }
+    }
 
     private void ApplyCustom_Click(object sender, RoutedEventArgs e) => TryCommitCustom();
 
@@ -280,11 +360,13 @@ public partial class InlineBaudComboBox : UserControl
         {
             e.Handled = true;
             TryCommitCustom();
+            Focus();
         }
         else if (e.Key == Key.Escape)
         {
             e.Handled = true;
             MenuPopup.IsOpen = false;
+            Focus();
         }
     }
 

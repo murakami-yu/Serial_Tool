@@ -73,6 +73,37 @@
     <FontFamily x:Key="MonoFont">Cascadia Mono, Consolas, Courier New</FontFamily>
     <sys:Double x:Key="UiFontSize">13</sys:Double>
 
+    <!-- 柔和主题色键盘聚焦环（仅键盘 Tab/方向键聚焦时出现，鼠标点击零视觉干扰） -->
+    <Style x:Key="SoftFocusVisual">
+        <Setter Property="Control.Template">
+            <Setter.Value>
+                <ControlTemplate>
+                    <Border Margin="-2"
+                            CornerRadius="10"
+                            BorderBrush="{DynamicResource AccentBrush}"
+                            BorderThickness="1.75"
+                            Opacity="0.72"
+                            SnapsToDevicePixels="True"/>
+                </ControlTemplate>
+            </Setter.Value>
+        </Setter>
+    </Style>
+
+    <Style x:Key="PillFocusVisual">
+        <Setter Property="Control.Template">
+            <Setter.Value>
+                <ControlTemplate>
+                    <Border Margin="-2"
+                            CornerRadius="14"
+                            BorderBrush="{DynamicResource AccentBrush}"
+                            BorderThickness="1.75"
+                            Opacity="0.72"
+                            SnapsToDevicePixels="True"/>
+                </ControlTemplate>
+            </Setter.Value>
+        </Setter>
+    </Style>
+
     <!-- 透明点击层模板（供 ComboBox 使用） -->
     <ControlTemplate x:Key="TransparentToggle" TargetType="ToggleButton">
         <Border Background="Transparent"/>
@@ -125,7 +156,7 @@
         <Setter Property="MinWidth" Value="56"/>
         <Setter Property="MinHeight" Value="28"/>
         <Setter Property="Cursor" Value="Hand"/>
-        <Setter Property="FocusVisualStyle" Value="{x:Null}"/>
+        <Setter Property="FocusVisualStyle" Value="{StaticResource SoftFocusVisual}"/>
         <Setter Property="ctl:UiProps.CornerRadius" Value="9"/>
         <Setter Property="Template">
             <Setter.Value>
@@ -168,7 +199,7 @@
         <Setter Property="Padding" Value="14,0"/>
         <Setter Property="MinHeight" Value="30"/>
         <Setter Property="Cursor" Value="Hand"/>
-        <Setter Property="FocusVisualStyle" Value="{x:Null}"/>
+        <Setter Property="FocusVisualStyle" Value="{StaticResource SoftFocusVisual}"/>
         <Setter Property="ctl:UiProps.CornerRadius" Value="9"/>
         <Setter Property="Template">
             <Setter.Value>
@@ -213,7 +244,7 @@
         <Setter Property="Padding" Value="12,0"/>
         <Setter Property="MinHeight" Value="28"/>
         <Setter Property="Cursor" Value="Hand"/>
-        <Setter Property="FocusVisualStyle" Value="{x:Null}"/>
+        <Setter Property="FocusVisualStyle" Value="{StaticResource SoftFocusVisual}"/>
         <Setter Property="ctl:UiProps.CornerRadius" Value="9"/>
         <Setter Property="Template">
             <Setter.Value>
@@ -254,7 +285,7 @@
         <Setter Property="MinWidth" Value="0"/>
         <Setter Property="MinHeight" Value="29"/>
         <Setter Property="Cursor" Value="Hand"/>
-        <Setter Property="FocusVisualStyle" Value="{x:Null}"/>
+        <Setter Property="FocusVisualStyle" Value="{StaticResource SoftFocusVisual}"/>
         <Setter Property="ctl:UiProps.CornerRadius" Value="9"/>
         <Setter Property="Template">
             <Setter.Value>
@@ -293,7 +324,7 @@
         <Setter Property="MinWidth" Value="0"/>
         <Setter Property="MinHeight" Value="26"/>
         <Setter Property="Cursor" Value="Hand"/>
-        <Setter Property="FocusVisualStyle" Value="{x:Null}"/>
+        <Setter Property="FocusVisualStyle" Value="{StaticResource SoftFocusVisual}"/>
         <Setter Property="ctl:UiProps.CornerRadius" Value="8"/>
         <Setter Property="Template">
             <Setter.Value>
@@ -335,7 +366,7 @@
         <Setter Property="Foreground" Value="{DynamicResource MutedBrush}"/>
         <Setter Property="BorderThickness" Value="0"/>
         <Setter Property="Cursor" Value="Hand"/>
-        <Setter Property="FocusVisualStyle" Value="{x:Null}"/>
+        <Setter Property="FocusVisualStyle" Value="{StaticResource SoftFocusVisual}"/>
         <Setter Property="ctl:UiProps.CornerRadius" Value="8"/>
         <Setter Property="ctl:UiProps.IconSize" Value="16"/>
         <Setter Property="Template">
@@ -389,7 +420,7 @@
         <Setter Property="FontSize" Value="12"/>
         <Setter Property="FontWeight" Value="Medium"/>
         <Setter Property="Cursor" Value="Hand"/>
-        <Setter Property="FocusVisualStyle" Value="{x:Null}"/>
+        <Setter Property="FocusVisualStyle" Value="{StaticResource PillFocusVisual}"/>
         <Setter Property="Template">
             <Setter.Value>
                 <ControlTemplate TargetType="Button">
@@ -434,7 +465,7 @@
         <Setter Property="Padding" Value="10,0"/>
         <Setter Property="FontSize" Value="12"/>
         <Setter Property="Cursor" Value="Hand"/>
-        <Setter Property="FocusVisualStyle" Value="{x:Null}"/>
+        <Setter Property="FocusVisualStyle" Value="{StaticResource PillFocusVisual}"/>
         <Setter Property="Template">
             <Setter.Value>
                 <ControlTemplate TargetType="Button">
@@ -473,7 +504,7 @@
         <Setter Property="BorderBrush" Value="{DynamicResource ControlBorderBrush}"/>
         <Setter Property="BorderThickness" Value="1"/>
         <Setter Property="Cursor" Value="Hand"/>
-        <Setter Property="FocusVisualStyle" Value="{x:Null}"/>
+        <Setter Property="FocusVisualStyle" Value="{StaticResource PillFocusVisual}"/>
         <Setter Property="ctl:UiProps.IconSize" Value="14"/>
         <Setter Property="Template">
             <Setter.Value>
@@ -523,7 +554,7 @@
         <Setter Property="Foreground" Value="{DynamicResource AccentFgBrush}"/>
         <Setter Property="BorderThickness" Value="0"/>
         <Setter Property="Cursor" Value="Hand"/>
-        <Setter Property="FocusVisualStyle" Value="{x:Null}"/>
+        <Setter Property="FocusVisualStyle" Value="{StaticResource PillFocusVisual}"/>
         <Setter Property="ctl:UiProps.IconData" Value="{StaticResource IcoPaperPlane}"/>
         <Setter Property="ctl:UiProps.IconSize" Value="15"/>
         <Setter Property="Template">
@@ -575,7 +606,7 @@
         <Setter Property="BorderBrush" Value="Transparent"/>
         <Setter Property="BorderThickness" Value="1"/>
         <Setter Property="Cursor" Value="Hand"/>
-        <Setter Property="FocusVisualStyle" Value="{x:Null}"/>
+        <Setter Property="FocusVisualStyle" Value="{StaticResource SoftFocusVisual}"/>
         <Setter Property="Template">
             <Setter.Value>
                 <ControlTemplate TargetType="Button">
@@ -798,7 +829,7 @@
         <Setter Property="MinHeight" Value="30"/>
         <Setter Property="MaxDropDownHeight" Value="320"/>
         <Setter Property="Cursor" Value="Hand"/>
-        <Setter Property="FocusVisualStyle" Value="{x:Null}"/>
+        <Setter Property="FocusVisualStyle" Value="{StaticResource SoftFocusVisual}"/>
         <Setter Property="ctl:UiProps.CornerRadius" Value="9"/>
         <Setter Property="Template">
             <Setter.Value>
@@ -972,7 +1003,7 @@
         <Setter Property="Foreground" Value="{DynamicResource TextBrush}"/>
         <Setter Property="MinHeight" Value="24"/>
         <Setter Property="Cursor" Value="Hand"/>
-        <Setter Property="FocusVisualStyle" Value="{x:Null}"/>
+        <Setter Property="FocusVisualStyle" Value="{StaticResource SoftFocusVisual}"/>
         <Setter Property="Template">
             <Setter.Value>
                 <ControlTemplate TargetType="CheckBox">
@@ -1033,7 +1064,7 @@
     <Style x:Key="ToggleSwitchStyle" TargetType="CheckBox">
         <Setter Property="Foreground" Value="{DynamicResource TextBrush}"/>
         <Setter Property="Cursor" Value="Hand"/>
-        <Setter Property="FocusVisualStyle" Value="{x:Null}"/>
+        <Setter Property="FocusVisualStyle" Value="{StaticResource PillFocusVisual}"/>
         <Setter Property="VerticalAlignment" Value="Center"/>
         <Setter Property="Template">
             <Setter.Value>
@@ -1118,7 +1149,7 @@
     <Style x:Key="ToggleSwitchXsStyle" TargetType="CheckBox">
         <Setter Property="Foreground" Value="{DynamicResource TextBrush}"/>
         <Setter Property="Cursor" Value="Hand"/>
-        <Setter Property="FocusVisualStyle" Value="{x:Null}"/>
+        <Setter Property="FocusVisualStyle" Value="{StaticResource PillFocusVisual}"/>
         <Setter Property="VerticalAlignment" Value="Center"/>
         <Setter Property="Template">
             <Setter.Value>

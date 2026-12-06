@@ -2,7 +2,10 @@
              xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
              xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
              xmlns:ctl="clr-namespace:SerialTool.App.Controls"
-             Focusable="False">
+             Focusable="True"
+             IsTabStop="True"
+             FocusVisualStyle="{DynamicResource SoftFocusVisual}"
+             PreviewKeyDown="UserControl_PreviewKeyDown">
     <!-- Style A 波特率自定义下拉框：仅 6 档常用预设 + 下拉底部内联自定义输入（零弹窗） -->
     <Grid>
         <Border x:Name="TriggerBd"

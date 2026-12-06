@@ -1,7 +1,9 @@
+using System.Runtime.InteropServices;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Controls.Primitives;
 using System.Windows.Input;
+using System.Windows.Interop;
 using System.Windows.Media;
 using SerialTool.App.Services;
 
@@ -21,6 +23,28 @@ public partial class QuickColorPopover : UserControl
     private Action<string>? _onColorChanged;
     private Action? _onClosed;
     private FrameworkElement? _alignRightOf;
+    private FrameworkElement? _lastAnchor;
+    private long _closedTick;
+
+    private const uint MONITOR_DEFAULTTONEAREST = 0x00000002;
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct RECT { public int Left, Top, Right, Bottom; }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct MONITORINFO
+    {
+        public int cbSize;
+        public RECT rcMonitor;
+        public RECT rcWork;
+        public uint dwFlags;
+    }
+
+    [DllImport("user32.dll")]
+    private static extern IntPtr MonitorFromWindow(IntPtr hwnd, uint dwFlags);
+
+    [DllImport("user32.dll")]
+    private static extern bool GetMonitorInfo(IntPtr hMonitor, ref MONITORINFO lpmi);
 
     public bool IsOpen => HostPopup.IsOpen;
 
@@ -33,8 +57,9 @@ public partial class QuickColorPopover : UserControl
         HueArea.SizeChanged += (_, _) => UpdateHsvThumbs();
     }
 
-    /// <summary>打开快捷取色浮层；若传入 alignRightOf（如左侧栏容器），自动在其右侧 10px 处贴边防裁切展开。</summary>
-    public void Open(
+    /// <summary>打开快捷取色浮层（同锚点再次点击自动收起并防 StaysOpen 重弹；多屏按当前显示器工作区钳制）。
+    /// 返回 true 表示实际打开，false 表示本次点击执行了关闭或防重弹忽略。</summary>
+    public bool Open(
         FrameworkElement anchor,
         string title,
         string currentHex,
@@ -43,11 +68,20 @@ public partial class QuickColorPopover : UserControl
         Action? onClosed = null,
         FrameworkElement? alignRightOf = null)
     {
+        if (HostPopup.IsOpen && ReferenceEquals(_lastAnchor, anchor))
+        {
+            HostPopup.IsOpen = false;
+            return false;
+        }
+        if (ReferenceEquals(_lastAnchor, anchor) && Environment.TickCount64 - _closedTick < 180)
+            return false;
+
         TitleText.Text = title;
         _defaultHex = defaultHex;
         _onColorChanged = onColorChanged;
         _onClosed = onClosed;
         _alignRightOf = alignRightOf;
+        _lastAnchor = anchor;
 
         var c = Appearance.Instance.ResolveOpaqueColor(currentHex);
         LoadColorIntoUi(c, emit: false);
@@ -55,6 +89,7 @@ public partial class QuickColorPopover : UserControl
         HostPopup.PlacementTarget = anchor;
         HostPopup.IsOpen = true;
         Dispatcher.BeginInvoke(UpdateHsvThumbs, System.Windows.Threading.DispatcherPriority.Loaded);
+        return true;
     }
 
     public void Close() => HostPopup.IsOpen = false;
@@ -88,12 +123,15 @@ public partial class QuickColorPopover : UserControl
             double ax = anchorScreen.X / dpiX;
             double ay = anchorScreen.Y / dpiY;
 
-            var work = SystemParameters.WorkArea;
+            // 通过 Win32 MonitorFromWindow 获取宿主所在当前显示器工作区（彻底修复副屏瞬移回主屏问题）
+            var work = GetAnchorMonitorWorkAreaDip(anchor, dpiX, dpiY);
             double popX = ax + desiredX;
             double popY = ay + desiredY;
 
             if (popX + popupSize.Width > work.Right - 10)
                 popX = Math.Max(work.Left + 10, ax - popupSize.Width - 10);
+            if (popX < work.Left + 10)
+                popX = work.Left + 10;
             if (popY + popupSize.Height > work.Bottom - 10)
                 popY = work.Bottom - 10 - popupSize.Height;
             if (popY < work.Top + 10)
@@ -109,6 +147,34 @@ public partial class QuickColorPopover : UserControl
             new CustomPopupPlacement(new Point(desiredX, desiredY), PopupPrimaryAxis.Vertical),
             new CustomPopupPlacement(new Point(0, targetSize.Height + 6), PopupPrimaryAxis.Horizontal)
         };
+    }
+
+    private static Rect GetAnchorMonitorWorkAreaDip(FrameworkElement anchor, double dpiX, double dpiY)
+    {
+        try
+        {
+            var win = Window.GetWindow(anchor);
+            var hwnd = win is not null ? new WindowInteropHelper(win).Handle : IntPtr.Zero;
+            if (hwnd != IntPtr.Zero)
+            {
+                var hMon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+                if (hMon != IntPtr.Zero)
+                {
+                    var mi = new MONITORINFO { cbSize = Marshal.SizeOf<MONITORINFO>() };
+                    if (GetMonitorInfo(hMon, ref mi))
+                    {
+                        var r = mi.rcWork;
+                        return new Rect(
+                            r.Left / dpiX,
+                            r.Top / dpiY,
+                            Math.Max(1, (r.Right - r.Left) / dpiX),
+                            Math.Max(1, (r.Bottom - r.Top) / dpiY));
+                    }
+                }
+            }
+        }
+        catch { }
+        return SystemParameters.WorkArea;
     }
 
     private void BuildQuickSwatches()
@@ -326,6 +392,7 @@ public partial class QuickColorPopover : UserControl
 
     private void HostPopup_Closed(object? sender, EventArgs e)
     {
+        _closedTick = Environment.TickCount64;
         _draggingSv = false;
         _draggingHue = false;
         FinishLivePreview();

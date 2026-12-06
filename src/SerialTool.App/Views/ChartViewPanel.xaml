@@ -19,7 +19,7 @@
             <Setter Property="BorderThickness" Value="0"/>
             <Setter Property="FontWeight" Value="Medium"/>
             <Setter Property="Cursor" Value="Hand"/>
-            <Setter Property="FocusVisualStyle" Value="{x:Null}"/>
+            <Setter Property="FocusVisualStyle" Value="{StaticResource SoftFocusVisual}"/>
             <Setter Property="Template">
                 <Setter.Value>
                     <ControlTemplate TargetType="Button">
@@ -61,7 +61,7 @@
             <Setter Property="Foreground" Value="{DynamicResource TextBrush}"/>
             <Setter Property="FontWeight" Value="Medium"/>
             <Setter Property="Cursor" Value="Hand"/>
-            <Setter Property="FocusVisualStyle" Value="{x:Null}"/>
+            <Setter Property="FocusVisualStyle" Value="{StaticResource PillFocusVisual}"/>
             <Setter Property="VerticalAlignment" Value="Center"/>
             <Setter Property="Template">
                 <Setter.Value>
@@ -118,7 +118,7 @@
             <Setter Property="FontSize" Value="12"/>
             <Setter Property="FontWeight" Value="Medium"/>
             <Setter Property="Cursor" Value="Hand"/>
-            <Setter Property="FocusVisualStyle" Value="{x:Null}"/>
+            <Setter Property="FocusVisualStyle" Value="{StaticResource SoftFocusVisual}"/>
             <Setter Property="Template">
                 <Setter.Value>
                     <ControlTemplate TargetType="Button">
@@ -227,7 +227,7 @@
             <Setter Property="MinHeight" Value="0"/>
             <Setter Property="Padding" Value="0"/>
             <Setter Property="Cursor" Value="Hand"/>
-            <Setter Property="FocusVisualStyle" Value="{x:Null}"/>
+            <Setter Property="FocusVisualStyle" Value="{StaticResource PillFocusVisual}"/>
             <Setter Property="Template">
                 <Setter.Value>
                     <ControlTemplate TargetType="Button">
@@ -502,13 +502,23 @@
                             <WrapPanel Orientation="Horizontal" VerticalAlignment="Center">
                                 <CheckBox Style="{StaticResource FollowChipStyle}"
                                           IsChecked="{Binding WaveFollow, Mode=TwoWay}"
-                                          Margin="0,2,8,2"
-                                          ToolTip="锁定最近 100 ms 并随新数据滚动；手动缩放 / 平移时自动取消">
+                                          Margin="0,2,6,2"
+                                          ToolTip="按右侧视窗时长实时跟随最新波形；手动缩放 / 平移时自动取消（与字段曲线独立）">
                                     <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
                                         <ctl:LineIcon Data="{StaticResource IcoFollow}" Size="13" Margin="0,0,5,0"/>
                                         <TextBlock Text="跟随最新" VerticalAlignment="Center"/>
                                     </StackPanel>
                                 </CheckBox>
+
+                                <!-- 可调跟随视窗时长 -->
+                                <ComboBox x:Name="WaveWindowCombo"
+                                          Width="82" MinHeight="28" Height="28"
+                                          Margin="0,2,8,2"
+                                          ctl:UiProps.CornerRadius="9"
+                                          FontSize="12"
+                                          VerticalAlignment="Center"
+                                          SelectionChanged="WaveWindowCombo_SelectionChanged"
+                                          ToolTip="设置时序图「跟随最新」的默认时间视窗宽度"/>
 
                                 <!-- 紧凑缩放胶囊组 -->
                                 <Border CornerRadius="9"
@@ -556,6 +566,34 @@
                                     </StackPanel>
                                 </Button>
 
+                                <!-- 导出 CSV / PNG 紧凑胶囊组 -->
+                                <Border CornerRadius="9"
+                                        Background="{DynamicResource SegBgBrush}"
+                                        BorderBrush="{DynamicResource SeparatorBrush}"
+                                        BorderThickness="0.5"
+                                        Padding="2"
+                                        Margin="6,2,0,2"
+                                        VerticalAlignment="Center"
+                                        SnapsToDevicePixels="True">
+                                    <StackPanel Orientation="Horizontal">
+                                        <Button Style="{StaticResource ZoomGroupButtonStyle}"
+                                                Padding="7,0"
+                                                Click="WaveExportCsv_Click"
+                                                ToolTip="导出时序图解码字节流为 CSV 文件（UTF-8 BOM，Excel 直开）">
+                                            <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                                <ctl:LineIcon Data="{StaticResource IcoExport}" Size="11.5" Margin="0,0,4,0"/>
+                                                <TextBlock Text="CSV" VerticalAlignment="Center"/>
+                                            </StackPanel>
+                                        </Button>
+                                        <Button Style="{StaticResource ZoomGroupButtonStyle}"
+                                                Padding="7,0" Margin="2,0,0,0"
+                                                Click="WaveExportPng_Click"
+                                                ToolTip="导出当前时序图画布为高清 PNG 图片">
+                                            <TextBlock Text="PNG" VerticalAlignment="Center"/>
+                                        </Button>
+                                    </StackPanel>
+                                </Border>
+
                                 <!-- 分隔线 -->
                                 <Border Width="1" Height="18"
                                         Background="{DynamicResource SeparatorBrush}"
@@ -592,7 +630,7 @@
                                             Visibility="{Binding WaveBaudDiffersFromMain, Converter={StaticResource BoolToVis}}"
                                             Command="{Binding SyncWaveBaudToMainCommand}"
                                             Click="WaveRedecode_Click"
-                                            ToolTip="同步为主窗口当前串口波特率"/>
+                                            ToolTip="同步为调试视图当前串口波特率"/>
                                 </StackPanel>
 
                                 <!-- 分隔线 -->
@@ -634,8 +672,8 @@
                         </DockPanel>
                     </Border>
 
-                    <!-- ScottPlot 时序图画布 -->
-                    <Grid Grid.Row="1" MinHeight="200" Background="Transparent" ClipToBounds="True">
+                    <!-- ScottPlot 时序图画布 + 零重绘 WPF 十字游标悬停读数层（含 Shift+点击 Δt 测量） -->
+                    <Grid x:Name="WavePlotHost" Grid.Row="1" MinHeight="200" Background="Transparent" ClipToBounds="True">
                         <sp:WpfPlot x:Name="WavePlot"
                                     Background="Transparent"
                                     PreviewMouseWheel="WavePlot_PreviewMouseWheel"
@@ -643,7 +681,43 @@
                                     PreviewMouseMove="WavePlot_PreviewMouseMove"
                                     PreviewMouseLeftButtonUp="WavePlot_PreviewMouseUp"
                                     PreviewMouseRightButtonDown="WavePlot_PreviewMouseRightButtonDown"
-                                    PreviewMouseRightButtonUp="WavePlot_PreviewMouseUp"/>
+                                    PreviewMouseRightButtonUp="WavePlot_PreviewMouseUp"
+                                    MouseLeave="WavePlot_MouseLeave"/>
+
+                        <Canvas x:Name="WaveCrosshairCanvas" IsHitTestVisible="False" ClipToBounds="True">
+                            <Line x:Name="WaveAnchorLine"
+                                  Stroke="{DynamicResource AccentBrush}"
+                                  StrokeThickness="1.25"
+                                  StrokeDashArray="4,3"
+                                  Opacity="0.88"
+                                  Visibility="Collapsed"/>
+                            <Line x:Name="WaveVLine"
+                                  Stroke="{DynamicResource MutedBrush}"
+                                  StrokeThickness="1"
+                                  StrokeDashArray="3,3"
+                                  Opacity="0.72"
+                                  Visibility="Collapsed"/>
+                            <Line x:Name="WaveHLine"
+                                  Stroke="{DynamicResource MutedBrush}"
+                                  StrokeThickness="1"
+                                  StrokeDashArray="3,3"
+                                  Opacity="0.45"
+                                  Visibility="Collapsed"/>
+                            <Border x:Name="WaveReadoutCard"
+                                    CornerRadius="9"
+                                    Padding="9,6"
+                                    Background="{DynamicResource PopBgBrush}"
+                                    BorderBrush="{DynamicResource ControlBorderBrush}"
+                                    BorderThickness="1"
+                                    Opacity="0.96"
+                                    Visibility="Collapsed"
+                                    SnapsToDevicePixels="True">
+                                <Border.Effect>
+                                    <DropShadowEffect Color="#000000" Opacity="0.14" BlurRadius="12" ShadowDepth="3"/>
+                                </Border.Effect>
+                                <StackPanel x:Name="WaveReadoutStack" MinWidth="156"/>
+                            </Border>
+                        </Canvas>
                     </Grid>
 
                     <!-- 底部紧凑「解析结果」条（.wres） -->
@@ -830,21 +904,31 @@
 
                             <WrapPanel Orientation="Horizontal" VerticalAlignment="Center">
                                 <CheckBox Style="{StaticResource FollowChipStyle}"
-                                          IsChecked="{Binding WaveFollow, Mode=TwoWay}"
-                                          Margin="0,2,8,2"
-                                          ToolTip="锁定最近 60 秒；手动缩放 / 平移时自动取消">
+                                          IsChecked="{Binding FieldFollow, Mode=TwoWay}"
+                                          Margin="0,2,6,2"
+                                          ToolTip="按右侧视窗时长实时跟随最新采样；手动缩放 / 平移时自动取消（与时序图独立）">
                                     <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
                                         <ctl:LineIcon Data="{StaticResource IcoFollow}" Size="13" Margin="0,0,5,0"/>
                                         <TextBlock Text="跟随最新" VerticalAlignment="Center"/>
                                     </StackPanel>
                                 </CheckBox>
 
+                                <!-- 可调字段曲线视窗时长 -->
+                                <ComboBox x:Name="FieldWindowCombo"
+                                          Width="80" MinHeight="28" Height="28"
+                                          Margin="0,2,8,2"
+                                          ctl:UiProps.CornerRadius="9"
+                                          FontSize="12"
+                                          VerticalAlignment="Center"
+                                          SelectionChanged="FieldWindowCombo_SelectionChanged"
+                                          ToolTip="设置字段曲线「跟随最新」的默认时间视窗宽度"/>
+
                                 <Border CornerRadius="9"
                                         Background="{DynamicResource SegBgBrush}"
                                         BorderBrush="{DynamicResource SeparatorBrush}"
                                         BorderThickness="0.5"
                                         Padding="2"
-                                        Margin="0,2,8,2"
+                                        Margin="0,2,6,2"
                                         VerticalAlignment="Center"
                                         SnapsToDevicePixels="True">
                                     <StackPanel Orientation="Horizontal">
@@ -868,6 +952,34 @@
                                                 <ctl:LineIcon Data="{StaticResource IcoFit}" Size="12" Margin="0,0,4,0"/>
                                                 <TextBlock Text="适应全部" VerticalAlignment="Center"/>
                                             </StackPanel>
+                                        </Button>
+                                    </StackPanel>
+                                </Border>
+
+                                <!-- 字段曲线导出 CSV / PNG 胶囊组 -->
+                                <Border CornerRadius="9"
+                                        Background="{DynamicResource SegBgBrush}"
+                                        BorderBrush="{DynamicResource SeparatorBrush}"
+                                        BorderThickness="0.5"
+                                        Padding="2"
+                                        Margin="0,2,8,2"
+                                        VerticalAlignment="Center"
+                                        SnapsToDevicePixels="True">
+                                    <StackPanel Orientation="Horizontal">
+                                        <Button Style="{StaticResource ZoomGroupButtonStyle}"
+                                                Padding="7,0"
+                                                Click="FieldExportCsv_Click"
+                                                ToolTip="导出全部已启用曲线采样数据为 CSV 宽表（UTF-8 BOM，Excel 直开）">
+                                            <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                                <ctl:LineIcon Data="{StaticResource IcoExport}" Size="11.5" Margin="0,0,4,0"/>
+                                                <TextBlock Text="CSV" VerticalAlignment="Center"/>
+                                            </StackPanel>
+                                        </Button>
+                                        <Button Style="{StaticResource ZoomGroupButtonStyle}"
+                                                Padding="7,0" Margin="2,0,0,0"
+                                                Click="FieldExportPng_Click"
+                                                ToolTip="导出当前字段曲线画布为高清 PNG 图片">
+                                            <TextBlock Text="PNG" VerticalAlignment="Center"/>
                                         </Button>
                                     </StackPanel>
                                 </Border>
@@ -920,8 +1032,8 @@
                         </DockPanel>
                     </Border>
 
-                    <!-- ScottPlot 字段曲线画布 -->
-                    <Grid Grid.Row="2" MinHeight="200" Background="Transparent" ClipToBounds="True">
+                    <!-- ScottPlot 字段曲线画布 + 零重绘 WPF 十字游标悬停读数层（含 Shift+点击 Δt / Δy 测量） -->
+                    <Grid x:Name="FieldPlotHost" Grid.Row="2" MinHeight="200" Background="Transparent" ClipToBounds="True">
                         <sp:WpfPlot x:Name="FieldPlotCtl"
                                     Background="Transparent"
                                     PreviewMouseWheel="FieldPlot_PreviewMouseWheel"
@@ -929,7 +1041,44 @@
                                     PreviewMouseMove="FieldPlot_PreviewMouseMove"
                                     PreviewMouseLeftButtonUp="FieldPlot_PreviewMouseUp"
                                     PreviewMouseRightButtonDown="FieldPlot_PreviewMouseRightButtonDown"
-                                    PreviewMouseRightButtonUp="FieldPlot_PreviewMouseUp"/>
+                                    PreviewMouseRightButtonUp="FieldPlot_PreviewMouseUp"
+                                    MouseLeave="FieldPlot_MouseLeave"/>
+
+                        <Canvas x:Name="FieldCrosshairCanvas" IsHitTestVisible="False" ClipToBounds="True">
+                            <Line x:Name="FieldAnchorLine"
+                                  Stroke="{DynamicResource AccentBrush}"
+                                  StrokeThickness="1.25"
+                                  StrokeDashArray="4,3"
+                                  Opacity="0.88"
+                                  Visibility="Collapsed"/>
+                            <Line x:Name="FieldVLine"
+                                  Stroke="{DynamicResource MutedBrush}"
+                                  StrokeThickness="1"
+                                  StrokeDashArray="3,3"
+                                  Opacity="0.72"
+                                  Visibility="Collapsed"/>
+                            <Line x:Name="FieldHLine"
+                                  Stroke="{DynamicResource MutedBrush}"
+                                  StrokeThickness="1"
+                                  StrokeDashArray="3,3"
+                                  Opacity="0.45"
+                                  Visibility="Collapsed"/>
+                            <Canvas x:Name="FieldSnapDotsCanvas" IsHitTestVisible="False"/>
+                            <Border x:Name="FieldReadoutCard"
+                                    CornerRadius="9"
+                                    Padding="9,6"
+                                    Background="{DynamicResource PopBgBrush}"
+                                    BorderBrush="{DynamicResource ControlBorderBrush}"
+                                    BorderThickness="1"
+                                    Opacity="0.96"
+                                    Visibility="Collapsed"
+                                    SnapsToDevicePixels="True">
+                                <Border.Effect>
+                                    <DropShadowEffect Color="#000000" Opacity="0.14" BlurRadius="12" ShadowDepth="3"/>
+                                </Border.Effect>
+                                <StackPanel x:Name="FieldReadoutStack" MinWidth="156"/>
+                            </Border>
+                        </Canvas>
                     </Grid>
 
                     <!-- 曲线配置子工具条（.pane-bar） -->

@@ -1,6 +1,8 @@
 using System;
 using System.Collections.Generic;
 using System.ComponentModel;
+using System.Diagnostics;
+using System.Globalization;
 using System.IO;
 using System.Threading.Tasks;
 using System.Windows;
@@ -32,7 +34,7 @@ public partial class TerminalViewPanel : UserControl, IDisposable
     {
         public required TerminalSession Session { get; init; }
         public required SessionKind Kind { get; init; }
-        public required Func<string> InfoProvider { get; init; }
+        public required Func<string> InfoProvider { get; set; }
         public required Grid TabRoot { get; init; }
         public required System.Windows.Shapes.Path ActiveShape { get; init; }
         public required Border HoverBg { get; init; }
@@ -43,7 +45,13 @@ public partial class TerminalViewPanel : UserControl, IDisposable
         public required Grid ContentRoot { get; init; }
         public LineIcon? LockIcon { get; init; }
         public Button? CloseButton { get; init; }
-        public SavedSession? SaveTemplate { get; init; }
+        public SavedSession? SaveTemplate { get; set; }
+        public Border? DisconnectBanner { get; init; }
+        public TextBlock? DisconnectText { get; init; }
+        public Button? ReconnectButton { get; init; }
+        public Func<SessionTab, Task>? ReconnectHandler { get; set; }
+        public bool BannerDismissed { get; set; }
+        public bool IsReconnecting { get; set; }
         public bool IsHovered { get; set; }
     }
 
@@ -59,10 +67,17 @@ public partial class TerminalViewPanel : UserControl, IDisposable
 
     private bool _disposed;
     private bool _telnetConnecting;
+    private bool _rttConnecting;
     private UIElement? _popupTarget;
     private long _popupClosedTick;
     private long _savePopupClosedTick;
     private SavedSession? _pendingSaveTemplate;
+
+    /// <summary>当前键盘焦点是否位于终端画布输入内（供主窗视图感知快捷键精准避让）。</summary>
+    public bool IsTerminalViewFocused => _activeTab?.Session.View.IsInputFocused == true;
+
+    /// <summary>当前活动终端是否正处于备用屏幕（vim / less / htop 等全屏 TUI）。</summary>
+    public bool IsActiveTerminalAltBuffer => _activeTab?.Session.View.IsAltBuffer == true;
 
     private Window? OwnerWindow => Window.GetWindow(this);
 
@@ -212,9 +227,12 @@ public partial class TerminalViewPanel : UserControl, IDisposable
             ? "将当前活动会话保存到已保存列表（便于下次一键快速连接，凭据不落盘）"
             : "请切换到独立终端会话（SSH / Telnet / 本地终端 / RTT），或在调试视图配置 SSH 主连接后再保存";
 
-        // 刷新所有标签上的 REC 红色徽章
+        // 刷新所有标签上的 REC 红色徽章与断线原位重连横幅
         foreach (var item in _tabs)
+        {
             item.RecBadge.Visibility = item.Session.Logging ? Visibility.Visible : Visibility.Collapsed;
+            UpdateDisconnectBanner(item);
+        }
 
         // 底部状态栏
         if (tab is null || s is null)
@@ -224,8 +242,12 @@ public partial class TerminalViewPanel : UserControl, IDisposable
             StatusLedDot.Opacity = 0.42;
             StatusConnText.Text = "无活动会话";
             StatusSizeText.Text = "—";
+            StatusEncodingText.Text = "UTF-8";
+            StatusEncodingBtn.IsEnabled = false;
             StatusLogText.Text = "关";
-            StatusLogText.ToolTip = null;
+            StatusLogBtn.IsEnabled = false;
+            StatusLogBtn.ToolTip = null;
+            StatusLogText.SetResourceReference(TextBlock.ForegroundProperty, "TextBrush");
             return;
         }
 
@@ -239,17 +261,203 @@ public partial class TerminalViewPanel : UserControl, IDisposable
 
         var desc = tab.InfoProvider();
         StatusConnText.Text = string.IsNullOrEmpty(s.Status) ? desc : $"{desc} · {s.Status}";
-        StatusSizeText.Text = $"{s.View.Terminal.Cols}×{s.View.Terminal.Rows}";
+        UpdateStatusSizeText(s.View);
+
+        StatusEncodingBtn.IsEnabled = true;
+        StatusEncodingText.Text = s.UseGbkEncoding ? "GBK" : "UTF-8";
+        StatusEncodingText.SetResourceReference(TextBlock.ForegroundProperty, s.UseGbkEncoding ? "TintTextBrush" : "TextBrush");
 
         if (s.Logging && !string.IsNullOrEmpty(s.LogPath))
         {
             StatusLogText.Text = FormatRelativeLogPath(s.LogPath);
-            StatusLogText.ToolTip = s.LogPath;
+            StatusLogText.SetResourceReference(TextBlock.ForegroundProperty, "TintTextBrush");
+            StatusLogBtn.IsEnabled = true;
+            StatusLogBtn.ToolTip = $"{s.LogPath}\n点击在资源管理器中定位并打开日志目录";
         }
         else
         {
             StatusLogText.Text = "关";
-            StatusLogText.ToolTip = null;
+            StatusLogText.SetResourceReference(TextBlock.ForegroundProperty, "TextBrush");
+            StatusLogBtn.IsEnabled = false;
+            StatusLogBtn.ToolTip = null;
+        }
+    }
+
+    private void UpdateStatusSizeText(TerminalView view)
+    {
+        var baseSize = Appearance.Instance.EffectiveFontSize;
+        var zoomed = Math.Abs(view.CurrentFontSize - baseSize) >= 0.4;
+        StatusSizeText.Text = zoomed
+            ? $"{view.Terminal.Cols}×{view.Terminal.Rows} · {view.CurrentFontSize:0}pt"
+            : $"{view.Terminal.Cols}×{view.Terminal.Rows}";
+    }
+
+    private static void UpdateDisconnectBanner(SessionTab tab)
+    {
+        if (tab.DisconnectBanner is null || tab.DisconnectText is null || tab.ReconnectButton is null)
+            return;
+
+        if (!tab.Session.IsDisconnected)
+        {
+            tab.BannerDismissed = false;
+            tab.DisconnectBanner.Visibility = Visibility.Collapsed;
+            return;
+        }
+
+        if (tab.BannerDismissed)
+        {
+            tab.DisconnectBanner.Visibility = Visibility.Collapsed;
+            return;
+        }
+
+        var reason = string.IsNullOrWhiteSpace(tab.Session.Status) ? "会话已断开" : tab.Session.Status;
+        tab.DisconnectText.Text = $"{reason}（滚回历史已完整保留）";
+        tab.ReconnectButton.IsEnabled = !tab.IsReconnecting && tab.ReconnectHandler is not null;
+        tab.DisconnectBanner.Visibility = Visibility.Visible;
+    }
+
+    private void StatusEncodingBtn_Click(object sender, RoutedEventArgs e)
+    {
+        var s = ActiveSession;
+        if (s is null) return;
+        s.UseGbkEncoding = !s.UseGbkEncoding;
+        AppLog.Info($"终端会话编码切换：{s.Title} → {(s.UseGbkEncoding ? "GBK" : "UTF-8")}");
+        UpdateToolbarAndStatus();
+        FocusActiveView();
+    }
+
+    private void StatusLogBtn_Click(object sender, RoutedEventArgs e)
+    {
+        var path = ActiveSession?.LogPath;
+        if (string.IsNullOrWhiteSpace(path)) return;
+        try
+        {
+            if (File.Exists(path))
+            {
+                Process.Start(new ProcessStartInfo("explorer.exe", $"/select,\"{path}\"") { UseShellExecute = true });
+            }
+            else
+            {
+                var dir = System.IO.Path.GetDirectoryName(path);
+                if (!string.IsNullOrWhiteSpace(dir) && Directory.Exists(dir))
+                    Process.Start(new ProcessStartInfo(dir) { UseShellExecute = true });
+            }
+        }
+        catch (Exception ex)
+        {
+            AppLog.Warn($"打开终端日志目录失败：{path}", ex);
+        }
+    }
+
+    // ---------- 滚回搜索条（Ctrl+F / Ctrl+Shift+F） ----------
+
+    /// <summary>打开并聚焦终端滚回搜索条（供 Ctrl+F / Ctrl+Shift+F / 工具栏与右键菜单共用）。</summary>
+    public void OpenSearchBar()
+    {
+        if (_disposed || _activeTab is null) return;
+        TermSearchBar.Visibility = Visibility.Visible;
+        Dispatcher.BeginInvoke(() =>
+        {
+            TermSearchBox.Focus();
+            TermSearchBox.SelectAll();
+            if (!string.IsNullOrEmpty(TermSearchBox.Text))
+                RunActiveSearch();
+        }, DispatcherPriority.Input);
+    }
+
+    public void CloseSearchBar()
+    {
+        TermSearchBar.Visibility = Visibility.Collapsed;
+        TermSearchCountText.Text = "";
+        foreach (var t in _tabs)
+            t.Session.View.ClearSearch();
+        FocusActiveView();
+    }
+
+    private void RunActiveSearch()
+    {
+        var view = _activeTab?.Session.View;
+        if (view is null) return;
+        var q = TermSearchBox.Text;
+        if (string.IsNullOrEmpty(q))
+        {
+            view.ClearSearch();
+            TermSearchCountText.Text = "";
+            return;
+        }
+        var total = view.Search(q, TermSearchCaseBtn.IsChecked == true);
+        UpdateSearchCountText(view.CurrentSearchMatchIndex, total);
+    }
+
+    private void NavigateActiveSearch(int delta)
+    {
+        var view = _activeTab?.Session.View;
+        if (view is null || string.IsNullOrEmpty(TermSearchBox.Text)) return;
+        if (view.SearchMatchCount == 0)
+        {
+            RunActiveSearch();
+            return;
+        }
+        var (cur, total) = view.NavigateSearchMatch(delta);
+        UpdateSearchCountText(cur, total);
+    }
+
+    private void UpdateSearchCountText(int curIdx, int total)
+    {
+        if (string.IsNullOrEmpty(TermSearchBox.Text))
+        {
+            TermSearchCountText.Text = "";
+            TermSearchCountText.SetResourceReference(TextBlock.ForegroundProperty, "MutedBrush");
+            return;
+        }
+        if (total <= 0)
+        {
+            TermSearchCountText.Text = "0/0";
+            TermSearchCountText.SetResourceReference(TextBlock.ForegroundProperty, "DangerBrush");
+        }
+        else
+        {
+            TermSearchCountText.Text = $"{curIdx + 1}/{total}";
+            TermSearchCountText.SetResourceReference(TextBlock.ForegroundProperty, "TextBrush");
+        }
+    }
+
+    private void TermSearchBtn_Click(object sender, RoutedEventArgs e)
+    {
+        if (TermSearchBar.Visibility == Visibility.Visible)
+            CloseSearchBar();
+        else
+            OpenSearchBar();
+    }
+
+    private void TermSearchBox_TextChanged(object sender, TextChangedEventArgs e) => RunActiveSearch();
+
+    private void TermSearchCase_Changed(object sender, RoutedEventArgs e) => RunActiveSearch();
+
+    private void TermSearchPrev_Click(object sender, RoutedEventArgs e) => NavigateActiveSearch(-1);
+
+    private void TermSearchNext_Click(object sender, RoutedEventArgs e) => NavigateActiveSearch(+1);
+
+    private void TermSearchClose_Click(object sender, RoutedEventArgs e) => CloseSearchBar();
+
+    private void TermSearchBox_PreviewKeyDown(object sender, KeyEventArgs e)
+    {
+        if (e.Key == Key.Escape)
+        {
+            e.Handled = true;
+            CloseSearchBar();
+        }
+        else if (e.Key is Key.Enter or Key.Return)
+        {
+            e.Handled = true;
+            var dir = Keyboard.Modifiers.HasFlag(ModifierKeys.Shift) ? -1 : +1;
+            NavigateActiveSearch(dir);
+        }
+        else if (e.Key == Key.F3)
+        {
+            e.Handled = true;
+            var dir = Keyboard.Modifiers.HasFlag(ModifierKeys.Shift) ? -1 : +1;
+            NavigateActiveSearch(dir);
         }
     }
 
@@ -302,29 +510,8 @@ public partial class TerminalViewPanel : UserControl, IDisposable
 
     private void ExportActive_Click(object sender, RoutedEventArgs e)
     {
-        var s = ActiveSession;
-        if (s is null) return;
-        var safeName = string.Join("_",
-            s.Title.Split(System.IO.Path.GetInvalidFileNameChars(), StringSplitOptions.RemoveEmptyEntries));
-        if (string.IsNullOrEmpty(safeName)) safeName = "terminal";
-
-        var dlg = new Microsoft.Win32.SaveFileDialog
-        {
-            Title = $"导出终端内容（含滚回）——{s.Title}",
-            Filter = "文本文件 (*.txt)|*.txt|所有文件 (*.*)|*.*",
-            FileName = $"{safeName}_{DateTime.Now:yyyyMMdd_HHmmss}.txt",
-        };
-        var ok = OwnerWindow is { } owner ? dlg.ShowDialog(owner) : dlg.ShowDialog();
-        if (ok != true) return;
-        try
-        {
-            File.WriteAllText(dlg.FileName, s.View.ExportAllText());
-            AppLog.Info($"终端内容导出：{s.Title} → {dlg.FileName}（{System.IO.Path.GetFileName(dlg.FileName)}）");
-        }
-        catch (Exception ex)
-        {
-            ShowMessage($"导出失败：{ex.Message}", "导出终端内容", MessageBoxImage.Warning);
-        }
+        if (ActiveSession is { } s)
+            ExportSession(s);
     }
 
     // ---------- 主连接状态同步 ----------
@@ -406,9 +593,10 @@ public partial class TerminalViewPanel : UserControl, IDisposable
         SessionKind kind,
         bool closable,
         Func<string> infoProvider,
-        SavedSession? saveTemplate = null)
+        SavedSession? saveTemplate = null,
+        Func<SessionTab, Task>? reconnectHandler = null)
     {
-        var (badgeText, badgeBrushKey) = GetBadgeInfo(kind);
+        var (badgeText, badgeBrushKey) = GetBadgeInfo(kind, saveTemplate);
 
         var badgeTextBlock = new TextBlock
         {
@@ -616,7 +804,17 @@ public partial class TerminalViewPanel : UserControl, IDisposable
             if (_disposed) return;
             SyncScrollBar();
             if (ReferenceEquals(_activeTab?.Session, session))
-                StatusSizeText.Text = $"{cols}×{rows}";
+                UpdateStatusSizeText(view);
+        };
+        view.FontSizeChanged += _ =>
+        {
+            if (!_disposed && ReferenceEquals(_activeTab?.Session, session))
+                UpdateStatusSizeText(view);
+        };
+        view.SearchRequested += () =>
+        {
+            if (!_disposed && ReferenceEquals(_activeTab?.Session, session))
+                OpenSearchBar();
         };
 
         session.StatusChanged += () =>
@@ -625,16 +823,33 @@ public partial class TerminalViewPanel : UserControl, IDisposable
                 Dispatcher.BeginInvoke(UpdateToolbarAndStatus);
         };
 
+        // 终端内容区采用两行网格：Row 0 = 断线原位重连横幅（独立会话断线时出现，保留全部滚回）；Row 1 = 终端画布 + 滚动条
         var contentRoot = new Grid
         {
             Visibility = Visibility.Collapsed,
             Background = Brushes.Transparent,
         };
-        contentRoot.Children.Add(view);
-        contentRoot.Children.Add(bar);
+        contentRoot.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+        contentRoot.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
 
+        Border? disconnectBanner = null;
+        TextBlock? disconnectText = null;
+        Button? reconnectBtn = null;
+
+        if (!session.IsMain)
+        {
+            (disconnectBanner, disconnectText, reconnectBtn) = BuildDisconnectBanner(session);
+            Grid.SetRow(disconnectBanner, 0);
+            contentRoot.Children.Add(disconnectBanner);
+        }
+
+        var canvasHost = new Grid { Background = Brushes.Transparent };
+        canvasHost.Children.Add(view);
+        canvasHost.Children.Add(bar);
         if (session.IsMain)
-            contentRoot.Children.Add(BuildMainOverlay());
+            canvasHost.Children.Add(BuildMainOverlay());
+        Grid.SetRow(canvasHost, 1);
+        contentRoot.Children.Add(canvasHost);
 
         var tab = new SessionTab
         {
@@ -652,7 +867,24 @@ public partial class TerminalViewPanel : UserControl, IDisposable
             LockIcon = lockIcon,
             CloseButton = closeButton,
             SaveTemplate = saveTemplate,
+            DisconnectBanner = disconnectBanner,
+            DisconnectText = disconnectText,
+            ReconnectButton = reconnectBtn,
+            ReconnectHandler = reconnectHandler,
         };
+
+        if (reconnectBtn is not null)
+        {
+            reconnectBtn.Click += async (_, _) => await ReconnectTabAsync(tab);
+        }
+        if (disconnectBanner?.Tag is Button dismissBtn)
+        {
+            dismissBtn.Click += (_, _) =>
+            {
+                tab.BannerDismissed = true;
+                disconnectBanner.Visibility = Visibility.Collapsed;
+            };
+        }
 
         tabRoot.MouseLeftButtonDown += (_, e) =>
         {
@@ -763,12 +995,167 @@ public partial class TerminalViewPanel : UserControl, IDisposable
         return overlay;
     }
 
-    private static (string text, string brushKey) GetBadgeInfo(SessionKind kind) => kind switch
+    private (Border banner, TextBlock text, Button reconnectBtn) BuildDisconnectBanner(TerminalSession session)
+    {
+        var ico = new LineIcon
+        {
+            Data = (Geometry)FindResource("IcoWarn"),
+            Size = 14.5,
+            Margin = new Thickness(0, 0, 7, 0),
+        };
+        ico.SetResourceReference(Control.ForegroundProperty, "WarnBrush");
+
+        var text = new TextBlock
+        {
+            Text = "会话已断开（滚回历史已完整保留）",
+            FontSize = 12,
+            VerticalAlignment = VerticalAlignment.Center,
+            TextTrimming = TextTrimming.CharacterEllipsis,
+        };
+        text.SetResourceReference(TextBlock.ForegroundProperty, "TermTextBrush");
+
+        var leftGrid = new Grid { VerticalAlignment = VerticalAlignment.Center };
+        leftGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        leftGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        Grid.SetColumn(ico, 0);
+        Grid.SetColumn(text, 1);
+        leftGrid.Children.Add(ico);
+        leftGrid.Children.Add(text);
+
+        var recIco = new LineIcon { Data = (Geometry)FindResource("IcoRefresh"), Size = 12, Margin = new Thickness(0, 0, 5, 0) };
+        recIco.SetResourceReference(Control.ForegroundProperty, "AccentFgBrush");
+        var recStack = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+        recStack.Children.Add(recIco);
+        recStack.Children.Add(new TextBlock { Text = "重新连接", VerticalAlignment = VerticalAlignment.Center });
+
+        var reconnectBtn = new Button
+        {
+            Style = (Style)FindResource("PrimaryButton"),
+            Height = 26,
+            MinHeight = 26,
+            Padding = new Thickness(11, 0, 11, 0),
+            FontSize = 11.5,
+            Content = recStack,
+            ToolTip = "在当前标签原位重新连接，保留全部滚回历史",
+        };
+        UiProps.SetCornerRadius(reconnectBtn, new CornerRadius(8));
+
+        var expIco = new LineIcon { Data = (Geometry)FindResource("IcoExport"), Size = 12, Margin = new Thickness(0, 0, 5, 0) };
+        expIco.SetResourceReference(Control.ForegroundProperty, "TermMutedBrush");
+        var expStack = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+        expStack.Children.Add(expIco);
+        expStack.Children.Add(new TextBlock { Text = "导出日志", VerticalAlignment = VerticalAlignment.Center });
+
+        var exportBtn = new Button
+        {
+            Style = (Style)FindResource("AgySubtleButton"),
+            Height = 25,
+            Padding = new Thickness(9, 0, 9, 0),
+            Margin = new Thickness(6, 0, 0, 0),
+            FontSize = 11.5,
+            Content = expStack,
+            ToolTip = "导出当前标签完整滚回文本",
+        };
+        exportBtn.SetResourceReference(Control.ForegroundProperty, "TermTextBrush");
+        exportBtn.Click += (_, _) => ExportSession(session);
+
+        var dismissBtn = new Button
+        {
+            Style = (Style)FindResource("BorderlessIconButton"),
+            Width = 24,
+            Height = 24,
+            Margin = new Thickness(4, 0, 0, 0),
+            ToolTip = "隐藏提示条",
+        };
+        UiProps.SetIconData(dismissBtn, (Geometry)FindResource("IcoXmark"));
+        UiProps.SetIconSize(dismissBtn, 11);
+        dismissBtn.SetResourceReference(Control.ForegroundProperty, "TermMutedBrush");
+
+        var actions = new StackPanel
+        {
+            Orientation = Orientation.Horizontal,
+            VerticalAlignment = VerticalAlignment.Center,
+            Margin = new Thickness(10, 0, 0, 0),
+        };
+        actions.Children.Add(reconnectBtn);
+        actions.Children.Add(exportBtn);
+        actions.Children.Add(dismissBtn);
+
+        var row = new Grid();
+        row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        Grid.SetColumn(leftGrid, 0);
+        Grid.SetColumn(actions, 1);
+        row.Children.Add(leftGrid);
+        row.Children.Add(actions);
+
+        var banner = new Border
+        {
+            Background = CreateFrozenBrush(Color.FromArgb(44, 224, 130, 0)),
+            BorderThickness = new Thickness(0, 0, 0, 1),
+            Padding = new Thickness(12, 6, 10, 6),
+            Visibility = Visibility.Collapsed,
+            Tag = dismissBtn,
+            Child = row,
+            SnapsToDevicePixels = true,
+        };
+        banner.SetResourceReference(Border.BorderBrushProperty, "WarnBrush");
+        return (banner, text, reconnectBtn);
+    }
+
+    private async Task ReconnectTabAsync(SessionTab tab)
+    {
+        if (_disposed || tab.IsReconnecting || tab.ReconnectHandler is null) return;
+        tab.IsReconnecting = true;
+        if (tab.ReconnectButton is not null) tab.ReconnectButton.IsEnabled = false;
+        if (tab.DisconnectText is not null) tab.DisconnectText.Text = "正在重新连接…";
+        try
+        {
+            await tab.ReconnectHandler(tab);
+        }
+        finally
+        {
+            tab.IsReconnecting = false;
+            if (!_disposed)
+            {
+                UpdateToolbarAndStatus();
+                if (!tab.Session.IsDisconnected && ReferenceEquals(_activeTab, tab))
+                    FocusActiveView();
+            }
+        }
+    }
+
+    private void ExportSession(TerminalSession s)
+    {
+        var safeName = string.Join("_",
+            s.Title.Split(System.IO.Path.GetInvalidFileNameChars(), StringSplitOptions.RemoveEmptyEntries));
+        if (string.IsNullOrEmpty(safeName)) safeName = "terminal";
+
+        var dlg = new Microsoft.Win32.SaveFileDialog
+        {
+            Title = $"导出终端内容（含滚回）——{s.Title}",
+            Filter = "文本文件 (*.txt)|*.txt|所有文件 (*.*)|*.*",
+            FileName = $"{safeName}_{DateTime.Now:yyyyMMdd_HHmmss}.txt",
+        };
+        var ok = OwnerWindow is { } owner ? dlg.ShowDialog(owner) : dlg.ShowDialog();
+        if (ok != true) return;
+        try
+        {
+            File.WriteAllText(dlg.FileName, s.View.ExportAllText());
+            AppLog.Info($"终端内容导出：{s.Title} → {dlg.FileName}（{System.IO.Path.GetFileName(dlg.FileName)}）");
+        }
+        catch (Exception ex)
+        {
+            ShowMessage($"导出失败：{ex.Message}", "导出终端内容", MessageBoxImage.Warning);
+        }
+    }
+
+    private static (string text, string brushKey) GetBadgeInfo(SessionKind kind, SavedSession? tpl = null) => kind switch
     {
         SessionKind.Main => ("MAIN", "MutedBrush"),
         SessionKind.Ssh => ("SSH", "OkBrush"),
         SessionKind.Telnet => ("TELNET", "WarnBrush"),
-        SessionKind.Local => ("PS", "AccentBrush"),
+        SessionKind.Local => (tpl?.Host?.StartsWith("cmd", StringComparison.OrdinalIgnoreCase) == true ? "CMD" : "PS", "AccentBrush"),
         SessionKind.Rtt => ("RTT", "CmdBrush"),
         _ => ("TERM", "MutedBrush"),
     };
@@ -791,7 +1178,10 @@ public partial class TerminalViewPanel : UserControl, IDisposable
         RefreshAllTabVisuals();
         BringTabIntoView(tab);
 
-        FocusActiveView();
+        if (TermSearchBar.Visibility == Visibility.Visible)
+            RunActiveSearch();
+        else
+            FocusActiveView();
         UpdateToolbarAndStatus();
     }
 
@@ -1044,13 +1434,19 @@ public partial class TerminalViewPanel : UserControl, IDisposable
         StartLocalSession();
     }
 
+    private void NewCmd_Click(object sender, RoutedEventArgs e)
+    {
+        NewSessPopup.IsOpen = false;
+        StartLocalSession(customTitle: "cmd", commandLine: "cmd.exe");
+    }
+
     private void NewRtt_Click(object sender, RoutedEventArgs e)
     {
         NewSessPopup.IsOpen = false;
         OpenRttDialog(prefill: null);
     }
 
-    /// <summary>新建本地终端会话（ConPTY 承载 pwsh → powershell 探测兜底，或按已保存命令行拉起）。</summary>
+    /// <summary>新建本地终端会话（ConPTY 承载 pwsh → powershell 探测兜底，或按已保存命令行拉起，支持断线原位重连）。</summary>
     private void StartLocalSession(string? customTitle = null, string? commandLine = null)
     {
         var view = new TerminalView();
@@ -1075,11 +1471,27 @@ public partial class TerminalViewPanel : UserControl, IDisposable
             ShowMessage($"本地终端启动失败：{ex.Message}", "终端", MessageBoxImage.Warning);
             return;
         }
-        AppLog.Info($"本地终端会话开启：{con.CommandLine}");
+        var launchedCmd = con.CommandLine;
+        AppLog.Info($"本地终端会话开启：{launchedCmd}");
         var session = TerminalSession.Local(con, view, title);
-        var cmdDesc = $"本地 ConPTY · {con.CommandLine}";
-        var saveTpl = new SavedSession(title, "local", con.CommandLine, 0, "", 0, "");
-        var tab = AddTab(session, SessionKind.Local, closable: true, () => cmdDesc, saveTpl);
+        var cmdDesc = $"本地 ConPTY · {launchedCmd}";
+        var saveTpl = new SavedSession(title, "local", launchedCmd, 0, "", 0, "");
+        var tab = AddTab(session, SessionKind.Local, closable: true, () => cmdDesc, saveTpl, async t =>
+        {
+            try
+            {
+                var nextCon = new ConPtySession(launchedCmd, t.Session.View.Terminal.Cols, t.Session.View.Terminal.Rows);
+                AppLog.Info($"本地终端原位重连：{launchedCmd}");
+                t.Session.ReattachLocal(nextCon);
+            }
+            catch (Exception ex)
+            {
+                AppLog.Warn($"本地终端重连失败：{launchedCmd}", ex);
+                if (!_disposed)
+                    ShowMessage($"重新启动本地终端失败：{ex.Message}", "重新连接", MessageBoxImage.Warning);
+            }
+            await Task.CompletedTask;
+        });
         SelectTab(tab);
     }
 
@@ -1107,7 +1519,7 @@ public partial class TerminalViewPanel : UserControl, IDisposable
         "ssh" => ("SSH", "OkBrush", $"{s.User}@{s.Host}:{s.Port} · {(s.AuthIndex == 1 ? "私钥" : "密码")}"),
         "telnet" => ("TELNET", "WarnBrush", $"{s.Host}:{s.Port}"),
         "rtt" => ("RTT", "CmdBrush", $"{s.Host} · {(s.AuthIndex == 1 ? "JTAG" : "SWD")} {s.Port}kHz · ch{s.User}"),
-        "local" => ("PS", "AccentBrush", s.Host),
+        "local" => (s.Host.StartsWith("cmd", StringComparison.OrdinalIgnoreCase) ? "CMD" : "PS", "AccentBrush", s.Host),
         _ => ("TERM", "MutedBrush", s.Host),
     };
 
@@ -1198,14 +1610,71 @@ public partial class TerminalViewPanel : UserControl, IDisposable
             ShowMessage("请先在左侧下拉选择一个已保存的会话", "终端", MessageBoxImage.Information);
             return;
         }
+        var editBeforeConnect = Keyboard.Modifiers.HasFlag(ModifierKeys.Shift);
         if (s.Kind == "local")
+        {
             StartLocalSession(customTitle: s.Name, commandLine: s.Host);
+        }
         else if (s.Kind == "telnet")
-            OpenTelnetDialog(s);
+        {
+            if (editBeforeConnect || string.IsNullOrWhiteSpace(s.Host) || s.Port is <= 0 or > 65535)
+                OpenTelnetDialog(s);
+            else
+                ConnectTelnetDirectAsync(s.Host.Trim(), s.Port, s, customTitle: s.Name);
+        }
         else if (s.Kind == "rtt")
-            OpenRttDialog(s);
+        {
+            if (!editBeforeConnect && TryBuildRttRequest(s, out var rttReq))
+                ConnectRttDirectAsync(rttReq, s);
+            else
+                OpenRttDialog(s);
+        }
         else
+        {
             OpenSshDialog(s);
+        }
+    }
+
+    private static bool TryBuildRttRequest(SavedSession s, out RttConnectRequest req)
+    {
+        req = null!;
+        var device = (s.Host ?? "").Trim();
+        if (device.Length == 0 || s.Port is < 1000 or > 50000) return false;
+        var iface = s.AuthIndex is 0 or 1 ? s.AuthIndex : 0;
+        if (!int.TryParse(s.User, out var channel) || channel is < 0 or > 3)
+            channel = 0;
+
+        uint? addr = null;
+        var addrText = (s.KeyPath ?? "").Trim();
+        if (addrText.Length > 0)
+        {
+            var hex = addrText.StartsWith("0x", StringComparison.OrdinalIgnoreCase) ? addrText[2..] : addrText;
+            if (!uint.TryParse(hex, NumberStyles.HexNumber, CultureInfo.InvariantCulture, out var parsedAddr))
+                return false;
+            addr = parsedAddr;
+        }
+
+        uint? sn = null;
+        var reset = true;
+        foreach (var kv in (s.Notes ?? "").Split(';', StringSplitOptions.RemoveEmptyEntries))
+        {
+            var idx = kv.IndexOf('=');
+            if (idx <= 0) continue;
+            var k = kv[..idx].Trim();
+            var v = kv[(idx + 1)..].Trim();
+            if (k == "sn" && v.Length > 0)
+            {
+                if (!uint.TryParse(v, out var parsedSn)) return false;
+                sn = parsedSn;
+            }
+            else if (k == "reset")
+            {
+                reset = v != "0";
+            }
+        }
+
+        req = new RttConnectRequest(s.Name, device, s.Port, iface, channel, addr, SaveToList: false, sn, reset);
+        return true;
     }
 
     private void DeleteSaved_Click(object sender, RoutedEventArgs e)
@@ -1292,11 +1761,55 @@ public partial class TerminalViewPanel : UserControl, IDisposable
         AppLog.Info($"独立 SSH 会话已连接：{req.User}@{req.Host}:{req.Port}");
         var authKind = req.Password is null ? "私钥认证" : "密码认证";
         var info = $"SSH {req.User}@{req.Host}:{req.Port} · {authKind}";
-        var tab = AddTab(session, SessionKind.Ssh, closable: true, () => info, saveTpl);
+        var tab = AddTab(session, SessionKind.Ssh, closable: true, () => info, saveTpl, ReconnectSshInPlaceAsync);
         SelectTab(tab);
     }
 
-    private async void OpenTelnetDialog(SavedSession? prefill)
+    private async Task ReconnectSshInPlaceAsync(SessionTab tab)
+    {
+        // SSH 凭据绝不落盘：原位重连时预填当前会话参数并自动聚焦密码/口令框，连接成功后复用同一标签与滚回历史
+        var dlg = new SshConnectDialog(_vm) { Owner = OwnerWindow };
+        if (tab.SaveTemplate is not null)
+            dlg.Prefill(tab.SaveTemplate);
+        if (dlg.ShowDialog() != true || dlg.Request is not { } req)
+            return;
+
+        var backend = new SshBackend();
+        backend.HostKeyVerifying += (_, e) => Dispatcher.Invoke(() => _vm.VerifyHostKey(e));
+        try
+        {
+            var cfg = new SshConfig(req.Host, req.Port, req.User,
+                req.Password, req.KeyPath, req.KeyPassphrase, tab.Session.View.Terminal.Cols, tab.Session.View.Terminal.Rows);
+            await Task.Run(() => backend.Open(cfg));
+        }
+        catch (Exception ex)
+        {
+            AppLog.Warn($"SSH 原位重连失败：{req.User}@{req.Host}:{req.Port}", ex);
+            _ = Task.Run(() => { try { backend.Close(); backend.Dispose(); } catch { } });
+            if (!_disposed)
+                ShowMessage($"重新连接失败：{ex.Message}", "SSH 重新连接", MessageBoxImage.Warning);
+            return;
+        }
+
+        if (_disposed)
+        {
+            _ = Task.Run(() => { try { backend.Close(); backend.Dispose(); } catch { } });
+            return;
+        }
+
+        var title = $"{req.User}@{req.Host}";
+        var authKind = req.Password is null ? "私钥认证" : "密码认证";
+        var info = $"SSH {req.User}@{req.Host}:{req.Port} · {authKind}";
+        tab.SaveTemplate = new SavedSession(req.SaveName ?? title, "ssh", req.Host, req.Port, req.User,
+            req.Password is null ? 1 : 0, req.KeyPath ?? "");
+        tab.Session.Title = title;
+        tab.HeaderText.Text = title;
+        tab.InfoProvider = () => info;
+        tab.Session.ReattachSsh(backend);
+        AppLog.Info($"独立 SSH 会话原位重连成功：{req.User}@{req.Host}:{req.Port}");
+    }
+
+    private void OpenTelnetDialog(SavedSession? prefill)
     {
         if (_telnetConnecting)
         {
@@ -1317,22 +1830,34 @@ public partial class TerminalViewPanel : UserControl, IDisposable
             RefreshSavedCombo(selectName: saveTpl.Name);
         }
 
+        ConnectTelnetDirectAsync(req.Host, req.Port, saveTpl);
+    }
+
+    private async void ConnectTelnetDirectAsync(string host, int port, SavedSession saveTpl, string? customTitle = null)
+    {
+        if (_telnetConnecting)
+        {
+            ShowMessage("正在建立 Telnet 连接，请稍候完成后再试", "Telnet 连接", MessageBoxImage.Information);
+            return;
+        }
+
         var backend = new Backends.Telnet.TelnetBackend();
         var view = new TerminalView();
-        var session = TerminalSession.Telnet(backend, view, $"telnet {req.Host}:{req.Port}");
+        var title = !string.IsNullOrWhiteSpace(customTitle) ? customTitle.Trim() : $"telnet {host}:{port}";
+        var session = TerminalSession.Telnet(backend, view, title);
 
         _telnetConnecting = true;
         try
         {
-            var cfg = new Backends.Telnet.TelnetConfig(req.Host, req.Port);
+            var cfg = new Backends.Telnet.TelnetConfig(host, port);
             await Task.Run(() => backend.Open(cfg));
         }
         catch (Exception ex)
         {
-            AppLog.Warn($"独立 Telnet 会话连接失败：{req.Host}:{req.Port}", ex);
+            AppLog.Warn($"独立 Telnet 会话连接失败：{host}:{port}", ex);
             DisposeSessionAsync(session);
             if (!_disposed)
-                ShowMessage($"连接失败：{ex.Message}", "新建 Telnet 会话", MessageBoxImage.Warning);
+                ShowMessage($"连接失败：{ex.Message}", "Telnet 连接", MessageBoxImage.Warning);
             return;
         }
         finally
@@ -1346,13 +1871,31 @@ public partial class TerminalViewPanel : UserControl, IDisposable
             return;
         }
 
-        AppLog.Info($"独立 Telnet 会话已连接：{req.Host}:{req.Port}");
-        var info = $"Telnet {req.Host}:{req.Port} · RFC 854 IAC";
-        var tab = AddTab(session, SessionKind.Telnet, closable: true, () => info, saveTpl);
+        AppLog.Info($"独立 Telnet 会话已连接：{host}:{port}");
+        var info = $"Telnet {host}:{port} · RFC 854 IAC";
+        var tab = AddTab(session, SessionKind.Telnet, closable: true, () => info, saveTpl, async t =>
+        {
+            var nextBackend = new Backends.Telnet.TelnetBackend();
+            try
+            {
+                var cfg = new Backends.Telnet.TelnetConfig(host, port);
+                await Task.Run(() => nextBackend.Open(cfg));
+                if (_disposed) { _ = Task.Run(() => { try { nextBackend.Close(); nextBackend.Dispose(); } catch { } }); return; }
+                t.Session.ReattachTelnet(nextBackend);
+                AppLog.Info($"独立 Telnet 会话原位重连成功：{host}:{port}");
+            }
+            catch (Exception ex)
+            {
+                AppLog.Warn($"Telnet 原位重连失败：{host}:{port}", ex);
+                _ = Task.Run(() => { try { nextBackend.Close(); nextBackend.Dispose(); } catch { } });
+                if (!_disposed)
+                    ShowMessage($"重新连接失败：{ex.Message}", "Telnet 重新连接", MessageBoxImage.Warning);
+            }
+        });
         SelectTab(tab);
     }
 
-    private async void OpenRttDialog(SavedSession? prefill)
+    private void OpenRttDialog(SavedSession? prefill)
     {
         var dlg = new RttConnectDialog() { Owner = OwnerWindow };
         if (prefill is not null)
@@ -1370,6 +1913,18 @@ public partial class TerminalViewPanel : UserControl, IDisposable
             RefreshSavedCombo(selectName: saveTpl.Name);
         }
 
+        ConnectRttDirectAsync(req, saveTpl);
+    }
+
+    private async void ConnectRttDirectAsync(RttConnectRequest req, SavedSession saveTpl)
+    {
+        if (_rttConnecting)
+        {
+            ShowMessage("正在建立 RTT 连接，请稍候完成后再试", "RTT 连接", MessageBoxImage.Information);
+            return;
+        }
+
+        var title = !string.IsNullOrWhiteSpace(req.SaveName) ? req.SaveName.Trim() : $"{req.Device} · RTT{req.Channel}";
         var backend = new Backends.Rtt.RttBackend();
         var view = new TerminalView();
         var session = TerminalSession.Rtt(backend, view, title);
@@ -1380,6 +1935,8 @@ public partial class TerminalViewPanel : UserControl, IDisposable
             $"独立 RTT 会话连接开始：{req.Device} {ifaceName}@{req.SpeedKhz}kHz" +
             $" ch{req.Channel} sn={req.SerialNumber?.ToString() ?? "默认"}" +
             $" 控制块={(req.ControlBlockAddress is { } cbLog ? $"0x{cbLog:X}" : "自动")} 复位={(req.ResetTarget ? "开" : "关")}");
+
+        _rttConnecting = true;
         try
         {
             var cfg = new Backends.Rtt.RttConfig(req.Device, req.SpeedKhz, req.Iface,
@@ -1391,8 +1948,12 @@ public partial class TerminalViewPanel : UserControl, IDisposable
             AppLog.Warn($"独立 RTT 会话连接失败：{req.Device}", ex);
             DisposeSessionAsync(session);
             if (!_disposed)
-                ShowMessage($"连接失败：{ex.Message}", "新建 RTT 会话", MessageBoxImage.Warning);
+                ShowMessage($"连接失败：{ex.Message}", "RTT 连接", MessageBoxImage.Warning);
             return;
+        }
+        finally
+        {
+            _rttConnecting = false;
         }
 
         if (_disposed)
@@ -1404,7 +1965,26 @@ public partial class TerminalViewPanel : UserControl, IDisposable
         AppLog.Info($"独立 RTT 会话已连接：{req.Device} {ifaceName}@{req.SpeedKhz}kHz ch{req.Channel}");
         var snPart = req.SerialNumber is { } sn ? $"J-Link S/N {sn}" : "J-Link";
         var info = $"{snPart} · {ifaceName} {req.SpeedKhz} kHz · 通道 {req.Channel} · {cbDesc}";
-        var tab = AddTab(session, SessionKind.Rtt, closable: true, () => info, saveTpl);
+        var tab = AddTab(session, SessionKind.Rtt, closable: true, () => info, saveTpl, async t =>
+        {
+            var nextBackend = new Backends.Rtt.RttBackend();
+            try
+            {
+                var cfg = new Backends.Rtt.RttConfig(req.Device, req.SpeedKhz, req.Iface,
+                    req.Channel, req.ControlBlockAddress, req.SerialNumber, req.ResetTarget);
+                await Task.Run(() => nextBackend.Open(cfg));
+                if (_disposed) { _ = Task.Run(() => { try { nextBackend.Close(); nextBackend.Dispose(); } catch { } }); return; }
+                t.Session.ReattachRtt(nextBackend);
+                AppLog.Info($"独立 RTT 会话原位重连成功：{req.Device} {ifaceName}@{req.SpeedKhz}kHz ch{req.Channel}");
+            }
+            catch (Exception ex)
+            {
+                AppLog.Warn($"RTT 原位重连失败：{req.Device}", ex);
+                _ = Task.Run(() => { try { nextBackend.Close(); nextBackend.Dispose(); } catch { } });
+                if (!_disposed)
+                    ShowMessage($"重新连接失败：{ex.Message}", "RTT 重新连接", MessageBoxImage.Warning);
+            }
+        });
         SelectTab(tab);
     }
 

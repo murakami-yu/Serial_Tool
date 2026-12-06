@@ -122,9 +122,13 @@ public sealed class ConPtySession : SerialTool.Backends.IBusBackend
     private IntPtr _hPC, _hInWrite, _hOutRead, _hProc, _hThread, _attrList, _heap;
     private IntPtr _hInRead, _hOutWrite; // 交给 ConPTY 的管道端（会话销毁时收）
     private Thread? _readThread;
+    private Thread? _exitWatchThread;
     private uint _readTid;              // 读线程 TID（Teardown 里 CancelSynchronousIo 用）
     private volatile bool _running;
     private int _tornDown;              // Close/Dispose 双调用只生效一次
+    private int _exitNotified;          // 进程退出 / 读管 EOF 仅触发一次 ErrorOccurred
+
+    private const uint INFINITE = 0xFFFFFFFF;
 
     public string Name => "Local";
     public bool IsOpen => _running;
@@ -207,6 +211,38 @@ public sealed class ConPtySession : SerialTool.Backends.IBusBackend
         _running = true;
         _readThread = new Thread(ReadLoop) { IsBackground = true, Name = "ConPtyRead" };
         _readThread.Start();
+
+        // ConPTY 的 conhost.exe 在子 shell（pwsh/powershell/cmd）退出后仍会保活直至 ClosePseudoConsole，
+        // 单靠 ReadFile EOF 无法感知 shell 退出；显式等待子进程句柄即可在输入 exit 后毫秒级感知并释放 conhost
+        _exitWatchThread = new Thread(WatchProcessExit) { IsBackground = true, Name = "ConPtyWatch" };
+        _exitWatchThread.Start();
+    }
+
+    private void WatchProcessExit()
+    {
+        var proc = _hProc;
+        if (proc == IntPtr.Zero) return;
+        try
+        {
+            if (WaitForSingleObject(proc, INFINITE) != 0) return;
+            if (!_running || Volatile.Read(ref _tornDown) != 0) return;
+            // 给 ReadLoop 留出短暂窗口排空最后一批输出（如退出前打印的末尾行）
+            Thread.Sleep(60);
+            if (!_running || Volatile.Read(ref _tornDown) != 0) return;
+            NotifyNaturalExit();
+            System.Threading.Tasks.Task.Run(Teardown);
+        }
+        catch
+        {
+            // 进程句柄已被销毁时安全忽略
+        }
+    }
+
+    private void NotifyNaturalExit()
+    {
+        _running = false;
+        if (Interlocked.Exchange(ref _exitNotified, 1) == 0)
+            ErrorOccurred?.Invoke(this, "本地终端已退出");
     }
 
     /// <summary>终端网格尺寸变化 → ConPTY resize。</summary>
@@ -256,7 +292,7 @@ public sealed class ConPtySession : SerialTool.Backends.IBusBackend
         }
         _running = false;
         if (notifyExit)
-            ErrorOccurred?.Invoke(this, "本地终端已退出");
+            NotifyNaturalExit();
     }
 
     private void Teardown()

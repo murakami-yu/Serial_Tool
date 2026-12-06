@@ -92,7 +92,7 @@
                             <Border x:Name="EditPreviewDot" Grid.Column="0" Width="15" Height="15" CornerRadius="7.5"
                                     BorderBrush="{DynamicResource ControlBorderBrush}" BorderThickness="1"
                                     VerticalAlignment="Center" Margin="0,0,7,0"/>
-                            <TextBlock x:Name="EditTokenTitle" Grid.Column="1" Text="主窗口背景"
+                            <TextBlock x:Name="EditTokenTitle" Grid.Column="1" Text="调试视图背景"
                                        FontWeight="SemiBold" FontSize="12.5"
                                        Foreground="{DynamicResource TextBrush}" VerticalAlignment="Center"/>
                             <Button Grid.Column="2" Content="单项默认" Style="{StaticResource GhostButton}"
@@ -254,7 +254,8 @@
                AllowsTransparency="True"
                PopupAnimation="Fade"
                Placement="Bottom"
-               VerticalOffset="4">
+               VerticalOffset="4"
+               Closed="FontMenuPopup_Closed">
             <Border Width="96"
                     CornerRadius="11"
                     Background="{DynamicResource PopBgBrush}"

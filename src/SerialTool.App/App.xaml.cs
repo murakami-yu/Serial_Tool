@@ -9,9 +9,13 @@ namespace SerialTool.App;
 /// </summary>
 public partial class App : Application
 {
+    /// <summary>命令行传入 --enable-crash-test 时允许 Ctrl+Alt(+Shift)+F12 免二次确认直触自检。</summary>
+    public static bool CrashTestEnabled { get; private set; }
+
     protected override void OnStartup(StartupEventArgs e)
     {
         base.OnStartup(e);
+        CrashTestEnabled = e.Args.Any(a => string.Equals(a, "--enable-crash-test", StringComparison.OrdinalIgnoreCase));
         // 崩溃/卡死诊断最先装：挂起看门狗 + 全局异常 → Logs/crash/（.log + .dmp 自转储）
         Services.CrashLogger.Install();
         // 运行日志：启动横幅（版本/环境/PID）→ Logs/app/app_yyyyMMdd.log；与崩溃诊断互补

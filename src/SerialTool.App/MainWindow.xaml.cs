@@ -56,13 +56,25 @@ public partial class MainWindow : Window
     private bool _rxSuppressScrollCheck;
     private long _historyPopupClosedTick;
 
-    // WM_DEVICECHANGE 串口热插拔监听与 300ms 防抖
+    // WM_DEVICECHANGE 串口热插拔 + WM_NCHITTEST HTMAXBUTTON (Win11 Snap Layouts)
     private const int WM_DEVICECHANGE = 0x0219;
     private const int DBT_DEVNODES_CHANGED = 0x0007;
     private const int DBT_DEVICEARRIVAL = 0x8000;
     private const int DBT_DEVICEREMOVECOMPLETE = 0x8004;
+    private const int WM_NCHITTEST = 0x0084;
+    private const int WM_NCLBUTTONDOWN = 0x00A1;
+    private const int WM_NCLBUTTONUP = 0x00A2;
+    private const int WM_NCMOUSELEAVE = 0x02A2;
+    private const int HTMAXBUTTON = 9;
+    private const int SM_CXSIZEFRAME = 32;
+    private const int SM_CYSIZEFRAME = 33;
+    private const int SM_CXPADDEDBORDER = 92;
+    private bool _maxBtnNcPressed;
     private HwndSource? _wndHwndSource;
     private DispatcherTimer? _deviceChangeTimer;
+
+    [DllImport("user32.dll")]
+    private static extern int GetSystemMetrics(int nIndex);
 
     // 单窗内置子视图实例（首次访问懒加载，切换时常驻后台保活，关闭主窗时统一 Dispose）
     private TerminalViewPanel? _terminalPanel;
@@ -279,7 +291,10 @@ public partial class MainWindow : Window
                 _wndHwndSource = src;
                 src.AddHook(WndProcHook);
             }
+            UpdateMaximizedFramePadding();
         };
+        StateChanged += (_, _) => UpdateMaximizedFramePadding();
+        DpiChanged += (_, _) => UpdateMaximizedFramePadding();
 
         if (DataContext is MainViewModel vm)
         {
@@ -2326,9 +2341,8 @@ public partial class MainWindow : Window
     private void TxColorBtn_Click(object sender, RoutedEventArgs e)
     {
         if (DataContext is not MainViewModel vm) return;
-        UiProps.SetIsLive(TxColorBtn, true);
         UiProps.SetIsLive(RxColorBtn, false);
-        RxColorPop.Open(
+        var opened = RxColorPop.Open(
             anchor: TxColorBtn,
             title: "发送行 (TX) 颜色",
             currentHex: vm.TxColorHex,
@@ -2336,14 +2350,14 @@ public partial class MainWindow : Window
             onColorChanged: hex => vm.TxColorHex = hex,
             onClosed: () => UiProps.SetIsLive(TxColorBtn, false),
             alignRightOf: SidebarRoot);
+        UiProps.SetIsLive(TxColorBtn, opened);
     }
 
     private void RxColorBtn_Click(object sender, RoutedEventArgs e)
     {
         if (DataContext is not MainViewModel vm) return;
-        UiProps.SetIsLive(RxColorBtn, true);
         UiProps.SetIsLive(TxColorBtn, false);
-        RxColorPop.Open(
+        var opened = RxColorPop.Open(
             anchor: RxColorBtn,
             title: "接收行 (RX) 颜色",
             currentHex: vm.RxColorHex,
@@ -2351,6 +2365,7 @@ public partial class MainWindow : Window
             onColorChanged: hex => vm.RxColorHex = hex,
             onClosed: () => UiProps.SetIsLive(RxColorBtn, false),
             alignRightOf: SidebarRoot);
+        UiProps.SetIsLive(RxColorBtn, opened);
     }
 
     // ==================== 帧解析：并行仲裁可点击胶囊 ====================
@@ -2363,7 +2378,18 @@ public partial class MainWindow : Window
     private void RebuildParseChips()
     {
         if (DataContext is not MainViewModel vm) return;
+        string? focusedTplName = null;
+        foreach (var existing in ParseChipsWrap.Children)
+        {
+            if (existing is Border b && b.IsKeyboardFocused && b.Tag is string name)
+            {
+                focusedTplName = name;
+                break;
+            }
+        }
+
         ParseChipsWrap.Children.Clear();
+        Border? refocusChip = null;
 
         foreach (var tpl in vm.Templates)
         {
@@ -2380,14 +2406,17 @@ public partial class MainWindow : Window
 
             var chip = new Border
             {
+                Tag = t.Name,
+                Focusable = true,
                 CornerRadius = new CornerRadius(11),
                 Padding = new Thickness(8, 3, 8, 3),
                 Margin = new Thickness(0, 0, 5, 5),
                 BorderThickness = new Thickness(1),
                 Cursor = Cursors.Hand,
-                ToolTip = active ? "点击停用此模板并行仲裁" : "点击启用此模板并行仲裁",
+                ToolTip = active ? "点击或按空格/回车停用此模板并行仲裁" : "点击或按空格/回车启用此模板并行仲裁",
                 Child = tb
             };
+            chip.SetResourceReference(FocusVisualStyleProperty, "PillFocusVisual");
             chip.SetResourceReference(Border.BackgroundProperty, active ? "TintBgBrush" : "FillBrush");
             chip.SetResourceReference(Border.BorderBrushProperty, active ? "AccentBrush" : "SeparatorBrush");
 
@@ -2396,8 +2425,21 @@ public partial class MainWindow : Window
                 args.Handled = true;
                 vm.ToggleTemplateEnabledCommand.Execute(t);
             };
+            chip.KeyDown += (_, args) =>
+            {
+                if (args.Key is Key.Enter or Key.Return or Key.Space)
+                {
+                    args.Handled = true;
+                    vm.ToggleTemplateEnabledCommand.Execute(t);
+                }
+            };
             ParseChipsWrap.Children.Add(chip);
+            if (focusedTplName is not null && string.Equals(focusedTplName, t.Name, StringComparison.Ordinal))
+                refocusChip = chip;
         }
+
+        if (refocusChip is not null)
+            Dispatcher.BeginInvoke(() => refocusChip.Focus(), DispatcherPriority.Input);
     }
 
     // ==================== 右侧工具面板展开/收起 & DPI 安全宽度钳制 ====================
@@ -2534,6 +2576,28 @@ public partial class MainWindow : Window
             vm.ClearRepliesCommand.Execute(null);
     }
 
+    private void UpdateMaximizedFramePadding()
+    {
+        if (WindowFrameBorder is null) return;
+        if (WindowState != WindowState.Maximized)
+        {
+            WindowFrameBorder.Padding = new Thickness(0);
+            return;
+        }
+        try
+        {
+            var dpi = VisualTreeHelper.GetDpi(this);
+            var padPx = GetSystemMetrics(SM_CXPADDEDBORDER);
+            var bx = (GetSystemMetrics(SM_CXSIZEFRAME) + padPx) / Math.Max(0.5, dpi.DpiScaleX);
+            var by = (GetSystemMetrics(SM_CYSIZEFRAME) + padPx) / Math.Max(0.5, dpi.DpiScaleY);
+            WindowFrameBorder.Padding = new Thickness(Math.Clamp(bx, 4, 14), Math.Clamp(by, 4, 14), Math.Clamp(bx, 4, 14), Math.Clamp(by, 4, 14));
+        }
+        catch
+        {
+            WindowFrameBorder.Padding = new Thickness(7);
+        }
+    }
+
     private IntPtr WndProcHook(IntPtr hwnd, int msg, IntPtr wParam, IntPtr lParam, ref bool handled)
     {
         if (msg == WM_DEVICECHANGE)
@@ -2544,7 +2608,51 @@ public partial class MainWindow : Window
                 _deviceChangeTimer?.Stop();
                 _deviceChangeTimer?.Start();
             }
+            return IntPtr.Zero;
         }
+
+        // Windows 11 Snap Layouts：向 DWM 暴露最大化按钮的 HTMAXBUTTON 命中区，悬停即唤起原生分屏布局浮窗
+        if (msg == WM_NCHITTEST)
+        {
+            var screenX = (short)(lParam.ToInt64() & 0xFFFF);
+            var screenY = (short)((lParam.ToInt64() >> 16) & 0xFFFF);
+            if (TitleBar is not null && TitleBar.TryGetMaxButtonScreenBounds(out var maxRect)
+                && maxRect.Contains(new Point(screenX, screenY)))
+            {
+                TitleBar.SetMaxButtonNcState(hovered: true, pressed: _maxBtnNcPressed);
+                handled = true;
+                return new IntPtr(HTMAXBUTTON);
+            }
+            if (_maxBtnNcPressed) _maxBtnNcPressed = false;
+            TitleBar?.SetMaxButtonNcState(hovered: false, pressed: false);
+            return IntPtr.Zero;
+        }
+
+        if (msg == WM_NCLBUTTONDOWN && wParam.ToInt32() == HTMAXBUTTON)
+        {
+            _maxBtnNcPressed = true;
+            TitleBar?.SetMaxButtonNcState(hovered: true, pressed: true);
+            handled = true; // 阻断系统绘制旧式 Win32 最大化按钮覆盖自绘图标
+            return IntPtr.Zero;
+        }
+
+        if (msg == WM_NCLBUTTONUP && wParam.ToInt32() == HTMAXBUTTON)
+        {
+            var wasPressed = _maxBtnNcPressed;
+            _maxBtnNcPressed = false;
+            TitleBar?.SetMaxButtonNcState(hovered: false, pressed: false);
+            if (wasPressed)
+                TitleBar?.ToggleMaximizeFromHost();
+            handled = true;
+            return IntPtr.Zero;
+        }
+
+        if (msg == WM_NCMOUSELEAVE)
+        {
+            _maxBtnNcPressed = false;
+            TitleBar?.SetMaxButtonNcState(hovered: false, pressed: false);
+        }
+
         return IntPtr.Zero;
     }
 
@@ -3537,12 +3645,117 @@ public partial class MainWindow : Window
         }
     }
 
+    protected override void OnPreviewKeyDown(KeyEventArgs e)
+    {
+        base.OnPreviewKeyDown(e);
+        var key = e.Key == Key.System ? e.SystemKey : e.Key;
+        var mods = Keyboard.Modifiers;
+
+        // Alt + 1~4：全应用快速切换四视图（调试 / 终端 / 图表 / 模板）
+        if (mods == ModifierKeys.Alt)
+        {
+            AppWindowKind? navTarget = key switch
+            {
+                Key.D1 or Key.NumPad1 => AppWindowKind.Debug,
+                Key.D2 or Key.NumPad2 => AppWindowKind.Terminal,
+                Key.D3 or Key.NumPad3 => AppWindowKind.Chart,
+                Key.D4 or Key.NumPad4 => AppWindowKind.Template,
+                _ => null,
+            };
+            if (navTarget is { } target)
+            {
+                e.Handled = true;
+                WindowCoordinator.Instance.NavigateTo(target);
+                return;
+            }
+        }
+
+        var activeView = WindowCoordinator.Instance.ActiveView;
+        var inTerminalCanvas = activeView == AppWindowKind.Terminal && _terminalPanel?.IsTerminalViewFocused == true;
+
+        // 终端视图搜索：Ctrl+Shift+F 无条件打开；非终端画布内或非备屏下 Ctrl+F 打开
+        if (activeView == AppWindowKind.Terminal)
+        {
+            if (key == Key.F && mods == (ModifierKeys.Control | ModifierKeys.Shift))
+            {
+                e.Handled = true;
+                _terminalPanel?.OpenSearchBar();
+                return;
+            }
+            if (key == Key.F && mods == ModifierKeys.Control && (!inTerminalCanvas || _terminalPanel?.IsActiveTerminalAltBuffer != true))
+            {
+                e.Handled = true;
+                _terminalPanel?.OpenSearchBar();
+                return;
+            }
+        }
+
+        // 严格避让 TerminalView（放行 Ctrl+B tmux 前缀 / Ctrl+L 清屏等所有终端控制键）
+        if (inTerminalCanvas) return;
+
+        if (activeView == AppWindowKind.Debug && DataContext is MainViewModel vm)
+        {
+            // Ctrl + F：聚焦接收过滤框并全选
+            if (key == Key.F && mods == ModifierKeys.Control)
+            {
+                e.Handled = true;
+                RxFilterBox.Focus();
+                RxFilterBox.SelectAll();
+                return;
+            }
+            // Ctrl + L：清空接收区
+            if (key == Key.L && mods == ModifierKeys.Control)
+            {
+                e.Handled = true;
+                if (vm.ClearRxCommand.CanExecute(null))
+                    vm.ClearRxCommand.Execute(null);
+                return;
+            }
+            // Ctrl + B：折叠 / 展开左侧会话配置栏
+            if (key == Key.B && mods == ModifierKeys.Control)
+            {
+                e.Handled = true;
+                vm.SidebarCollapsed = !vm.SidebarCollapsed;
+                return;
+            }
+        }
+    }
+
     protected override void OnKeyDown(KeyEventArgs e)
     {
         base.OnKeyDown(e);
-        if (e.Key == Key.F12 && Keyboard.Modifiers == (ModifierKeys.Control | ModifierKeys.Alt))
+        var mods = Keyboard.Modifiers;
+        if (e.Key == Key.F12 && mods == (ModifierKeys.Control | ModifierKeys.Alt))
+        {
+            e.Handled = true;
+            if (!App.CrashTestEnabled)
+            {
+                var confirm = MessageBox.Show(
+                    this,
+                    "检测到崩溃诊断自检快捷键（Ctrl+Alt+F12）。\n\n此操作将主动抛出受控异常并退出，以验证 Logs/crash/ 日志与转储生成。\n（启动时传入 --enable-crash-test 可跳过此确认）\n\n确定立即触发崩溃自检？",
+                    "崩溃日志自检确认",
+                    MessageBoxButton.OKCancel,
+                    MessageBoxImage.Warning,
+                    MessageBoxResult.Cancel);
+                if (confirm != MessageBoxResult.OK) return;
+            }
             throw new InvalidOperationException("崩溃日志自检测试（Ctrl+Alt+F12 手动触发，非真实故障）");
-        if (e.Key == Key.F12 && Keyboard.Modifiers == (ModifierKeys.Control | ModifierKeys.Alt | ModifierKeys.Shift))
+        }
+        if (e.Key == Key.F12 && mods == (ModifierKeys.Control | ModifierKeys.Alt | ModifierKeys.Shift))
+        {
+            e.Handled = true;
+            if (!App.CrashTestEnabled)
+            {
+                var confirm = MessageBox.Show(
+                    this,
+                    "检测到 UI 卡死看门狗自检快捷键（Ctrl+Alt+Shift+F12）。\n\n此操作将阻塞 UI 线程 20 秒以触发挂起转储诊断。\n（启动时传入 --enable-crash-test 可跳过此确认）\n\n确定立即触发卡死自检？",
+                    "挂起转储自检确认",
+                    MessageBoxButton.OKCancel,
+                    MessageBoxImage.Warning,
+                    MessageBoxResult.Cancel);
+                if (confirm != MessageBoxResult.OK) return;
+            }
             Thread.Sleep(20_000);
+        }
     }
 }

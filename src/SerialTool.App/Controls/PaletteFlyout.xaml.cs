@@ -26,6 +26,7 @@ public partial class PaletteFlyout : UserControl
     private bool _draggingHue;
     private bool _inLivePreview;
     private long _closedTick;
+    private long _fontMenuClosedTick;
 
     public bool IsOpen => HostPopup.IsOpen;
 
@@ -451,12 +452,22 @@ public partial class PaletteFlyout : UserControl
             return;
         }
 
-        // 第 5 段「其他 ⌄」：锚定在该分段正下方弹出 9~24 px 选单
+        // 第 5 段「其他 ⌄」：锚定在该分段正下方弹出 9~24 px 选单（带防重弹去抖）
         e.Handled = true;
+        if (FontMenuPopup.IsOpen)
+        {
+            FontMenuPopup.IsOpen = false;
+            return;
+        }
+        if (Environment.TickCount64 - _fontMenuClosedTick < 180)
+            return;
         RefreshFontMenuHighlights((int)Math.Round(Appearance.Instance.EffectiveFontSize));
         FontMenuPopup.PlacementTarget = e.Element;
-        FontMenuPopup.IsOpen = !FontMenuPopup.IsOpen;
+        FontMenuPopup.IsOpen = true;
     }
+
+    private void FontMenuPopup_Closed(object? sender, EventArgs e)
+        => _fontMenuClosedTick = Environment.TickCount64;
 
     private void ApplyFontSize(int size)
     {

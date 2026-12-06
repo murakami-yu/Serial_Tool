@@ -1,10 +1,14 @@
 using System;
 using System.Collections.Generic;
 using System.ComponentModel;
+using System.Globalization;
+using System.IO;
+using System.Text;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
 using System.Windows.Media;
+using System.Windows.Shapes;
 using System.Windows.Threading;
 using SerialTool.App.Controls;
 using SerialTool.App.Services;
@@ -21,12 +25,36 @@ public partial class ChartViewPanel : UserControl, IDisposable
     private const double RxHigh = 1.6, RxLow = 1.0;
     private const double TxHigh = 0.2, TxLow = -0.4;
     private const double WaveYMin = -0.9, WaveYMax = 2.35;
-    private const double FollowWindowSec = 0.1;         // 时序图跟随窗口：100 ms
-    private const double FieldFollowWindowSec = 60.0;   // 字段曲线跟随窗口：60 s
     private const int WaveThrottleMs = 100;             // 时序图渲染节流：最高 10 Hz
     private const int MaxVisibleAnnotatedBytes = 120;
     private const int MaxVisibleFeRects = 200;
     private const int MaxResultChipCount = 160;
+
+    private sealed record WindowDurationOption(string Label, double Seconds)
+    {
+        public override string ToString() => Label;
+    }
+
+    private static readonly WindowDurationOption[] WaveWindowOptions =
+    {
+        new("20 ms", 0.02),
+        new("50 ms", 0.05),
+        new("100 ms", 0.1),
+        new("200 ms", 0.2),
+        new("500 ms", 0.5),
+        new("1 s", 1.0),
+        new("5 s", 5.0),
+    };
+
+    private static readonly WindowDurationOption[] FieldWindowOptions =
+    {
+        new("10 s", 10.0),
+        new("30 s", 30.0),
+        new("60 s", 60.0),
+        new("2 min", 120.0),
+        new("5 min", 300.0),
+        new("10 min", 600.0),
+    };
 
     private static readonly ScottPlot.Color PlotTransparent = ScottPlot.Color.FromARGB(0);
 
@@ -37,6 +65,7 @@ public partial class ChartViewPanel : UserControl, IDisposable
     private Window? _hostWindow;
     private bool _disposed;
     private bool _syncingFmt;
+    private bool _syncingWindow;
     private bool _themeRefreshPending;
     private bool _waveInteractPending;
     private bool _fieldInteractPending;
@@ -45,6 +74,9 @@ public partial class ChartViewPanel : UserControl, IDisposable
     private long _helpClosedTick;
     private Point? _waveDragStart;
     private Point? _fieldDragStart;
+    private double? _waveAnchorSec;
+    private double? _fieldAnchorSec;
+    private (string Name, string Unit, string ColorHex, bool Enabled, double[] Xs, double[] Ys)[] _lastFieldSnap = Array.Empty<(string, string, string, bool, double[], double[])>();
 
     // 时序图缓存快照与图元引用
     private ScottPlot.Plottables.Scatter? _waveRx;
@@ -99,8 +131,10 @@ public partial class ChartViewPanel : UserControl, IDisposable
             FlashWaveResultsBox();
         };
 
+        InitWindowCombos();
         InitWavePlot();
         InitFieldPlot();
+        PreviewKeyDown += ChartViewPanel_PreviewKeyDown;
 
         // 100ms（10Hz）时序图渲染节流定时器：高频吞吐下合并重绘，空窗后自动停止
         _waveThrottle = new DispatcherTimer(DispatcherPriority.Background)
@@ -316,16 +350,16 @@ public partial class ChartViewPanel : UserControl, IDisposable
             ? new[]
             {
                 ("物理电平记录", "以 µs 时间轴记录 RX / TX 真实高低电平边沿；放大至逐位模式可查看起始位 S、数据位 D0~D7 与停止位 P。"),
-                ("手动切换解码波特率", "支持 4800~115200 常用预设，也可在下拉列表底部直接输入自定义波特率并点「重新解析」重采样物理波形。"),
-                ("帧错误高亮 (FE)", "当所选解码波特率与实际物理波形不一致时，停止位校验失败将以红色高亮标出 FE 错误字节。"),
-                ("交互缩放与定位", "滚轮缩放、左键拖动平移、双击画布适应全部；点击下方解析结果中的任意字节可直接定位放大该波形。"),
+                ("手动切换解码波特率", "支持 4800~115200 常用预设，也可在下拉列表底部直接输入自定义波特率并点「重新解析」重采样物理波形；停止位错误以红色 FE 高亮。"),
+                ("十字游标与 Δt 测量", "悬停画布实时显示时间、电平与解码字节；按住 Shift+左键点击可放置测量锚点实时计算 Δt 与等效频率（Shift+右键或 Esc 清除锚点）。"),
+                ("独立视窗与 CSV / PNG 导出", "「跟随最新」与视窗宽度独立于字段曲线，滚轮缩放 / 拖动平移自动暂停跟随，支持一键导出解码字节 CSV 与高清 PNG。"),
             }
             : new[]
             {
-                ("协议帧采样来源", "仅从主窗口「帧解析」校验通过的帧中提取物理量；请先开启帧解析并启用对应协议模板。"),
-                ("灵活字段映射与一键导入", "可在配置表按模板下拉与命令 HEX 过滤，支持 1/2/4B 整数及 IEEE 754 单精度浮点（勾选「浮点」自动锁定 4B）；也可点击「从模板导入」直接同步模板载荷子字段。"),
-                ("实时滚动与回看", "「跟随最新」自动锁定最近 60 秒；鼠标滚轮缩放或左键拖动平移时自动暂停跟随，双击恢复全量历史。"),
-                ("命名建议", "曲线名称建议使用英文或数字简写（如 temp / humi / vbat），保证跨平台图例清晰一致。"),
+                ("协议帧采样来源", "仅从调试视图「帧解析」校验通过的帧中提取物理量；请先开启帧解析并启用对应协议模板。"),
+                ("灵活字段映射与一键导入", "可在配置表按模板下拉与命令 HEX 过滤，支持 1/2/4B 整数及 IEEE 754 单精度浮点（勾选「浮点」自动锁定 4B）；也可点「从模板导入」同步载荷子字段。"),
+                ("十字游标与 Δt / Δy 测量", "悬停画布自动吸附各通道最近采样点并显示实时数值；按住 Shift+左键放置锚点可即时读取各通道差值 Δy 与时间差 Δt（Shift+右键或 Esc 清除）。"),
+                ("独立跟随与 CSV / PNG 导出", "「跟随最新」与视窗时长（10 s ~ 10 min）独立于时序图，双击适应全量历史，支持一键导出时间对齐宽表 CSV 与高清 PNG。"),
             };
 
         HelpBodyStack.Children.Clear();
@@ -416,9 +450,109 @@ public partial class ChartViewPanel : UserControl, IDisposable
             WresFmtSeg.SelectedIndex = _vm.WaveHexMode ? 0 : 1;
             _syncingFmt = false;
         }
-        else if (e.PropertyName == nameof(MainViewModel.WaveFollow) && _vm.WaveFollow && IsVisible)
+        else if (e.PropertyName == nameof(MainViewModel.WaveFollow) && _vm.WaveFollow && IsVisible && ChartTabSeg.SelectedIndex == 0)
         {
             RefreshAllDeferred();
+        }
+        else if (e.PropertyName == nameof(MainViewModel.FieldFollow) && _vm.FieldFollow && IsVisible && ChartTabSeg.SelectedIndex == 1)
+        {
+            RefreshAllDeferred();
+        }
+        else if (e.PropertyName == nameof(MainViewModel.WaveWindowSec))
+        {
+            SyncWindowComboSelection(WaveWindowCombo, WaveWindowOptions, _vm.WaveWindowSec);
+        }
+        else if (e.PropertyName == nameof(MainViewModel.FieldWindowSec))
+        {
+            SyncWindowComboSelection(FieldWindowCombo, FieldWindowOptions, _vm.FieldWindowSec);
+        }
+    }
+
+    private void InitWindowCombos()
+    {
+        _syncingWindow = true;
+        try
+        {
+            WaveWindowCombo.ItemsSource = WaveWindowOptions;
+            FieldWindowCombo.ItemsSource = FieldWindowOptions;
+            SyncWindowComboSelection(WaveWindowCombo, WaveWindowOptions, _vm.WaveWindowSec);
+            SyncWindowComboSelection(FieldWindowCombo, FieldWindowOptions, _vm.FieldWindowSec);
+        }
+        finally
+        {
+            _syncingWindow = false;
+        }
+    }
+
+    private void SyncWindowComboSelection(ComboBox combo, WindowDurationOption[] options, double seconds)
+    {
+        _syncingWindow = true;
+        try
+        {
+            var bestIdx = 0;
+            var bestDiff = double.PositiveInfinity;
+            for (var i = 0; i < options.Length; i++)
+            {
+                var diff = Math.Abs(options[i].Seconds - seconds);
+                if (diff < bestDiff) { bestDiff = diff; bestIdx = i; }
+            }
+            if (combo.SelectedIndex != bestIdx)
+                combo.SelectedIndex = bestIdx;
+        }
+        finally
+        {
+            _syncingWindow = false;
+        }
+    }
+
+    private void WaveWindowCombo_SelectionChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (_syncingWindow || WaveWindowCombo.SelectedItem is not WindowDurationOption opt) return;
+        _vm.WaveWindowSec = opt.Seconds;
+        if (!_vm.WaveFollow)
+        {
+            var lim = WavePlot.Plot.Axes.GetLimits();
+            var right = lim.Right;
+            if (double.IsNaN(right) || double.IsInfinity(right)) right = opt.Seconds;
+            WavePlot.Plot.Axes.SetLimitsX(right - opt.Seconds, right);
+            RebuildWaveAnnotations();
+            WavePlot.Refresh();
+            UpdateWaveAnchorVisual();
+        }
+    }
+
+    private void FieldWindowCombo_SelectionChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (_syncingWindow || FieldWindowCombo.SelectedItem is not WindowDurationOption opt) return;
+        _vm.FieldWindowSec = opt.Seconds;
+        if (!_vm.FieldFollow)
+        {
+            var lim = FieldPlotCtl.Plot.Axes.GetLimits();
+            var right = lim.Right;
+            if (double.IsNaN(right) || double.IsInfinity(right)) right = opt.Seconds;
+            FieldPlotCtl.Plot.Axes.SetLimitsX(right - opt.Seconds, right);
+            UpdateFieldInfoText();
+            FieldPlotCtl.Refresh();
+            UpdateFieldAnchorVisual();
+        }
+    }
+
+    private void ChartViewPanel_PreviewKeyDown(object sender, KeyEventArgs e)
+    {
+        if (e.Key == Key.Escape)
+        {
+            if (ChartTabSeg.SelectedIndex == 0 && _waveAnchorSec.HasValue)
+            {
+                _waveAnchorSec = null;
+                WaveAnchorLine.Visibility = Visibility.Collapsed;
+                e.Handled = true;
+            }
+            else if (ChartTabSeg.SelectedIndex == 1 && _fieldAnchorSec.HasValue)
+            {
+                _fieldAnchorSec = null;
+                FieldAnchorLine.Visibility = Visibility.Collapsed;
+                e.Handled = true;
+            }
         }
     }
 
@@ -566,14 +700,16 @@ public partial class ChartViewPanel : UserControl, IDisposable
 
         if (_vm.WaveFollow)
         {
+            var win = Math.Clamp(_vm.WaveWindowSec, 0.005, 60.0);
             var last = Math.Max(rxEnd, txEnd);
             if (last > 0)
-                WavePlot.Plot.Axes.SetLimitsX(last - FollowWindowSec, last + FollowWindowSec * 0.02);
+                WavePlot.Plot.Axes.SetLimitsX(last - win, last + win * 0.02);
         }
 
         RebuildWaveAnnotations();
         RebuildWaveResultsIfNeeded();
         WavePlot.Refresh();
+        UpdateWaveAnchorVisual();
     }
 
     private void RebuildWaveAnnotations()
@@ -809,12 +945,13 @@ public partial class ChartViewPanel : UserControl, IDisposable
         _vm.WaveFollow = false;
         var lim = WavePlot.Plot.Axes.GetLimits();
         var span = lim.Right - lim.Left;
-        if (span <= 0) span = FollowWindowSec;
+        if (span <= 0) span = Math.Clamp(_vm.WaveWindowSec, 0.005, 60.0);
         var center = (lim.Left + lim.Right) * 0.5;
         var newSpan = Math.Clamp(span * factor, 1e-5, 3600.0);
         WavePlot.Plot.Axes.SetLimitsX(center - newSpan * 0.5, center + newSpan * 0.5);
         RebuildWaveAnnotations();
         WavePlot.Refresh();
+        UpdateWaveAnchorVisual();
     }
 
     private void FitWaveAll()
@@ -837,7 +974,7 @@ public partial class ChartViewPanel : UserControl, IDisposable
 
         if (double.IsInfinity(minT) || double.IsInfinity(maxT))
         {
-            WavePlot.Plot.Axes.SetLimitsX(0, FollowWindowSec);
+            WavePlot.Plot.Axes.SetLimitsX(0, Math.Clamp(_vm.WaveWindowSec, 0.005, 60.0));
         }
         else
         {
@@ -846,6 +983,7 @@ public partial class ChartViewPanel : UserControl, IDisposable
         }
         RebuildWaveAnnotations();
         WavePlot.Refresh();
+        UpdateWaveAnchorVisual();
     }
 
     private void WavePlot_PreviewMouseWheel(object sender, MouseWheelEventArgs e)
@@ -856,6 +994,17 @@ public partial class ChartViewPanel : UserControl, IDisposable
 
     private void WavePlot_PreviewMouseLeftButtonDown(object sender, MouseButtonEventArgs e)
     {
+        if (Keyboard.Modifiers.HasFlag(ModifierKeys.Shift))
+        {
+            if (TryGetPlotDataCoords(WavePlot, e.GetPosition(WavePlot), out var coords, out _))
+            {
+                _waveAnchorSec = coords.X;
+                UpdateWaveAnchorVisual();
+                UpdateWaveCrosshair(e.GetPosition(WavePlot));
+                e.Handled = true;
+                return;
+            }
+        }
         if (e.ClickCount == 2)
         {
             e.Handled = true;
@@ -867,14 +1016,24 @@ public partial class ChartViewPanel : UserControl, IDisposable
 
     private void WavePlot_PreviewMouseRightButtonDown(object sender, MouseButtonEventArgs e)
     {
+        if (Keyboard.Modifiers.HasFlag(ModifierKeys.Shift) && _waveAnchorSec.HasValue)
+        {
+            _waveAnchorSec = null;
+            WaveAnchorLine.Visibility = Visibility.Collapsed;
+            UpdateWaveCrosshair(e.GetPosition(WavePlot));
+            e.Handled = true;
+            return;
+        }
         if (_vm.WaveFollow) _vm.WaveFollow = false;
         ScheduleWavePostInteraction();
     }
 
     private void WavePlot_PreviewMouseMove(object sender, MouseEventArgs e)
     {
-        if (_waveDragStart is not Point p || e.LeftButton != MouseButtonState.Pressed) return;
         var cur = e.GetPosition(WavePlot);
+        UpdateWaveCrosshair(cur);
+
+        if (_waveDragStart is not Point p || e.LeftButton != MouseButtonState.Pressed) return;
         if (Math.Abs(cur.X - p.X) > 3 || Math.Abs(cur.Y - p.Y) > 3)
         {
             if (_vm.WaveFollow) _vm.WaveFollow = false;
@@ -888,6 +1047,13 @@ public partial class ChartViewPanel : UserControl, IDisposable
         ScheduleWavePostInteraction();
     }
 
+    private void WavePlot_MouseLeave(object sender, MouseEventArgs e)
+    {
+        WaveVLine.Visibility = Visibility.Collapsed;
+        WaveHLine.Visibility = Visibility.Collapsed;
+        WaveReadoutCard.Visibility = Visibility.Collapsed;
+    }
+
     private void ScheduleWavePostInteraction()
     {
         if (_waveInteractPending) return;
@@ -898,6 +1064,7 @@ public partial class ChartViewPanel : UserControl, IDisposable
             if (_disposed || !IsVisible) return;
             RebuildWaveAnnotations();
             WavePlot.Refresh();
+            UpdateWaveAnchorVisual();
         }), DispatcherPriority.Background);
     }
 
@@ -914,6 +1081,7 @@ public partial class ChartViewPanel : UserControl, IDisposable
         if (_disposed || !IsVisible || FieldPlotCtl is null || ChartTabSeg.SelectedIndex != 1) return;
 
         var snap = _vm.FieldPlotSeriesSnapshot();
+        _lastFieldSnap = snap;
 
         foreach (var s in _fieldScatters)
             FieldPlotCtl.Plot.Remove(s);
@@ -941,14 +1109,16 @@ public partial class ChartViewPanel : UserControl, IDisposable
         else
             FieldPlotCtl.Plot.HideLegend();
 
-        if (_vm.WaveFollow && !double.IsNaN(last))
+        if (_vm.FieldFollow && !double.IsNaN(last))
         {
-            FieldPlotCtl.Plot.Axes.SetLimitsX(last - FieldFollowWindowSec, last + 1.0);
+            var win = Math.Clamp(_vm.FieldWindowSec, 1.0, 3600.0);
+            FieldPlotCtl.Plot.Axes.SetLimitsX(last - win, last + Math.Max(0.5, win * 0.02));
             FieldPlotCtl.Plot.Axes.AutoScaleY();
         }
 
         UpdateFieldInfoText();
         FieldPlotCtl.Refresh();
+        UpdateFieldAnchorVisual();
     }
 
     private void UpdateFieldInfoText()
@@ -957,7 +1127,7 @@ public partial class ChartViewPanel : UserControl, IDisposable
         var span = lim.Right - lim.Left;
         FieldInfoText.Text = span > 0 && !double.IsNaN(span) && !double.IsInfinity(span)
             ? $"视窗 {FormatSpanSec(span)}"
-            : "视窗 60 s";
+            : $"视窗 {FormatSpanSec(Math.Clamp(_vm.FieldWindowSec, 1.0, 3600.0))}";
     }
 
     private void FieldZoomIn_Click(object sender, RoutedEventArgs e) => ZoomFieldBy(1.0 / 1.5);
@@ -968,33 +1138,46 @@ public partial class ChartViewPanel : UserControl, IDisposable
 
     private void ZoomFieldBy(double factor)
     {
-        _vm.WaveFollow = false;
+        _vm.FieldFollow = false;
         var lim = FieldPlotCtl.Plot.Axes.GetLimits();
         var span = lim.Right - lim.Left;
-        if (span <= 0) span = FieldFollowWindowSec;
+        if (span <= 0) span = Math.Clamp(_vm.FieldWindowSec, 1.0, 3600.0);
         var center = (lim.Left + lim.Right) * 0.5;
         var newSpan = Math.Clamp(span * factor, 0.2, 86400.0);
         FieldPlotCtl.Plot.Axes.SetLimitsX(center - newSpan * 0.5, center + newSpan * 0.5);
         UpdateFieldInfoText();
         FieldPlotCtl.Refresh();
+        UpdateFieldAnchorVisual();
     }
 
     private void FitFieldAll()
     {
-        _vm.WaveFollow = false;
+        _vm.FieldFollow = false;
         FieldPlotCtl.Plot.Axes.AutoScale();
         UpdateFieldInfoText();
         FieldPlotCtl.Refresh();
+        UpdateFieldAnchorVisual();
     }
 
     private void FieldPlot_PreviewMouseWheel(object sender, MouseWheelEventArgs e)
     {
-        if (_vm.WaveFollow) _vm.WaveFollow = false;
+        if (_vm.FieldFollow) _vm.FieldFollow = false;
         ScheduleFieldPostInteraction();
     }
 
     private void FieldPlot_PreviewMouseLeftButtonDown(object sender, MouseButtonEventArgs e)
     {
+        if (Keyboard.Modifiers.HasFlag(ModifierKeys.Shift))
+        {
+            if (TryGetPlotDataCoords(FieldPlotCtl, e.GetPosition(FieldPlotCtl), out var coords, out _))
+            {
+                _fieldAnchorSec = coords.X;
+                UpdateFieldAnchorVisual();
+                UpdateFieldCrosshair(e.GetPosition(FieldPlotCtl));
+                e.Handled = true;
+                return;
+            }
+        }
         if (e.ClickCount == 2)
         {
             e.Handled = true;
@@ -1006,17 +1189,27 @@ public partial class ChartViewPanel : UserControl, IDisposable
 
     private void FieldPlot_PreviewMouseRightButtonDown(object sender, MouseButtonEventArgs e)
     {
-        if (_vm.WaveFollow) _vm.WaveFollow = false;
+        if (Keyboard.Modifiers.HasFlag(ModifierKeys.Shift) && _fieldAnchorSec.HasValue)
+        {
+            _fieldAnchorSec = null;
+            FieldAnchorLine.Visibility = Visibility.Collapsed;
+            UpdateFieldCrosshair(e.GetPosition(FieldPlotCtl));
+            e.Handled = true;
+            return;
+        }
+        if (_vm.FieldFollow) _vm.FieldFollow = false;
         ScheduleFieldPostInteraction();
     }
 
     private void FieldPlot_PreviewMouseMove(object sender, MouseEventArgs e)
     {
-        if (_fieldDragStart is not Point p || e.LeftButton != MouseButtonState.Pressed) return;
         var cur = e.GetPosition(FieldPlotCtl);
+        UpdateFieldCrosshair(cur);
+
+        if (_fieldDragStart is not Point p || e.LeftButton != MouseButtonState.Pressed) return;
         if (Math.Abs(cur.X - p.X) > 3 || Math.Abs(cur.Y - p.Y) > 3)
         {
-            if (_vm.WaveFollow) _vm.WaveFollow = false;
+            if (_vm.FieldFollow) _vm.FieldFollow = false;
             ScheduleFieldPostInteraction();
         }
     }
@@ -1025,6 +1218,14 @@ public partial class ChartViewPanel : UserControl, IDisposable
     {
         _fieldDragStart = null;
         ScheduleFieldPostInteraction();
+    }
+
+    private void FieldPlot_MouseLeave(object sender, MouseEventArgs e)
+    {
+        FieldVLine.Visibility = Visibility.Collapsed;
+        FieldHLine.Visibility = Visibility.Collapsed;
+        FieldReadoutCard.Visibility = Visibility.Collapsed;
+        FieldSnapDotsCanvas.Children.Clear();
     }
 
     private void ScheduleFieldPostInteraction()
@@ -1036,7 +1237,546 @@ public partial class ChartViewPanel : UserControl, IDisposable
             _fieldInteractPending = false;
             if (_disposed || !IsVisible) return;
             UpdateFieldInfoText();
+            UpdateFieldAnchorVisual();
         }), DispatcherPriority.Background);
+    }
+
+    // ---------- 十字游标悬停读数（决策 #3，零 ScottPlot 重绘 + Shift+点击 Δt / Δy 测量） ----------
+
+    private static bool TryGetPlotScale(ScottPlot.WPF.WpfPlot plot, out double scaleX, out double scaleY, out Rect dataDipRect)
+    {
+        scaleX = scaleY = 1.0;
+        dataDipRect = Rect.Empty;
+        if (plot.ActualWidth <= 1 || plot.ActualHeight <= 1) return false;
+        var lr = plot.Plot.RenderManager.LastRender;
+        if (lr.FigureRect.Width <= 1 || lr.FigureRect.Height <= 1 || lr.DataRect.Width <= 1 || lr.DataRect.Height <= 1)
+            return false;
+
+        scaleX = lr.FigureRect.Width / plot.ActualWidth;
+        scaleY = lr.FigureRect.Height / plot.ActualHeight;
+        dataDipRect = new Rect(
+            lr.DataRect.Left / scaleX,
+            lr.DataRect.Top / scaleY,
+            lr.DataRect.Width / scaleX,
+            lr.DataRect.Height / scaleY);
+        return true;
+    }
+
+    private static bool TryGetPlotDataCoords(ScottPlot.WPF.WpfPlot plot, Point dipPos, out ScottPlot.Coordinates coords, out Rect dataDipRect)
+    {
+        coords = default;
+        if (!TryGetPlotScale(plot, out var sx, out var sy, out dataDipRect))
+            return false;
+        if (!dataDipRect.Contains(dipPos))
+            return false;
+        coords = plot.Plot.GetCoordinates(
+            new ScottPlot.Pixel((float)(dipPos.X * sx), (float)(dipPos.Y * sy)),
+            plot.Plot.Axes.Bottom,
+            plot.Plot.Axes.Left);
+        return !double.IsNaN(coords.X) && !double.IsInfinity(coords.X);
+    }
+
+    private static void PositionReadoutCard(Border card, Rect dataRect, Point cursor)
+    {
+        card.Measure(new Size(double.PositiveInfinity, double.PositiveInfinity));
+        var cw = card.DesiredSize.Width;
+        var ch = card.DesiredSize.Height;
+        var x = cursor.X + 14;
+        var y = cursor.Y + 14;
+        if (x + cw > dataRect.Right - 6) x = cursor.X - cw - 14;
+        if (x < dataRect.Left + 6) x = dataRect.Left + 6;
+        if (y + ch > dataRect.Bottom - 6) y = cursor.Y - ch - 14;
+        if (y < dataRect.Top + 6) y = dataRect.Top + 6;
+        Canvas.SetLeft(card, x);
+        Canvas.SetTop(card, y);
+    }
+
+    private void UpdateWaveAnchorVisual()
+    {
+        if (!_waveAnchorSec.HasValue || !TryGetPlotScale(WavePlot, out var sx, out _, out var dataRect))
+        {
+            WaveAnchorLine.Visibility = Visibility.Collapsed;
+            return;
+        }
+        var px = WavePlot.Plot.GetPixel(new ScottPlot.Coordinates(_waveAnchorSec.Value, 0), WavePlot.Plot.Axes.Bottom, WavePlot.Plot.Axes.Left);
+        var xDip = px.X / sx;
+        if (xDip < dataRect.Left || xDip > dataRect.Right)
+        {
+            WaveAnchorLine.Visibility = Visibility.Collapsed;
+            return;
+        }
+        WaveAnchorLine.X1 = WaveAnchorLine.X2 = xDip;
+        WaveAnchorLine.Y1 = dataRect.Top;
+        WaveAnchorLine.Y2 = dataRect.Bottom;
+        WaveAnchorLine.Visibility = Visibility.Visible;
+    }
+
+    private void UpdateWaveCrosshair(Point dipPos)
+    {
+        if (!TryGetPlotDataCoords(WavePlot, dipPos, out var coords, out var dataRect))
+        {
+            WaveVLine.Visibility = Visibility.Collapsed;
+            WaveHLine.Visibility = Visibility.Collapsed;
+            WaveReadoutCard.Visibility = Visibility.Collapsed;
+            return;
+        }
+
+        WaveVLine.X1 = WaveVLine.X2 = dipPos.X;
+        WaveVLine.Y1 = dataRect.Top;
+        WaveVLine.Y2 = dataRect.Bottom;
+        WaveVLine.Visibility = Visibility.Visible;
+
+        WaveHLine.X1 = dataRect.Left;
+        WaveHLine.X2 = dataRect.Right;
+        WaveHLine.Y1 = WaveHLine.Y2 = dipPos.Y;
+        WaveHLine.Visibility = Visibility.Visible;
+
+        var t = coords.X;
+        var hexMode = _vm.WaveHexMode;
+        var byteSec = 10.0 / Math.Max(50, _lastDecodeBaud);
+        var rxLevel = SampleWaveLevelAt(_lastRxEdges, t);
+        var txLevel = SampleWaveLevelAt(_lastTxEdges, t);
+        var rxByte = FindDecodedByteAt(_lastRxDec, t, byteSec);
+        var txByte = FindDecodedByteAt(_lastTxDec, t, byteSec);
+
+        WaveReadoutStack.Children.Clear();
+        WaveReadoutStack.Children.Add(MakeReadoutHeader($"t = {FormatTimeReadout(t)}"));
+        WaveReadoutStack.Children.Add(MakeWaveChannelRow("RX", "TxBrush", rxLevel, rxByte, hexMode));
+        WaveReadoutStack.Children.Add(MakeWaveChannelRow("TX", "WarnBrush", txLevel, txByte, hexMode));
+
+        if (_waveAnchorSec is { } t0)
+        {
+            var dt = t - t0;
+            var absDt = Math.Abs(dt);
+            var freqText = absDt >= 1e-7 ? $" · {FormatFreq(1.0 / absDt)}" : "";
+            WaveReadoutStack.Children.Add(MakeReadoutDeltaRow($"Δt = {(dt >= 0 ? "+" : "-")}{FormatSpanSec(absDt)}{freqText}"));
+        }
+        else
+        {
+            WaveReadoutStack.Children.Add(MakeReadoutHint("Shift+点击 放锚点测 Δt"));
+        }
+
+        WaveReadoutCard.Visibility = Visibility.Visible;
+        PositionReadoutCard(WaveReadoutCard, dataRect, dipPos);
+    }
+
+    private void UpdateFieldAnchorVisual()
+    {
+        if (!_fieldAnchorSec.HasValue || !TryGetPlotScale(FieldPlotCtl, out var sx, out _, out var dataRect))
+        {
+            FieldAnchorLine.Visibility = Visibility.Collapsed;
+            return;
+        }
+        var px = FieldPlotCtl.Plot.GetPixel(new ScottPlot.Coordinates(_fieldAnchorSec.Value, 0), FieldPlotCtl.Plot.Axes.Bottom, FieldPlotCtl.Plot.Axes.Left);
+        var xDip = px.X / sx;
+        if (xDip < dataRect.Left || xDip > dataRect.Right)
+        {
+            FieldAnchorLine.Visibility = Visibility.Collapsed;
+            return;
+        }
+        FieldAnchorLine.X1 = FieldAnchorLine.X2 = xDip;
+        FieldAnchorLine.Y1 = dataRect.Top;
+        FieldAnchorLine.Y2 = dataRect.Bottom;
+        FieldAnchorLine.Visibility = Visibility.Visible;
+    }
+
+    private void UpdateFieldCrosshair(Point dipPos)
+    {
+        if (!TryGetPlotDataCoords(FieldPlotCtl, dipPos, out var coords, out var dataRect)
+            || !TryGetPlotScale(FieldPlotCtl, out var sx, out var sy, out _))
+        {
+            FieldVLine.Visibility = Visibility.Collapsed;
+            FieldHLine.Visibility = Visibility.Collapsed;
+            FieldReadoutCard.Visibility = Visibility.Collapsed;
+            FieldSnapDotsCanvas.Children.Clear();
+            return;
+        }
+
+        FieldVLine.X1 = FieldVLine.X2 = dipPos.X;
+        FieldVLine.Y1 = dataRect.Top;
+        FieldVLine.Y2 = dataRect.Bottom;
+        FieldVLine.Visibility = Visibility.Visible;
+
+        FieldHLine.X1 = dataRect.Left;
+        FieldHLine.X2 = dataRect.Right;
+        FieldHLine.Y1 = FieldHLine.Y2 = dipPos.Y;
+        FieldHLine.Visibility = Visibility.Visible;
+
+        var t = coords.X;
+        FieldReadoutStack.Children.Clear();
+        FieldSnapDotsCanvas.Children.Clear();
+        FieldReadoutStack.Children.Add(MakeReadoutHeader($"t = {FormatTimeReadout(t)}"));
+
+        var shown = 0;
+        for (var i = 0; i < _lastFieldSnap.Length; i++)
+        {
+            var c = _lastFieldSnap[i];
+            if (!c.Enabled || c.Xs.Length == 0 || c.Ys.Length == 0) continue;
+            var idx = FindNearestSampleIndex(c.Xs, t);
+            if (idx < 0) continue;
+            var xVal = c.Xs[idx];
+            var yVal = c.Ys[idx];
+            var color = Appearance.ParseColorOrDefault(c.ColorHex, Color.FromRgb(0x00, 0x7A, 0xFF));
+            var brush = new SolidColorBrush(color);
+            brush.Freeze();
+
+            string? dyText = null;
+            if (_fieldAnchorSec is { } t0)
+            {
+                var idx0 = FindNearestSampleIndex(c.Xs, t0);
+                if (idx0 >= 0)
+                {
+                    var dy = yVal - c.Ys[idx0];
+                    dyText = $"Δ{(dy >= 0 ? "+" : "")}{dy:G5}";
+                }
+            }
+
+            var unitPart = string.IsNullOrWhiteSpace(c.Unit) ? "" : $" {c.Unit}";
+            FieldReadoutStack.Children.Add(MakeFieldChannelRow(c.Name, $"{yVal:G6}{unitPart}", dyText, brush));
+            shown++;
+
+            // 在曲线上绘制吸附圆点
+            var px = FieldPlotCtl.Plot.GetPixel(new ScottPlot.Coordinates(xVal, yVal), FieldPlotCtl.Plot.Axes.Bottom, FieldPlotCtl.Plot.Axes.Left);
+            var dx = px.X / sx;
+            var dyDip = px.Y / sy;
+            if (dataRect.Contains(new Point(dx, dyDip)))
+            {
+                var dot = new Ellipse
+                {
+                    Width = 7,
+                    Height = 7,
+                    Fill = brush,
+                    Stroke = Brushes.White,
+                    StrokeThickness = 1.5,
+                };
+                Canvas.SetLeft(dot, dx - 3.5);
+                Canvas.SetTop(dot, dyDip - 3.5);
+                FieldSnapDotsCanvas.Children.Add(dot);
+            }
+        }
+
+        if (shown == 0)
+        {
+            var yTb = MakeReadoutHint($"y = {coords.Y:G5}（暂无采样点）");
+            FieldReadoutStack.Children.Add(yTb);
+        }
+
+        if (_fieldAnchorSec is { } a0)
+        {
+            var dt = t - a0;
+            FieldReadoutStack.Children.Add(MakeReadoutDeltaRow($"Δt = {(dt >= 0 ? "+" : "-")}{FormatSpanSec(Math.Abs(dt))} · Esc 清锚点"));
+        }
+        else
+        {
+            FieldReadoutStack.Children.Add(MakeReadoutHint("Shift+点击 放锚点测 Δt / Δy"));
+        }
+
+        FieldReadoutCard.Visibility = Visibility.Visible;
+        PositionReadoutCard(FieldReadoutCard, dataRect, dipPos);
+    }
+
+    private static int SampleWaveLevelAt(IReadOnlyList<WaveEdge> edges, double timeSec)
+    {
+        if (edges.Count == 0 || timeSec < edges[0].TimeSec) return 1; // UART 空闲高电平
+        var lo = 0;
+        var hi = edges.Count - 1;
+        while (lo <= hi)
+        {
+            var mid = lo + ((hi - lo) >> 1);
+            if (edges[mid].TimeSec <= timeSec) lo = mid + 1;
+            else hi = mid - 1;
+        }
+        return hi >= 0 ? edges[hi].Level : 1;
+    }
+
+    private static DecodedByte? FindDecodedByteAt(IReadOnlyList<DecodedByte> decs, double timeSec, double byteSec)
+    {
+        if (decs.Count == 0) return null;
+        var idx = LowerBoundDecoded(decs, timeSec);
+        if (idx > 0)
+        {
+            var prev = decs[idx - 1];
+            if (timeSec >= prev.StartSec && timeSec <= prev.StartSec + byteSec)
+                return prev;
+        }
+        if (idx < decs.Count)
+        {
+            var cur = decs[idx];
+            if (timeSec >= cur.StartSec && timeSec <= cur.StartSec + byteSec)
+                return cur;
+        }
+        return null;
+    }
+
+    private static int FindNearestSampleIndex(double[] xs, double targetX)
+    {
+        if (xs.Length == 0) return -1;
+        var idx = Array.BinarySearch(xs, targetX);
+        if (idx >= 0) return idx;
+        var ins = ~idx;
+        if (ins == 0) return 0;
+        if (ins >= xs.Length) return xs.Length - 1;
+        return Math.Abs(xs[ins] - targetX) < Math.Abs(targetX - xs[ins - 1]) ? ins : ins - 1;
+    }
+
+    private TextBlock MakeReadoutHeader(string text)
+    {
+        var tb = new TextBlock
+        {
+            Text = text,
+            FontFamily = (FontFamily)FindResource("MonoFont"),
+            FontSize = 11.5,
+            FontWeight = FontWeights.SemiBold,
+            Margin = new Thickness(0, 0, 0, 3),
+        };
+        tb.SetResourceReference(TextBlock.ForegroundProperty, "TextBrush");
+        return tb;
+    }
+
+    private Grid MakeWaveChannelRow(string label, string brushKey, int level, DecodedByte? db, bool hexMode)
+    {
+        var g = new Grid { Margin = new Thickness(0, 1.5, 0, 0) };
+        g.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        g.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+
+        var left = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 8, 0) };
+        var dot = new Border { Width = 7, Height = 7, CornerRadius = new CornerRadius(3.5), VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 5, 0) };
+        dot.SetResourceReference(Border.BackgroundProperty, brushKey);
+        var nameTb = new TextBlock { Text = label, FontSize = 11, FontWeight = FontWeights.SemiBold, VerticalAlignment = VerticalAlignment.Center };
+        nameTb.SetResourceReference(TextBlock.ForegroundProperty, "MutedBrush");
+        left.Children.Add(dot);
+        left.Children.Add(nameTb);
+        Grid.SetColumn(left, 0);
+
+        var valStr = level > 0 ? "高(1)" : "低(0)";
+        if (db is { } b)
+        {
+            var fmt = UartWaveDecoder.FormatByte(b.Value, hexMode, b.FramingError);
+            var alt = hexMode
+                ? UartWaveDecoder.FormatByte(b.Value, hexMode: false, framingError: false)
+                : $"0x{b.Value:X2}";
+            valStr = $"{valStr} · {fmt} ({alt})";
+        }
+        var valTb = new TextBlock
+        {
+            Text = valStr,
+            FontFamily = (FontFamily)FindResource("MonoFont"),
+            FontSize = 11,
+            HorizontalAlignment = HorizontalAlignment.Right,
+            VerticalAlignment = VerticalAlignment.Center,
+        };
+        valTb.SetResourceReference(TextBlock.ForegroundProperty, db is { FramingError: true } ? "DangerBrush" : "TextBrush");
+        Grid.SetColumn(valTb, 1);
+
+        g.Children.Add(left);
+        g.Children.Add(valTb);
+        return g;
+    }
+
+    private Grid MakeFieldChannelRow(string name, string valText, string? deltaText, Brush dotBrush)
+    {
+        var g = new Grid { Margin = new Thickness(0, 1.5, 0, 0) };
+        g.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        g.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+
+        var left = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 10, 0) };
+        left.Children.Add(new Border { Width = 7, Height = 7, CornerRadius = new CornerRadius(3.5), Background = dotBrush, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 5, 0) });
+        var nameTb = new TextBlock { Text = name, FontSize = 11, FontWeight = FontWeights.Medium, MaxWidth = 92, TextTrimming = TextTrimming.CharacterEllipsis, VerticalAlignment = VerticalAlignment.Center };
+        nameTb.SetResourceReference(TextBlock.ForegroundProperty, "MutedBrush");
+        left.Children.Add(nameTb);
+        Grid.SetColumn(left, 0);
+
+        var right = new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Right, VerticalAlignment = VerticalAlignment.Center };
+        var valTb = new TextBlock
+        {
+            Text = valText,
+            FontFamily = (FontFamily)FindResource("MonoFont"),
+            FontSize = 11,
+            FontWeight = FontWeights.SemiBold,
+            VerticalAlignment = VerticalAlignment.Center,
+        };
+        valTb.SetResourceReference(TextBlock.ForegroundProperty, "TextBrush");
+        right.Children.Add(valTb);
+
+        if (!string.IsNullOrEmpty(deltaText))
+        {
+            var dyTb = new TextBlock
+            {
+                Text = $" ({deltaText})",
+                FontFamily = (FontFamily)FindResource("MonoFont"),
+                FontSize = 10.5,
+                VerticalAlignment = VerticalAlignment.Center,
+            };
+            dyTb.SetResourceReference(TextBlock.ForegroundProperty, "TintTextBrush");
+            right.Children.Add(dyTb);
+        }
+        Grid.SetColumn(right, 1);
+
+        g.Children.Add(left);
+        g.Children.Add(right);
+        return g;
+    }
+
+    private TextBlock MakeReadoutDeltaRow(string text)
+    {
+        var tb = new TextBlock
+        {
+            Text = text,
+            FontFamily = (FontFamily)FindResource("MonoFont"),
+            FontSize = 10.5,
+            FontWeight = FontWeights.SemiBold,
+            Margin = new Thickness(0, 4, 0, 0),
+        };
+        tb.SetResourceReference(TextBlock.ForegroundProperty, "TintTextBrush");
+        return tb;
+    }
+
+    private TextBlock MakeReadoutHint(string text)
+    {
+        var tb = new TextBlock
+        {
+            Text = text,
+            FontSize = 10,
+            Opacity = 0.72,
+            Margin = new Thickness(0, 4, 0, 0),
+        };
+        tb.SetResourceReference(TextBlock.ForegroundProperty, "MutedBrush");
+        return tb;
+    }
+
+    // ---------- CSV / PNG 导出 ----------
+
+    private void WaveExportCsv_Click(object sender, RoutedEventArgs e)
+    {
+        var (_, _, rxDec, txDec) = _vm.WaveDecodeSnapshot();
+        if (rxDec.Count == 0 && txDec.Count == 0)
+        {
+            ShowChartMessage("当前时序图暂无可导出的解码字节数据。", "导出 CSV", MessageBoxImage.Information);
+            return;
+        }
+        var dlg = new Microsoft.Win32.SaveFileDialog
+        {
+            Title = "导出时序图解码字节为 CSV",
+            Filter = "CSV 文件 (*.csv)|*.csv|所有文件 (*.*)|*.*",
+            FileName = $"waveform_{DateTime.Now:yyyyMMdd_HHmmss}.csv",
+        };
+        var owner = Window.GetWindow(this);
+        if ((owner is not null ? dlg.ShowDialog(owner) : dlg.ShowDialog()) != true) return;
+        try
+        {
+            var csv = ChartExport.BuildWaveCsv(rxDec, txDec, _lastDecodeBaud);
+            File.WriteAllText(dlg.FileName, csv, new UTF8Encoding(encoderShouldEmitUTF8Identifier: true));
+            _vm.StatusText = $"已导出时序图 CSV：{System.IO.Path.GetFileName(dlg.FileName)}";
+            AppLog.Info($"时序图 CSV 导出成功：{dlg.FileName}（RX={rxDec.Count}, TX={txDec.Count}）");
+        }
+        catch (Exception ex)
+        {
+            ShowChartMessage($"导出 CSV 失败：{ex.Message}", "导出 CSV", MessageBoxImage.Warning);
+        }
+    }
+
+    private void WaveExportPng_Click(object sender, RoutedEventArgs e)
+        => ExportPlotPng(WavePlot, "waveform", "导出时序图为 PNG 图片");
+
+    private void FieldExportCsv_Click(object sender, RoutedEventArgs e)
+    {
+        var snap = _vm.FieldPlotSeriesSnapshot();
+        var list = new List<ChartExport.FieldSeriesSnapshot>();
+        foreach (var c in snap)
+        {
+            if (c.Enabled && c.Xs.Length > 0)
+                list.Add(new ChartExport.FieldSeriesSnapshot(c.Name, c.Unit, c.Xs, c.Ys));
+        }
+        if (list.Count == 0)
+        {
+            ShowChartMessage("当前字段曲线暂无可导出的采样数据。", "导出 CSV", MessageBoxImage.Information);
+            return;
+        }
+
+        var dlg = new Microsoft.Win32.SaveFileDialog
+        {
+            Title = "导出字段曲线采样数据为 CSV",
+            Filter = "CSV 文件 (*.csv)|*.csv|所有文件 (*.*)|*.*",
+            FileName = $"fieldplot_{DateTime.Now:yyyyMMdd_HHmmss}.csv",
+        };
+        var owner = Window.GetWindow(this);
+        if ((owner is not null ? dlg.ShowDialog(owner) : dlg.ShowDialog()) != true) return;
+        try
+        {
+            var csv = ChartExport.BuildFieldCsv(list);
+            File.WriteAllText(dlg.FileName, csv, new UTF8Encoding(encoderShouldEmitUTF8Identifier: true));
+            _vm.StatusText = $"已导出曲线 CSV：{System.IO.Path.GetFileName(dlg.FileName)}";
+            AppLog.Info($"字段曲线 CSV 导出成功：{dlg.FileName}（通道={list.Count}）");
+        }
+        catch (Exception ex)
+        {
+            ShowChartMessage($"导出 CSV 失败：{ex.Message}", "导出 CSV", MessageBoxImage.Warning);
+        }
+    }
+
+    private void FieldExportPng_Click(object sender, RoutedEventArgs e)
+        => ExportPlotPng(FieldPlotCtl, "fieldplot", "导出字段曲线为 PNG 图片");
+
+    private void ExportPlotPng(ScottPlot.WPF.WpfPlot plot, string prefix, string dialogTitle)
+    {
+        var dlg = new Microsoft.Win32.SaveFileDialog
+        {
+            Title = dialogTitle,
+            Filter = "PNG 图片 (*.png)|*.png|所有文件 (*.*)|*.*",
+            FileName = $"{prefix}_{DateTime.Now:yyyyMMdd_HHmmss}.png",
+        };
+        var owner = Window.GetWindow(this);
+        if ((owner is not null ? dlg.ShowDialog(owner) : dlg.ShowDialog()) != true) return;
+
+        // 临时填充当前主题卡片不透明底色导出，避免透明背景在部分图片查看器中呈全黑
+        var panelColor = ToScottColor(Appearance.Instance.PanelHex, Colors.White);
+        var opaqueBg = new ScottPlot.Color(panelColor.R, panelColor.G, panelColor.B, 255);
+        var prevFig = plot.Plot.FigureBackground.Color;
+        var prevData = plot.Plot.DataBackground.Color;
+        try
+        {
+            plot.Plot.FigureBackground.Color = opaqueBg;
+            plot.Plot.DataBackground.Color = opaqueBg;
+            var w = Math.Clamp((int)Math.Round(Math.Max(plot.ActualWidth, 800) * 2), 1200, 3200);
+            var h = Math.Clamp((int)Math.Round(Math.Max(plot.ActualHeight, 400) * 2), 600, 2000);
+            plot.Plot.SavePng(dlg.FileName, w, h);
+            _vm.StatusText = $"已导出高清 PNG：{System.IO.Path.GetFileName(dlg.FileName)}";
+            AppLog.Info($"图表 PNG 导出成功：{dlg.FileName}（{w}×{h}）");
+        }
+        catch (Exception ex)
+        {
+            ShowChartMessage($"导出 PNG 失败：{ex.Message}", dialogTitle, MessageBoxImage.Warning);
+        }
+        finally
+        {
+            plot.Plot.FigureBackground.Color = prevFig;
+            plot.Plot.DataBackground.Color = prevData;
+            plot.Refresh();
+        }
+    }
+
+    private void ShowChartMessage(string text, string caption, MessageBoxImage icon)
+    {
+        var owner = Window.GetWindow(this);
+        if (owner is not null)
+            MessageBox.Show(owner, text, caption, MessageBoxButton.OK, icon);
+        else
+            MessageBox.Show(text, caption, MessageBoxButton.OK, icon);
+    }
+
+    private static string FormatTimeReadout(double sec)
+    {
+        var abs = Math.Abs(sec);
+        if (abs < 1.0) return $"{sec * 1000.0:F3} ms";
+        if (abs < 60.0) return $"{sec:F4} s";
+        return $"{sec:F2} s";
+    }
+
+    private static string FormatFreq(double hz)
+    {
+        if (hz >= 1_000_000) return $"{hz / 1_000_000:F2} MHz";
+        if (hz >= 1_000) return $"{hz / 1_000:F2} kHz";
+        return $"{hz:F1} Hz";
     }
 
     /// <summary>字段曲线顶部引导条：一键开启主窗「帧解析」。</summary>

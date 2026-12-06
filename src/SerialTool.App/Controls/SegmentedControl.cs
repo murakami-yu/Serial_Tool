@@ -142,7 +142,9 @@ public sealed class SegmentedControl : ContentControl
 
     public SegmentedControl()
     {
-        Focusable = false;
+        Focusable = true;
+        IsTabStop = true;
+        SetResourceReference(FocusVisualStyleProperty, "SoftFocusVisual");
         VerticalAlignment = VerticalAlignment.Center;
 
         _thumbTranslate = new TranslateTransform();
@@ -428,6 +430,47 @@ public sealed class SegmentedControl : ContentControl
         UpdateSlotStates();
         if (IsLoaded)
             Dispatcher.BeginInvoke(() => PositionThumb(animate: false), System.Windows.Threading.DispatcherPriority.Loaded);
+    }
+
+    protected override void OnKeyDown(KeyEventArgs e)
+    {
+        base.OnKeyDown(e);
+        if (_slots.Count == 0) return;
+
+        int target = -1;
+        switch (e.Key)
+        {
+            case Key.Left:
+            case Key.Up:
+                target = Math.Max(0, SelectedIndex - 1);
+                break;
+            case Key.Right:
+            case Key.Down:
+                target = Math.Min(_slots.Count - 1, SelectedIndex + 1);
+                break;
+            case Key.Home:
+                target = 0;
+                break;
+            case Key.End:
+                target = _slots.Count - 1;
+                break;
+            case Key.Enter:
+            case Key.Space:
+                target = Math.Clamp(SelectedIndex, 0, _slots.Count - 1);
+                break;
+            default:
+                return;
+        }
+
+        e.Handled = true;
+        if (target >= 0 && target < _slots.Count)
+        {
+            var slot = _slots[target];
+            var clickArgs = new SegmentClickedEventArgs(target, slot.Item, slot.ButtonBorder);
+            SegmentClicked?.Invoke(this, clickArgs);
+            if (!clickArgs.Handled && SelectedIndex != target)
+                SelectedIndex = target;
+        }
     }
 
     private void UpdateSlotStates()

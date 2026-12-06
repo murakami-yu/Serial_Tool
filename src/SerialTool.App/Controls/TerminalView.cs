@@ -29,8 +29,12 @@ namespace SerialTool.App.Controls;
 /// </summary>
 public class TerminalView : Grid
 {
-    /// <summary>终端字号（DIP）。默认 14；外观设置选了全局字号后由 SetFont 跟随。</summary>
+    /// <summary>终端字号（DIP）。默认 14；外观设置选了全局字号后由 SetFont 跟随，Ctrl+滚轮叠加局部缩放偏移。</summary>
+    private double _baseFontSize = 14.0;
+    private double _zoomDelta;
     private double _fontSize = 14.0;
+    private const double MinZoomFontSize = 9.0;
+    private const double MaxZoomFontSize = 28.0;
     private const double PadH = 3.0;   // 左右内边距（DIP）
     private const double PadV = 3.0;
     private const int ScrollWheelLines = 3;
@@ -38,6 +42,12 @@ public class TerminalView : Grid
     private const int MaxPumpBytesPerFrame = 64 * 1024;    // 单 16ms 渲染帧最多喂入 64 KB，防止高吞吐持续输出卡死 UI
     private const long MaxInboxBytes = 4L * 1024 * 1024;   // 队列积压总字节上限 4 MB，超限丢弃最旧块保内存与实时性
     private const long DropWarnIntervalMs = 5000;          // 溢出丢包告警限流间隔（5 秒至多一次）
+
+    private static readonly Lazy<Encoding> GbkEncodingLazy = new(() =>
+    {
+        Encoding.RegisterProvider(CodePagesEncodingProvider.Instance);
+        return Encoding.GetEncoding("GB18030");
+    });
 
     private readonly Terminal _terminal;
     private readonly ConcurrentQueue<byte[]> _inbox = new();
@@ -48,9 +58,20 @@ public class TerminalView : Grid
     private long _lastDropUiNoticeTick;
     private readonly DispatcherTimer _pump;    // 字节泵 + 重绘合帧
     private readonly DispatcherTimer _blink;   // 光标闪烁
+    private readonly DispatcherTimer _dragScrollTimer; // 边缘拖选自动滚屏
     private bool _cursorOn = true;
     private bool _disposed;
     private double _pixelsPerDip = 1.0;
+    private volatile bool _useGbkEncoding;
+    private Decoder? _rxGbkDecoder;
+
+    /// <summary>滚回搜索匹配项（缓冲绝对行号 + 起止列）。</summary>
+    public readonly record struct TerminalSearchMatch(int BufferLine, int StartCol, int EndCol);
+
+    private readonly List<TerminalSearchMatch> _searchMatches = new();
+    private string _searchQuery = "";
+    private bool _searchCaseSensitive;
+    private int _currentSearchMatchIndex = -1;
 
     // 默认 VS Code 终端方案（2026-09-19 用户对比选定）：英文 Cascadia Mono（等宽，字距天然均匀），中文宋体回退（GB2312 字符集标准字体）；
     // 用户在外观设置选了全局字体后由 SetFont 运行时更换
@@ -76,6 +97,15 @@ public class TerminalView : Grid
     /// <summary>OSC 0/2 窗口标题变化。</summary>
     public event Action? TitleChanged;
 
+    /// <summary>终端内触发滚回搜索（Ctrl+Shift+F、普通缓冲 Ctrl+F 或右键菜单）。</summary>
+    public event Action? SearchRequested;
+
+    /// <summary>Ctrl+滚轮缩放或重置字号后触发（参数为当前字号 DIP）。</summary>
+    public event Action<double>? FontSizeChanged;
+
+    /// <summary>多行粘贴安全确认回调（返回 true 允许粘贴；未设时使用默认带预览的确认弹窗）。</summary>
+    public Func<string, bool>? ConfirmMultiLinePaste { get; set; }
+
     public Terminal Terminal => _terminal;
 
     public bool IsAltBuffer => _terminal.IsAlternateBufferActive;
@@ -83,6 +113,26 @@ public class TerminalView : Grid
     public int MaxViewportY => Math.Max(0, _terminal.Buffer.Length - _terminal.Buffer.Rows);
     public int ViewportRows => _terminal.Buffer.Rows;
     public bool HasSelection => _terminal.Selection.HasSelection;
+    public bool IsInputFocused => _imeBox.IsKeyboardFocused;
+    public double CurrentFontSize => _fontSize;
+
+    /// <summary>当前会话是否使用 GBK（GB18030）收发编码；false 为 UTF-8。</summary>
+    public bool UseGbkEncoding
+    {
+        get => _useGbkEncoding;
+        set
+        {
+            if (_useGbkEncoding == value) return;
+            _useGbkEncoding = value;
+            _rxGbkDecoder = value ? GbkEncodingLazy.Value.GetDecoder() : null;
+        }
+    }
+
+    /// <summary>当前激活的文本编码（UTF-8 或 GB18030）。</summary>
+    public Encoding ActiveTextEncoding => _useGbkEncoding ? GbkEncodingLazy.Value : Encoding.UTF8;
+
+    public int SearchMatchCount => _searchMatches.Count;
+    public int CurrentSearchMatchIndex => _currentSearchMatchIndex;
 
     public TerminalView()
     {
@@ -94,7 +144,7 @@ public class TerminalView : Grid
             CursorBlink = true,
             Theme = BuildTheme(),
         });
-        _terminal.DataReceived += (_, e) => InputEmitted?.Invoke(Encoding.UTF8.GetBytes(e.Data));
+        _terminal.DataReceived += (_, e) => InputEmitted?.Invoke(ActiveTextEncoding.GetBytes(e.Data));
         _terminal.TitleChanged += (_, _) => TitleChanged?.Invoke();
         _terminal.Scrolled += (_, _) => { InvalidateVisual(); ViewportChanged?.Invoke(); };
         _terminal.Selection.SelectionChanged += () => InvalidateVisual();
@@ -126,7 +176,7 @@ public class TerminalView : Grid
         _blink = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(530) };
         _blink.Tick += (_, _) =>
         {
-            if (_imeBox.IsKeyboardFocused && _terminal.CursorVisible)
+            if (_imeBox.IsKeyboardFocused && (_hostWindow?.IsActive ?? true) && _terminal.CursorVisible)
             {
                 _cursorOn = !_cursorOn;
                 InvalidateVisual();
@@ -134,8 +184,11 @@ public class TerminalView : Grid
             else _cursorOn = true;
         };
 
-        Loaded += (_, _) => { _pump.Start(); _blink.Start(); AttachImeHook(); InvalidateVisual(); };
-        Unloaded += (_, _) => { _pump.Stop(); _blink.Stop(); DetachImeHook(); };
+        _dragScrollTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(45) };
+        _dragScrollTimer.Tick += (_, _) => OnDragScrollTick();
+
+        Loaded += (_, _) => { _pump.Start(); _blink.Start(); AttachImeHook(); AttachHostWindowEvents(); InvalidateVisual(); };
+        Unloaded += (_, _) => { _pump.Stop(); _blink.Stop(); _dragScrollTimer.Stop(); DetachImeHook(); DetachHostWindowEvents(); };
         SizeChanged += (_, _) => InvalidateVisual();
     }
 
@@ -173,8 +226,10 @@ public class TerminalView : Grid
         if (_disposed) return;
         _disposed = true;
         DetachImeHook();
+        DetachHostWindowEvents();
         _pump.Stop();
         _blink.Stop();
+        _dragScrollTimer.Stop();
         while (_inbox.TryDequeue(out _)) { }
         Interlocked.Exchange(ref _inboxBytes, 0);
         _terminal.Dispose();
@@ -210,7 +265,28 @@ public class TerminalView : Grid
         while (budget > 0 && _inbox.TryDequeue(out var bytes))
         {
             Interlocked.Add(ref _inboxBytes, -bytes.Length);
-            try { _terminal.Write(bytes); } catch { /* 引擎已释放等：丢弃后续 */ }
+            try
+            {
+                if (_useGbkEncoding)
+                {
+                    _rxGbkDecoder ??= GbkEncodingLazy.Value.GetDecoder();
+                    var charCount = _rxGbkDecoder.GetCharCount(bytes, 0, bytes.Length, false);
+                    if (charCount > 0)
+                    {
+                        var chars = new char[charCount];
+                        _rxGbkDecoder.GetChars(bytes, 0, bytes.Length, chars, 0, false);
+                        _terminal.Write(new string(chars));
+                    }
+                }
+                else
+                {
+                    _terminal.Write(bytes);
+                }
+            }
+            catch
+            {
+                /* 引擎已释放等：丢弃后续 */
+            }
             budget -= bytes.Length;
             any = true;
         }
@@ -292,6 +368,7 @@ public class TerminalView : Grid
             RenderLine(dc, line, r, top, width);
         }
 
+        RenderSearchHighlights(dc);
         RenderSelection(dc);
         RenderCursor(dc);
         UpdateImeBoxPosition();
@@ -429,11 +506,43 @@ public class TerminalView : Grid
         }
     }
 
+    private void RenderSearchHighlights(DrawingContext dc)
+    {
+        if (_searchMatches.Count == 0) return;
+        var buf = _terminal.Buffer;
+        var viewStart = buf.ViewportY;
+        var viewEnd = viewStart + _terminal.Rows;
+
+        var otherFill = new SolidColorBrush(Color.FromArgb(92, 255, 196, 0));
+        otherFill.Freeze();
+        var curFill = new SolidColorBrush(Color.FromArgb(168, 255, 149, 0));
+        curFill.Freeze();
+        var curPen = new Pen(new SolidColorBrush(Color.FromRgb(255, 224, 130)), 1.2);
+        curPen.Freeze();
+
+        for (var i = 0; i < _searchMatches.Count; i++)
+        {
+            var m = _searchMatches[i];
+            if (m.BufferLine < viewStart || m.BufferLine >= viewEnd) continue;
+            var r = m.BufferLine - viewStart;
+            var c0 = Math.Clamp(m.StartCol, 0, _terminal.Cols);
+            var c1 = Math.Clamp(m.EndCol, c0 + 1, _terminal.Cols);
+            var rect = new Rect(PadH + c0 * _cellW, PadV + r * _cellH, (c1 - c0) * _cellW, _cellH);
+            if (i == _currentSearchMatchIndex)
+                dc.DrawRectangle(curFill, curPen, rect);
+            else
+                dc.DrawRectangle(otherFill, null, rect);
+        }
+    }
+
     private void RenderCursor(DrawingContext dc)
     {
-        if (!_terminal.CursorVisible || !_cursorOn) return;
+        if (!_terminal.CursorVisible) return;
+        var hostActive = _hostWindow?.IsActive ?? true;
+        var focused = _imeBox.IsKeyboardFocused && hostActive;
+        if (focused && !_cursorOn) return;
         // IME 组合期：终端光标让位给内联预编辑串（框叠在游标格上，Windows Terminal 同款观感）
-        if (_imeComposing && _imeBox.IsKeyboardFocused) return;
+        if (_imeComposing && focused) return;
         var buf = _terminal.Buffer;
         var row = buf.YBase + buf.Y - buf.ViewportY;
         if (row < 0 || row >= _terminal.Rows || buf.X >= _terminal.Cols) return;
@@ -455,6 +564,16 @@ public class TerminalView : Grid
         var y = PadV + row * _cellH;
         var w = cellWidth * _cellW;
         var cursorBrush = ResolveColor(_terminal.Colors.Cursor, _fallbackFg);
+
+        // 失焦态：绘制现代终端标准空心线框光标（不闪烁、清晰区分焦点归属）
+        if (!focused)
+        {
+            var hollowPen = new Pen(cursorBrush, 1.25);
+            hollowPen.Freeze();
+            dc.DrawRectangle(null, hollowPen,
+                new Rect(x + 0.65, y + 0.65, Math.Max(2.0, w - 1.3), Math.Max(2.0, _cellH - 1.3)));
+            return;
+        }
 
         switch (_terminal.Options.CursorStyle)
         {
@@ -557,7 +676,32 @@ public class TerminalView : Grid
     public void SetFont(FontFamily family, double size)
     {
         _font = family;
-        _fontSize = size;
+        _baseFontSize = size;
+        ApplyEffectiveFontSize(Math.Clamp(_baseFontSize + _zoomDelta, MinZoomFontSize, MaxZoomFontSize));
+    }
+
+    /// <summary>按相对步进调整当前终端字号（Ctrl+滚轮缩放，范围 9–28 DIP，不影响其他界面字号）。</summary>
+    public void AdjustFontZoom(double delta)
+    {
+        var next = Math.Clamp(_fontSize + delta, MinZoomFontSize, MaxZoomFontSize);
+        if (Math.Abs(next - _fontSize) < 0.1) return;
+        _zoomDelta = next - _baseFontSize;
+        ApplyEffectiveFontSize(next);
+        FontSizeChanged?.Invoke(_fontSize);
+    }
+
+    /// <summary>重置当前终端局部缩放（Ctrl+0）。</summary>
+    public void ResetFontZoom()
+    {
+        if (Math.Abs(_zoomDelta) < 0.1) return;
+        _zoomDelta = 0;
+        ApplyEffectiveFontSize(Math.Clamp(_baseFontSize, MinZoomFontSize, MaxZoomFontSize));
+        FontSizeChanged?.Invoke(_fontSize);
+    }
+
+    private void ApplyEffectiveFontSize(double effectiveSize)
+    {
+        _fontSize = effectiveSize;
         _typeface = new Typeface(_font, FontStyles.Normal, FontWeights.Normal, FontStretches.Normal);
         _typefaceBold = new Typeface(_font, FontStyles.Normal, FontWeights.Bold, FontStretches.Normal);
         _typefaceItalic = new Typeface(_font, FontStyles.Italic, FontWeights.Normal, FontStretches.Normal);
@@ -659,11 +803,26 @@ public class TerminalView : Grid
             return;
         }
 
-        // Ctrl+Shift+C/V 复制粘贴（终端标准键）；Ctrl+C 无选区时发 ^C（终端惯例），有选区时复制
+        // Ctrl+Shift+C/V/F 复制粘贴与滚回查找（终端标准键）；Ctrl+C 无选区时发 ^C，有选区时复制
         if (mods == (XMods.Control | XMods.Shift))
         {
             if (key == Key.C) { e.Handled = true; CopySelection(); return; }
             if (key == Key.V) { e.Handled = true; PasteFromClipboard(); return; }
+            if (key == Key.F) { e.Handled = true; SearchRequested?.Invoke(); return; }
+        }
+        // 非备屏下支持 Ctrl+F 打开滚回搜索；备屏（vim/less/htop）放行 Ctrl+F 给 TUI 应用，保留 Ctrl+Shift+F 触发搜索
+        if (key == Key.F && mods == XMods.Control && !_terminal.IsAlternateBufferActive)
+        {
+            e.Handled = true;
+            SearchRequested?.Invoke();
+            return;
+        }
+        // Ctrl+0 重置缩放；Ctrl+OemPlus/Minus 缩放字号
+        if (mods == XMods.Control && key is Key.D0 or Key.NumPad0)
+        {
+            e.Handled = true;
+            ResetFontZoom();
+            return;
         }
         if (key == Key.C && mods == XMods.Control && _terminal.Selection.HasSelection
             && !string.IsNullOrEmpty(_terminal.Selection.GetSelectionText()))
@@ -710,6 +869,36 @@ public class TerminalView : Grid
     private double _imeBoxX = -1, _imeBoxY = -1;
     private System.Windows.Interop.HwndSource? _hwndSource;
     private System.Windows.Interop.HwndSourceHook? _imeHook;  // AddHook 持弱引用，委托必须自持
+    private Window? _hostWindow;
+
+    private void AttachHostWindowEvents()
+    {
+        var w = Window.GetWindow(this);
+        if (ReferenceEquals(w, _hostWindow)) return;
+        DetachHostWindowEvents();
+        _hostWindow = w;
+        if (_hostWindow is not null)
+        {
+            _hostWindow.Activated += OnHostWindowActivationChanged;
+            _hostWindow.Deactivated += OnHostWindowActivationChanged;
+        }
+    }
+
+    private void DetachHostWindowEvents()
+    {
+        if (_hostWindow is not null)
+        {
+            _hostWindow.Activated -= OnHostWindowActivationChanged;
+            _hostWindow.Deactivated -= OnHostWindowActivationChanged;
+            _hostWindow = null;
+        }
+    }
+
+    private void OnHostWindowActivationChanged(object? sender, EventArgs e)
+    {
+        if (!_disposed)
+            InvalidateVisual();
+    }
 
     private const int WM_IME_STARTCOMPOSITION = 0x010D;
     private const int WM_IME_ENDCOMPOSITION = 0x010E;
@@ -850,7 +1039,7 @@ public class TerminalView : Grid
     private void Emit(string seq)
     {
         if (string.IsNullOrEmpty(seq)) return;
-        InputEmitted?.Invoke(Encoding.UTF8.GetBytes(seq));
+        InputEmitted?.Invoke(ActiveTextEncoding.GetBytes(seq));
     }
 
     private static XMods ToMods(ModifierKeys m)
@@ -935,8 +1124,10 @@ public class TerminalView : Grid
     // ---------- 鼠标 ----------
 
     private Point? _selAnchor;
-    private bool _forceSelecting;   // Shift 强制选择中（绕过应用鼠标跟踪）
+    private XTerm.Selection.SelectionMode _selMode = XTerm.Selection.SelectionMode.Normal;
+    private bool _forceSelecting;     // Shift 强制选择中（绕过应用鼠标跟踪）
     private bool _mouseDownForwarded; // 左键按下已作为鼠标事件转发（跟踪模式下抬起也要转发）
+    private Point _lastDragPos;
 
     private (int col, int row) CellFromPoint(Point p)
     {
@@ -945,21 +1136,84 @@ public class TerminalView : Grid
         return (Math.Clamp(col, 0, _terminal.Cols - 1), Math.Clamp(row, 0, _terminal.Rows - 1));
     }
 
+    private static XTerm.Selection.SelectionMode ModeFromClickCount(int clickCount) => clickCount switch
+    {
+        2 => XTerm.Selection.SelectionMode.Word,
+        >= 3 => XTerm.Selection.SelectionMode.Line,
+        _ => XTerm.Selection.SelectionMode.Normal,
+    };
+
+    private void BeginSelectionAt(Point pos, int clickCount, bool force)
+    {
+        var (col, row) = CellFromPoint(pos);
+        _forceSelecting = force;
+        _mouseDownForwarded = false;
+        _selMode = ModeFromClickCount(clickCount);
+        _selAnchor = new Point(col, row);
+        _lastDragPos = pos;
+        Mouse.Capture(this);
+        _terminal.Selection.StartSelection(col, row, _selMode);
+        InvalidateVisual();
+    }
+
+    private void UpdateDragAutoScroll(Point pos)
+    {
+        _lastDragPos = pos;
+        if (_terminal.IsAlternateBufferActive)
+        {
+            _dragScrollTimer.Stop();
+            return;
+        }
+        var outside = pos.Y < PadV || pos.Y > Math.Max(PadV, RenderSize.Height - PadV);
+        if (outside)
+        {
+            if (!_dragScrollTimer.IsEnabled)
+                _dragScrollTimer.Start();
+        }
+        else if (_dragScrollTimer.IsEnabled)
+        {
+            _dragScrollTimer.Stop();
+        }
+    }
+
+    private void OnDragScrollTick()
+    {
+        if (_selAnchor is null || Mouse.LeftButton != MouseButtonState.Pressed || _terminal.IsAlternateBufferActive)
+        {
+            _dragScrollTimer.Stop();
+            return;
+        }
+        var topEdge = PadV;
+        var botEdge = Math.Max(PadV, RenderSize.Height - PadV);
+        int deltaLines = 0;
+        if (_lastDragPos.Y < topEdge)
+            deltaLines = -Math.Clamp((int)Math.Ceiling((topEdge - _lastDragPos.Y) / Math.Max(12.0, _cellH)), 1, 4);
+        else if (_lastDragPos.Y > botEdge)
+            deltaLines = Math.Clamp((int)Math.Ceiling((_lastDragPos.Y - botEdge) / Math.Max(12.0, _cellH)), 1, 4);
+
+        if (deltaLines == 0)
+        {
+            _dragScrollTimer.Stop();
+            return;
+        }
+
+        ScrollViewportLines(deltaLines);
+        var (col, row) = CellFromPoint(_lastDragPos);
+        _terminal.Selection.UpdateSelection(col, row);
+        InvalidateVisual();
+    }
+
     protected override void OnMouseLeftButtonDown(MouseButtonEventArgs e)
     {
         Focus();
-        var (col, row) = CellFromPoint(e.GetPosition(this));
+        var pos = e.GetPosition(this);
+        var (col, row) = CellFromPoint(pos);
         var shift = Keyboard.Modifiers.HasFlag(ModifierKeys.Shift);
 
-        // Shift + 左键：强制进入文字选择（绕过应用鼠标跟踪）——TUI 应用里也能选字复制
+        // Shift + 左键：强制进入文字选择（支持单击/双击选词/三击选行，绕过应用鼠标跟踪）
         if (shift)
         {
-            _forceSelecting = true;
-            _mouseDownForwarded = false;
-            Mouse.Capture(this);
-            _selAnchor = new Point(col, row);
-            _terminal.Selection.StartSelection(col, row, XTerm.Selection.SelectionMode.Normal);
-            InvalidateVisual();
+            BeginSelectionAt(pos, e.ClickCount, force: true);
             e.Handled = true;
             return;
         }
@@ -974,23 +1228,20 @@ public class TerminalView : Grid
             return;
         }
 
-        // 普通选择
-        _forceSelecting = false;
-        _mouseDownForwarded = false;
-        Mouse.Capture(this);
-        _selAnchor = new Point(col, row);
-        _terminal.Selection.StartSelection(col, row, XTerm.Selection.SelectionMode.Normal);
-        InvalidateVisual();
+        // 普通选择：单击字符 / 双击选词 / 三击选行
+        BeginSelectionAt(pos, e.ClickCount, force: false);
         e.Handled = true;
     }
 
     protected override void OnMouseMove(MouseEventArgs e)
     {
-        var (col, row) = CellFromPoint(e.GetPosition(this));
+        var pos = e.GetPosition(this);
+        var (col, row) = CellFromPoint(pos);
 
-        // 强制选择中：始终更新选区
+        // 强制选择中：始终更新选区并支持边缘自动滚屏
         if (_forceSelecting && _selAnchor.HasValue && e.LeftButton == MouseButtonState.Pressed)
         {
+            UpdateDragAutoScroll(pos);
             _terminal.Selection.UpdateSelection(col, row);
             InvalidateVisual();
             e.Handled = true;
@@ -1011,8 +1262,9 @@ public class TerminalView : Grid
             return;
         }
 
-        // 普通选区拖动
+        // 普通选区拖动（含边缘自动滚屏）
         if (_selAnchor is null || e.LeftButton != MouseButtonState.Pressed) return;
+        UpdateDragAutoScroll(pos);
         _terminal.Selection.UpdateSelection(col, row);
         InvalidateVisual();
         e.Handled = true;
@@ -1037,16 +1289,34 @@ public class TerminalView : Grid
 
         if (_selAnchor is null) { e.Handled = true; return; }
         var anchor = _selAnchor.Value;
-        Mouse.Capture(null);
+        var mode = _selMode;
+        _dragScrollTimer.Stop();
         _selAnchor = null;
         _forceSelecting = false;
+        _selMode = XTerm.Selection.SelectionMode.Normal;
+        if (ReferenceEquals(Mouse.Captured, this))
+            Mouse.Capture(null);
         _terminal.Selection.EndSelection();
-        // 纯点击（未拖动）留下的是零宽选区，引擎 EndSelection 不会自动清除（HasSelection 恒真，
-        // 会把 Ctrl+C 导向复制分支吞掉 ^C）——零宽即清除，顺带实现"点击清除已有选区"的终端惯例
-        if (col == (int)anchor.X && row == (int)anchor.Y)
+        // 普通单击（未拖动）留下的是零宽选区，清空以还原 Ctrl+C 发 ^C 惯例；
+        // 双击选词 / 三击选行必须保留选区！
+        if (mode == XTerm.Selection.SelectionMode.Normal && col == (int)anchor.X && row == (int)anchor.Y)
             _terminal.Selection.ClearSelection();
         InvalidateVisual();
         e.Handled = true;
+    }
+
+    protected override void OnLostMouseCapture(MouseEventArgs e)
+    {
+        base.OnLostMouseCapture(e);
+        _dragScrollTimer.Stop();
+        if (_selAnchor is not null)
+        {
+            _selAnchor = null;
+            _forceSelecting = false;
+            _selMode = XTerm.Selection.SelectionMode.Normal;
+            _terminal.Selection.EndSelection();
+            InvalidateVisual();
+        }
     }
 
     protected override void OnMouseRightButtonDown(MouseButtonEventArgs e)
@@ -1088,11 +1358,19 @@ public class TerminalView : Grid
     {
         e.Handled = true;
         var (col, row) = CellFromPoint(e.GetPosition(this));
+        var ctrl = Keyboard.Modifiers.HasFlag(ModifierKeys.Control);
         var shift = Keyboard.Modifiers.HasFlag(ModifierKeys.Shift);
         var linesPerWheel = 3;  // 每滚轮格（Delta=120）模拟 3 行，对齐 Windows Terminal 默认
         var steps = Math.Abs(e.Delta) / 120;
         if (steps < 1) steps = 1;
         var up = e.Delta > 0;
+
+        // Ctrl + 滚轮：平滑缩放终端字号（9–28 DIP，Ctrl+0 还原）
+        if (ctrl && !shift)
+        {
+            AdjustFontZoom(up ? steps : -steps);
+            return;
+        }
 
         // Shift + 滚轮：始终由终端自己处理（绕过鼠标跟踪）
         //   - 非备屏：滚回滚缓冲区（滚轮版 Shift+PgUp/PgDn，速度与普通滚回一致）
@@ -1187,15 +1465,171 @@ public class TerminalView : Grid
 
     public void PasteFromClipboard()
     {
+        string text;
         try
         {
-            if (Clipboard.ContainsText())
-                _terminal.Paste(Clipboard.GetText()); // 括号粘贴模式由引擎处理，经 DataReceived → InputEmitted 发后端
+            if (!Clipboard.ContainsText()) return;
+            text = Clipboard.GetText();
         }
         catch
         {
             // 剪贴板被其他进程短暂占用时静默忽略
+            return;
         }
+        if (string.IsNullOrEmpty(text)) return;
+
+        // 多行 / 含换行符粘贴安全确认：防止误贴多行脚本立即执行危险命令
+        if (text.Contains('\n') || text.Contains('\r'))
+        {
+            var approved = ConfirmMultiLinePaste is not null
+                ? ConfirmMultiLinePaste(text)
+                : ShowDefaultMultiLinePasteConfirm(text);
+            if (!approved) return;
+        }
+
+        _terminal.Paste(text); // 括号粘贴模式由引擎处理，经 DataReceived → InputEmitted 发后端
+    }
+
+    private bool ShowDefaultMultiLinePasteConfirm(string text)
+    {
+        var normalized = text.Replace("\r\n", "\n").Replace('\r', '\n');
+        var lines = normalized.Split('\n');
+        var lineCount = lines.Length;
+        var previewLines = new List<string>(6);
+        for (var i = 0; i < Math.Min(6, lines.Length); i++)
+        {
+            var l = lines[i];
+            if (l.Length > 72) l = l[..72] + "…";
+            previewLines.Add(l);
+        }
+        var preview = string.Join("\n", previewLines);
+        if (lines.Length > 6)
+            preview += $"\n…（其余 {lines.Length - 6} 行已省略）";
+
+        var msg = $"剪贴板包含换行符（共 {lineCount} 行），粘贴到终端可能会立即执行命令。\n\n{preview}\n\n确定继续粘贴？";
+        var owner = Window.GetWindow(this);
+        var res = owner is not null
+            ? MessageBox.Show(owner, msg, "确认多行粘贴", MessageBoxButton.OKCancel, MessageBoxImage.Warning, MessageBoxResult.Cancel)
+            : MessageBox.Show(msg, "确认多行粘贴", MessageBoxButton.OKCancel, MessageBoxImage.Warning, MessageBoxResult.Cancel);
+        return res == MessageBoxResult.OK;
+    }
+
+    // ---------- 滚回搜索（Ctrl+F / Ctrl+Shift+F） ----------
+
+    /// <summary>在全部滚回缓冲区中搜索关键词，支持大小写开关与宽字符列精准对齐，返回匹配总数。</summary>
+    public int Search(string query, bool caseSensitive = false)
+    {
+        _searchQuery = query ?? "";
+        _searchCaseSensitive = caseSensitive;
+        _searchMatches.Clear();
+        _currentSearchMatchIndex = -1;
+
+        if (string.IsNullOrEmpty(_searchQuery))
+        {
+            InvalidateVisual();
+            return 0;
+        }
+
+        var comparison = caseSensitive ? StringComparison.Ordinal : StringComparison.OrdinalIgnoreCase;
+        var buf = _terminal.Buffer;
+        var sb = new StringBuilder(128);
+        var charStartCols = new List<int>(128);
+        var charEndCols = new List<int>(128);
+
+        for (var lineIdx = 0; lineIdx < buf.Length; lineIdx++)
+        {
+            var line = buf.Lines[lineIdx];
+            if (line is null) continue;
+
+            sb.Clear();
+            charStartCols.Clear();
+            charEndCols.Clear();
+
+            var limit = Math.Min(line.Length, _terminal.Cols);
+            for (var c = 0; c < limit; c++)
+            {
+                var cell = line[c];
+                if (cell.Width == 0) continue;
+                var cw = Math.Max(1, cell.Width);
+                var content = string.IsNullOrEmpty(cell.Content) ? " " : cell.Content;
+                foreach (var ch in content)
+                {
+                    sb.Append(ch);
+                    charStartCols.Add(c);
+                    charEndCols.Add(c + cw);
+                }
+            }
+
+            // 去除尾随空白以防空单元格干扰匹配
+            var raw = sb.ToString().TrimEnd();
+            if (raw.Length < _searchQuery.Length) continue;
+
+            var pos = 0;
+            while (pos <= raw.Length - _searchQuery.Length)
+            {
+                var found = raw.IndexOf(_searchQuery, pos, comparison);
+                if (found < 0) break;
+                var endChar = Math.Min(found + _searchQuery.Length - 1, charEndCols.Count - 1);
+                _searchMatches.Add(new TerminalSearchMatch(lineIdx, charStartCols[found], charEndCols[endChar]));
+                pos = found + Math.Max(1, _searchQuery.Length);
+            }
+        }
+
+        if (_searchMatches.Count > 0)
+        {
+            // 默认定位到当前视口内最靠后的匹配（或最靠近视口的匹配）
+            var viewStart = buf.ViewportY;
+            var viewEnd = viewStart + _terminal.Rows;
+            var picked = -1;
+            for (var i = _searchMatches.Count - 1; i >= 0; i--)
+            {
+                var ln = _searchMatches[i].BufferLine;
+                if (ln >= viewStart && ln < viewEnd) { picked = i; break; }
+            }
+            if (picked < 0) picked = _searchMatches.Count - 1;
+            _currentSearchMatchIndex = picked;
+            ScrollMatchIntoView(_searchMatches[picked]);
+        }
+        else
+        {
+            InvalidateVisual();
+        }
+        return _searchMatches.Count;
+    }
+
+    /// <summary>跳转到下一条 (+1) 或上一条 (-1) 搜索匹配，支持循环回绕。</summary>
+    public (int currentIndex, int total) NavigateSearchMatch(int delta)
+    {
+        if (_searchMatches.Count == 0) return (-1, 0);
+        if (_currentSearchMatchIndex < 0)
+            _currentSearchMatchIndex = delta >= 0 ? 0 : _searchMatches.Count - 1;
+        else
+            _currentSearchMatchIndex = (_currentSearchMatchIndex + delta % _searchMatches.Count + _searchMatches.Count) % _searchMatches.Count;
+
+        ScrollMatchIntoView(_searchMatches[_currentSearchMatchIndex]);
+        return (_currentSearchMatchIndex, _searchMatches.Count);
+    }
+
+    /// <summary>清除全部搜索高亮。</summary>
+    public void ClearSearch()
+    {
+        if (_searchMatches.Count == 0 && _searchQuery.Length == 0) return;
+        _searchQuery = "";
+        _searchMatches.Clear();
+        _currentSearchMatchIndex = -1;
+        InvalidateVisual();
+    }
+
+    private void ScrollMatchIntoView(TerminalSearchMatch match)
+    {
+        var buf = _terminal.Buffer;
+        if (match.BufferLine < buf.ViewportY || match.BufferLine >= buf.ViewportY + _terminal.Rows)
+        {
+            var targetTop = Math.Clamp(match.BufferLine - _terminal.Rows / 2, 0, MaxViewportY);
+            _terminal.Buffer.ViewportY = targetTop;
+            ViewportChanged?.Invoke();
+        }
+        InvalidateVisual();
     }
 
     public void SelectAll()
@@ -1268,6 +1702,14 @@ public class TerminalView : Grid
         };
         selectAll.Click += (_, _) => SelectAll();
 
+        var find = new MenuItem
+        {
+            Icon = MakeMenuIcon("IcoSearch"),
+            Header = "查找",
+            InputGestureText = "Ctrl+Shift+F",
+        };
+        find.Click += (_, _) => SearchRequested?.Invoke();
+
         var clear = new MenuItem
         {
             Icon = MakeMenuIcon("IcoEraser"),
@@ -1286,6 +1728,7 @@ public class TerminalView : Grid
         menu.Items.Add(paste);
         menu.Items.Add(selectAll);
         menu.Items.Add(new Separator());
+        menu.Items.Add(find);
         menu.Items.Add(clear);
         menu.Items.Add(bottom);
 

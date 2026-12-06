@@ -21,7 +21,7 @@
     </Window.DataContext>
 
     <WindowChrome.WindowChrome>
-        <shell:WindowChrome CaptionHeight="0"
+        <shell:WindowChrome CaptionHeight="44"
                             ResizeBorderThickness="6"
                             GlassFrameThickness="0,0,0,1"
                             CornerRadius="0"
@@ -29,15 +29,10 @@
     </WindowChrome.WindowChrome>
 
     <Window.Resources>
-        <!-- Windows 11 DWM 原生圆角边框与阴影：常态无内嵌方框描边避免冲突；最大化补偿 7px Win32 外扩边距 -->
+        <!-- Windows 11 DWM 原生圆角边框与阴影：常态零内边距；最大化时由代码按当前 DPI 精确计算 Win32 边框外扩补偿 -->
         <Style x:Key="WindowFrameStyle" TargetType="Border">
             <Setter Property="BorderThickness" Value="0"/>
             <Setter Property="Padding" Value="0"/>
-            <Style.Triggers>
-                <DataTrigger Binding="{Binding WindowState, RelativeSource={RelativeSource AncestorType=Window}}" Value="Maximized">
-                    <Setter Property="Padding" Value="7"/>
-                </DataTrigger>
-            </Style.Triggers>
         </Style>
 
         <!-- 标题栏右侧「发送工具」开关按钮 -->
@@ -49,7 +44,7 @@
             <Setter Property="BorderBrush" Value="Transparent"/>
             <Setter Property="BorderThickness" Value="1"/>
             <Setter Property="Cursor" Value="Hand"/>
-            <Setter Property="FocusVisualStyle" Value="{x:Null}"/>
+            <Setter Property="FocusVisualStyle" Value="{StaticResource SoftFocusVisual}"/>
             <Setter Property="Template">
                 <Setter.Value>
                     <ControlTemplate TargetType="ToggleButton">
@@ -91,7 +86,7 @@
             <Setter Property="BorderThickness" Value="1"/>
             <Setter Property="FontSize" Value="12"/>
             <Setter Property="Cursor" Value="Hand"/>
-            <Setter Property="FocusVisualStyle" Value="{x:Null}"/>
+            <Setter Property="FocusVisualStyle" Value="{StaticResource PillFocusVisual}"/>
             <Setter Property="Template">
                 <Setter.Value>
                     <ControlTemplate TargetType="ToggleButton">
@@ -607,7 +602,7 @@
         </Style>
     </Window.Resources>
 
-    <Border Style="{StaticResource WindowFrameStyle}">
+    <Border x:Name="WindowFrameBorder" Style="{StaticResource WindowFrameStyle}">
         <Grid>
             <Grid.RowDefinitions>
                 <RowDefinition Height="Auto"/>

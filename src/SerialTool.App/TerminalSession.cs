@@ -19,24 +19,50 @@ public sealed class TerminalSession : IDisposable
     public TerminalView View { get; }
 
     /// <summary>独立会话的后端；主连接会话为 null（字节流经 MainViewModel.RawRxTap 旁路）。</summary>
-    public IBusBackend? Backend { get; }
+    public IBusBackend? Backend => _backend;
 
-    public bool IsMain => Backend is null;
+    public bool IsMain => _isMain;
 
     /// <summary>状态文本（标签工具提示 / 状态栏）。</summary>
     public string Status { get; set; } = "";
 
-    /// <summary>会话是否已断开或退出（用于熄灭在线状态灯并拦截断线后写入）。</summary>
+    /// <summary>会话是否已断开或退出（用于熄灭在线状态灯、显示原位重连横幅并拦截断线后写入）。</summary>
     public bool IsDisconnected => _isDisconnected;
 
-    /// <summary>连接状态变化通知（断线/退出时触发，供宿主面板刷新状态灯与状态栏）。</summary>
+    /// <summary>会话级字符编码：false = UTF-8，true = GBK (GB18030)。</summary>
+    public bool UseGbkEncoding
+    {
+        get => View.UseGbkEncoding;
+        set
+        {
+            if (View.UseGbkEncoding == value) return;
+            View.UseGbkEncoding = value;
+            lock (_logLock)
+            {
+                if (_logger is not null)
+                    _logDecoder = View.ActiveTextEncoding.GetDecoder();
+            }
+            StatusChanged?.Invoke();
+        }
+    }
+
+    /// <summary>连接状态变化通知（断线/退出/重连/编码切换时触发，供宿主面板刷新状态灯与状态栏）。</summary>
     public event Action? StatusChanged;
 
+    private readonly bool _isMain;
+    private readonly object _logLock = new();
+    private IBusBackend? _backend;
     private volatile bool _isDisconnected;
     private Channel<byte[]>? _writeChannel;
     private int _viewDisposed;
     private int _backendDisposed;
     private int _disconnectedNotified;
+
+    // 绑定至当前后端的委托引用（支持原位重连时干净解绑旧后端）
+    private EventHandler<TimedData>? _backendDataHandler;
+    private EventHandler<string>? _backendErrorHandler;
+    private Action<byte[]>? _viewInputHandler;
+    private Action<int, int>? _viewResizeHandler;
 
     // ---------- 实时日志（RTT-T「实时保存」同款）：接收字节 UTF-8 解码后原样落盘 ----------
 
@@ -91,59 +117,72 @@ public sealed class TerminalSession : IDisposable
     public string StartLogging(string path)
     {
         StopLogging();
-        _logger = new Services.SessionLogger();
-        _logger.Open(path);
+        var logger = new Services.SessionLogger();
+        logger.Open(path);
         try
         {
             var existing = View.ExportAllText(); // UI 线程调用（LogToggle 路径）
             if (existing.Length > 0)
-                _logger.Write(existing);
+                logger.Write(existing);
         }
         catch
         {
             // 倾倒失败不影响后续实时记录
         }
-        _logDecoder = System.Text.Encoding.UTF8.GetDecoder();
+        lock (_logLock)
+        {
+            _logger = logger;
+            _logDecoder = View.ActiveTextEncoding.GetDecoder();
+        }
         return path;
     }
 
     /// <summary>停止实时日志（线程安全幂等；Dispose 路径亦调用）。</summary>
     public void StopLogging()
     {
-        var logger = Interlocked.Exchange(ref _logger, null);
-        _logDecoder = null;
+        Services.SessionLogger? logger;
+        lock (_logLock)
+        {
+            logger = _logger;
+            _logger = null;
+            _logDecoder = null;
+        }
         try { logger?.Dispose(); } catch { }
     }
 
     /// <summary>读线程回调：接收字节解码后落盘（未开启静默忽略）。</summary>
     private void LogBytes(ReadOnlySpan<byte> data)
     {
-        var logger = _logger;
-        var decoder = _logDecoder;
-        if (logger is null || decoder is null) return;
-        try
+        lock (_logLock)
         {
-            var chars = new char[decoder.GetCharCount(data, false)];
-            decoder.GetChars(data, chars, false);
-            if (chars.Length > 0)
-                logger.Write(new string(chars));
-        }
-        catch
-        {
-            // 日志绝不影响收发
+            var logger = _logger;
+            var decoder = _logDecoder;
+            if (logger is null || decoder is null) return;
+            try
+            {
+                var chars = new char[decoder.GetCharCount(data, false)];
+                decoder.GetChars(data, chars, false);
+                if (chars.Length > 0)
+                    logger.Write(new string(chars));
+            }
+            catch
+            {
+                // 日志绝不影响收发
+            }
         }
     }
 
-    private TerminalSession(string title, TerminalView view, IBusBackend? backend)
+    private TerminalSession(string title, TerminalView view, IBusBackend? backend, bool isMain)
     {
         Title = title;
         View = view;
-        Backend = backend;
+        _backend = backend;
+        _isMain = isMain;
     }
 
     /// <summary>主连接会话：View 已由 MainViewModel 接线（RawRxTap/SendTerminalBytes）。</summary>
     public static TerminalSession ForMain(TerminalView view, string title)
-        => new(title, view, null);
+        => new(title, view, null, isMain: true);
 
     /// <summary>为独立会话挂载有界异步发送队列：严格保序且绝不阻塞 UI 线程，异常安全捕获不崩溃。</summary>
     private void AttachAsyncWriter(IBusBackend backend, Action<Exception>? onWriteError = null)
@@ -156,13 +195,16 @@ public sealed class TerminalSession : IDisposable
         });
         _writeChannel = ch;
 
-        View.InputEmitted += bytes =>
+        Action<byte[]> inputHandler = bytes =>
         {
-            if (bytes.Length == 0 || IsDisconnected || Volatile.Read(ref _backendDisposed) != 0 || !backend.IsOpen)
+            if (bytes.Length == 0 || IsDisconnected || !ReferenceEquals(_backend, backend)
+                || Volatile.Read(ref _backendDisposed) != 0 || !backend.IsOpen)
                 return;
             if (!ch.Writer.TryWrite(bytes))
                 onWriteError?.Invoke(new InvalidOperationException("发送队列已满（对端暂未消费输入）"));
         };
+        _viewInputHandler = inputHandler;
+        View.InputEmitted += inputHandler;
 
         _ = Task.Run(async () =>
         {
@@ -173,7 +215,8 @@ public sealed class TerminalSession : IDisposable
                 {
                     while (reader.TryRead(out var chunk))
                     {
-                        if (IsDisconnected || Volatile.Read(ref _backendDisposed) != 0 || !backend.IsOpen)
+                        if (IsDisconnected || !ReferenceEquals(_backend, backend)
+                            || Volatile.Read(ref _backendDisposed) != 0 || !backend.IsOpen)
                             return;
                         try
                         {
@@ -192,6 +235,116 @@ public sealed class TerminalSession : IDisposable
             }
         });
     }
+
+    private void DetachCurrentBackend(bool disposeOldAsync)
+    {
+        var oldBackend = Interlocked.Exchange(ref _backend, null);
+        var oldCh = Interlocked.Exchange(ref _writeChannel, null);
+        oldCh?.Writer.TryComplete();
+
+        if (_viewInputHandler is not null)
+        {
+            View.InputEmitted -= _viewInputHandler;
+            _viewInputHandler = null;
+        }
+        if (_viewResizeHandler is not null)
+        {
+            View.Resized -= _viewResizeHandler;
+            _viewResizeHandler = null;
+        }
+        if (oldBackend is not null)
+        {
+            if (_backendDataHandler is not null) oldBackend.DataReceived -= _backendDataHandler;
+            if (_backendErrorHandler is not null) oldBackend.ErrorOccurred -= _backendErrorHandler;
+        }
+        _backendDataHandler = null;
+        _backendErrorHandler = null;
+
+        if (disposeOldAsync && oldBackend is not null)
+        {
+            _ = Task.Run(() =>
+            {
+                try { oldBackend.Close(); } catch { }
+                try { oldBackend.Dispose(); } catch { }
+            });
+        }
+    }
+
+    private void AttachBackendCore(
+        IBusBackend backend,
+        string logPrefix,
+        string statusPrefix,
+        bool isInfoOnDisconnect,
+        Action<Exception>? onWriteError,
+        Action<int, int>? onResize,
+        bool isReconnect)
+    {
+        DetachCurrentBackend(disposeOldAsync: isReconnect);
+
+        _backend = backend;
+        _isDisconnected = false;
+        Interlocked.Exchange(ref _disconnectedNotified, 0);
+        Interlocked.Exchange(ref _backendDisposed, 0);
+        Status = "";
+
+        EventHandler<TimedData> dataHandler = (_, e) =>
+        {
+            if (!ReferenceEquals(_backend, backend)) return;
+            var t = Transform(e.Bytes);
+            LogBytes(t);
+            View.EnqueueBytes(t);
+        };
+        EventHandler<string> errHandler = (_, msg) =>
+        {
+            if (!ReferenceEquals(_backend, backend)) return;
+            MarkDisconnected(logPrefix, statusPrefix, msg, isInfo: isInfoOnDisconnect);
+        };
+
+        _backendDataHandler = dataHandler;
+        _backendErrorHandler = errHandler;
+        backend.DataReceived += dataHandler;
+        backend.ErrorOccurred += errHandler;
+
+        AttachAsyncWriter(backend, onWriteError);
+
+        if (onResize is not null)
+        {
+            Action<int, int> resizeHandler = (cols, rows) =>
+            {
+                if (IsDisconnected || !ReferenceEquals(_backend, backend) || !backend.IsOpen) return;
+                try { onResize(cols, rows); }
+                catch { /* 断线竞态忽略 */ }
+            };
+            _viewResizeHandler = resizeHandler;
+            View.Resized += resizeHandler;
+        }
+
+        if (isReconnect)
+        {
+            View.EnqueueBytes(Encoding.UTF8.GetBytes($"\r\n\x1b[32m── [已重新连接 · {DateTime.Now:HH:mm:ss}] ──\x1b[0m\r\n"));
+            StatusChanged?.Invoke();
+        }
+    }
+
+    /// <summary>原位重连（保留终端全部 5000 行滚回历史、日志与时间戳状态）。</summary>
+    public void ReattachSsh(Backends.Ssh.SshBackend backend)
+        => AttachBackendCore(backend, "独立 SSH 会话中断", "已断开", false, null, (c, r) => backend.ResizeTerminal(c, r), isReconnect: true);
+
+    public void ReattachTelnet(Backends.Telnet.TelnetBackend backend)
+        => AttachBackendCore(backend, "独立 Telnet 会话中断", "已断开", false, null, null, isReconnect: true);
+
+    public void ReattachRtt(Backends.Rtt.RttBackend backend)
+    {
+        int writeWarned = 0;
+        AttachBackendCore(backend, "独立 RTT 会话中断", "已断开", false, ex =>
+        {
+            if (Interlocked.Exchange(ref writeWarned, 1) == 0)
+                Services.AppLog.Warn($"RTT 发送失败（{Title}，后续同类不再提示）：{ex.Message}");
+        }, null, isReconnect: true);
+    }
+
+    public void ReattachLocal(Services.ConPtySession con)
+        => AttachBackendCore(con, "本地终端会话退出", "已退出", true, null, (c, r) => con.Resize(c, r), isReconnect: true);
 
     private void MarkDisconnected(string logPrefix, string statusPrefix, string msg, bool isInfo = false)
     {
@@ -221,16 +374,8 @@ public sealed class TerminalSession : IDisposable
     /// <summary>独立 SSH 会话：接线 RX→View、输入→异步队列写、resize→通道窗口变更。</summary>
     public static TerminalSession Ssh(Backends.Ssh.SshBackend backend, TerminalView view, string title)
     {
-        var s = new TerminalSession(title, view, backend);
-        backend.DataReceived += (_, e) => { var t = s.Transform(e.Bytes); s.LogBytes(t); view.EnqueueBytes(t); };   // 读线程 → 单点转换 → 日志+显示共用
-        backend.ErrorOccurred += (_, msg) => s.MarkDisconnected("独立 SSH 会话中断", "已断开", msg);
-        s.AttachAsyncWriter(backend);
-        view.Resized += (cols, rows) =>
-        {
-            if (s.IsDisconnected || !backend.IsOpen) return;
-            try { backend.ResizeTerminal(cols, rows); }
-            catch { /* 断线竞态忽略 */ }
-        };
+        var s = new TerminalSession(title, view, backend, isMain: false);
+        s.AttachBackendCore(backend, "独立 SSH 会话中断", "已断开", false, null, (c, r) => backend.ResizeTerminal(c, r), isReconnect: false);
         return s;
     }
 
@@ -238,41 +383,29 @@ public sealed class TerminalSession : IDisposable
     /// 下行写失败只警一次且全量兜底捕获（绝不因二次按键崩溃）：目标不消费 RTT 输入是常态故障。</summary>
     public static TerminalSession Rtt(Backends.Rtt.RttBackend backend, TerminalView view, string title)
     {
-        var s = new TerminalSession(title, view, backend);
-        backend.DataReceived += (_, e) => { var t = s.Transform(e.Bytes); s.LogBytes(t); view.EnqueueBytes(t); };
-        backend.ErrorOccurred += (_, msg) => s.MarkDisconnected("独立 RTT 会话中断", "已断开", msg);
+        var s = new TerminalSession(title, view, backend, isMain: false);
         int writeWarned = 0;
-        s.AttachAsyncWriter(backend, ex =>
+        s.AttachBackendCore(backend, "独立 RTT 会话中断", "已断开", false, ex =>
         {
             if (Interlocked.Exchange(ref writeWarned, 1) == 0)
                 Services.AppLog.Warn($"RTT 发送失败（{title}，后续同类不再提示）：{ex.Message}");
-        });
+        }, null, isReconnect: false);
         return s;
     }
 
     /// <summary>独立 Telnet 会话（无 resize 通知：v1 不做 NAWS）。</summary>
     public static TerminalSession Telnet(Backends.Telnet.TelnetBackend backend, TerminalView view, string title)
     {
-        var s = new TerminalSession(title, view, backend);
-        backend.DataReceived += (_, e) => { var t = s.Transform(e.Bytes); s.LogBytes(t); view.EnqueueBytes(t); };
-        backend.ErrorOccurred += (_, msg) => s.MarkDisconnected("独立 Telnet 会话中断", "已断开", msg);
-        s.AttachAsyncWriter(backend);
+        var s = new TerminalSession(title, view, backend, isMain: false);
+        s.AttachBackendCore(backend, "独立 Telnet 会话中断", "已断开", false, null, null, isReconnect: false);
         return s;
     }
 
     /// <summary>本地终端会话（ConPTY）：输入管道走异步队列写入，resize→ConPTY。</summary>
     public static TerminalSession Local(Services.ConPtySession con, TerminalView view, string title)
     {
-        var s = new TerminalSession(title, view, con);
-        con.DataReceived += (_, e) => { var t = s.Transform(e.Bytes); s.LogBytes(t); view.EnqueueBytes(t); };
-        con.ErrorOccurred += (_, msg) => s.MarkDisconnected("本地终端会话退出", "已退出", msg, isInfo: true);
-        s.AttachAsyncWriter(con);
-        view.Resized += (cols, rows) =>
-        {
-            if (s.IsDisconnected || !con.IsOpen) return;
-            try { con.Resize(cols, rows); }
-            catch { }
-        };
+        var s = new TerminalSession(title, view, con, isMain: false);
+        s.AttachBackendCore(con, "本地终端会话退出", "已退出", true, null, (c, r) => con.Resize(c, r), isReconnect: false);
         return s;
     }
 
@@ -287,11 +420,18 @@ public sealed class TerminalSession : IDisposable
 
         if (View.Dispatcher.CheckAccess())
         {
+            if (_viewInputHandler is not null) { View.InputEmitted -= _viewInputHandler; _viewInputHandler = null; }
+            if (_viewResizeHandler is not null) { View.Resized -= _viewResizeHandler; _viewResizeHandler = null; }
             View.Dispose();
         }
         else if (!View.Dispatcher.HasShutdownStarted)
         {
-            View.Dispatcher.BeginInvoke(View.Dispose);
+            View.Dispatcher.BeginInvoke(() =>
+            {
+                if (_viewInputHandler is not null) { View.InputEmitted -= _viewInputHandler; _viewInputHandler = null; }
+                if (_viewResizeHandler is not null) { View.Resized -= _viewResizeHandler; _viewResizeHandler = null; }
+                View.Dispose();
+            });
         }
     }
 
@@ -304,8 +444,14 @@ public sealed class TerminalSession : IDisposable
         if (Interlocked.Exchange(ref _backendDisposed, 1) != 0)
             return;
 
-        try { Backend?.Close(); } catch { }
-        try { Backend?.Dispose(); } catch { }
+        var b = Interlocked.Exchange(ref _backend, null);
+        if (b is not null)
+        {
+            if (_backendDataHandler is not null) b.DataReceived -= _backendDataHandler;
+            if (_backendErrorHandler is not null) b.ErrorOccurred -= _backendErrorHandler;
+            try { b.Close(); } catch { }
+            try { b.Dispose(); } catch { }
+        }
     }
 
     /// <summary>关闭会话：独立会话断开 backend 并释放视图（主连接会话仅释放视图，连接归主面板管）。</summary>

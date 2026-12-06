@@ -366,7 +366,7 @@
                             Padding="11,4"
                             Margin="6,0,0,0"
                             Click="ConnectSaved_Click"
-                            ToolTip="按所选已保存会话参数快速打开或拉起连接（SSH 凭据仍需输入）">
+                            ToolTip="一键直连本地 / Telnet / RTT 已保存会话（按住 Shift 点击可先编辑参数；SSH 需输入凭据）">
                         <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
                             <ctl:LineIcon Data="{StaticResource IcoPlug}"
                                           Size="13.5"
@@ -482,8 +482,22 @@
                             ToolTip="删除选中的已保存会话（仅列表项，不影响连接）"/>
                 </StackPanel>
 
-                <!-- 右侧：日志 / 时间戳 / 导出 统一无边框 9px 圆角工具组 -->
+                <!-- 右侧：查找 / 日志 / 时间戳 / 导出 统一无边框 9px 圆角工具组 -->
                 <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center" Margin="10,0,0,0">
+                    <Button x:Name="TermSearchBtn"
+                            Style="{StaticResource SubtleRoundedButton}"
+                            ctl:UiProps.CornerRadius="9"
+                            Width="30" Height="30"
+                            MinWidth="30" MinHeight="30"
+                            Padding="0"
+                            Margin="0,0,6,0"
+                            Click="TermSearchBtn_Click"
+                            ToolTip="在滚回缓冲中查找（Ctrl+F / Ctrl+Shift+F）">
+                        <ctl:LineIcon Data="{StaticResource IcoSearch}"
+                                      Size="14"
+                                      Foreground="{DynamicResource MutedBrush}"/>
+                    </Button>
+
                     <Button x:Name="LogToggleBtn"
                             Style="{StaticResource TermLogToggleStyle}"
                             Content="日志"
@@ -660,9 +674,28 @@
                                                           Foreground="{DynamicResource TextBrush}"/>
                                         </Border>
                                         <StackPanel Grid.Column="1" VerticalAlignment="Center">
-                                            <TextBlock Text="本地终端" FontWeight="SemiBold" FontSize="12.5"
+                                            <TextBlock Text="本地 PowerShell" FontWeight="SemiBold" FontSize="12.5"
                                                        Foreground="{DynamicResource TextBrush}"/>
-                                            <TextBlock Text="ConPTY 承载 PowerShell / cmd" FontSize="11.5"
+                                            <TextBlock Text="ConPTY · 自动优先 PowerShell 7 / Windows PowerShell" FontSize="11.5"
+                                                       Foreground="{DynamicResource MutedBrush}" Margin="0,1,0,0"/>
+                                        </StackPanel>
+                                    </Grid>
+                                </Button>
+
+                                <Button Style="{StaticResource NewSessMenuItemStyle}" Click="NewCmd_Click">
+                                    <Grid>
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="Auto"/>
+                                            <ColumnDefinition Width="*"/>
+                                        </Grid.ColumnDefinitions>
+                                        <Border Grid.Column="0" Style="{StaticResource MenuIconBoxStyle}">
+                                            <ctl:LineIcon Data="{StaticResource IcoTerminal}" Size="15"
+                                                          Foreground="{DynamicResource MutedBrush}"/>
+                                        </Border>
+                                        <StackPanel Grid.Column="1" VerticalAlignment="Center">
+                                            <TextBlock Text="本地命令提示符 (cmd)" FontWeight="SemiBold" FontSize="12.5"
+                                                       Foreground="{DynamicResource TextBrush}"/>
+                                            <TextBlock Text="ConPTY · 经典 Windows cmd.exe" FontSize="11.5"
                                                        Foreground="{DynamicResource MutedBrush}" Margin="0,1,0,0"/>
                                         </StackPanel>
                                     </Grid>
@@ -692,11 +725,96 @@
                 </Grid>
 
                 <!-- 终端内容视口（紧贴标签栏底缘，与激活标签浑然一体） -->
-                <Grid x:Name="TermViewsHost"
-                      Grid.Row="1"
-                      Panel.ZIndex="1"
-                      Background="{DynamicResource TermBgBrush}"
-                      ClipToBounds="True"/>
+                <Grid Grid.Row="1" Panel.ZIndex="1" Background="{DynamicResource TermBgBrush}" ClipToBounds="True">
+                    <Grid x:Name="TermViewsHost" Background="{DynamicResource TermBgBrush}" ClipToBounds="True"/>
+
+                    <!-- 滚回搜索浮动胶囊条（Ctrl+F / Ctrl+Shift+F，不挤占终端行列高度） -->
+                    <Border x:Name="TermSearchBar"
+                            HorizontalAlignment="Right"
+                            VerticalAlignment="Top"
+                            Margin="0,10,18,0"
+                            Panel.ZIndex="20"
+                            CornerRadius="10"
+                            Padding="8,5"
+                            Background="{DynamicResource PopBgBrush}"
+                            BorderBrush="{DynamicResource ControlBorderBrush}"
+                            BorderThickness="1"
+                            Visibility="Collapsed"
+                            TextElement.FontSize="12.5"
+                            SnapsToDevicePixels="True">
+                        <Border.Effect>
+                            <DropShadowEffect Color="#000000" Opacity="0.24" BlurRadius="18" ShadowDepth="4"/>
+                        </Border.Effect>
+                        <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                            <ctl:LineIcon Data="{StaticResource IcoSearch}" Size="13.5"
+                                          Foreground="{DynamicResource MutedBrush}"
+                                          VerticalAlignment="Center" Margin="2,0,6,0"/>
+                            <TextBox x:Name="TermSearchBox"
+                                     Style="{StaticResource LeftTextBox}"
+                                     Width="188" Height="26" MinHeight="26"
+                                     ctl:UiProps.CornerRadius="7"
+                                     ctl:UiProps.Placeholder="在滚回中查找…"
+                                     TextChanged="TermSearchBox_TextChanged"
+                                     PreviewKeyDown="TermSearchBox_PreviewKeyDown"/>
+                            <TextBlock x:Name="TermSearchCountText"
+                                       Text=""
+                                       FontFamily="{DynamicResource MonoFont}"
+                                       FontSize="11.5"
+                                       Foreground="{DynamicResource MutedBrush}"
+                                       MinWidth="46"
+                                       TextAlignment="Center"
+                                       VerticalAlignment="Center"
+                                       Margin="6,0,4,0"/>
+                            <ToggleButton x:Name="TermSearchCaseBtn"
+                                          Width="26" Height="26"
+                                          Content="Aa"
+                                          FontSize="11.5"
+                                          FontWeight="SemiBold"
+                                          Cursor="Hand"
+                                          ToolTip="区分大小写"
+                                          Checked="TermSearchCase_Changed"
+                                          Unchecked="TermSearchCase_Changed">
+                                <ToggleButton.Template>
+                                    <ControlTemplate TargetType="ToggleButton">
+                                        <Border x:Name="Bd" CornerRadius="6" Background="Transparent"
+                                                BorderBrush="Transparent" BorderThickness="1" SnapsToDevicePixels="True">
+                                            <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"
+                                                              TextElement.Foreground="{TemplateBinding Foreground}"/>
+                                        </Border>
+                                        <ControlTemplate.Triggers>
+                                            <Trigger Property="IsMouseOver" Value="True">
+                                                <Setter TargetName="Bd" Property="Background" Value="{DynamicResource FillBrush}"/>
+                                            </Trigger>
+                                            <Trigger Property="IsChecked" Value="True">
+                                                <Setter TargetName="Bd" Property="Background" Value="{DynamicResource TintBgBrush}"/>
+                                                <Setter TargetName="Bd" Property="BorderBrush" Value="{DynamicResource AccentBrush}"/>
+                                                <Setter Property="Foreground" Value="{DynamicResource TintTextBrush}"/>
+                                            </Trigger>
+                                        </ControlTemplate.Triggers>
+                                    </ControlTemplate>
+                                </ToggleButton.Template>
+                            </ToggleButton>
+                            <Button Style="{StaticResource BorderlessIconButton}"
+                                    Width="26" Height="26" Margin="2,0,0,0"
+                                    ctl:UiProps.IconData="{StaticResource IcoChevronUp}"
+                                    ctl:UiProps.IconSize="12"
+                                    ToolTip="上一处 (Shift+Enter)"
+                                    Click="TermSearchPrev_Click"/>
+                            <Button Style="{StaticResource BorderlessIconButton}"
+                                    Width="26" Height="26" Margin="1,0,0,0"
+                                    ctl:UiProps.IconData="{StaticResource IcoChevronDown}"
+                                    ctl:UiProps.IconSize="12"
+                                    ToolTip="下一处 (Enter)"
+                                    Click="TermSearchNext_Click"/>
+                            <Button Style="{StaticResource BorderlessIconButton}"
+                                    Width="26" Height="26" Margin="2,0,0,0"
+                                    ctl:UiProps.IconData="{StaticResource IcoXmark}"
+                                    ctl:UiProps.IconSize="11.5"
+                                    ToolTip="关闭搜索 (Esc)"
+                                    Click="TermSearchClose_Click"/>
+                        </StackPanel>
+                    </Border>
+                </Grid>
             </Grid>
         </Border>
 
@@ -732,18 +850,33 @@
                            VerticalAlignment="Center"/>
 
                 <TextBlock Text="编码 " Foreground="{DynamicResource MutedBrush}" VerticalAlignment="Center" Margin="18,0,0,0"/>
-                <TextBlock Text="UTF-8"
-                           Foreground="{DynamicResource TextBrush}"
-                           FontWeight="SemiBold"
-                           VerticalAlignment="Center"/>
+                <Button x:Name="StatusEncodingBtn"
+                        Style="{StaticResource GhostButton}"
+                        Height="22" MinHeight="22" MinWidth="46"
+                        Padding="6,0"
+                        FontWeight="SemiBold"
+                        Foreground="{DynamicResource TextBrush}"
+                        VerticalAlignment="Center"
+                        Click="StatusEncodingBtn_Click"
+                        ToolTip="点击切换当前会话字符编码（UTF-8 / GBK），兼容旧中文设备与串口/Telnet">
+                    <TextBlock x:Name="StatusEncodingText" Text="UTF-8" VerticalAlignment="Center"/>
+                </Button>
 
-                <TextBlock Text="日志 " Foreground="{DynamicResource MutedBrush}" VerticalAlignment="Center" Margin="18,0,0,0"/>
-                <TextBlock x:Name="StatusLogText" Text="关"
-                           Foreground="{DynamicResource TextBrush}"
-                           FontWeight="SemiBold"
-                           VerticalAlignment="Center"
-                           MaxWidth="340"
-                           TextTrimming="CharacterEllipsis"/>
+                <TextBlock Text="日志 " Foreground="{DynamicResource MutedBrush}" VerticalAlignment="Center" Margin="14,0,0,0"/>
+                <Button x:Name="StatusLogBtn"
+                        Style="{StaticResource GhostButton}"
+                        Height="22" MinHeight="22" MinWidth="0"
+                        Padding="5,0"
+                        VerticalAlignment="Center"
+                        Click="StatusLogBtn_Click"
+                        IsEnabled="False">
+                    <TextBlock x:Name="StatusLogText" Text="关"
+                               Foreground="{DynamicResource TextBrush}"
+                               FontWeight="SemiBold"
+                               VerticalAlignment="Center"
+                               MaxWidth="340"
+                               TextTrimming="CharacterEllipsis"/>
+                </Button>
             </StackPanel>
         </Grid>
     </Grid>

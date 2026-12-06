@@ -295,12 +295,12 @@ public sealed partial class Appearance : ObservableObject
     /// <summary>精细调色 4 分类 × 28 项令牌定义（含开关开启/关闭色，全量实时可调）。</summary>
     public static PaletteCategory[] PaletteCategories { get; } =
     {
-        new("win", "窗口", new[]
+        new("win", "视图", new[]
         {
-            new PaletteTokenItem(nameof(MainBgHex), "主窗口背景"),
-            new PaletteTokenItem(nameof(TerminalBgHex), "终端窗背景"),
-            new PaletteTokenItem(nameof(ChartBgHex), "图表窗背景"),
-            new PaletteTokenItem(nameof(TemplateBgHex), "模板窗背景"),
+            new PaletteTokenItem(nameof(MainBgHex), "调试视图背景"),
+            new PaletteTokenItem(nameof(TerminalBgHex), "终端视图背景"),
+            new PaletteTokenItem(nameof(ChartBgHex), "图表视图背景"),
+            new PaletteTokenItem(nameof(TemplateBgHex), "模板视图背景"),
             new PaletteTokenItem(nameof(TermContentBgHex), "终端内容底"),
         }),
         new("ctrl", "控件", new[]
