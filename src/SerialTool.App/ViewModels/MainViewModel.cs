@@ -171,6 +171,10 @@ public partial class MainViewModel : ObservableObject, IDisposable
     private readonly object _rxAsmLock = new();
     private readonly RxTimeoutAssembler _rxAssembler = new();
 
+    // 主连接终端分帧换行状态与字节入队保序锁（严守叶锁语义：内部仅推进纯内存状态机并调用无阻塞 EnqueueBytes，绝不重入 _rxAsmLock / _parserLock 或阻塞 UI 线程）
+    private readonly object _mainTermTapLock = new();
+    private readonly TerminalFrameBreakTracker _mainTermBreakTracker = new();
+
     // 多模板协议解析器互斥锁（读线程 Feed / UI 线程 FlushTimeout & RebuildParser）
     private readonly object _parserLock = new();
     private Dictionary<string, FrameTemplate> _templateLookup = new(StringComparer.Ordinal);
@@ -933,7 +937,15 @@ public partial class MainViewModel : ObservableObject, IDisposable
     partial void OnParseEnabledChanged(bool value)
     {
         AppLog.Info($"帧解析：{(value ? "开启" : "关闭")}");
-        if (value) FlushAssemblerIntoQueue();
+        if (value)
+        {
+            FlushAssemblerIntoQueue();
+        }
+        else
+        {
+            lock (_mainTermTapLock)
+                _mainTermBreakTracker.Reset();
+        }
         RebuildParser();
     }
 
@@ -1055,6 +1067,14 @@ public partial class MainViewModel : ObservableObject, IDisposable
     private void OnFrameEmitted(ParsedFrame frame)
     {
         EnqueueRxItem(new RxItem(frame.Ts, frame.Raw, IsTx: false, frame));
+        if (!IsSsh)
+        {
+            lock (_mainTermTapLock)
+            {
+                if (_mainTermBreakTracker.OnFrameEmitted(frame.Raw, enabled: !IsSsh))
+                    MainTerminalFrameBreak?.Invoke(this, EventArgs.Empty);
+            }
+        }
         if (!frame.Ok) return;
 
         lock (_plotLock)
@@ -2015,6 +2035,8 @@ public partial class MainViewModel : ObservableObject, IDisposable
 
     private void OnLinkClosed()
     {
+        lock (_mainTermTapLock)
+            _mainTermBreakTracker.Reset();
         _connectedSince = null;
         _rateWindow.Clear();
         _rxTextDecoder.Reset();
@@ -2992,6 +3014,7 @@ public partial class MainViewModel : ObservableObject, IDisposable
 
         var shouldRun = IsPortOpen
             || !_rxQueue.IsEmpty
+            || _rxAssembler.HasPending
             || _pendingReplies.Count > 0
             || Volatile.Read(ref _pendingRxBytes) > 0
             || _rateWindow.Count > 0;
@@ -3005,7 +3028,7 @@ public partial class MainViewModel : ObservableObject, IDisposable
         {
             _flushTimer.Stop();
             Thread.MemoryBarrier();
-            if (!_rxQueue.IsEmpty || Volatile.Read(ref _pendingRxBytes) > 0)
+            if (!_rxQueue.IsEmpty || _rxAssembler.HasPending || Volatile.Read(ref _pendingRxBytes) > 0)
                 _flushTimer.Start();
         }
     }
@@ -3664,6 +3687,8 @@ public partial class MainViewModel : ObservableObject, IDisposable
         if (value <= 0)
         {
             FlushAssemblerIntoQueue();
+            lock (_mainTermTapLock)
+                _mainTermBreakTracker.Reset();
             if (!_loadingSettings) StatusText = "超时分帧：已关闭（0 ms）";
         }
         else if (!_loadingSettings)
@@ -3804,6 +3829,8 @@ public partial class MainViewModel : ObservableObject, IDisposable
         _filterDebounceTimer.Stop();
         lock (_rxAsmLock)
             _rxAssembler.Clear();
+        lock (_mainTermTapLock)
+            _mainTermBreakTracker.Reset();
         ClearRxQueue();
         _rxTextDecoder.Reset();
         _lines.Clear();
@@ -3957,6 +3984,9 @@ public partial class MainViewModel : ObservableObject, IDisposable
 
     public event EventHandler<byte[]>? RawRxTap;
 
+    /// <summary>主连接（非 SSH）完成一帧（超时分帧或协议分帧）且帧末尾不含 '\n' 时触发，供终端主标签同步换行。</summary>
+    public event EventHandler? MainTerminalFrameBreak;
+
     private void EnqueueRxItem(RxItem item)
     {
         var byteLen = item.Bytes.Length;
@@ -4025,32 +4055,53 @@ public partial class MainViewModel : ObservableObject, IDisposable
 
     private void OnDataReceived(object? sender, TimedData e)
     {
-        RawRxTap?.Invoke(this, e.Bytes);
         Interlocked.Add(ref _pendingRxBytes, e.Bytes.Length);
         RecordWavePacket(isTx: false, e.Bytes, e.Timestamp);
 
-        MultiFrameParser? parser;
-        lock (_parserLock)
-            parser = _parser;
-        if (parser is not null)
+        if (ParseEnabled)
         {
             var handled = false;
             lock (_parserLock)
             {
-                if (ReferenceEquals(_parser, parser))
+                var parser = _parser;
+                if (parser is not null)
                 {
+                    var utcNow = DateTime.UtcNow;
                     try
                     {
-                        parser.Feed(e.Bytes, DateTime.UtcNow);
+                        // 若上一帧为超时定界模板且已跨过超时窗口，先结算并触发上一帧换行，再将本次新字节旁路上屏
+                        parser.FlushTimeout(utcNow);
                     }
                     catch (Exception ex)
                     {
                         AppLog.Error("帧解析器异常（已自动关闭解析，转为原始显示）", ex);
                         parser.FrameEmitted -= OnFrameEmitted;
                         _parser = null;
-                        EnqueueRxItem(new RxItem(e.Timestamp, e.Bytes, IsTx: false));
+                        parser = null;
                     }
-                    handled = true;
+
+                    if (parser is not null)
+                    {
+                        var enableParserBreak = !IsSsh;
+                        lock (_mainTermTapLock)
+                        {
+                            _mainTermBreakTracker.OnRawBytesForParser(e.Bytes, enableParserBreak);
+                            RawRxTap?.Invoke(this, e.Bytes);
+                        }
+
+                        try
+                        {
+                            parser.Feed(e.Bytes, utcNow);
+                        }
+                        catch (Exception ex)
+                        {
+                            AppLog.Error("帧解析器异常（已自动关闭解析，转为原始显示）", ex);
+                            parser.FrameEmitted -= OnFrameEmitted;
+                            _parser = null;
+                            EnqueueRxItem(new RxItem(e.Timestamp, e.Bytes, IsTx: false));
+                        }
+                        handled = true;
+                    }
                 }
             }
             if (handled)
@@ -4060,9 +4111,22 @@ public partial class MainViewModel : ObservableObject, IDisposable
             }
         }
 
+        var timeoutMs = RxTimeoutMs;
+        var enableTimeoutBreak = !IsSsh;
+        lock (_mainTermTapLock)
+        {
+            var (breakBefore, breakAfter) = _mainTermBreakTracker.OnDataReceived(
+                e.Timestamp, e.Bytes, timeoutMs, enableTimeoutBreak);
+            if (breakBefore)
+                MainTerminalFrameBreak?.Invoke(this, EventArgs.Empty);
+            RawRxTap?.Invoke(this, e.Bytes);
+            if (breakAfter)
+                MainTerminalFrameBreak?.Invoke(this, EventArgs.Empty);
+        }
+
         RxPacket? pkt;
         lock (_rxAsmLock)
-            pkt = _rxAssembler.Feed(e.Timestamp, e.Bytes, RxTimeoutMs);
+            pkt = _rxAssembler.Feed(e.Timestamp, e.Bytes, timeoutMs);
         if (pkt is not null)
             EnqueueRxItem(new RxItem(pkt.Timestamp, pkt.Bytes, IsTx: false));
         else
@@ -4074,6 +4138,11 @@ public partial class MainViewModel : ObservableObject, IDisposable
         RxPacket? pending;
         lock (_rxAsmLock)
             pending = _rxAssembler.FlushAll();
+        lock (_mainTermTapLock)
+        {
+            if (_mainTermBreakTracker.FlushAll())
+                MainTerminalFrameBreak?.Invoke(this, EventArgs.Empty);
+        }
         if (pending is not null)
             EnqueueRxItem(new RxItem(pending.Timestamp, pending.Bytes, IsTx: false));
     }
@@ -4126,9 +4195,15 @@ public partial class MainViewModel : ObservableObject, IDisposable
 
         if (activeParser is null)
         {
+            var timeoutMs = RxTimeoutMs;
             RxPacket? due;
             lock (_rxAsmLock)
-                due = _rxAssembler.FlushIfDue(now, RxTimeoutMs);
+                due = _rxAssembler.FlushIfDue(now, timeoutMs);
+            lock (_mainTermTapLock)
+            {
+                if (_mainTermBreakTracker.FlushIfDue(now, timeoutMs, enabled: !IsSsh))
+                    MainTerminalFrameBreak?.Invoke(this, EventArgs.Empty);
+            }
             if (due is not null)
                 EnqueueRxItem(new RxItem(due.Timestamp, due.Bytes, IsTx: false));
         }

@@ -71,6 +71,7 @@ public class TerminalView : Grid
     private bool _cursorOn = true;
     private bool _disposed;
     private double _pixelsPerDip = 1.0;
+    private volatile bool _isAltBufferCached;
     private volatile bool _useGbkEncoding;
     private Decoder? _rxGbkDecoder;
 
@@ -173,9 +174,19 @@ public class TerminalView : Grid
     /// <summary>多行粘贴安全确认回调（返回 true 允许粘贴；未设时使用默认带预览的确认弹窗）。</summary>
     public Func<string, bool>? ConfirmMultiLinePaste { get; set; }
 
+    /// <summary>分帧结束自动补发换行的哨兵字节块（在 UI 泵中若处于全屏 TUI 备用缓冲则自动忽略，且不与半截多字节编码粘连）。</summary>
+    public static readonly byte[] FrameBreakCrLf = "\r\n"u8.ToArray();
+
     public Terminal Terminal => _terminal;
 
-    public bool IsAltBuffer => _terminal.IsAlternateBufferActive;
+    public bool IsAltBuffer => Dispatcher.CheckAccess() ? _terminal.IsAlternateBufferActive : _isAltBufferCached;
+
+    /// <summary>是否将裸 LF (<c>\n</c>) 自动折算为 CRLF (<c>\r\n</c>) 归位行首（串口/TCP/RTT 开启防阶梯缩进，SSH/ConPTY/Telnet 关闭保持原生 PTY 行为）。</summary>
+    public bool ConvertEol
+    {
+        get => _terminal.Options.ConvertEol;
+        set => _terminal.Options.ConvertEol = value;
+    }
     public int ViewportY => _terminal.Buffer.ViewportY;
     public int MaxViewportY => Math.Max(0, _terminal.Buffer.Length - _terminal.Buffer.Rows);
     public int ViewportRows => _terminal.Buffer.Rows;
@@ -418,6 +429,29 @@ public class TerminalView : Grid
         while (budget > 0 && _inbox.TryDequeue(out var bytes))
         {
             Interlocked.Add(ref _inboxBytes, -bytes.Length);
+            if (ReferenceEquals(bytes, FrameBreakCrLf))
+            {
+                budget -= bytes.Length;
+                if (_terminal.IsAlternateBufferActive)
+                    continue;
+                try
+                {
+                    if (_useGbkEncoding && _rxGbkDecoder is not null)
+                    {
+                        var flushed = _rxGbkDecoder.GetChars(ReadOnlySpan<byte>.Empty, stackChars, flush: true);
+                        if (flushed > 0)
+                            _terminal.Write(new string(stackChars[..flushed]));
+                    }
+                    _terminal.Write("\r\n");
+                }
+                catch
+                {
+                    /* 引擎已释放等：丢弃后续 */
+                }
+                any = true;
+                continue;
+            }
+
             try
             {
                 if (_useGbkEncoding)
@@ -455,6 +489,7 @@ public class TerminalView : Grid
 
         if (any)
         {
+            _isAltBufferCached = _terminal.IsAlternateBufferActive;
             if (IsVisible)
             {
                 RedrawAllLayers();
@@ -2128,6 +2163,7 @@ public class TerminalView : Grid
     {
         _terminal.Write("\x1b[H\x1b[2J\x1b[3J"); // 光标归位 + 清屏 + 清滚回
         _terminal.Buffer.ClearScrollback();
+        _isAltBufferCached = _terminal.IsAlternateBufferActive;
         RequestRedrawAll();
         ViewportChanged?.Invoke();
     }

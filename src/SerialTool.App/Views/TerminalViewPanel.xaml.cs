@@ -72,6 +72,7 @@ public partial class TerminalViewPanel : UserControl, IDisposable
     private TextBlock? _mainOverlayHint;
 
     private bool _disposed;
+    private bool _mainHasUnbrokenRx;
     private bool _telnetConnecting;
     private bool _rttConnecting;
     private UIElement? _popupTarget;
@@ -112,8 +113,9 @@ public partial class TerminalViewPanel : UserControl, IDisposable
                 RunActiveSearch();
         };
 
-        // 主连接固定标签：字节流经 MainViewModel.RawRxTap 旁路，输入回写 SendTerminalBytes
-        _mainView = new TerminalView();
+        // 主连接固定标签：字节流经 MainViewModel.RawRxTap 旁路，输入回写 SendTerminalBytes；
+        // 非 SSH（串口 / TCP）下开启 ConvertEol 将裸 LF 折算为 CRLF 防止嵌入式 printf("...\n") 阶梯缩进
+        _mainView = new TerminalView { ConvertEol = !_vm.IsSsh };
         var mainSession = TerminalSession.ForMain(_mainView, "主连接（未连接）");
         var mainTab = AddTab(mainSession, SessionKind.Main, closable: false, BuildMainInfoText);
 
@@ -121,6 +123,7 @@ public partial class TerminalViewPanel : UserControl, IDisposable
         _mainView.Resized += (cols, rows) => _vm.NotifyTerminalResized(cols, rows);
 
         _vm.RawRxTap += OnRawRx;
+        _vm.MainTerminalFrameBreak += OnMainTerminalFrameBreak;
         _vm.PropertyChanged += OnVmPropertyChanged;
         Appearance.Instance.PropertyChanged += OnAppearanceChanged;
 
@@ -158,8 +161,22 @@ public partial class TerminalViewPanel : UserControl, IDisposable
         UpdateToolbarAndStatus();
     }
 
-    /// <summary>读取线程回调：仅入队（线程安全），UI 泵统一消费。</summary>
-    private void OnRawRx(object? sender, byte[] bytes) => _mainView.EnqueueBytes(bytes);
+    /// <summary>读取线程回调：仅入队（由 MainViewModel._mainTermTapLock 与分帧换行严格串行保序），UI 泵统一消费。</summary>
+    private void OnRawRx(object? sender, byte[] bytes)
+    {
+        if (_disposed || bytes.Length == 0) return;
+        _mainHasUnbrokenRx = bytes[^1] != (byte)'\n';
+        _mainView.EnqueueBytes(bytes);
+    }
+
+    /// <summary>主连接分帧完成换行通知：非全屏 TUI 备用缓冲且当前行存在未换行接收字节时，注入回车换行。</summary>
+    private void OnMainTerminalFrameBreak(object? sender, EventArgs e)
+    {
+        if (_disposed || !_mainHasUnbrokenRx || _mainView.IsAltBuffer)
+            return;
+        _mainHasUnbrokenRx = false;
+        _mainView.EnqueueBytes(TerminalView.FrameBreakCrLf);
+    }
 
     private void ShowMessage(string text, string caption, MessageBoxImage icon)
     {
@@ -568,6 +585,9 @@ public partial class TerminalViewPanel : UserControl, IDisposable
             if (_vm.IsPortOpen && IsVisible && _activeTab?.Session.IsMain == true)
                 FocusActiveView();
         }
+
+        if (e.PropertyName is nameof(MainViewModel.ConnTypeIndex) or nameof(MainViewModel.IsPortOpen))
+            _mainView.ConvertEol = !_vm.IsSsh;
 
         if (e.PropertyName is nameof(MainViewModel.IsPortOpen)
             or nameof(MainViewModel.ConnTypeIndex)
@@ -2184,7 +2204,7 @@ public partial class TerminalViewPanel : UserControl, IDisposable
 
         var title = !string.IsNullOrWhiteSpace(req.SaveName) ? req.SaveName.Trim() : $"{req.Device} · RTT{req.Channel}";
         var backend = new Backends.Rtt.RttBackend();
-        var view = new TerminalView();
+        var view = new TerminalView { ConvertEol = true };
         var session = TerminalSession.Rtt(backend, view, title);
 
         var ifaceName = req.Iface == 1 ? "JTAG" : "SWD";
@@ -2303,6 +2323,7 @@ public partial class TerminalViewPanel : UserControl, IDisposable
         NewSessPopup.IsOpen = false;
         SaveSessPopup.IsOpen = false;
         _vm.RawRxTap -= OnRawRx;
+        _vm.MainTerminalFrameBreak -= OnMainTerminalFrameBreak;
         _vm.PropertyChanged -= OnVmPropertyChanged;
         Appearance.Instance.PropertyChanged -= OnAppearanceChanged;
 

@@ -450,6 +450,7 @@ public sealed class TerminalSession : IDisposable
     /// 下行写失败只警一次且全量兜底捕获（绝不因二次按键崩溃）：目标不消费 RTT 输入是常态故障。</summary>
     public static TerminalSession Rtt(Backends.Rtt.RttBackend backend, TerminalView view, string title)
     {
+        view.ConvertEol = true;
         var s = new TerminalSession(title, view, backend, isMain: false);
         int writeWarned = 0;
         s.AttachBackendCore(backend, "独立 RTT 会话中断", "已断开", false, ex =>
