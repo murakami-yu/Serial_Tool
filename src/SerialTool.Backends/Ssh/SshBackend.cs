@@ -196,8 +196,9 @@ public sealed class SshBackend : ISshBackend
         var shell = _shell;
         if (!_running || shell is null)
             throw new InvalidOperationException("SSH 连接未打开");
-        var buf = data.ToArray();
-        shell.Write(buf, 0, buf.Length);
+        if (data.IsEmpty)
+            return;
+        shell.Write(data);
         // SSH.NET 2026 起 ShellStream.Write 只写内部缓冲，必须 Flush 才真正发到通道，
         // 否则终端输入会攒在本地直到下次 Flush，表现为"按键/发送无反应"。
         shell.Flush();

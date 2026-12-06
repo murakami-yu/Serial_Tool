@@ -9,6 +9,9 @@ namespace SerialTool.Core.Framing;
 /// </summary>
 public sealed class FieldPlotConfig
 {
+    private string _commandHex = "";
+    private byte[]? _commandBytes = Array.Empty<byte>(); // null 表示非法 HEX
+
     [JsonPropertyName("name")] public string Name { get; set; } = "curve1";
 
     [JsonPropertyName("enabled")] public bool Enabled { get; set; } = true;
@@ -16,8 +19,24 @@ public sealed class FieldPlotConfig
     /// <summary>限定来源模板名，空 = 任意模板。</summary>
     [JsonPropertyName("template")] public string Template { get; set; } = "";
 
-    /// <summary>命令域前缀过滤（HEX 文本），空 = 不过滤。</summary>
-    [JsonPropertyName("commandHex")] public string CommandHex { get; set; } = "";
+    /// <summary>命令域前缀过滤（HEX 文本），空 = 不过滤；赋值时一次性预解析字节数组供热路径零分配匹配。</summary>
+    [JsonPropertyName("commandHex")]
+    public string CommandHex
+    {
+        get => _commandHex;
+        set
+        {
+            var next = value ?? "";
+            _commandHex = next;
+            _commandBytes = string.IsNullOrWhiteSpace(next)
+                ? Array.Empty<byte>()
+                : (Hex.TryParse(next, out var parsed) ? parsed : null);
+        }
+    }
+
+    /// <summary>预解析的命令域匹配字节（null 表示 CommandHex 含非法 HEX）。</summary>
+    [JsonIgnore]
+    internal byte[]? CompiledCommandBytes => _commandBytes;
 
     /// <summary>数据域内字节偏移（0 起）。</summary>
     [JsonPropertyName("offset")] public int Offset { get; set; }
@@ -55,7 +74,8 @@ public static class FieldPlotEvaluator
         if (c.Template.Length > 0 && !string.Equals(c.Template, f.TemplateName, StringComparison.Ordinal))
             return null;
 
-        if (!Hex.TryParse(c.CommandHex, out var cmd)) return null;
+        var cmd = c.CompiledCommandBytes;
+        if (cmd is null) return null;
         if (cmd.Length > 0)
         {
             if (f.CommandOffset < 0 || f.CommandOffset + cmd.Length > f.Raw.Length) return null;

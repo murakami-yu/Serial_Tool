@@ -43,8 +43,10 @@ public interface ISerialBackend : IBusBackend
 /// 三种电气形态对软件透明：同一串口配置，差别仅在外部电平/接线。
 /// 读取模型：独立后台线程阻塞读 + 超时轮询，事件抛出 {Timestamp, Bytes}。
 /// </summary>
-public sealed class SerialBackend : ISerialBackend
+public sealed partial class SerialBackend : ISerialBackend
 {
+    [GeneratedRegex(@"\((COM\d+)\)")]
+    private static partial Regex ComPortRegex();
     private sealed class PortSession
     {
         public readonly SerialPortStream Port;
@@ -105,7 +107,7 @@ public sealed class SerialBackend : ISerialBackend
                 {
                     var name = obj["Name"] as string;
                     if (string.IsNullOrEmpty(name)) continue;
-                    var m = Regex.Match(name, @"\((COM\d+)\)");
+                    var m = ComPortRegex().Match(name);
                     if (!m.Success) continue;
                     var desc = name.Replace(m.Value, "").Trim();
                     map[m.Groups[1].Value] = desc.Length > 0 ? desc : name;
@@ -281,8 +283,8 @@ public sealed class SerialBackend : ISerialBackend
         var session = _session;
         if (session is not { Port.IsOpen: true })
             throw new InvalidOperationException("端口未打开");
-        var buf = data.ToArray();
-        session.Port.Write(buf, 0, buf.Length);
+        if (!data.IsEmpty)
+            session.Port.Write(data);
     }
 
     // ---------- 控制引脚（RJCP：RtsEnable/DtrEnable 可写，CtsHolding/DsrHolding 只读；无 CD/RI） ----------

@@ -58,6 +58,10 @@ public sealed record FrameTestResult(
 /// </summary>
 public static class FrameTester
 {
+    private static readonly string[] FixedDecimalFormats =
+    {
+        "0", "F1", "F2", "F3", "F4", "F5", "F6", "F7", "F8",
+    };
     /// <summary>对单条测试报文执行完整结构解剖、校验验算与子字段解码。</summary>
     public static FrameTestResult Test(FrameTemplate template, string rawInput)
     {
@@ -335,34 +339,107 @@ public static class FrameTester
     /// <summary>
     /// 将已解析成功帧的载荷子字段格式化为紧凑物理量摘要（如 "温度=25.60℃  电压=3.31V"），
     /// 供调试接收区行尾实时联动展示；模板无 SubFields 或帧校验未通过时返回空串。
+    /// 内部直接走零中间记录、免 RawText HEX 编码快路径，仅分配最终摘要字符串。
     /// </summary>
     public static string FormatSubFieldSummary(FrameTemplate template, ParsedFrame frame)
     {
         if (template is null || frame is null || !frame.Ok)
             return string.Empty;
 
-        var dataField = template.Fields?.FirstOrDefault(f => f.Kind == "data");
-        if (dataField?.SubFields is not { Count: > 0 })
+        var fields = template.Fields;
+        if (fields is null || fields.Count == 0)
+            return string.Empty;
+
+        FrameField? dataField = null;
+        for (var i = 0; i < fields.Count; i++)
+        {
+            if (fields[i].Kind == "data")
+            {
+                dataField = fields[i];
+                break;
+            }
+        }
+
+        if (dataField?.SubFields is not { Count: > 0 } subFields)
             return string.Empty;
 
         if (frame.PayloadOffset < 0 || frame.PayloadLength <= 0 ||
             frame.PayloadOffset + frame.PayloadLength > frame.Raw.Length)
             return string.Empty;
 
-        var decoded = DecodeSubFields(dataField.SubFields, frame.Raw.AsSpan(frame.PayloadOffset, frame.PayloadLength));
-        if (decoded.Count == 0)
+        return FormatSubFieldSummary(subFields, frame.Raw.AsSpan(frame.PayloadOffset, frame.PayloadLength));
+    }
+
+    /// <summary>
+    /// 直接将载荷字节按子字段定义格式化为紧凑物理量摘要（跳过 <see cref="DecodedSubField"/> 与 RawText HEX 编码分配）。
+    /// </summary>
+    public static string FormatSubFieldSummary(IReadOnlyList<PayloadSubField> definitions, ReadOnlySpan<byte> payload)
+    {
+        if (definitions is null || definitions.Count == 0 || payload.IsEmpty)
             return string.Empty;
 
-        var sb = new StringBuilder(decoded.Count * 18);
-        for (var i = 0; i < decoded.Count; i++)
+        StringBuilder? sb = null;
+        Span<char> numBuf = stackalloc char[64];
+        var emitted = 0;
+
+        for (var i = 0; i < definitions.Count; i++)
         {
-            if (i > 0) sb.Append("  ");
-            var sf = decoded[i];
-            sb.Append(sf.Name).Append('=').Append(sf.ValueText);
+            var sf = definitions[i];
+            if (sf.Offset < 0 || sf.Offset >= payload.Length)
+                continue;
+
+            if (sf.DataType == "ascii")
+            {
+                var len = sf.Length > 0
+                    ? Math.Min(sf.Length, payload.Length - sf.Offset)
+                    : payload.Length - sf.Offset;
+                if (len <= 0) continue;
+
+                var slice = payload.Slice(sf.Offset, len);
+                var textSpan = Encoding.UTF8.GetString(slice).AsSpan().TrimEnd('\0');
+
+                sb ??= new StringBuilder(definitions.Count * 18);
+                if (emitted > 0) sb.Append("  ");
+                sb.Append(sf.Name).Append('=').Append(textSpan);
+                if (!string.IsNullOrWhiteSpace(sf.Unit))
+                    sb.Append(sf.Unit);
+                emitted++;
+                continue;
+            }
+
+            var width = sf.ByteWidth;
+            if (width <= 0 || sf.Offset + width > payload.Length)
+                continue;
+
+            var span = payload.Slice(sf.Offset, width);
+            double raw = sf.DataType switch
+            {
+                "u8" => span[0],
+                "i8" => (sbyte)span[0],
+                "u16" => sf.BigEndian ? BinaryPrimitives.ReadUInt16BigEndian(span) : BinaryPrimitives.ReadUInt16LittleEndian(span),
+                "i16" => sf.BigEndian ? BinaryPrimitives.ReadInt16BigEndian(span) : BinaryPrimitives.ReadInt16LittleEndian(span),
+                "u32" => sf.BigEndian ? BinaryPrimitives.ReadUInt32BigEndian(span) : BinaryPrimitives.ReadUInt32LittleEndian(span),
+                "i32" => sf.BigEndian ? BinaryPrimitives.ReadInt32BigEndian(span) : BinaryPrimitives.ReadInt32LittleEndian(span),
+                "f32" => sf.BigEndian ? BinaryPrimitives.ReadSingleBigEndian(span) : BinaryPrimitives.ReadSingleLittleEndian(span),
+                _ => 0,
+            };
+
+            double scale = double.IsFinite(sf.Scale) ? sf.Scale : 1.0;
+            double scaled = raw * scale;
+
+            sb ??= new StringBuilder(definitions.Count * 18);
+            if (emitted > 0) sb.Append("  ");
+            sb.Append(sf.Name).Append('=');
+            if (TryFormatNumericValue(scaled, sf.DataType, scale, numBuf, out var written))
+                sb.Append(numBuf[..written]);
+            else
+                sb.Append(FormatNumericValue(scaled, sf.DataType, scale));
             if (!string.IsNullOrWhiteSpace(sf.Unit))
                 sb.Append(sf.Unit);
+            emitted++;
         }
-        return sb.ToString();
+
+        return sb is null ? string.Empty : sb.ToString();
     }
 
     /// <summary>为给定模板自动构造一条合法的规范示例帧（返回大写空格分隔 HEX）。</summary>
@@ -575,33 +652,67 @@ public static class FrameTester
 
     private static string FormatNumericValue(double val, string dataType, double scale)
     {
+        Span<char> buf = stackalloc char[64];
+        if (TryFormatNumericValue(val, dataType, scale, buf, out var written))
+            return new string(buf[..written]);
+
+        var fmt = ResolveNumericFormat(val, dataType, scale, out var roundedVal);
+        return roundedVal.ToString(fmt, CultureInfo.InvariantCulture);
+    }
+
+    private static bool TryFormatNumericValue(double val, string dataType, double scale, Span<char> destination, out int charsWritten)
+    {
         if (double.IsNaN(val) || double.IsInfinity(val))
-            return val.ToString(CultureInfo.InvariantCulture);
+            return val.TryFormat(destination, out charsWritten, default, CultureInfo.InvariantCulture);
 
+        var fmt = ResolveNumericFormat(val, dataType, scale, out var roundedVal);
+        return roundedVal.TryFormat(destination, out charsWritten, fmt, CultureInfo.InvariantCulture);
+    }
+
+    private static string ResolveNumericFormat(double val, string dataType, double scale, out double valueToFormat)
+    {
+        valueToFormat = val;
         if (dataType == "f32")
-            return val.ToString("G6", CultureInfo.InvariantCulture);
+            return "G6";
 
-        string scaleStr = scale.ToString("G15", CultureInfo.InvariantCulture);
-        int decimals = 0;
-        int expIdx = scaleStr.IndexOfAny(new[] { 'E', 'e' });
+        var decimals = InferScaleDecimals(scale);
+        if (decimals == 0 && Math.Abs(val - Math.Round(val)) < 1e-9)
+        {
+            valueToFormat = Math.Round(val);
+            return FixedDecimalFormats[0]; // "0"
+        }
+
+        var idx = Math.Clamp(Math.Max(1, decimals), 1, FixedDecimalFormats.Length - 1);
+        return FixedDecimalFormats[idx];
+    }
+
+    private static int InferScaleDecimals(double scale)
+    {
+        // 常见缩放系数 O(1) 快速短路
+        if (scale == 1.0) return 0;
+        if (scale is 0.1 or 0.5) return 1;
+        if (scale is 0.01 or 0.25) return 2;
+        if (scale is 0.001 or 0.125) return 3;
+        if (scale == 0.0001) return 4;
+
+        Span<char> scaleBuf = stackalloc char[32];
+        if (!scale.TryFormat(scaleBuf, out var len, "G15", CultureInfo.InvariantCulture))
+            return 0;
+
+        var scaleSpan = scaleBuf[..len];
+        var expIdx = scaleSpan.IndexOfAny('E', 'e');
         if (expIdx >= 0)
         {
-            var mantissa = scaleStr[..expIdx];
+            var mantissa = scaleSpan[..expIdx];
             var dotM = mantissa.IndexOf('.');
             var mantissaDec = dotM >= 0 ? mantissa.Length - dotM - 1 : 0;
-            if (int.TryParse(scaleStr[(expIdx + 1)..], NumberStyles.Integer, CultureInfo.InvariantCulture, out var exp) && exp < 0)
-                decimals = Math.Min(6, mantissaDec - exp);
-        }
-        else
-        {
-            int dot = scaleStr.IndexOf('.');
-            decimals = dot >= 0 ? Math.Min(6, scaleStr.Length - dot - 1) : 0;
+            if (int.TryParse(scaleSpan[(expIdx + 1)..], NumberStyles.Integer, CultureInfo.InvariantCulture, out var exp) && exp < 0)
+                return Math.Min(6, mantissaDec - exp);
+            return 0;
         }
 
-        if (decimals == 0 && Math.Abs(val - Math.Round(val)) < 1e-9)
-            return Math.Round(val).ToString("0", CultureInfo.InvariantCulture);
-
-        return val.ToString("F" + Math.Max(1, decimals), CultureInfo.InvariantCulture);
+        var dot = scaleSpan.IndexOf('.');
+        return dot >= 0 ? Math.Min(6, scaleSpan.Length - dot - 1) : 0;
     }
 
     private static string FormatAsciiDisplay(ReadOnlySpan<byte> data)

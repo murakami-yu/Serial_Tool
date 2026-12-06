@@ -1,3 +1,5 @@
+using System.Runtime.InteropServices;
+
 namespace SerialTool.Core.Framing;
 
 /// <summary>UART 物理电平边沿（时间单位：秒；Level：0=低电平，1=高电平/空闲）。</summary>
@@ -23,6 +25,54 @@ public readonly record struct DecodedByte(
 public static class UartWaveDecoder
 {
     private const double EdgeEpsilonSec = 1e-12;
+
+    // 预构建全部 2^10 = 1024 种 10-bit 采样电平数组（总计 ~40KB 常驻），使 Decode 达到零 byte[10] 堆分配
+    private static readonly byte[][] BitPatternPool = BuildBitPatternPool();
+
+    // 预缓存 FormatByte 全部 256 × 8 种格式化字符串，消除波形芯片与悬停读数的字符串拼接分配
+    private static readonly string[] FormattedByteTable = BuildFormattedByteTable();
+
+    private static byte[][] BuildBitPatternPool()
+    {
+        var pool = new byte[1024][];
+        for (var mask = 0; mask < 1024; mask++)
+        {
+            var bits = new byte[10];
+            for (var k = 0; k < 10; k++)
+                bits[k] = (byte)((mask >> k) & 1);
+            pool[mask] = bits;
+        }
+        return pool;
+    }
+
+    private static string[] BuildFormattedByteTable()
+    {
+        var table = new string[256 * 8];
+        for (var b = 0; b < 256; b++)
+        {
+            var hex = ((byte)b).ToString("X2");
+            var ch = b switch
+            {
+                >= 32 and < 127 => ((char)b).ToString(),
+                13 => @"\r",
+                10 => @"\n",
+                9 => @"\t",
+                0 => "␀",
+                _ => "·",
+            };
+
+            for (var flags = 0; flags < 8; flags++)
+            {
+                var hexMode = (flags & 1) != 0;
+                var fe = (flags & 2) != 0;
+                var cross = (flags & 4) != 0;
+                table[(flags << 8) | b] = hexMode
+                    ? (cross ? "0x" : string.Empty) + hex + (fe ? "!" : string.Empty)
+                    : (cross ? $"'{ch}'" : ch) + (fe ? "!" : string.Empty);
+            }
+        }
+        return table;
+    }
 
     /// <summary>
     /// 将字节序列按 8N1（1 起始低 + 8 数据 LSB-first + 1 停止高）编码为物理电平边沿并追加到 <paramref name="edges"/>。
@@ -105,6 +155,7 @@ public static class UartWaveDecoder
     /// 按指定解码波特率对物理电平边沿执行 UART 8N1 采样解码：
     /// 遇下降沿（Level==0）视为起始位，分别在 0.5·bit 采样起始位、(k+0.5)·bit 采样 D0..D7（LSB-first）、
     /// 9.5·bit 采样停止位（非 1 标记 FramingError）。
+    /// 内部采用单调递增边沿游标 O(N) 线性推进与静态 10-bit 电平池复用，结果与二分查找逐 bit 严格一致且零 byte[] 分配。
     /// </summary>
     public static List<DecodedByte> Decode(IReadOnlyList<WaveEdge> edges, int decodeBaud)
     {
@@ -112,30 +163,156 @@ public static class UartWaveDecoder
         if (decodeBaud <= 0)
             throw new ArgumentOutOfRangeException(nameof(decodeBaud), "解码波特率必须大于 0");
 
-        var result = new List<DecodedByte>();
+        var count = edges.Count;
+        if (count == 0)
+            return new List<DecodedByte>();
+
+        if (edges is List<WaveEdge> list)
+            return DecodeSpan(CollectionsMarshal.AsSpan(list), decodeBaud);
+        if (edges is WaveEdge[] arr)
+            return DecodeSpan(arr.AsSpan(), decodeBaud);
+
+        return DecodeFallback(edges, decodeBaud);
+    }
+
+    /// <summary>对只读边沿切片执行 O(N) 单调游标 UART 8N1 解码。</summary>
+    public static List<DecodedByte> Decode(ReadOnlySpan<WaveEdge> edges, int decodeBaud)
+    {
+        if (decodeBaud <= 0)
+            throw new ArgumentOutOfRangeException(nameof(decodeBaud), "解码波特率必须大于 0");
+        if (edges.IsEmpty)
+            return new List<DecodedByte>();
+        return DecodeSpan(edges, decodeBaud);
+    }
+
+    private static List<DecodedByte> DecodeSpan(ReadOnlySpan<WaveEdge> edges, int decodeBaud)
+    {
+        // 防御性守卫：正常波形严格按 TimeSec 非递减排列；若外部传入乱序测试边沿则自动回退二分路径保真
+        for (var check = 1; check < edges.Length; check++)
+        {
+            if (edges[check].TimeSec < edges[check - 1].TimeSec)
+                return DecodeUnsortedSpan(edges, decodeBaud);
+        }
+
+        var result = new List<DecodedByte>(Math.Max(16, edges.Length / 5));
+        var pool = BitPatternPool;
         double bitSec = 1.0 / decodeBaud;
         double cursor = double.NegativeInfinity;
+        int sampleIdx = 0;
+        Span<byte> customBits = stackalloc byte[10];
 
-        for (int i = 0; i < edges.Count; i++)
+        for (int i = 0; i < edges.Length; i++)
         {
             var e = edges[i];
             if (e.Level != 0 || e.TimeSec < cursor)
                 continue;
 
             double t0 = e.TimeSec;
-            var bits = new byte[10];
-            bits[0] = (byte)LevelAt(edges, t0 + 0.5 * bitSec);
+
+            // 所有采样点时间在整趟解码中严格单调递增：游标 sampleIdx 恒停在首个 TimeSec > sampleTime 的位置，
+            // 与 LevelAt 二分查找的上界下标 lo 100% 等价。
+            double ts0 = t0 + 0.5 * bitSec;
+            while (sampleIdx < edges.Length && edges[sampleIdx].TimeSec <= ts0)
+                sampleIdx++;
+            int b0 = sampleIdx == 0 ? 1 : edges[sampleIdx - 1].Level;
+
+            int val = 0;
+            bool nonBinary = (uint)b0 > 1u;
+            customBits[0] = (byte)b0;
+
+            for (int k = 1; k <= 8; k++)
+            {
+                double tsk = t0 + (k + 0.5) * bitSec;
+                while (sampleIdx < edges.Length && edges[sampleIdx].TimeSec <= tsk)
+                    sampleIdx++;
+                int bit = sampleIdx == 0 ? 1 : edges[sampleIdx - 1].Level;
+                customBits[k] = (byte)bit;
+                if ((uint)bit > 1u) nonBinary = true;
+                val |= bit << (k - 1);
+            }
+
+            double tsStop = t0 + 9.5 * bitSec;
+            while (sampleIdx < edges.Length && edges[sampleIdx].TimeSec <= tsStop)
+                sampleIdx++;
+            int stop = sampleIdx == 0 ? 1 : edges[sampleIdx - 1].Level;
+            customBits[9] = (byte)stop;
+            if ((uint)stop > 1u) nonBinary = true;
+
+            byte[] bits = nonBinary
+                ? customBits.ToArray()
+                : pool[b0 | (val << 1) | (stop << 9)];
+
+            result.Add(new DecodedByte(t0, bitSec, (byte)val, stop != 1, bits));
+            cursor = tsStop;
+        }
+
+        return result;
+    }
+
+    private static List<DecodedByte> DecodeUnsortedSpan(ReadOnlySpan<WaveEdge> edges, int decodeBaud)
+    {
+        var copy = new List<WaveEdge>(edges.Length);
+        for (var i = 0; i < edges.Length; i++) copy.Add(edges[i]);
+        return DecodeFallback(copy, decodeBaud);
+    }
+
+    private static List<DecodedByte> DecodeFallback(IReadOnlyList<WaveEdge> edges, int decodeBaud)
+    {
+        var count = edges.Count;
+        var sorted = true;
+        for (var i = 1; i < count; i++)
+        {
+            if (edges[i].TimeSec < edges[i - 1].TimeSec)
+            {
+                sorted = false;
+                break;
+            }
+        }
+
+        var result = new List<DecodedByte>(Math.Max(16, count / 5));
+        var pool = BitPatternPool;
+        double bitSec = 1.0 / decodeBaud;
+        double cursor = double.NegativeInfinity;
+        int sampleIdx = 0;
+
+        int SampleAt(double timeSec)
+        {
+            if (!sorted)
+                return LevelAt(edges, timeSec);
+            while (sampleIdx < count && edges[sampleIdx].TimeSec <= timeSec)
+                sampleIdx++;
+            return sampleIdx == 0 ? 1 : edges[sampleIdx - 1].Level;
+        }
+
+        Span<byte> customBits = stackalloc byte[10];
+
+        for (int i = 0; i < count; i++)
+        {
+            var e = edges[i];
+            if (e.Level != 0 || e.TimeSec < cursor)
+                continue;
+
+            double t0 = e.TimeSec;
+            int b0 = SampleAt(t0 + 0.5 * bitSec);
+            bool nonBinary = (uint)b0 > 1u;
+            customBits[0] = (byte)b0;
 
             int val = 0;
             for (int k = 1; k <= 8; k++)
             {
-                int bit = LevelAt(edges, t0 + (k + 0.5) * bitSec);
-                bits[k] = (byte)bit;
+                int bit = SampleAt(t0 + (k + 0.5) * bitSec);
+                customBits[k] = (byte)bit;
+                if ((uint)bit > 1u) nonBinary = true;
                 val |= bit << (k - 1);
             }
 
-            int stop = LevelAt(edges, t0 + 9.5 * bitSec);
-            bits[9] = (byte)stop;
+            int stop = SampleAt(t0 + 9.5 * bitSec);
+            customBits[9] = (byte)stop;
+            if ((uint)stop > 1u) nonBinary = true;
+
+            byte[] bits = nonBinary
+                ? customBits.ToArray()
+                : pool[b0 | (val << 1) | (stop << 9)];
 
             result.Add(new DecodedByte(t0, bitSec, (byte)val, stop != 1, bits));
             cursor = t0 + 9.5 * bitSec;
@@ -145,27 +322,13 @@ public static class UartWaveDecoder
     }
 
     /// <summary>
-    /// 统一波形线标签、悬停十字线读数与下方解析字节流的显示格式：
+    /// 统一波形线标签、悬停十字线读数与下方解析字节流的显示格式（静态表零分配查表）：
     /// HEX 模式输出 "AA" / "0xAA" / "AA!" / "0xAA!"；
     /// 文本模式输出可打印 ASCII 或 \r / \n / \t / ␀ / ·（悬停加单引号，帧错误末尾加 !）。
     /// </summary>
     public static string FormatByte(byte b, bool hexMode, bool framingError, bool forCrosshair = false)
     {
-        if (hexMode)
-        {
-            string hex = b.ToString("X2");
-            return (forCrosshair ? "0x" : string.Empty) + hex + (framingError ? "!" : string.Empty);
-        }
-
-        string ch = b switch
-        {
-            >= 32 and < 127 => ((char)b).ToString(),
-            13 => @"\r",
-            10 => @"\n",
-            9 => @"\t",
-            0 => "␀",
-            _ => "·",
-        };
-        return (forCrosshair ? $"'{ch}'" : ch) + (framingError ? "!" : string.Empty);
+        var flags = (hexMode ? 1 : 0) | (framingError ? 2 : 0) | (forCrosshair ? 4 : 0);
+        return FormattedByteTable[(flags << 8) | b];
     }
 }

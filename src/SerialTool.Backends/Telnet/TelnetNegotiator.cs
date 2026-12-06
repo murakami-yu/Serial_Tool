@@ -1,3 +1,5 @@
+using System.Buffers;
+
 namespace SerialTool.Backends.Telnet;
 
 /// <summary>
@@ -27,77 +29,100 @@ public sealed class TelnetNegotiator
     /// <summary>喂入对端字节流：返回 (净数据, 需回写给对端的协商应答字节)。</summary>
     public (byte[] Data, byte[] Replies) Feed(ReadOnlySpan<byte> chunk)
     {
-        var data = new List<byte>(chunk.Length);
-        var replies = new List<byte>();
+        if (chunk.IsEmpty)
+            return (Array.Empty<byte>(), Array.Empty<byte>());
 
-        foreach (var b in chunk)
+        // 快速路径：常规数据态且整包不含 0xFF(IAC) 时，跳过逐字节状态机与双 List<byte> 分配
+        if (_state == State.Data && chunk.IndexOf(IAC) < 0)
+            return (chunk.ToArray(), Array.Empty<byte>());
+
+        byte[]? rentedData = null;
+        var dataBuf = chunk.Length <= 256
+            ? stackalloc byte[256]
+            : (rentedData = ArrayPool<byte>.Shared.Rent(chunk.Length));
+        List<byte>? replies = null;
+
+        try
         {
-            switch (_state)
+            var dataLen = 0;
+            foreach (var b in chunk)
             {
-                case State.Data:
-                    if (b == IAC) _state = State.Iac;
-                    else data.Add(b);
-                    break;
+                switch (_state)
+                {
+                    case State.Data:
+                        if (b == IAC) _state = State.Iac;
+                        else dataBuf[dataLen++] = b;
+                        break;
 
-                case State.Iac:
-                    switch (b)
-                    {
-                        case IAC: // IAC IAC = 数据 0xFF
-                            data.Add(IAC);
-                            _state = State.Data;
-                            break;
-                        case WILL or WONT or DO or DONT:
-                            _negCmd = b;
-                            _state = State.Negotiate;
-                            break;
-                        case SB:
-                            _state = State.Sub;
-                            break;
-                        default: // NOP(241)/GA(249)/DM/BRK/AYT 等：忽略
-                            _state = State.Data;
-                            break;
-                    }
-                    break;
+                    case State.Iac:
+                        switch (b)
+                        {
+                            case IAC: // IAC IAC = 数据 0xFF
+                                dataBuf[dataLen++] = IAC;
+                                _state = State.Data;
+                                break;
+                            case WILL or WONT or DO or DONT:
+                                _negCmd = b;
+                                _state = State.Negotiate;
+                                break;
+                            case SB:
+                                _state = State.Sub;
+                                break;
+                            default: // NOP(241)/GA(249)/DM/BRK/AYT 等：忽略
+                                _state = State.Data;
+                                break;
+                        }
+                        break;
 
-                case State.Negotiate:
-                    if (_negCmd == WILL)
-                    {
-                        var reply = b is OptEcho or OptSuppressGoAhead ? DO : DONT;
-                        replies.Add(IAC);
-                        replies.Add(reply);
-                        replies.Add(b);
-                    }
-                    else if (_negCmd == DO)
-                    {
-                        // 我们不提供任何客户端选项（含 NAWS：尺寸不上报，v1 取舍）
-                        replies.Add(IAC);
-                        replies.Add(WONT);
-                        replies.Add(b);
-                    }
-                    // WONT/DONT：对端撤销能力，无需应答
-                    _state = State.Data;
-                    break;
+                    case State.Negotiate:
+                        if (_negCmd == WILL)
+                        {
+                            var reply = b is OptEcho or OptSuppressGoAhead ? DO : DONT;
+                            replies ??= new List<byte>(12);
+                            replies.Add(IAC);
+                            replies.Add(reply);
+                            replies.Add(b);
+                        }
+                        else if (_negCmd == DO)
+                        {
+                            // 我们不提供任何客户端选项（含 NAWS：尺寸不上报，v1 取舍）
+                            replies ??= new List<byte>(12);
+                            replies.Add(IAC);
+                            replies.Add(WONT);
+                            replies.Add(b);
+                        }
+                        // WONT/DONT：对端撤销能力，无需应答
+                        _state = State.Data;
+                        break;
 
-                case State.Sub:
-                    if (b == IAC) _state = State.SubIac;
-                    break;
+                    case State.Sub:
+                        if (b == IAC) _state = State.SubIac;
+                        break;
 
-                case State.SubIac:
-                    // IAC SE = 子协商结束；IAC IAC = 子协商内转义 0xFF（一并丢弃）
-                    _state = b == SE ? State.Data : State.Sub;
-                    break;
+                    case State.SubIac:
+                        // IAC SE = 子协商结束；IAC IAC = 子协商内转义 0xFF（一并丢弃）
+                        _state = b == SE ? State.Data : State.Sub;
+                        break;
+                }
             }
-        }
 
-        return (data.ToArray(), replies.ToArray());
+            var outData = dataLen == 0 ? Array.Empty<byte>() : dataBuf[..dataLen].ToArray();
+            var outReplies = replies is { Count: > 0 } ? replies.ToArray() : Array.Empty<byte>();
+            return (outData, outReplies);
+        }
+        finally
+        {
+            if (rentedData is not null)
+                ArrayPool<byte>.Shared.Return(rentedData);
+        }
     }
 
     /// <summary>本端 → 对端输出转义：数据 0xFF 写作 IAC IAC。</summary>
     public static byte[] Escape(ReadOnlySpan<byte> data)
     {
-        var count = 0;
-        foreach (var b in data)
-            if (b == IAC) count++;
+        if (data.IsEmpty) return Array.Empty<byte>();
+
+        var count = data.Count(IAC);
         if (count == 0) return data.ToArray();
 
         var result = new byte[data.Length + count];

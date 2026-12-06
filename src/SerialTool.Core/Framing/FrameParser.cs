@@ -35,29 +35,59 @@ internal enum ParseStatus
     Mismatch,
 }
 
+internal enum CompiledFieldKind : byte
+{
+    Data = 0,
+    Cmd = 1,
+    Addr = 2,
+    Fixed = 3,
+    Length = 4,
+}
+
+internal enum CompiledLengthScope : byte
+{
+    Payload = 0,
+    CmdAndPayload = 1,
+    Total = 2,
+}
+
+internal enum CompiledChecksumScope : byte
+{
+    All = 0,
+    AfterHeader = 1,
+    Payload = 2,
+}
+
 internal readonly record struct TryResult(
     ParseStatus Status,
     int TotalLen,
     bool CheckOk,
-    string Error,
     int CommandOffset,
     int PayloadOffset,
     int PayloadLength,
-    int GarbageLen = 0)
+    int GarbageLen = 0,
+    int FrameLen = 0)
 {
-    internal static readonly TryResult NeedMore = new(ParseStatus.NeedMore, 0, false, "", 0, 0, 0);
-    internal static readonly TryResult Mismatch = new(ParseStatus.Mismatch, 0, false, "", 0, 0, 0);
+    internal static readonly TryResult NeedMore = new(ParseStatus.NeedMore, 0, false, 0, 0, 0);
+    internal static readonly TryResult Mismatch = new(ParseStatus.Mismatch, 0, false, 0, 0, 0);
 }
 
-internal readonly record struct CompiledField(FrameField Field, byte[] MatchBytes);
+internal readonly record struct CompiledField(
+    FrameField Field,
+    CompiledFieldKind Kind,
+    CompiledLengthScope LengthScope,
+    byte[] MatchBytes);
 
-/// <summary>预编译协议模板：构造解析器时一次性解析帧头/帧尾/固定匹配 HEX 与结构统计，消除热循环重复解析。</summary>
+/// <summary>预编译协议模板：构造解析器时一次性解析帧头/帧尾/固定匹配 HEX、校验与作用域枚举，消除热循环字符串分支与重复解析。</summary>
 internal sealed class CompiledTemplate
 {
     public FrameTemplate Template { get; }
     public byte[] Header { get; }
     public byte[] Footer { get; }
+    public ChecksumAlgorithm ChecksumAlg { get; }
     public int ChecksumSize { get; }
+    public bool ReverseChecksum { get; }
+    public CompiledChecksumScope ChecksumScope { get; }
     public string FramingMode { get; }
     public int TimeoutMs { get; }
     public bool IsTimeoutMode { get; }
@@ -74,7 +104,10 @@ internal sealed class CompiledTemplate
         Template = template;
         Header = FrameParser.ParseHex(template.Header);
         Footer = FrameParser.ParseHex(template.Footer);
-        ChecksumSize = Checksums.SizeOf(template.ChecksumAlg);
+        ChecksumAlg = template.ChecksumAlg;
+        ChecksumSize = Checksums.SizeOf(ChecksumAlg);
+        ReverseChecksum = ChecksumSize > 1 && template.ChecksumBigEndian != Checksums.WireIsBigEndian(ChecksumAlg);
+        ChecksumScope = FrameParser.ParseChecksumScope(template.ChecksumScope);
         FramingMode = string.IsNullOrEmpty(template.FramingMode) ? "length" : template.FramingMode;
         TimeoutMs = template.TimeoutMs > 0 ? template.TimeoutMs : 20;
         IsTimeoutMode = FramingMode == "timeout";
@@ -90,12 +123,14 @@ internal sealed class CompiledTemplate
         for (var i = 0; i < template.Fields.Count; i++)
         {
             var f = template.Fields[i];
+            var kind = FrameParser.ParseFieldKind(f.Kind);
+            var lenScope = FrameParser.ParseLengthScope(f.LengthScope);
             var match = string.IsNullOrWhiteSpace(f.MatchHex)
                 ? Array.Empty<byte>()
                 : FrameParser.ParseHex(f.MatchHex);
-            fields[i] = new CompiledField(f, match);
+            fields[i] = new CompiledField(f, kind, lenScope, match);
 
-            if (f.Kind == "data")
+            if (kind == CompiledFieldKind.Data)
             {
                 seenData = true;
                 dataScanFlag = f.ScanToFooter;
@@ -103,8 +138,8 @@ internal sealed class CompiledTemplate
             else
             {
                 nonDataTotal += f.Size;
-                if (f.Kind == "cmd") cmdTotal += f.Size;
-                if (f.Kind == "length") hasLengthField = true;
+                if (kind == CompiledFieldKind.Cmd) cmdTotal += f.Size;
+                if (kind == CompiledFieldKind.Length) hasLengthField = true;
                 if (seenData) afterDataTotal += f.Size;
             }
         }
@@ -201,19 +236,25 @@ public sealed class FrameParser
 
         while (Available > 0)
         {
-            var r = TryParse(_ct, CurrentSpan(), out var raw);
+            var span = CurrentSpan();
+            var r = TryParse(_ct, span);
             switch (r.Status)
             {
                 case ParseStatus.Frame:
+                {
+                    var candidate = span.Slice(r.GarbageLen, r.FrameLen);
+                    var raw = candidate.ToArray();
+                    var err = r.CheckOk ? string.Empty : BuildVerifyError(_ct, raw, r.PayloadOffset, r.PayloadLength);
                     DroppedBytes += r.GarbageLen;
                     Consume(r.TotalLen);
-                    FrameEmitted?.Invoke(new ParsedFrame(DateTime.Now, raw, r.CheckOk, r.Error,
+                    FrameEmitted?.Invoke(new ParsedFrame(DateTime.Now, raw, r.CheckOk, err,
                         _ct.Template.Name, r.CommandOffset, r.PayloadOffset, r.PayloadLength));
                     break;
+                }
 
                 case ParseStatus.NeedMore:
                     // 帧头之前的杂波对本模板必然无用，安全裁剪
-                    var idx = CurrentSpan().IndexOf(_ct.Header.AsSpan());
+                    var idx = span.IndexOf(_ct.Header.AsSpan());
                     if (idx > 0)
                     {
                         DroppedBytes += idx;
@@ -222,7 +263,6 @@ public sealed class FrameParser
                     return;
 
                 default: // Mismatch
-                    var span = CurrentSpan();
                     idx = span.IndexOf(_ct.Header.AsSpan());
                     if (idx < 0)
                     {
@@ -295,13 +335,15 @@ public sealed class FrameParser
         while (Available > 0)
         {
             var span = CurrentSpan();
-            var r = TryParseTimeout(_ct, span, out var raw);
+            var r = TryParseTimeout(_ct, span);
             if (r.Status == ParseStatus.Frame)
             {
+                var raw = span.Slice(r.GarbageLen, r.FrameLen).ToArray();
+                var err = r.CheckOk ? string.Empty : BuildVerifyError(_ct, raw, r.PayloadOffset, r.PayloadLength);
                 DroppedBytes += r.GarbageLen;
-                FrameEmitted?.Invoke(new ParsedFrame(DateTime.Now, raw, r.CheckOk, r.Error,
-                    _ct.Template.Name, r.CommandOffset, r.PayloadOffset, r.PayloadLength));
                 Consume(r.TotalLen);
+                FrameEmitted?.Invoke(new ParsedFrame(DateTime.Now, raw, r.CheckOk, err,
+                    _ct.Template.Name, r.CommandOffset, r.PayloadOffset, r.PayloadLength));
             }
             else
             {
@@ -312,17 +354,15 @@ public sealed class FrameParser
         _hasLastFeedTime = false;
     }
 
-    // ---------- 核心结构解析（纯函数：不修改缓冲，多模板仲裁共用） ----------
+    // ---------- 核心结构解析（纯函数：零堆分配 Span 试探，多模板仲裁共用） ----------
 
     /// <summary>
-    /// 对缓冲按预编译模板组帧尝试（纯函数）。
-    /// 帧头可不在缓冲 0 位：TotalLen = 帧前杂波 + 帧长，raw 从帧头截取。
+    /// 对缓冲按预编译模板组帧尝试（零分配纯函数）。
+    /// 帧头可不在缓冲 0 位：TotalLen = GarbageLen + FrameLen，成帧字节位于 span.Slice(GarbageLen, FrameLen)。
     /// Frame=结构完整（CheckOk 指示校验）；NeedMore=数据不足；Mismatch=本模板放弃。
     /// </summary>
-    internal static TryResult TryParse(CompiledTemplate ct, ReadOnlySpan<byte> span, out byte[] raw,
-        bool allowResyncProbe = true)
+    internal static TryResult TryParse(CompiledTemplate ct, ReadOnlySpan<byte> span, bool allowResyncProbe = true)
     {
-        raw = Array.Empty<byte>();
         var header = ct.Header;
         var footer = ct.Footer;
         var ckSize = ct.ChecksumSize;
@@ -339,23 +379,23 @@ public sealed class FrameParser
         foreach (var cf in ct.Fields)
         {
             var f = cf.Field;
-            switch (f.Kind)
+            switch (cf.Kind)
             {
-                case "cmd":
+                case CompiledFieldKind.Cmd:
                     if (span.Length < offset + f.Size) return TryResult.NeedMore;
                     if (!MatchFieldBytes(span, offset, f.Size, cf.MatchBytes)) return TryResult.Mismatch;
                     if (cmdOffset < 0) cmdOffset = offset - start;
                     offset += f.Size;
                     break;
 
-                case "addr":
-                case "fixed":
+                case CompiledFieldKind.Addr:
+                case CompiledFieldKind.Fixed:
                     if (span.Length < offset + f.Size) return TryResult.NeedMore;
                     if (!MatchFieldBytes(span, offset, f.Size, cf.MatchBytes)) return TryResult.Mismatch;
                     offset += f.Size;
                     break;
 
-                case "length":
+                case CompiledFieldKind.Length:
                 {
                     if (span.Length < offset + f.Size) return TryResult.NeedMore;
                     if (!ct.EffectiveUseLength)
@@ -375,10 +415,10 @@ public sealed class FrameParser
                     if (v > maxReasonable) return TryResult.Mismatch; // 假帧头
 
                     var scopeLen = v + f.LengthOffset;
-                    var computedPayLen = NormalizeLengthScope(f.LengthScope) switch
+                    var computedPayLen = cf.LengthScope switch
                     {
-                        "cmdAndPayload" => scopeLen - ct.CmdBytesTotal,
-                        "total" => scopeLen - (header.Length + ct.NonDataBytesTotal + ckSize + footer.Length),
+                        CompiledLengthScope.CmdAndPayload => scopeLen - ct.CmdBytesTotal,
+                        CompiledLengthScope.Total => scopeLen - (header.Length + ct.NonDataBytesTotal + ckSize + footer.Length),
                         _ => scopeLen,
                     };
 
@@ -391,10 +431,10 @@ public sealed class FrameParser
                     break;
                 }
 
-                case "data" when ct.EffectiveScanToFooter:
-                    return TryScanToFooter(ct, span, start, offset, cmdOffset, out raw, allowResyncProbe);
+                case CompiledFieldKind.Data when ct.EffectiveScanToFooter:
+                    return TryScanToFooter(ct, span, start, offset, cmdOffset, allowResyncProbe);
 
-                case "data":
+                case CompiledFieldKind.Data:
                     payLen = hasLength ? payLen : f.DataFixedSize;
                     payOffset = offset - start;
                     if (payLen < 0 || payLen > ct.MaxFrameLength) return TryResult.Mismatch;
@@ -413,15 +453,15 @@ public sealed class FrameParser
         if (totalRel > ct.MaxFrameLength) return TryResult.Mismatch;
         if (span.Length < start + totalRel) return TryResult.NeedMore;
 
-        raw = span.Slice(start, totalRel).ToArray();
-        var r = Verify(ct, raw, cmdOffset, payOffset, payLen);
-        return r with { TotalLen = start + totalRel, GarbageLen = start };
+        var candidate = span.Slice(start, totalRel);
+        var checkOk = VerifySpan(ct, candidate, payOffset, payLen);
+        return new TryResult(ParseStatus.Frame, start + totalRel, checkOk, cmdOffset, payOffset, payLen,
+            GarbageLen: start, FrameLen: totalRel);
     }
 
-    /// <summary>超时分帧结算解析：将已达到空闲超时（或最大帧长）的完整缓冲段按字段链与校验切分为单帧。</summary>
-    internal static TryResult TryParseTimeout(CompiledTemplate ct, ReadOnlySpan<byte> span, out byte[] raw)
+    /// <summary>超时分帧结算解析：将已达到空闲超时（或最大帧长）的完整缓冲段按字段链与校验切分为单帧（零堆分配）。</summary>
+    internal static TryResult TryParseTimeout(CompiledTemplate ct, ReadOnlySpan<byte> span)
     {
-        raw = Array.Empty<byte>();
         var start = span.IndexOf(ct.Header.AsSpan());
         if (start < 0) return TryResult.Mismatch;
 
@@ -442,29 +482,29 @@ public sealed class FrameParser
         foreach (var cf in ct.Fields)
         {
             var f = cf.Field;
-            switch (f.Kind)
+            switch (cf.Kind)
             {
-                case "cmd":
+                case CompiledFieldKind.Cmd:
                     if (pos + f.Size > bodyEnd) return TryResult.Mismatch;
                     if (!MatchFieldBytes(slice, pos, f.Size, cf.MatchBytes)) return TryResult.Mismatch;
                     if (cmdOffset < 0) cmdOffset = pos;
                     pos += f.Size;
                     break;
 
-                case "addr":
-                case "fixed":
+                case CompiledFieldKind.Addr:
+                case CompiledFieldKind.Fixed:
                     if (pos + f.Size > bodyEnd) return TryResult.Mismatch;
                     if (!MatchFieldBytes(slice, pos, f.Size, cf.MatchBytes)) return TryResult.Mismatch;
                     pos += f.Size;
                     break;
 
-                case "length":
+                case CompiledFieldKind.Length:
                     // 超时定界模式下忽略残留 length 段的长度语义，仅按其宽度推进
                     if (pos + f.Size > bodyEnd) return TryResult.Mismatch;
                     pos += f.Size;
                     break;
 
-                case "data":
+                case CompiledFieldKind.Data:
                     payOffset = pos;
                     var pEnd = bodyEnd - ct.AfterDataBytesTotal;
                     if (pEnd < pos) return TryResult.Mismatch;
@@ -480,26 +520,23 @@ public sealed class FrameParser
             payLen = 0;
         }
 
-        raw = slice.ToArray();
-        var r = Verify(ct, raw, cmdOffset, payOffset, payLen);
-        return r with { TotalLen = start + frameLen, GarbageLen = start };
+        var checkOk = VerifySpan(ct, slice, payOffset, payLen);
+        return new TryResult(ParseStatus.Frame, start + frameLen, checkOk, cmdOffset, payOffset, payLen,
+            GarbageLen: start, FrameLen: frameLen);
     }
 
     /// <summary>
-    /// 帧尾扫描模式：数据域长度由帧尾位置界定。帧尾可能出现在数据内 → 逐位置校验；
+    /// 帧尾扫描模式：数据域长度由帧尾位置界定。帧尾可能出现在数据内 → 逐位置在 ReadOnlySpan 上零分配验算；
     /// 同时加入最大帧长越界守卫与下一帧重同步探测，防止单个坏校验或丢帧尾坏帧卡死并吞没后续合法报文。
     /// </summary>
     private static TryResult TryScanToFooter(CompiledTemplate ct, ReadOnlySpan<byte> span,
-        int start, int dataStart, int cmdOffset, out byte[] raw, bool allowResyncProbe)
+        int start, int dataStart, int cmdOffset, bool allowResyncProbe)
     {
-        raw = Array.Empty<byte>();
         var footer = ct.Footer;
         var ckSize = ct.ChecksumSize;
         var maxLen = ct.MaxFrameLength;
 
         TryResult? firstBad = null;
-        byte[] firstBadRaw = Array.Empty<byte>();
-        var firstEnd = -1;
 
         var searchFrom = dataStart;
         while (searchFrom <= span.Length - footer.Length)
@@ -519,27 +556,21 @@ public sealed class FrameParser
             if (totalRel > maxLen)
             {
                 if (firstBad is { } bad)
-                {
-                    raw = firstBadRaw;
-                    return bad with { TotalLen = firstEnd, GarbageLen = start };
-                }
+                    return bad;
                 return TryResult.Mismatch;
             }
 
-            var candidate = span.Slice(start, totalRel).ToArray();
-            var r = Verify(ct, candidate, cmdOffset, dataStart - start, ckStart - dataStart);
-            if (r.CheckOk)
+            var candidate = span.Slice(start, totalRel);
+            var payOffset = dataStart - start;
+            var payLen = ckStart - dataStart;
+            if (VerifySpan(ct, candidate, payOffset, payLen))
             {
-                raw = candidate;
-                return r with { TotalLen = start + totalRel, GarbageLen = start };
+                return new TryResult(ParseStatus.Frame, start + totalRel, true, cmdOffset, payOffset, payLen,
+                    GarbageLen: start, FrameLen: totalRel);
             }
 
-            if (firstBad is null)
-            {
-                firstBad = r;
-                firstBadRaw = candidate;
-                firstEnd = fPos + footer.Length;
-            }
+            firstBad ??= new TryResult(ParseStatus.Frame, fPos + footer.Length, false, cmdOffset, payOffset, payLen,
+                GarbageLen: start, FrameLen: totalRel);
             searchFrom = fPos + 1; // 数据域内出现帧尾字节 → 尝试下一位置
         }
 
@@ -547,52 +578,84 @@ public sealed class FrameParser
         if (span.Length - start > maxLen)
         {
             if (firstBad is { } bad)
-            {
-                raw = firstBadRaw;
-                return bad with { TotalLen = firstEnd, GarbageLen = start };
-            }
+                return bad;
             return TryResult.Mismatch;
         }
 
         // 坏校验重同步探测：若首个帧尾之后已经紧跟下一帧校验通过的合法报文，立即吐出坏帧并推进
-        if (allowResyncProbe && firstBad is { } bad2 && firstEnd > 0 && firstEnd < span.Length)
+        if (allowResyncProbe && firstBad is { } bad2 && bad2.TotalLen > 0 && bad2.TotalLen < span.Length)
         {
-            var tail = span.Slice(firstEnd);
+            var tail = span.Slice(bad2.TotalLen);
             if (tail.Length >= ct.Header.Length && tail.Slice(0, ct.Header.Length).SequenceEqual(ct.Header.AsSpan()))
             {
-                var probe = TryParse(ct, tail, out _, allowResyncProbe: false);
+                var probe = TryParse(ct, tail, allowResyncProbe: false);
                 if (probe.Status == ParseStatus.Frame && probe.CheckOk)
-                {
-                    raw = firstBadRaw;
-                    return bad2 with { TotalLen = firstEnd, GarbageLen = start };
-                }
+                    return bad2;
             }
         }
 
         return TryResult.NeedMore;
     }
 
-    /// <summary>帧尾与校验域校验（TotalLen 由调用方填充）。</summary>
-    private static TryResult Verify(CompiledTemplate ct, byte[] raw, int cmdOffset, int payOffset, int payLen)
+    /// <summary>在只读切片上执行零分配帧尾与校验域比对。</summary>
+    private static bool VerifySpan(CompiledTemplate ct, ReadOnlySpan<byte> candidate, int payOffset, int payLen)
     {
-        var t = ct.Template;
         var footer = ct.Footer;
         var ckSize = ct.ChecksumSize;
 
-        if (footer.Length > 0 && !raw.AsSpan(raw.Length - footer.Length).SequenceEqual(footer.AsSpan()))
-            return new TryResult(ParseStatus.Frame, 0, false, "帧尾不匹配", cmdOffset, payOffset, payLen);
+        if (footer.Length > 0 && !candidate.Slice(candidate.Length - footer.Length).SequenceEqual(footer.AsSpan()))
+            return false;
 
         if (ckSize > 0)
         {
-            var ckInput = GetChecksumInput(t, raw, ct.Header.Length, ckSize, footer.Length, payOffset, payLen);
-            var calc = ComputeWireChecksum(t, ckInput);
-            var actual = raw.AsSpan(raw.Length - ckSize - footer.Length, ckSize);
-            if (!calc.AsSpan().SequenceEqual(actual))
-                return new TryResult(ParseStatus.Frame, 0, false,
-                    $"校验错误(期望 {Hex.Encode(calc)} 实际 {Hex.Encode(actual.ToArray())})",
-                    cmdOffset, payOffset, payLen);
+            var ckInput = GetChecksumInput(ct, candidate, payOffset, payLen);
+            Span<byte> calc = stackalloc byte[8];
+            var written = ComputeWireChecksum(ct, ckInput, calc);
+            var actual = candidate.Slice(candidate.Length - ckSize - footer.Length, ckSize);
+            if (!calc[..written].SequenceEqual(actual))
+                return false;
         }
-        return new TryResult(ParseStatus.Frame, 0, true, string.Empty, cmdOffset, payOffset, payLen);
+        return true;
+    }
+
+    /// <summary>仅在确认需要输出错误帧时按需构建中文诊断说明（避免多模板仲裁或帧尾扫描途中的无效字符串分配）。</summary>
+    internal static string BuildVerifyError(CompiledTemplate ct, ReadOnlySpan<byte> candidate, int payOffset, int payLen)
+    {
+        var footer = ct.Footer;
+        var ckSize = ct.ChecksumSize;
+
+        if (footer.Length > 0 && !candidate.Slice(candidate.Length - footer.Length).SequenceEqual(footer.AsSpan()))
+            return "帧尾不匹配";
+
+        if (ckSize > 0)
+        {
+            var ckInput = GetChecksumInput(ct, candidate, payOffset, payLen);
+            Span<byte> calc = stackalloc byte[8];
+            var written = ComputeWireChecksum(ct, ckInput, calc);
+            var actual = candidate.Slice(candidate.Length - ckSize - footer.Length, ckSize);
+            if (!calc[..written].SequenceEqual(actual))
+                return $"校验错误(期望 {Hex.Encode(calc[..written])} 实际 {Hex.Encode(actual)})";
+        }
+        return string.Empty;
+    }
+
+    private static ReadOnlySpan<byte> GetChecksumInput(
+        CompiledTemplate ct, ReadOnlySpan<byte> raw, int payOffset, int payLen)
+    {
+        var bodyEnd = raw.Length - ct.ChecksumSize - ct.Footer.Length;
+        if (bodyEnd < 0) return ReadOnlySpan<byte>.Empty;
+
+        var headerLen = ct.Header.Length;
+        return ct.ChecksumScope switch
+        {
+            CompiledChecksumScope.AfterHeader => headerLen >= 0 && headerLen <= bodyEnd
+                ? raw.Slice(headerLen, bodyEnd - headerLen)
+                : ReadOnlySpan<byte>.Empty,
+            CompiledChecksumScope.Payload => payOffset >= 0 && payLen >= 0 && payOffset + payLen <= bodyEnd
+                ? raw.Slice(payOffset, payLen)
+                : ReadOnlySpan<byte>.Empty,
+            _ => raw.Slice(0, bodyEnd),
+        };
     }
 
     internal static ReadOnlySpan<byte> GetChecksumInput(
@@ -601,25 +664,57 @@ public sealed class FrameParser
         var bodyEnd = raw.Length - ckSize - footerLen;
         if (bodyEnd < 0) return ReadOnlySpan<byte>.Empty;
 
-        return NormalizeChecksumScope(t.ChecksumScope) switch
+        return ParseChecksumScope(t.ChecksumScope) switch
         {
-            "afterHeader" => headerLen >= 0 && headerLen <= bodyEnd
+            CompiledChecksumScope.AfterHeader => headerLen >= 0 && headerLen <= bodyEnd
                 ? raw.Slice(headerLen, bodyEnd - headerLen)
                 : ReadOnlySpan<byte>.Empty,
-            "payload" => payOffset >= 0 && payLen >= 0 && payOffset + payLen <= bodyEnd
+            CompiledChecksumScope.Payload => payOffset >= 0 && payLen >= 0 && payOffset + payLen <= bodyEnd
                 ? raw.Slice(payOffset, payLen)
                 : ReadOnlySpan<byte>.Empty,
             _ => raw.Slice(0, bodyEnd),
         };
     }
 
+    private static int ComputeWireChecksum(CompiledTemplate ct, ReadOnlySpan<byte> input, Span<byte> destination)
+    {
+        var written = Checksums.Compute(ct.ChecksumAlg, input, destination);
+        if (ct.ReverseChecksum)
+            destination[..written].Reverse();
+        return written;
+    }
+
     internal static byte[] ComputeWireChecksum(FrameTemplate t, ReadOnlySpan<byte> input)
     {
-        var calc = Checksums.Compute(t.ChecksumAlg, input);
-        if (calc.Length > 1 && t.ChecksumBigEndian != Checksums.WireIsBigEndian(t.ChecksumAlg))
+        var alg = t.ChecksumAlg;
+        var calc = Checksums.Compute(alg, input);
+        if (calc.Length > 1 && t.ChecksumBigEndian != Checksums.WireIsBigEndian(alg))
             Array.Reverse(calc);
         return calc;
     }
+
+    internal static CompiledFieldKind ParseFieldKind(string? kind) => kind switch
+    {
+        "cmd" => CompiledFieldKind.Cmd,
+        "addr" => CompiledFieldKind.Addr,
+        "fixed" => CompiledFieldKind.Fixed,
+        "length" => CompiledFieldKind.Length,
+        _ => CompiledFieldKind.Data,
+    };
+
+    internal static CompiledLengthScope ParseLengthScope(string? scope) => scope switch
+    {
+        "cmdAndPayload" or "cmdPayload" => CompiledLengthScope.CmdAndPayload,
+        "total" or "full" => CompiledLengthScope.Total,
+        _ => CompiledLengthScope.Payload,
+    };
+
+    internal static CompiledChecksumScope ParseChecksumScope(string? scope) => scope switch
+    {
+        "afterHeader" => CompiledChecksumScope.AfterHeader,
+        "payload" or "payloadOnly" => CompiledChecksumScope.Payload,
+        _ => CompiledChecksumScope.All,
+    };
 
     internal static string NormalizeLengthScope(string? scope) => scope switch
     {
@@ -760,7 +855,6 @@ public sealed class MultiFrameParser
             var span = CurrentSpan();
             TryResult? bestError = null;
             CompiledTemplate? bestErrorTemplate = null;
-            byte[] bestErrorRaw = Array.Empty<byte>();
             var matched = false;
             var anyPendingLongerTimeout = false;
 
@@ -773,14 +867,15 @@ public sealed class MultiFrameParser
                     continue;
                 }
 
-                var r = FrameParser.TryParseTimeout(ct, span, out var raw);
+                var r = FrameParser.TryParseTimeout(ct, span);
                 if (r.Status != ParseStatus.Frame) continue;
                 if (r.CheckOk)
                 {
+                    var raw = span.Slice(r.GarbageLen, r.FrameLen).ToArray();
                     DroppedBytes += r.GarbageLen;
+                    Consume(r.TotalLen);
                     FrameEmitted?.Invoke(new ParsedFrame(DateTime.Now, raw, true, string.Empty,
                         ct.Template.Name, r.CommandOffset, r.PayloadOffset, r.PayloadLength));
-                    Consume(r.TotalLen);
                     ParseLoop();
                     matched = true;
                     break;
@@ -789,7 +884,6 @@ public sealed class MultiFrameParser
                 {
                     bestError = r;
                     bestErrorTemplate = ct;
-                    bestErrorRaw = raw;
                 }
             }
 
@@ -798,10 +892,12 @@ public sealed class MultiFrameParser
 
             if (bestError is { } err)
             {
+                var bestErrorRaw = span.Slice(err.GarbageLen, err.FrameLen).ToArray();
+                var errMsg = FrameParser.BuildVerifyError(bestErrorTemplate!, bestErrorRaw, err.PayloadOffset, err.PayloadLength);
                 DroppedBytes += err.GarbageLen;
-                FrameEmitted?.Invoke(new ParsedFrame(DateTime.Now, bestErrorRaw, false, err.Error,
-                    bestErrorTemplate!.Template.Name, err.CommandOffset, err.PayloadOffset, err.PayloadLength));
                 Consume(err.TotalLen);
+                FrameEmitted?.Invoke(new ParsedFrame(DateTime.Now, bestErrorRaw, false, errMsg,
+                    bestErrorTemplate!.Template.Name, err.CommandOffset, err.PayloadOffset, err.PayloadLength));
                 ParseLoop();
                 continue;
             }
@@ -814,7 +910,7 @@ public sealed class MultiFrameParser
             foreach (var ct in _templates)
             {
                 if (ct.IsTimeoutMode) continue;
-                if (FrameParser.TryParse(ct, span, out _).Status == ParseStatus.NeedMore)
+                if (FrameParser.TryParse(ct, span).Status == ParseStatus.NeedMore)
                 {
                     anyStreamingWaiting = true;
                     break;
@@ -847,7 +943,6 @@ public sealed class MultiFrameParser
             var span = CurrentSpan();
             TryResult? bestError = null;
             CompiledTemplate? bestErrorTemplate = null;
-            byte[] bestErrorRaw = Array.Empty<byte>();
             var waiting = false;
 
             foreach (var ct in _templates)
@@ -859,22 +954,22 @@ public sealed class MultiFrameParser
                     {
                         if (span.Length - hIdx >= ct.MaxFrameLength)
                         {
-                            var tr = FrameParser.TryParseTimeout(ct, span, out var tRaw);
+                            var tr = FrameParser.TryParseTimeout(ct, span);
                             if (tr.Status == ParseStatus.Frame)
                             {
                                 if (tr.CheckOk)
                                 {
+                                    var tRaw = span.Slice(tr.GarbageLen, tr.FrameLen).ToArray();
                                     DroppedBytes += tr.GarbageLen;
+                                    Consume(tr.TotalLen);
                                     FrameEmitted?.Invoke(new ParsedFrame(DateTime.Now, tRaw, true, string.Empty,
                                         ct.Template.Name, tr.CommandOffset, tr.PayloadOffset, tr.PayloadLength));
-                                    Consume(tr.TotalLen);
                                     goto NEXT;
                                 }
                                 if (bestError is null)
                                 {
                                     bestError = tr;
                                     bestErrorTemplate = ct;
-                                    bestErrorRaw = tRaw;
                                 }
                             }
                         }
@@ -886,33 +981,35 @@ public sealed class MultiFrameParser
                     continue;
                 }
 
-                var r = FrameParser.TryParse(ct, span, out var raw);
+                var r = FrameParser.TryParse(ct, span);
                 if (r.Status == ParseStatus.NeedMore) waiting = true;
                 if (r.Status != ParseStatus.Frame) continue;
                 if (r.CheckOk)
                 {
-                    // 校验通过：直接成帧（帧前杂波一并消费并计入丢弃）
+                    // 校验通过：唯一一次切片拷贝成帧（帧前杂波一并消费并计入丢弃）
+                    var raw = span.Slice(r.GarbageLen, r.FrameLen).ToArray();
                     DroppedBytes += r.GarbageLen;
+                    Consume(r.TotalLen);
                     FrameEmitted?.Invoke(new ParsedFrame(DateTime.Now, raw, true, string.Empty,
                         ct.Template.Name, r.CommandOffset, r.PayloadOffset, r.PayloadLength));
-                    Consume(r.TotalLen);
                     goto NEXT;
                 }
                 if (bestError is null)
                 {
                     bestError = r;
                     bestErrorTemplate = ct;
-                    bestErrorRaw = raw;
                 }
             }
 
             if (bestError is { } err)
             {
-                // 错误帧：整体消费该候选段（1 字节回退会在定长模板下对每个内嵌帧头级联误报）
+                // 错误帧：仅在没有任何高/低优先级模板校验通过时执行唯一一次切片拷贝与错误格式化
+                var bestErrorRaw = span.Slice(err.GarbageLen, err.FrameLen).ToArray();
+                var errMsg = FrameParser.BuildVerifyError(bestErrorTemplate!, bestErrorRaw, err.PayloadOffset, err.PayloadLength);
                 DroppedBytes += err.GarbageLen;
-                FrameEmitted?.Invoke(new ParsedFrame(DateTime.Now, bestErrorRaw, false, err.Error,
-                    bestErrorTemplate!.Template.Name, err.CommandOffset, err.PayloadOffset, err.PayloadLength));
                 Consume(err.TotalLen);
+                FrameEmitted?.Invoke(new ParsedFrame(DateTime.Now, bestErrorRaw, false, errMsg,
+                    bestErrorTemplate!.Template.Name, err.CommandOffset, err.PayloadOffset, err.PayloadLength));
                 goto NEXT;
             }
 

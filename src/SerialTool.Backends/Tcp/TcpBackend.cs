@@ -89,12 +89,12 @@ public sealed class TcpBackend : ITcpBackend
         var stream = _stream;
         if (!_running || stream is null)
             throw new InvalidOperationException("TCP 连接未打开");
-        var buf = data.ToArray();
         lock (_writeLock)
         {
             if (!_running || !ReferenceEquals(_stream, stream))
                 throw new InvalidOperationException("TCP 连接未打开");
-            stream.Write(buf, 0, buf.Length);
+            if (!data.IsEmpty)
+                stream.Write(data);
         }
     }
 

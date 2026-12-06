@@ -1,3 +1,5 @@
+using System.Buffers.Binary;
+
 namespace SerialTool.Core.Checksum;
 
 /// <summary>支持的校验算法。</summary>
@@ -23,31 +25,66 @@ public static class Checksums
     public static int SizeOf(ChecksumAlgorithm a) => a switch
     {
         ChecksumAlgorithm.None => 0,
+        ChecksumAlgorithm.Xor or ChecksumAlgorithm.Sum8 or ChecksumAlgorithm.Crc8 => 1,
         ChecksumAlgorithm.Crc16Modbus or ChecksumAlgorithm.Crc16CcittFalse => 2,
         ChecksumAlgorithm.Crc32 => 4,
-        _ => 1,
-    };
-
-    /// <summary>计算校验值，返回线上字节序（Modbus 小端，CCITT/CRC32 大端）。</summary>
-    public static byte[] Compute(ChecksumAlgorithm a, ReadOnlySpan<byte> data) => a switch
-    {
-        ChecksumAlgorithm.None => Array.Empty<byte>(),
-        ChecksumAlgorithm.Xor => new[] { Xor8(data) },
-        ChecksumAlgorithm.Sum8 => new[] { Sum8(data) },
-        ChecksumAlgorithm.Crc8 => new[] { Crc8(data) },
-        ChecksumAlgorithm.Crc16Modbus => LittleEndian(Crc16Modbus(data)),
-        ChecksumAlgorithm.Crc16CcittFalse => BigEndian(Crc16CcittFalse(data), 2),
-        ChecksumAlgorithm.Crc32 => BigEndian(Crc32(data), 4),
         _ => throw new ArgumentOutOfRangeException(nameof(a)),
     };
 
-    /// <summary>校验帧尾：frame 末尾 Size 字节与前面内容的计算值比对。</summary>
+    /// <summary>
+    /// 零堆分配计算校验值并按线上默认字节序（Modbus 小端，CCITT/CRC32 大端）写入 <paramref name="destination"/>，返回写入字节数。
+    /// </summary>
+    public static int Compute(ChecksumAlgorithm alg, ReadOnlySpan<byte> data, Span<byte> destination)
+    {
+        var size = SizeOf(alg);
+        if (size == 0) return 0;
+        if (destination.Length < size)
+            throw new ArgumentException("目标校验缓冲区长度不足", nameof(destination));
+
+        switch (alg)
+        {
+            case ChecksumAlgorithm.Xor:
+                destination[0] = Xor8(data);
+                return 1;
+            case ChecksumAlgorithm.Sum8:
+                destination[0] = Sum8(data);
+                return 1;
+            case ChecksumAlgorithm.Crc8:
+                destination[0] = Crc8(data);
+                return 1;
+            case ChecksumAlgorithm.Crc16Modbus:
+                BinaryPrimitives.WriteUInt16LittleEndian(destination, Crc16Modbus(data));
+                return 2;
+            case ChecksumAlgorithm.Crc16CcittFalse:
+                BinaryPrimitives.WriteUInt16BigEndian(destination, Crc16CcittFalse(data));
+                return 2;
+            case ChecksumAlgorithm.Crc32:
+                BinaryPrimitives.WriteUInt32BigEndian(destination, Crc32(data));
+                return 4;
+            default:
+                throw new ArgumentOutOfRangeException(nameof(alg));
+        }
+    }
+
+    /// <summary>计算校验值，返回线上字节序（Modbus 小端，CCITT/CRC32 大端）。</summary>
+    public static byte[] Compute(ChecksumAlgorithm a, ReadOnlySpan<byte> data)
+    {
+        var size = SizeOf(a);
+        if (size == 0) return Array.Empty<byte>();
+        var result = new byte[size];
+        Compute(a, data, result);
+        return result;
+    }
+
+    /// <summary>校验帧尾：frame 末尾 Size 字节与前面内容的计算值比对（stackalloc 零堆分配）。</summary>
     public static bool Verify(ChecksumAlgorithm a, ReadOnlySpan<byte> frame)
     {
         var size = SizeOf(a);
         if (size == 0) return true;
-        var expect = Compute(a, frame[..^size]);
-        return frame[^size..].SequenceEqual(expect);
+        if (frame.Length < size) return false;
+        Span<byte> expect = stackalloc byte[4];
+        var written = Compute(a, frame[..^size], expect);
+        return frame[^size..].SequenceEqual(expect[..written]);
     }
 
     /// <summary>算法默认线上字节序是否大端（Modbus 小端，CCITT/CRC32 大端；单字节算法无字节序）。</summary>
@@ -163,13 +200,4 @@ public static class Checksums
         }
         return t;
     }
-
-    private static byte[] LittleEndian(ushort v) => new[] { (byte)(v & 0xFF), (byte)(v >> 8) };
-
-    private static byte[] BigEndian(uint v, int size) => size switch
-    {
-        2 => new[] { (byte)(v >> 8), (byte)(v & 0xFF) },
-        4 => new[] { (byte)(v >> 24), (byte)(v >> 16), (byte)(v >> 8), (byte)v },
-        _ => throw new ArgumentException(null, nameof(size)),
-    };
 }

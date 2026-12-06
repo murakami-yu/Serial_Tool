@@ -1,3 +1,5 @@
+using System.Buffers;
+
 namespace SerialTool.Core;
 
 /// <summary>
@@ -9,13 +11,28 @@ public static class RxFilter
     /// <summary>规范化 HEX 匹配文本：去空格/逗号/横线/冒号分隔并转大写（与 Hex.Encode 输出同域）。</summary>
     public static string NormalizeHex(string text)
     {
-        var sb = new System.Text.StringBuilder(text.Length);
-        foreach (var c in text)
+        if (string.IsNullOrEmpty(text)) return string.Empty;
+
+        char[]? rented = null;
+        var buf = text.Length <= 256
+            ? stackalloc char[256]
+            : (rented = ArrayPool<char>.Shared.Rent(text.Length));
+
+        try
         {
-            if (!char.IsWhiteSpace(c) && c is not ',' and not '-' and not ':')
-                sb.Append(c);
+            var len = 0;
+            foreach (var c in text)
+            {
+                if (!char.IsWhiteSpace(c) && c is not ',' and not '-' and not ':')
+                    buf[len++] = char.ToUpperInvariant(c);
+            }
+            return len == 0 ? string.Empty : new string(buf[..len]);
         }
-        return sb.ToString().ToUpperInvariant();
+        finally
+        {
+            if (rented is not null)
+                ArrayPool<char>.Shared.Return(rented);
+        }
     }
 
     /// <summary>hay 是否命中过滤词（空/空白过滤词恒命中）。合法成对 HEX 过滤词在原始字节上执行字节对齐子序列匹配

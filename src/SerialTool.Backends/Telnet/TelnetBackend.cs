@@ -92,12 +92,25 @@ public sealed class TelnetBackend : ITelnetBackend
         var stream = _stream;
         if (!_running || stream is null)
             throw new InvalidOperationException("Telnet 连接未打开");
+
+        if (data.IndexOf((byte)0xFF) < 0)
+        {
+            lock (_writeLock)
+            {
+                if (!_running || !ReferenceEquals(_stream, stream))
+                    throw new InvalidOperationException("Telnet 连接未打开");
+                if (!data.IsEmpty)
+                    stream.Write(data);
+            }
+            return;
+        }
+
         var escaped = TelnetNegotiator.Escape(data);
         lock (_writeLock)
         {
             if (!_running || !ReferenceEquals(_stream, stream))
                 throw new InvalidOperationException("Telnet 连接未打开");
-            stream.Write(escaped, 0, escaped.Length);
+            stream.Write(escaped);
         }
     }
 

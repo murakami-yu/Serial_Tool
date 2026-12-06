@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Text;
 using System.Text.Unicode;
 
@@ -24,11 +25,32 @@ public static class TextDecode
 {
     private static readonly Encoding GbkEncoding;
 
+    // 向量化检测字符集：全部 Unicode 控制字符（U+0000..U+001F, U+007F..U+009F）与替换符 U+FFFD
+    private static readonly SearchValues<char> SanitizeCharsAll = BuildSanitizeSearchValues(preserveNewlines: false);
+
+    // 保留换行模式下的需改写字符集：排除 \n 与 \t，保留 \r（需规范化为 \n）及其余控制字符与 U+FFFD
+    private static readonly SearchValues<char> SanitizeCharsPreserveNewlines = BuildSanitizeSearchValues(preserveNewlines: true);
+
     static TextDecode()
     {
         // .NET 默认不含 GBK 等代码页编码，需注册 CodePages 提供程序
         Encoding.RegisterProvider(CodePagesEncodingProvider.Instance);
         GbkEncoding = Encoding.GetEncoding("GBK");
+    }
+
+    private static SearchValues<char> BuildSanitizeSearchValues(bool preserveNewlines)
+    {
+        Span<char> buf = stackalloc char[72];
+        var len = 0;
+        for (var c = 0; c <= 0x9F; c++)
+        {
+            var ch = (char)c;
+            if (!char.IsControl(ch)) continue;
+            if (preserveNewlines && ch is '\n' or '\t') continue;
+            buf[len++] = ch;
+        }
+        buf[len++] = '\uFFFD';
+        return SearchValues.Create(buf[..len]);
     }
 
     /// <summary>解码为可显示文本（自动 UTF-8/GBK）：控制字符与不可解字节显示 '.'（兼容历史单行视图语义）。</summary>
@@ -59,52 +81,90 @@ public static class TextDecode
     {
         if (decoded.Length == 0) return string.Empty;
 
-        var sb = new StringBuilder(decoded.Length);
         if (!preserveNewlines)
         {
             pendingCr = false;
-            foreach (var c in decoded)
+            var span = decoded.AsSpan();
+            var firstHit = span.IndexOfAny(SanitizeCharsAll);
+            if (firstHit < 0)
+                return decoded;
+
+            return string.Create(decoded.Length, (decoded, firstHit), static (dst, state) =>
             {
-                sb.Append(char.IsControl(c) || c == '\uFFFD' ? '.' : c);
-            }
-            return sb.ToString();
+                var src = state.decoded.AsSpan();
+                var hit = state.firstHit;
+                src[..hit].CopyTo(dst);
+                for (var i = hit; i < src.Length; i++)
+                {
+                    var c = src[i];
+                    dst[i] = char.IsControl(c) || c == '\uFFFD' ? '.' : c;
+                }
+            });
         }
 
-        for (var i = 0; i < decoded.Length; i++)
+        var startIdx = 0;
+        if (pendingCr)
         {
-            var c = decoded[i];
-            if (pendingCr)
+            pendingCr = false;
+            if (decoded[0] == '\n')
             {
-                pendingCr = false;
-                if (c == '\n') continue; // 跨包 \r + \n 仅产出单个 \n
+                startIdx = 1; // 跨包 \r + \n 仅产出单个 \n
+                if (decoded.Length == 1)
+                    return string.Empty;
             }
+        }
 
-            if (c == '\r')
+        var rem = decoded.AsSpan(startIdx);
+        var dirtyRel = rem.IndexOfAny(SanitizeCharsPreserveNewlines);
+        if (dirtyRel < 0)
+            return startIdx == 0 ? decoded : decoded[startIdx..];
+
+        char[]? rented = null;
+        var outBuf = rem.Length <= 256
+            ? stackalloc char[256]
+            : (rented = ArrayPool<char>.Shared.Rent(rem.Length));
+
+        try
+        {
+            rem[..dirtyRel].CopyTo(outBuf);
+            var outLen = dirtyRel;
+
+            for (var i = dirtyRel; i < rem.Length; i++)
             {
-                sb.Append('\n');
-                if (i + 1 < decoded.Length)
+                var c = rem[i];
+                if (c == '\r')
                 {
-                    if (decoded[i + 1] == '\n') i++; // 同包 \r\n 规范为单个 \n
+                    outBuf[outLen++] = '\n';
+                    if (i + 1 < rem.Length)
+                    {
+                        if (rem[i + 1] == '\n') i++; // 同包 \r\n 规范为单个 \n
+                    }
+                    else
+                    {
+                        pendingCr = true; // 末字符为 \r，若下包以 \n 开头则合并
+                    }
+                }
+                else if (c is '\n' or '\t')
+                {
+                    outBuf[outLen++] = c;
+                }
+                else if (char.IsControl(c) || c == '\uFFFD')
+                {
+                    outBuf[outLen++] = '.';
                 }
                 else
                 {
-                    pendingCr = true; // 末字符为 \r，若下包以 \n 开头则合并
+                    outBuf[outLen++] = c;
                 }
             }
-            else if (c == '\n' || c == '\t')
-            {
-                sb.Append(c);
-            }
-            else if (char.IsControl(c) || c == '\uFFFD')
-            {
-                sb.Append('.');
-            }
-            else
-            {
-                sb.Append(c);
-            }
+
+            return outLen == 0 ? string.Empty : new string(outBuf[..outLen]);
         }
-        return sb.ToString();
+        finally
+        {
+            if (rented is not null)
+                ArrayPool<char>.Shared.Return(rented);
+        }
     }
 }
 
@@ -123,21 +183,32 @@ public sealed class StreamTextDecoder
     {
         if (data.IsEmpty) return string.Empty;
 
-        byte[]? rented = null;
-        ReadOnlySpan<byte> work;
         if (_pendingLen == 0)
-        {
-            work = data;
-        }
-        else
-        {
-            rented = new byte[_pendingLen + data.Length];
-            _pending.AsSpan(0, _pendingLen).CopyTo(rented);
-            data.CopyTo(rented.AsSpan(_pendingLen));
-            _pendingLen = 0;
-            work = rented;
-        }
+            return DecodeCore(data, mode, preserveNewlines);
 
+        var combinedLen = _pendingLen + data.Length;
+        byte[]? rented = null;
+        Span<byte> merged = combinedLen <= 256
+            ? stackalloc byte[256]
+            : (rented = ArrayPool<byte>.Shared.Rent(combinedLen));
+
+        try
+        {
+            var work = merged[..combinedLen];
+            _pending.AsSpan(0, _pendingLen).CopyTo(work);
+            data.CopyTo(work[_pendingLen..]);
+            _pendingLen = 0;
+            return DecodeCore(work, mode, preserveNewlines);
+        }
+        finally
+        {
+            if (rented is not null)
+                ArrayPool<byte>.Shared.Return(rented);
+        }
+    }
+
+    private string DecodeCore(ReadOnlySpan<byte> work, TextEncodingMode mode, bool preserveNewlines)
+    {
         int tailLen;
         TextEncodingMode resolvedMode;
 
@@ -268,10 +339,29 @@ public sealed class StreamTextDecoder
         return 0;
     }
 
-    /// <summary>正向扫描检测末尾是否存在悬空的 GBK 双字节首字节（0x81–0xFE），返回 0 或 1。</summary>
+    /// <summary>检测末尾是否存在悬空的 GBK 双字节首字节（0x81–0xFE），返回 0 或 1。</summary>
     private static int CountIncompleteGbkTail(ReadOnlySpan<byte> data)
     {
-        var i = 0;
+        if (data.IsEmpty) return 0;
+
+        // 末字节不在 GBK 首字节区间 [0x81, 0xFE] 时（含全部 ASCII 换行/空格/数字），必然无悬空半字
+        var last = data[^1];
+        if (last is < 0x81 or > 0xFE)
+            return 0;
+
+        // 回溯定位最近一个绝对同步锚点（<0x40、0x7F 或 0xFF 既不可能是 GBK 首字节也不可能是次字节），避免整包从 0 扫描
+        var start = 0;
+        for (var k = data.Length - 2; k >= 0; k--)
+        {
+            var b = data[k];
+            if (b < 0x40 || b is 0x7F or 0xFF)
+            {
+                start = k + 1;
+                break;
+            }
+        }
+
+        var i = start;
         while (i < data.Length)
         {
             var b = data[i];

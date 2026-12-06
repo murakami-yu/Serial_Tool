@@ -135,8 +135,7 @@ public sealed class RxTimeoutAssembler
         byte[] merged;
         if (_chunks.Count == 1)
         {
-            merged = new byte[_chunks[0].Length];
-            Buffer.BlockCopy(_chunks[0], 0, merged, 0, merged.Length);
+            merged = _chunks[0];
         }
         else
         {

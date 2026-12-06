@@ -1,4 +1,5 @@
-using System.Text;
+using System.Buffers;
+using System.Runtime.CompilerServices;
 
 namespace SerialTool.Core;
 
@@ -31,11 +32,74 @@ public readonly record struct HexDiagnostic(
 public static class Hex
 {
     /// <summary>
+    /// 静态 256 项字节→双字符大写 HEX 查表（高 8 位为首字符 ASCII，低 8 位为次字符 ASCII），消除逐半字节移位与二次查表。
+    /// </summary>
+    private static readonly ushort[] HexPairLut = BuildHexPairLut();
+
+    private static ushort[] BuildHexPairLut()
+    {
+        const string digits = "0123456789ABCDEF";
+        var lut = new ushort[256];
+        for (var i = 0; i < 256; i++)
+            lut[i] = (ushort)((digits[i >> 4] << 8) | digits[i & 0x0F]);
+        return lut;
+    }
+
+    /// <summary>
     /// 宽容解析 HEX 文本：容忍空格/换行/逗号/横线/冒号分隔；
     /// 空文本解析为空数组；奇数位或非法字符返回 false。
     /// </summary>
     public static bool TryParse(string? text, out byte[] bytes)
         => TryParse(text, out bytes, out _);
+
+    /// <summary>
+    /// 零分配宽容解析 HEX 字符序列并写入调用方提供的目标缓冲区：
+    /// 容忍空格/换行/逗号/横线/冒号分隔；空文本或仅分隔符返回 true 且 <paramref name="bytesWritten"/> 为 0；
+    /// 奇数位、非法字符或 <paramref name="destination"/> 容量不足时返回 false。
+    /// </summary>
+    public static bool TryParse(ReadOnlySpan<char> input, Span<byte> destination, out int bytesWritten)
+    {
+        bytesWritten = 0;
+        if (input.IsEmpty) return true;
+
+        var bi = 0;
+        var high = -1;
+        for (var i = 0; i < input.Length; i++)
+        {
+            var c = input[i];
+            if (IsSeparator(c)) continue;
+            var v = HexVal(c);
+            if (v < 0)
+            {
+                bytesWritten = 0;
+                return false;
+            }
+
+            if (high < 0)
+            {
+                high = v;
+            }
+            else
+            {
+                if ((uint)bi >= (uint)destination.Length)
+                {
+                    bytesWritten = 0;
+                    return false;
+                }
+                destination[bi++] = (byte)((high << 4) | v);
+                high = -1;
+            }
+        }
+
+        if (high >= 0)
+        {
+            bytesWritten = 0;
+            return false;
+        }
+
+        bytesWritten = bi;
+        return true;
+    }
 
     /// <summary>
     /// 宽容解析 HEX 文本并返回详细中文诊断（含 1-based 出错字符位点）：
@@ -110,102 +174,130 @@ public static class Hex
             return new HexFormatResult(string.Empty, 0);
 
         caretIndex = Math.Clamp(caretIndex, 0, input.Length);
-        var sb = new StringBuilder(input.Length + input.Length / 2 + 2);
-        var newCaret = 0;
-        var caretResolved = false;
 
-        var pos = 0;
-        while (pos <= input.Length)
+        // 预扫描统计有效载荷字符与换行字符数，给出精确上限容量（消除已带空格长文本 +50% 过量分配与扩容拷贝）
+        var totalPayloadChars = 0;
+        var totalNewlineChars = 0;
+        for (var i = 0; i < input.Length; i++)
         {
-            // 找到当前行尾（\r\n、\n 或 \r）
-            var lineStart = pos;
-            var lineEnd = pos;
-            while (lineEnd < input.Length && input[lineEnd] is not ('\r' or '\n'))
-                lineEnd++;
-
-            var nlEnd = lineEnd;
-            if (nlEnd < input.Length)
-            {
-                if (input[nlEnd] == '\r' && nlEnd + 1 < input.Length && input[nlEnd + 1] == '\n')
-                    nlEnd += 2;
-                else
-                    nlEnd += 1;
-            }
-
-            var outLineStart = sb.Length;
-            var caretInThisLine = !caretResolved && caretIndex >= lineStart && caretIndex <= lineEnd;
-            var payloadCount = 0;
-            var payloadBeforeCaret = 0;
-            var lastPayloadIdx = -1;
-
-            for (var i = lineStart; i < lineEnd; i++)
-            {
-                var c = input[i];
-                if (IsInlineSeparator(c)) continue;
-
-                if (payloadCount > 0 && (payloadCount & 1) == 0)
-                    sb.Append(' ');
-                sb.Append(c);
-
-                if (caretInThisLine && i < caretIndex)
-                    payloadBeforeCaret++;
-                payloadCount++;
-                lastPayloadIdx = i;
-            }
-
-            // 仅当用户手动输入空格且本行末尾正好成对（偶数个非分隔字符）且原始行尾含分隔符时保留单个尾随空格
-            var rawLineHasTrailingSep = lastPayloadIdx >= 0 && lastPayloadIdx < lineEnd - 1;
-            var keptTrailingSpace = keepTrailingSpace && payloadCount > 0 && (payloadCount & 1) == 0 && rawLineHasTrailingSep;
-            if (keptTrailingSpace)
-                sb.Append(' ');
-
-            if (caretInThisLine)
-            {
-                var k = payloadBeforeCaret;
-                var caretInLine = k == 0 ? 0 : k + (k - 1) / 2;
-
-                if (keepTrailingSpace)
-                {
-                    if (keptTrailingSpace && k == payloadCount && caretIndex > lastPayloadIdx + 1)
-                    {
-                        caretInLine++;
-                    }
-                    else if (k > 0 && (k & 1) == 0)
-                    {
-                        // 用户在 "aa| bb" 处手动按空格时，光标自然跳到空格后 "aa |bb"
-                        var absIdx = outLineStart + caretInLine;
-                        if (absIdx < sb.Length && sb[absIdx] == ' ')
-                            caretInLine++;
-                    }
-                }
-
-                newCaret = outLineStart + caretInLine;
-                caretResolved = true;
-            }
-
-            // 保留原始换行符
-            if (nlEnd > lineEnd)
-            {
-                sb.Append(input, lineEnd, nlEnd - lineEnd);
-                if (!caretResolved && caretIndex > lineEnd && caretIndex < nlEnd)
-                {
-                    newCaret = sb.Length;
-                    caretResolved = true;
-                }
-            }
-
-            if (nlEnd >= input.Length)
-            {
-                // 若输入末尾恰好是换行且光标停在最末位
-                if (!caretResolved)
-                    newCaret = sb.Length;
-                break;
-            }
-
-            pos = nlEnd;
+            var c = input[i];
+            if (c is '\r' or '\n') totalNewlineChars++;
+            else if (!IsInlineSeparator(c)) totalPayloadChars++;
         }
 
-        return new HexFormatResult(sb.ToString(), Math.Clamp(newCaret, 0, sb.Length));
+        var maxOutLen = totalPayloadChars + (totalPayloadChars / 2) + totalNewlineChars + (keepTrailingSpace ? 2 : 0);
+        char[]? rented = null;
+        var outBuf = maxOutLen <= 256
+            ? stackalloc char[256]
+            : (rented = ArrayPool<char>.Shared.Rent(maxOutLen));
+
+        try
+        {
+            var outLen = 0;
+            var newCaret = 0;
+            var caretResolved = false;
+
+            var pos = 0;
+            while (pos <= input.Length)
+            {
+                // 找到当前行尾（\r\n、\n 或 \r）
+                var lineStart = pos;
+                var lineEnd = pos;
+                while (lineEnd < input.Length && input[lineEnd] is not ('\r' or '\n'))
+                    lineEnd++;
+
+                var nlEnd = lineEnd;
+                if (nlEnd < input.Length)
+                {
+                    if (input[nlEnd] == '\r' && nlEnd + 1 < input.Length && input[nlEnd + 1] == '\n')
+                        nlEnd += 2;
+                    else
+                        nlEnd += 1;
+                }
+
+                var outLineStart = outLen;
+                var caretInThisLine = !caretResolved && caretIndex >= lineStart && caretIndex <= lineEnd;
+                var payloadCount = 0;
+                var payloadBeforeCaret = 0;
+                var lastPayloadIdx = -1;
+
+                for (var i = lineStart; i < lineEnd; i++)
+                {
+                    var c = input[i];
+                    if (IsInlineSeparator(c)) continue;
+
+                    if (payloadCount > 0 && (payloadCount & 1) == 0)
+                        outBuf[outLen++] = ' ';
+                    outBuf[outLen++] = c;
+
+                    if (caretInThisLine && i < caretIndex)
+                        payloadBeforeCaret++;
+                    payloadCount++;
+                    lastPayloadIdx = i;
+                }
+
+                // 仅当用户手动输入空格且本行末尾正好成对（偶数个非分隔字符）且原始行尾含分隔符时保留单个尾随空格
+                var rawLineHasTrailingSep = lastPayloadIdx >= 0 && lastPayloadIdx < lineEnd - 1;
+                var keptTrailingSpace = keepTrailingSpace && payloadCount > 0 && (payloadCount & 1) == 0 && rawLineHasTrailingSep;
+                if (keptTrailingSpace)
+                    outBuf[outLen++] = ' ';
+
+                if (caretInThisLine)
+                {
+                    var k = payloadBeforeCaret;
+                    var caretInLine = k == 0 ? 0 : k + (k - 1) / 2;
+
+                    if (keepTrailingSpace)
+                    {
+                        if (keptTrailingSpace && k == payloadCount && caretIndex > lastPayloadIdx + 1)
+                        {
+                            caretInLine++;
+                        }
+                        else if (k > 0 && (k & 1) == 0)
+                        {
+                            // 用户在 "aa| bb" 处手动按空格时，光标自然跳到空格后 "aa |bb"
+                            var absIdx = outLineStart + caretInLine;
+                            if (absIdx < outLen && outBuf[absIdx] == ' ')
+                                caretInLine++;
+                        }
+                    }
+
+                    newCaret = outLineStart + caretInLine;
+                    caretResolved = true;
+                }
+
+                // 保留原始换行符
+                if (nlEnd > lineEnd)
+                {
+                    input.AsSpan(lineEnd, nlEnd - lineEnd).CopyTo(outBuf.Slice(outLen));
+                    outLen += nlEnd - lineEnd;
+                    if (!caretResolved && caretIndex > lineEnd && caretIndex < nlEnd)
+                    {
+                        newCaret = outLen;
+                        caretResolved = true;
+                    }
+                }
+
+                if (nlEnd >= input.Length)
+                {
+                    // 若输入末尾恰好是换行且光标停在最末位
+                    if (!caretResolved)
+                        newCaret = outLen;
+                    break;
+                }
+
+                pos = nlEnd;
+            }
+
+            var outSpan = outBuf.Slice(0, outLen);
+            var text = outSpan.SequenceEqual(input.AsSpan()) ? input : new string(outSpan);
+            return new HexFormatResult(text, Math.Clamp(newCaret, 0, outLen));
+        }
+        finally
+        {
+            if (rented is not null)
+                ArrayPool<char>.Shared.Return(rented);
+        }
     }
 
     /// <summary>
@@ -324,12 +416,15 @@ public static class Hex
         return new HexDiagnostic(true, false, false, byteCount, null, Array.Empty<HexErrorSpan>());
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static bool IsSeparator(char c)
-        => char.IsWhiteSpace(c) || c is ',' or '-' or ':';
+        => c is ' ' or ',' or '-' or ':' or '\t' or '\r' or '\n' || (c > 0x7F && char.IsWhiteSpace(c)) || c is '\v' or '\f';
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static bool IsInlineSeparator(char c)
-        => c is not ('\r' or '\n') && (char.IsWhiteSpace(c) || c is ',' or '-' or ':');
+        => c is ' ' or ',' or '-' or ':' or '\t' or '\v' or '\f' || (c > 0x7F && char.IsWhiteSpace(c));
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static int HexVal(char c) => c switch
     {
         >= '0' and <= '9' => c - '0',
@@ -338,29 +433,56 @@ public static class Hex
         _ => -1,
     };
 
-    /// <summary>编码为 "AA 55 01" 形式（大写、空格分隔）。</summary>
-    public static string Encode(ReadOnlySpan<byte> data)
+    /// <summary>
+    /// 零堆分配将字节序列编码为大写空格分隔 HEX 字符（如 "AA 55 01"），写入 <paramref name="destination"/> 并返回写入字符数。
+    /// </summary>
+    public static int EncodeToUtf16(ReadOnlySpan<byte> data, Span<char> destination)
     {
-        if (data.Length == 0) return string.Empty;
-        var chars = new char[data.Length * 3 - 1];
-        const string digits = "0123456789ABCDEF";
-        for (var i = 0; i < data.Length; i++)
+        if (data.IsEmpty) return 0;
+
+        var required = checked(data.Length * 3 - 1);
+        if (destination.Length < required)
+            throw new ArgumentException("目标字符缓冲区容量不足", nameof(destination));
+
+        var lut = HexPairLut;
+        var outIdx = 0;
+        var last = data.Length - 1;
+        for (var i = 0; i < last; i++)
         {
-            var b = data[i];
-            chars[i * 3] = digits[b >> 4];
-            chars[i * 3 + 1] = digits[b & 0x0F];
-            if (i < data.Length - 1) chars[i * 3 + 2] = ' ';
+            var pair = lut[data[i]];
+            destination[outIdx] = (char)(pair >> 8);
+            destination[outIdx + 1] = (char)(pair & 0xFF);
+            destination[outIdx + 2] = ' ';
+            outIdx += 3;
         }
-        return new string(chars);
+
+        var tailPair = lut[data[last]];
+        destination[outIdx] = (char)(tailPair >> 8);
+        destination[outIdx + 1] = (char)(tailPair & 0xFF);
+        return required;
     }
 
-    /// <summary>按可打印 ASCII 显示，不可见字符（0x20-0x7E 之外）显示为 '.'。</summary>
+    /// <summary>编码为 "AA 55 01" 形式（大写、空格分隔；string.Create 单次分配无中间 char[]）。</summary>
+    public static string Encode(ReadOnlySpan<byte> data)
+    {
+        if (data.IsEmpty) return string.Empty;
+        return string.Create(checked(data.Length * 3 - 1), data, static (chars, bytes) =>
+        {
+            EncodeToUtf16(bytes, chars);
+        });
+    }
+
+    /// <summary>按可打印 ASCII 显示，不可见字符（0x20-0x7E 之外）显示为 '.'（string.Create 单次分配）。</summary>
     public static string ToAscii(ReadOnlySpan<byte> data)
     {
-        if (data.Length == 0) return string.Empty;
-        var chars = new char[data.Length];
-        for (var i = 0; i < data.Length; i++)
-            chars[i] = data[i] is >= 0x20 and < 0x7F ? (char)data[i] : '.';
-        return new string(chars);
+        if (data.IsEmpty) return string.Empty;
+        return string.Create(data.Length, data, static (chars, bytes) =>
+        {
+            for (var i = 0; i < bytes.Length; i++)
+            {
+                var b = bytes[i];
+                chars[i] = (uint)(b - 0x20) < 0x5Fu ? (char)b : '.';
+            }
+        });
     }
 }
