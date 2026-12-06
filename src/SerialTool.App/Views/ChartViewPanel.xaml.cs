@@ -8,6 +8,7 @@ using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
 using System.Windows.Media;
+using System.Windows.Media.Animation;
 using System.Windows.Shapes;
 using System.Windows.Threading;
 using SerialTool.App.Controls;
@@ -70,6 +71,9 @@ public partial class ChartViewPanel : UserControl, IDisposable
     private bool _waveInteractPending;
     private bool _fieldInteractPending;
     private bool _waveDirty;
+    private int _displayedTabIndex;
+    private int _tabAnimVersion;
+    private bool _fieldPaneRenderedOnce;
     private long _lastWaveRenderTick;
     private long _helpClosedTick;
     private Point? _waveDragStart;
@@ -251,6 +255,7 @@ public partial class ChartViewPanel : UserControl, IDisposable
             _waveDirty = false;
             HelpPopup.IsOpen = false;
             CurveColorPop.Close();
+            SnapChartTabImmediate(ChartTabSeg.SelectedIndex);
         }
     }
 
@@ -296,23 +301,173 @@ public partial class ChartViewPanel : UserControl, IDisposable
         Appearance.Instance.PropertyChanged -= OnAppearanceChanged;
     }
 
-    // ---------- 页签切换与上下文「使用说明」浮层 ----------
+    // ---------- 页签切换（同款方向滑入滑出动效）与上下文「使用说明」浮层 ----------
+
+    private void ChartPaneHost_SizeChanged(object sender, SizeChangedEventArgs e)
+    {
+        var w = e.NewSize.Width;
+        var h = e.NewSize.Height;
+        if (w <= 1 || h <= 1) return;
+        ChartPaneHost.Clip = BuildBottomRoundedClip(w, h, 13.25);
+    }
+
+    /// <summary>生成顶部直角、底部圆角的裁切几何，使滑动切换中的子页签严格贴合 CardBorder 底部 14px 圆角。</summary>
+    private static StreamGeometry BuildBottomRoundedClip(double w, double h, double r)
+    {
+        r = Math.Min(r, Math.Min(w / 2.0, h / 2.0));
+        var geo = new StreamGeometry();
+        using (var ctx = geo.Open())
+        {
+            ctx.BeginFigure(new Point(0, 0), isFilled: true, isClosed: true);
+            ctx.LineTo(new Point(w, 0), isStroked: false, isSmoothJoin: false);
+            ctx.LineTo(new Point(w, h - r), isStroked: false, isSmoothJoin: false);
+            ctx.ArcTo(new Point(w - r, h), new Size(r, r), 0, false, SweepDirection.Clockwise, false, false);
+            ctx.LineTo(new Point(r, h), isStroked: false, isSmoothJoin: false);
+            ctx.ArcTo(new Point(0, h - r), new Size(r, r), 0, false, SweepDirection.Clockwise, false, false);
+        }
+        geo.Freeze();
+        return geo;
+    }
+
+    private (Grid pane, TranslateTransform tr) GetChartTabSlot(int idx)
+        => idx == 0 ? (WavePane, WavePaneTranslate) : (FieldPane, FieldPaneTranslate);
+
+    private static void ClearTabAnimation(UIElement el, TranslateTransform tr)
+    {
+        tr.BeginAnimation(TranslateTransform.XProperty, null);
+        el.BeginAnimation(OpacityProperty, null);
+    }
+
+    private void SnapChartTabImmediate(int idx)
+    {
+        _tabAnimVersion++;
+        _displayedTabIndex = idx;
+        for (var i = 0; i < 2; i++)
+        {
+            var (pane, tr) = GetChartTabSlot(i);
+            ClearTabAnimation(pane, tr);
+            tr.X = 0;
+            pane.Opacity = 1;
+            pane.IsHitTestVisible = i == idx;
+            Panel.SetZIndex(pane, i == idx ? 2 : 0);
+            pane.Visibility = i == idx ? Visibility.Visible : Visibility.Collapsed;
+        }
+    }
 
     private void OnChartTabChanged(int idx)
     {
-        WavePane.Visibility = idx == 0 ? Visibility.Visible : Visibility.Collapsed;
-        FieldPane.Visibility = idx == 1 ? Visibility.Visible : Visibility.Collapsed;
+        var prevIdx = _displayedTabIndex;
         if (idx != 0)
         {
             _waveThrottle.Stop();
             _waveDirty = false;
         }
+
+        // 切换时收起悬停游标与曲线取色浮层，避免动画中途残留浮标
+        CurveColorPop.Close();
+        WaveVLine.Visibility = Visibility.Collapsed;
+        WaveHLine.Visibility = Visibility.Collapsed;
+        WaveReadoutCard.Visibility = Visibility.Collapsed;
+        FieldVLine.Visibility = Visibility.Collapsed;
+        FieldHLine.Visibility = Visibility.Collapsed;
+        FieldReadoutCard.Visibility = Visibility.Collapsed;
+        FieldSnapDotsCanvas.Children.Clear();
+
         UpdateWaveViewActive();
 
         if (HelpPopup.IsOpen)
             PopulateHelpContent(idx);
 
-        RefreshAllDeferred();
+        if (!IsLoaded || !IsVisible || prevIdx == idx || ChartPaneHost.ActualWidth <= 20)
+        {
+            SnapChartTabImmediate(idx);
+            RefreshAllDeferred();
+            return;
+        }
+
+        _displayedTabIndex = idx;
+        var version = ++_tabAnimVersion;
+        var dir = idx > prevIdx ? 1.0 : -1.0;
+        var travel = Math.Clamp(ChartPaneHost.ActualWidth * 0.22, 120.0, 260.0);
+        var outTravel = travel * 0.65;
+
+        var (outPane, outTr) = GetChartTabSlot(prevIdx);
+        var (inPane, inTr) = GetChartTabSlot(idx);
+
+        var outStartX = outTr.X;
+        var outStartOp = outPane.Opacity;
+
+        var inWasVisible = inPane.Visibility == Visibility.Visible;
+        var inStartX = inWasVisible ? inTr.X : dir * travel;
+        var inStartOp = inWasVisible ? inPane.Opacity : 0.0;
+
+        ClearTabAnimation(outPane, outTr);
+        ClearTabAnimation(inPane, inTr);
+
+        outPane.IsHitTestVisible = false;
+        Panel.SetZIndex(outPane, 1);
+        outPane.Visibility = Visibility.Visible;
+        outTr.X = outStartX;
+        outPane.Opacity = outStartOp;
+
+        inPane.IsHitTestVisible = true;
+        Panel.SetZIndex(inPane, 2);
+        inPane.Visibility = Visibility.Visible;
+        inTr.X = inStartX;
+        inPane.Opacity = inStartOp;
+
+        var needsFirstPaint = idx == 1 && !_fieldPaneRenderedOnce;
+
+        void StartTransition()
+        {
+            if (_disposed || version != _tabAnimVersion) return;
+
+            if (idx == 0)
+                RenderWaveNow();
+            else
+            {
+                _fieldPaneRenderedOnce = true;
+                OnFieldPlotsRendered(this, EventArgs.Empty);
+            }
+
+            var durIn = TimeSpan.FromMilliseconds(250);
+            var durOut = TimeSpan.FromMilliseconds(230);
+            var easeOut = new CubicEase { EasingMode = EasingMode.EaseOut };
+
+            var animOutX = new DoubleAnimation(outStartX, -dir * outTravel, durOut) { EasingFunction = easeOut };
+            var animOutO = new DoubleAnimation(outStartOp, 0.0, TimeSpan.FromMilliseconds(190)) { EasingFunction = easeOut };
+
+            var animInX = new DoubleAnimation(inStartX, 0.0, durIn) { EasingFunction = easeOut };
+            var animInO = new DoubleAnimation(inStartOp, 1.0, TimeSpan.FromMilliseconds(200)) { EasingFunction = easeOut };
+
+            animOutX.Completed += (_, _) =>
+            {
+                if (_disposed || version != _tabAnimVersion) return;
+                ClearTabAnimation(outPane, outTr);
+                outTr.X = 0;
+                outPane.Opacity = 1;
+                outPane.Visibility = Visibility.Collapsed;
+                Panel.SetZIndex(outPane, 0);
+            };
+
+            animInX.Completed += (_, _) =>
+            {
+                if (_disposed || version != _tabAnimVersion) return;
+                ClearTabAnimation(inPane, inTr);
+                inTr.X = 0;
+                inPane.Opacity = 1;
+            };
+
+            outTr.BeginAnimation(TranslateTransform.XProperty, animOutX);
+            outPane.BeginAnimation(OpacityProperty, animOutO);
+            inTr.BeginAnimation(TranslateTransform.XProperty, animInX);
+            inPane.BeginAnimation(OpacityProperty, animInO);
+        }
+
+        if (needsFirstPaint)
+            Dispatcher.BeginInvoke(StartTransition, DispatcherPriority.Loaded);
+        else
+            StartTransition();
     }
 
     private void HelpBtn_Click(object sender, RoutedEventArgs e)

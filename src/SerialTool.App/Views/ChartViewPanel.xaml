@@ -474,8 +474,18 @@
                     </Grid>
                 </Border>
 
+                <!-- ==================== 主内容区统一滑入滑出宿主（裁切底部 13.25px 圆角防滑出越界） ==================== -->
+                <Grid x:Name="ChartPaneHost"
+                      Grid.Row="1"
+                      ClipToBounds="True"
+                      SizeChanged="ChartPaneHost_SizeChanged">
+
                 <!-- ==================== Tab 1: 时序图（UART 物理波形 + 手动波特率解码） ==================== -->
-                <Grid x:Name="WavePane" Grid.Row="1">
+                <Grid x:Name="WavePane"
+                      Background="{DynamicResource PanelBrush}">
+                    <Grid.RenderTransform>
+                        <TranslateTransform x:Name="WavePaneTranslate"/>
+                    </Grid.RenderTransform>
                     <Grid.RowDefinitions>
                         <RowDefinition Height="Auto"/>
                         <RowDefinition Height="*"/>
@@ -862,7 +872,12 @@
                 </Grid>
 
                 <!-- ==================== Tab 2: 字段曲线（多通道实时物理量曲线） ==================== -->
-                <Grid x:Name="FieldPane" Grid.Row="1" Visibility="Collapsed">
+                <Grid x:Name="FieldPane"
+                      Background="{DynamicResource PanelBrush}"
+                      Visibility="Collapsed">
+                    <Grid.RenderTransform>
+                        <TranslateTransform x:Name="FieldPaneTranslate"/>
+                    </Grid.RenderTransform>
                     <Grid.RowDefinitions>
                         <RowDefinition Height="Auto"/>
                         <RowDefinition Height="Auto"/>
@@ -1293,6 +1308,7 @@
                             </DataGrid.Columns>
                         </DataGrid>
                     </Border>
+                </Grid>
                 </Grid>
             </Grid>
         </Border>
