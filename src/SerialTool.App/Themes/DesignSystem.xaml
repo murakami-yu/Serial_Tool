@@ -65,6 +65,13 @@
     <SolidColorBrush x:Key="AgyBgBrush" Color="#0D767680"/>
     <SolidColorBrush x:Key="AgyHoverBrush" Color="#21767680"/>
 
+    <!-- 接收区双层高亮派生画刷（字下冷色筛选 + 字上暖色查找；Appearance 启动及调色时按 WCAG 动态重算） -->
+    <SolidColorBrush x:Key="FilterMatchBgBrush" Color="#2E007AFF"/>
+    <SolidColorBrush x:Key="FilterMatchRowBgBrush" Color="#10007AFF"/>
+    <SolidColorBrush x:Key="FindMatchBgBrush" Color="#42F4B317"/>
+    <SolidColorBrush x:Key="FindCurrentBgBrush" Color="#5AEE8900"/>
+    <SolidColorBrush x:Key="FindCurrentBorderBrush" Color="#C96900"/>
+
     <!-- Windows Terminal 风格一体式终端标签栏派生画刷（随 TermContentBgHex / TermTextHex 实时重算） -->
     <SolidColorBrush x:Key="TermTabStripBgBrush" Color="#333337"/>
     <SolidColorBrush x:Key="TermTabHoverBrush" Color="#18FFFFFF"/>

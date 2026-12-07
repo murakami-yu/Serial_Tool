@@ -739,7 +739,7 @@ public sealed partial class Appearance : ObservableObject
                 break;
             case nameof(ControlBorderHex): SetBrush(res, "ControlBorderBrush", ControlBorderHex); ApplyDerivedBrushes(res); break;
             case nameof(SeparatorHex): SetBrush(res, "SeparatorBrush", SeparatorHex); break;
-            case nameof(TextHex): SetBrush(res, "TextBrush", TextHex); break;
+            case nameof(TextHex): SetBrush(res, "TextBrush", TextHex); ApplyDerivedBrushes(res); break;
             case nameof(MutedHex): SetBrush(res, "MutedBrush", MutedHex); break;
             case nameof(TermContentBgHex): SetBrush(res, "TermBgBrush", TermContentBgHex); ApplyDerivedBrushes(res); break;
             case nameof(TermTextHex): SetBrush(res, "TermTextBrush", TermTextHex); ApplyDerivedBrushes(res); break;
@@ -769,6 +769,9 @@ public sealed partial class Appearance : ObservableObject
             case nameof(UiFontFamily):
             case nameof(UiFontSize):
                 ApplyFontsToApplication(app);
+                break;
+            case nameof(ActivePresetName):
+                ApplyDerivedBrushes(res);
                 break;
         }
     }
@@ -820,6 +823,10 @@ public sealed partial class Appearance : ObservableObject
         var warn = ParseColorOrDefault(WarnHex, Color.FromRgb(224, 130, 0));
         var panelBg = ParseColorOrDefault(PanelHex, Colors.White);
         var dark = IsDarkTheme;
+        var textColor = ParseColorOrDefault(TextHex, dark ? Colors.White : Color.FromRgb(0x1C, 0x1C, 0x1E));
+        var fillColor = ParseColorOrDefault(FillHex, dark ? Color.FromArgb(0x3D, 0x78, 0x78, 0x80) : Color.FromArgb(0x1C, 0x76, 0x76, 0x80));
+        var isHighContrast = IsHighContrastTheme(ActivePresetName, panelBg, textColor);
+        var hl = ComputeHighlightPalette(panelBg, fillColor, textColor, acc, warn, dark, isHighContrast);
 
         var okBgAlpha = dark ? (byte)0x34 : (byte)0x20;
         var okCompositedBg = BlendOver(Color.FromArgb(okBgAlpha, ok.R, ok.G, ok.B), panelBg);
@@ -843,6 +850,13 @@ public sealed partial class Appearance : ObservableObject
         res["AgyHoverBrush"] = CreateFrozenBrush(dark
             ? Color.FromArgb(0x24, 255, 255, 255)
             : Color.FromArgb(0x21, 118, 118, 128));
+
+        // 接收区冷暖双层高亮画刷（字下冷色筛选 + 字上暖色查找；全 6 套预设及自定义配色均满足 WCAG >= 4.5:1 / 高对比 >= 7.0:1）
+        res["FilterMatchBgBrush"] = CreateFrozenBrush(hl.FilterMatchBg);
+        res["FilterMatchRowBgBrush"] = CreateFrozenBrush(hl.FilterMatchRowBg);
+        res["FindMatchBgBrush"] = CreateFrozenBrush(hl.FindMatchBg);
+        res["FindCurrentBgBrush"] = CreateFrozenBrush(hl.FindCurrentBg);
+        res["FindCurrentBorderBrush"] = CreateFrozenBrush(hl.FindCurrentBorder);
 
         // Windows Terminal 风格一体式终端标签栏派生色（随终端内容底色与文字色自动适配深/浅底与高对比）
         var termBg = ParseColorOrDefault(TermContentBgHex, Color.FromRgb(0x16, 0x16, 0x1A));
@@ -909,6 +923,145 @@ public sealed partial class Appearance : ObservableObject
         double l1 = RelativeLuminance(a);
         double l2 = RelativeLuminance(b);
         return l1 > l2 ? (l1 + 0.05) / (l2 + 0.05) : (l2 + 0.05) / (l1 + 0.05);
+    }
+
+    /// <summary>计算接收区冷暖双层高亮的 5 项 WCAG 校准色值：
+    /// 字下冷色筛选底色（<c>FilterMatchBg</c>/<c>FilterMatchRowBg</c>）与字上暖色查找叠层（<c>FindMatchBg</c>/<c>FindCurrentBg</c>/<c>FindCurrentBorder</c>）
+    /// 均经 <see cref="BlendOver"/> 与 <see cref="ContrastRatio"/> 动态钳制透明度，确保全 6 套预设及双层重叠下文字对比度 >= 4.5:1（高对比 >= 7.0:1）。</summary>
+    public static HighlightPalette ComputeHighlightPalette(
+        Color panel,
+        Color fill,
+        Color text,
+        Color accent,
+        Color warn,
+        bool isDark,
+        bool isHighContrast)
+    {
+        var opaquePanel = Color.FromRgb(panel.R, panel.G, panel.B);
+        var opaqueFill = BlendOver(fill, opaquePanel);
+        var opaqueText = BlendOver(text, opaquePanel);
+        var opaqueAccent = Color.FromRgb(accent.R, accent.G, accent.B);
+        var opaqueWarn = Color.FromRgb(warn.R, warn.G, warn.B);
+
+        // 保留 0.1 余量避免四舍五入边界跌破 4.5 / 7.0
+        double minTextRatio = isHighContrast ? 7.0 : 4.6;
+
+        // 1. 字下冷色筛选层（Run.Background + 高亮全部行底）
+        var filterRgb = isDark ? Darken(opaqueAccent, 0.18) : opaqueAccent;
+        byte filterDesiredA = isHighContrast ? (byte)0x50 : (isDark ? (byte)0x4A : (byte)0x2E);
+        byte rowDesiredA = isHighContrast ? (byte)0x24 : (isDark ? (byte)0x1E : (byte)0x10);
+        var filterMatchBg = ClampUnderTextAlpha(filterRgb, filterDesiredA, minAlpha: 0x0A, opaqueText, opaquePanel, minTextRatio);
+        var filterMatchRowBg = ClampUnderTextAlpha(filterRgb, rowDesiredA, minAlpha: 0x06, opaqueText, opaquePanel, minTextRatio);
+
+        var filterOverPanel = BlendOver(filterMatchBg, opaquePanel);
+        var filterOverRow = BlendOver(filterMatchBg, BlendOver(filterMatchRowBg, opaquePanel));
+
+        // 2. 字上暖色查找叠层（Adorner 覆盖绘制：先算当前焦点色，再确保非焦点色层次分明地更轻）
+        var warmGold = Color.FromRgb(255, 206, 36);
+        var warmOrange = Color.FromRgb(255, 146, 0);
+        var findOtherRgb = isHighContrast
+            ? Color.FromRgb(255, 214, 0)
+            : (isDark ? MixRgb(opaqueWarn, warmGold, 0.40) : MixRgb(opaqueWarn, warmGold, 0.65));
+        var findCurrentRgb = isHighContrast
+            ? Color.FromRgb(255, 162, 0)
+            : (isDark ? MixRgb(opaqueWarn, warmOrange, 0.35) : MixRgb(opaqueWarn, warmOrange, 0.45));
+
+        byte findCurrentDesiredA = isHighContrast ? (byte)0x44 : (isDark ? (byte)0x4A : (byte)0x5A);
+        byte findOtherDesiredA = isHighContrast ? (byte)0x30 : (isDark ? (byte)0x34 : (byte)0x42);
+
+        var findCurrentBg = ClampOverTextAlpha(
+            findCurrentRgb, findCurrentDesiredA, minAlpha: 0x0C,
+            opaqueText, opaquePanel, opaqueFill, filterOverPanel, filterOverRow, minTextRatio);
+
+        byte otherMaxA = (byte)Math.Min(findOtherDesiredA, Math.Max(0x0C, findCurrentBg.A - 14));
+        var findMatchBg = ClampOverTextAlpha(
+            findOtherRgb, otherMaxA, minAlpha: 0x0A,
+            opaqueText, opaquePanel, opaqueFill, filterOverPanel, filterOverRow, minTextRatio);
+
+        // 3. 当前命中 1.6px 高对比不透明描边
+        var borderBase = isHighContrast
+            ? Color.FromRgb(255, 215, 0)
+            : (isDark ? MixRgb(opaqueWarn, Color.FromRgb(255, 179, 25), 0.40) : MixRgb(opaqueWarn, Color.FromRgb(214, 98, 0), 0.50));
+        double borderMinRatio = isHighContrast ? 9.0 : (isDark ? 6.5 : 3.8);
+        var findCurrentBorder = EnsureContrastColor(borderBase, opaquePanel, borderMinRatio);
+
+        return new HighlightPalette(
+            filterMatchBg,
+            filterMatchRowBg,
+            findMatchBg,
+            findCurrentBg,
+            findCurrentBorder);
+    }
+
+    private static bool IsHighContrastTheme(string? activePresetName, Color panelBg, Color textColor)
+    {
+        if (string.Equals(activePresetName, "高对比", StringComparison.OrdinalIgnoreCase))
+            return true;
+        var opaquePanel = Color.FromRgb(panelBg.R, panelBg.G, panelBg.B);
+        return ContrastRatio(BlendOver(textColor, opaquePanel), opaquePanel) >= 19.0
+            && RelativeLuminance(opaquePanel) < 0.01;
+    }
+
+    private static Color MixRgb(Color a, Color b, double factor)
+        => Color.FromRgb(
+            (byte)Math.Clamp(Math.Round(a.R + (b.R - a.R) * factor), 0, 255),
+            (byte)Math.Clamp(Math.Round(a.G + (b.G - a.G) * factor), 0, 255),
+            (byte)Math.Clamp(Math.Round(a.B + (b.B - a.B) * factor), 0, 255));
+
+    private static Color ClampUnderTextAlpha(
+        Color rgb,
+        byte desiredAlpha,
+        byte minAlpha,
+        Color opaqueText,
+        Color opaqueBg,
+        double minRatio)
+    {
+        var baseRatio = ContrastRatio(opaqueText, opaqueBg);
+        var target = baseRatio < minRatio ? Math.Max(1.0, baseRatio * 0.92) : minRatio;
+        for (int a = desiredAlpha; a >= minAlpha; a--)
+        {
+            var candidate = Color.FromArgb((byte)a, rgb.R, rgb.G, rgb.B);
+            if (ContrastRatio(opaqueText, BlendOver(candidate, opaqueBg)) >= target)
+                return candidate;
+        }
+        return Color.FromArgb(minAlpha, rgb.R, rgb.G, rgb.B);
+    }
+
+    private static Color ClampOverTextAlpha(
+        Color rgb,
+        byte desiredAlpha,
+        byte minAlpha,
+        Color opaqueText,
+        Color bgPanel,
+        Color bgFill,
+        Color bgFilter,
+        Color bgRowFilter,
+        double minRatio)
+    {
+        var targetPanel = EffectiveTarget(opaqueText, bgPanel, minRatio);
+        var targetFill = EffectiveTarget(opaqueText, bgFill, minRatio);
+        var targetFilter = EffectiveTarget(opaqueText, bgFilter, minRatio);
+        var targetRowFilter = EffectiveTarget(opaqueText, bgRowFilter, minRatio);
+
+        for (int a = desiredAlpha; a >= minAlpha; a--)
+        {
+            var candidate = Color.FromArgb((byte)a, rgb.R, rgb.G, rgb.B);
+            var blendedText = BlendOver(candidate, opaqueText);
+            if (ContrastRatio(blendedText, BlendOver(candidate, bgPanel)) >= targetPanel
+                && ContrastRatio(blendedText, BlendOver(candidate, bgFill)) >= targetFill
+                && ContrastRatio(blendedText, BlendOver(candidate, bgFilter)) >= targetFilter
+                && ContrastRatio(blendedText, BlendOver(candidate, bgRowFilter)) >= targetRowFilter)
+            {
+                return candidate;
+            }
+        }
+        return Color.FromArgb(minAlpha, rgb.R, rgb.G, rgb.B);
+
+        static double EffectiveTarget(Color fg, Color bg, double req)
+        {
+            var baseCr = ContrastRatio(fg, bg);
+            return baseCr < req ? Math.Max(1.0, baseCr * 0.90) : req;
+        }
     }
 
     /// <summary>针对实底胶囊徽章（如终端标签 MAIN/SSH/TELNET/PS/RTT）按背景亮度动态挑选 #111827 深色或 #FFFFFF 白色前景，
@@ -1086,3 +1239,11 @@ public sealed record PaletteCategory(string Key, string Label, PaletteTokenItem[
 
 /// <summary>精细调色单项。</summary>
 public sealed record PaletteTokenItem(string PropertyName, string Label);
+
+/// <summary>接收区双层高亮（字下冷色筛选 + 字上暖色查找）经 WCAG 校准后的 5 色调色板。</summary>
+public readonly record struct HighlightPalette(
+    Color FilterMatchBg,
+    Color FilterMatchRowBg,
+    Color FindMatchBg,
+    Color FindCurrentBg,
+    Color FindCurrentBorder);

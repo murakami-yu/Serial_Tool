@@ -652,6 +652,208 @@
                 </Setter.Value>
             </Setter>
         </Style>
+
+        <!-- 接收筛选状态条：紧凑分段切换按钮（「仅看匹配」 / 「高亮全部」） -->
+        <Style x:Key="FilterBarSegBtnStyle" TargetType="Button">
+            <Setter Property="Height" Value="20"/>
+            <Setter Property="MinWidth" Value="0"/>
+            <Setter Property="MinHeight" Value="0"/>
+            <Setter Property="Padding" Value="7,0"/>
+            <Setter Property="FontSize" Value="11"/>
+            <Setter Property="FontWeight" Value="Normal"/>
+            <Setter Property="Background" Value="Transparent"/>
+            <Setter Property="Foreground" Value="{DynamicResource MutedBrush}"/>
+            <Setter Property="BorderThickness" Value="0"/>
+            <Setter Property="Cursor" Value="Hand"/>
+            <Setter Property="FocusVisualStyle" Value="{x:Null}"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="Button">
+                        <Border x:Name="Bd" CornerRadius="5"
+                                Background="{TemplateBinding Background}"
+                                Padding="{TemplateBinding Padding}"
+                                SnapsToDevicePixels="True">
+                            <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"
+                                              TextElement.Foreground="{TemplateBinding Foreground}"/>
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter Property="Foreground" Value="{DynamicResource TextBrush}"/>
+                            </Trigger>
+                            <Trigger Property="IsPressed" Value="True">
+                                <Setter TargetName="Bd" Property="Opacity" Value="0.80"/>
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+
+        <!-- 接收筛选状态条：紧凑动作按钮（暂停/恢复、清除） -->
+        <Style x:Key="FilterBarActionBtnStyle" TargetType="Button">
+            <Setter Property="Height" Value="24"/>
+            <Setter Property="MinWidth" Value="0"/>
+            <Setter Property="MinHeight" Value="0"/>
+            <Setter Property="Padding" Value="7,0"/>
+            <Setter Property="FontSize" Value="11"/>
+            <Setter Property="FontWeight" Value="Medium"/>
+            <Setter Property="Background" Value="Transparent"/>
+            <Setter Property="Foreground" Value="{DynamicResource MutedBrush}"/>
+            <Setter Property="BorderThickness" Value="0"/>
+            <Setter Property="Cursor" Value="Hand"/>
+            <Setter Property="FocusVisualStyle" Value="{x:Null}"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="Button">
+                        <Border x:Name="Bd" CornerRadius="6"
+                                Background="{TemplateBinding Background}"
+                                Padding="{TemplateBinding Padding}"
+                                SnapsToDevicePixels="True">
+                            <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"
+                                              TextElement.Foreground="{TemplateBinding Foreground}"/>
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter TargetName="Bd" Property="Background" Value="{DynamicResource FillBrush}"/>
+                                <Setter Property="Foreground" Value="{DynamicResource TextBrush}"/>
+                            </Trigger>
+                            <Trigger Property="IsPressed" Value="True">
+                                <Setter TargetName="Bd" Property="Background" Value="{DynamicResource Fill2Brush}"/>
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+
+        <!-- 接收快速查找条：输入框（左对齐紧凑单行；Tag="Invalid" 置于聚焦触发器之后，保证无效正则聚焦时也持续红框红底） -->
+        <Style x:Key="RxFindTextBoxStyle" TargetType="TextBox" BasedOn="{StaticResource LeftTextBox}">
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="TextBox">
+                        <Border x:Name="Bd"
+                                CornerRadius="{TemplateBinding ctl:UiProps.CornerRadius}"
+                                Background="{TemplateBinding Background}"
+                                BorderBrush="{TemplateBinding BorderBrush}"
+                                BorderThickness="{TemplateBinding BorderThickness}"
+                                SnapsToDevicePixels="True">
+                            <Grid>
+                                <TextBlock x:Name="Watermark"
+                                           Text="{TemplateBinding ctl:UiProps.Placeholder}"
+                                           Foreground="{DynamicResource MutedBrush}"
+                                           Opacity="0.72"
+                                           Margin="{TemplateBinding Padding}"
+                                           Padding="2,0,2,0"
+                                           HorizontalAlignment="{TemplateBinding HorizontalContentAlignment}"
+                                           VerticalAlignment="{TemplateBinding VerticalContentAlignment}"
+                                           IsHitTestVisible="False"
+                                           Visibility="Collapsed"/>
+                                <ScrollViewer x:Name="PART_ContentHost"
+                                              VerticalAlignment="{TemplateBinding VerticalContentAlignment}"
+                                              SnapsToDevicePixels="{TemplateBinding SnapsToDevicePixels}"
+                                              Focusable="False"/>
+                            </Grid>
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <MultiTrigger>
+                                <MultiTrigger.Conditions>
+                                    <Condition Property="Text" Value=""/>
+                                    <Condition Property="IsKeyboardFocused" Value="False"/>
+                                </MultiTrigger.Conditions>
+                                <Setter TargetName="Watermark" Property="Visibility" Value="Visible"/>
+                            </MultiTrigger>
+                            <Trigger Property="ctl:UiProps.Placeholder" Value="">
+                                <Setter TargetName="Watermark" Property="Visibility" Value="Collapsed"/>
+                            </Trigger>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter TargetName="Bd" Property="BorderBrush" Value="{DynamicResource AccentBrush}"/>
+                            </Trigger>
+                            <Trigger Property="IsKeyboardFocusWithin" Value="True">
+                                <Setter TargetName="Bd" Property="BorderBrush" Value="{DynamicResource AccentBrush}"/>
+                                <Setter TargetName="Bd" Property="BorderThickness" Value="1.5"/>
+                            </Trigger>
+                            <Trigger Property="Tag" Value="Invalid">
+                                <Setter TargetName="Bd" Property="BorderBrush" Value="{DynamicResource DangerBrush}"/>
+                                <Setter TargetName="Bd" Property="Background" Value="{DynamicResource DangerBgBrush}"/>
+                            </Trigger>
+                            <Trigger Property="IsEnabled" Value="False">
+                                <Setter Property="Opacity" Value="0.50"/>
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+
+        <!-- 接收快速查找条：选项切换键（Aa / .*） -->
+        <Style x:Key="RxFindOptionToggleStyle" TargetType="ToggleButton">
+            <Setter Property="Width" Value="26"/>
+            <Setter Property="Height" Value="26"/>
+            <Setter Property="Foreground" Value="{DynamicResource MutedBrush}"/>
+            <Setter Property="Cursor" Value="Hand"/>
+            <Setter Property="FocusVisualStyle" Value="{x:Null}"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="ToggleButton">
+                        <Border x:Name="Bd" CornerRadius="6" Background="Transparent"
+                                BorderBrush="Transparent" BorderThickness="1" SnapsToDevicePixels="True">
+                            <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"
+                                              TextElement.Foreground="{TemplateBinding Foreground}"/>
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter TargetName="Bd" Property="Background" Value="{DynamicResource FillBrush}"/>
+                                <Setter Property="Foreground" Value="{DynamicResource TextBrush}"/>
+                            </Trigger>
+                            <Trigger Property="IsChecked" Value="True">
+                                <Setter TargetName="Bd" Property="Background" Value="{DynamicResource TintBgBrush}"/>
+                                <Setter TargetName="Bd" Property="BorderBrush" Value="{DynamicResource AccentBrush}"/>
+                                <Setter Property="Foreground" Value="{DynamicResource TintTextBrush}"/>
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+
+        <!-- 接收快速查找条：全量隐藏命中一键展开胶囊按钮 -->
+        <Style x:Key="RxFindExpandPillStyle" TargetType="Button">
+            <Setter Property="Height" Value="22"/>
+            <Setter Property="MinWidth" Value="0"/>
+            <Setter Property="MinHeight" Value="0"/>
+            <Setter Property="Padding" Value="7,0"/>
+            <Setter Property="FontSize" Value="11"/>
+            <Setter Property="FontWeight" Value="SemiBold"/>
+            <Setter Property="Background" Value="{DynamicResource TintBgBrush}"/>
+            <Setter Property="Foreground" Value="{DynamicResource TintTextBrush}"/>
+            <Setter Property="BorderBrush" Value="{DynamicResource AccentBrush}"/>
+            <Setter Property="BorderThickness" Value="0.8"/>
+            <Setter Property="Cursor" Value="Hand"/>
+            <Setter Property="FocusVisualStyle" Value="{x:Null}"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="Button">
+                        <Border x:Name="Bd" CornerRadius="11"
+                                Background="{TemplateBinding Background}"
+                                BorderBrush="{TemplateBinding BorderBrush}"
+                                BorderThickness="{TemplateBinding BorderThickness}"
+                                Padding="{TemplateBinding Padding}"
+                                SnapsToDevicePixels="True">
+                            <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"
+                                              TextElement.Foreground="{TemplateBinding Foreground}"/>
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter TargetName="Bd" Property="Opacity" Value="0.86"/>
+                            </Trigger>
+                            <Trigger Property="IsPressed" Value="True">
+                                <Setter TargetName="Bd" Property="Opacity" Value="0.72"/>
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
     </Window.Resources>
 
     <Border x:Name="WindowFrameBorder" Style="{StaticResource WindowFrameStyle}">
@@ -1756,10 +1958,11 @@
                         <Grid>
                             <Grid.RowDefinitions>
                                 <RowDefinition MinHeight="46" Height="Auto"/>
+                                <RowDefinition Height="Auto"/>
                                 <RowDefinition Height="*"/>
                             </Grid.RowDefinitions>
 
-                            <!-- 单行 46px 极简接收顶栏（宽屏过滤条 186px 贴右，窄屏弹性收缩保底露出「清空」，大字号自适应防裁切） -->
+                            <!-- 单行 46px 极简接收顶栏（宽屏过滤条 228px 贴右，窄屏弹性收缩至 84px 严守 960px 半屏与 680px 窄窗预算） -->
                             <Border Grid.Row="0" BorderBrush="{DynamicResource SeparatorBrush}" BorderThickness="0,0,0,1"
                                     Padding="12,5,10,5">
                                 <Grid>
@@ -1773,10 +1976,33 @@
                                                 SizeChanged="RxHeaderEdge_SizeChanged">
                                         <TextBlock Text="接收" FontWeight="SemiBold" FontSize="13.5"
                                                    Foreground="{DynamicResource TextBrush}" VerticalAlignment="Center"/>
-                                        <Border Style="{StaticResource PillBadge}" Margin="7,0,0,0" Padding="7,2">
+                                        <Border Margin="7,0,0,0">
+                                            <Border.Style>
+                                                <Style TargetType="Border" BasedOn="{StaticResource PillBadge}">
+                                                    <Setter Property="Padding" Value="7,2"/>
+                                                    <Style.Triggers>
+                                                        <DataTrigger Binding="{Binding IsFilteringActive}" Value="True">
+                                                            <Setter Property="Background" Value="{DynamicResource TintBgBrush}"/>
+                                                            <Setter Property="Padding" Value="6,2"/>
+                                                        </DataTrigger>
+                                                    </Style.Triggers>
+                                                </Style>
+                                            </Border.Style>
                                             <TextBlock Text="{Binding RxLineCountText}" FontSize="11.5"
-                                                       FontFamily="{DynamicResource MonoFont}"
-                                                       Foreground="{DynamicResource MutedBrush}"/>
+                                                       FontFamily="{DynamicResource MonoFont}">
+                                                <TextBlock.Style>
+                                                    <Style TargetType="TextBlock">
+                                                        <Setter Property="Foreground" Value="{DynamicResource MutedBrush}"/>
+                                                        <Setter Property="FontWeight" Value="Normal"/>
+                                                        <Style.Triggers>
+                                                            <DataTrigger Binding="{Binding IsFilteringActive}" Value="True">
+                                                                <Setter Property="Foreground" Value="{DynamicResource TintTextBrush}"/>
+                                                                <Setter Property="FontWeight" Value="SemiBold"/>
+                                                            </DataTrigger>
+                                                        </Style.Triggers>
+                                                    </Style>
+                                                </TextBlock.Style>
+                                            </TextBlock>
                                         </Border>
                                         <Border Width="1" Height="16" Background="{DynamicResource SeparatorBrush}" Margin="8,0"/>
                                         <ctl:SegmentedControl x:Name="RxFmtSeg" Compact="True" UniformWidth="False"
@@ -1784,7 +2010,7 @@
                                                               SelectedIndex="{Binding ShowHex, Converter={StaticResource BoolToIndex}, Mode=TwoWay}"/>
                                     </StackPanel>
 
-                                    <!-- 弹性过滤胶囊条 + 使用说明图标按钮（原生双列 Grid + 178px 零高跨列锚点：宽屏恒定封顶 186px 贴右且输入短词不回缩，窄屏平滑收缩至 84px 绝不溢出邻列） -->
+                                    <!-- 弹性过滤胶囊条 + 使用说明图标按钮（原生双列 Grid + 220px 零高跨列锚点：宽屏恒定封顶 228px 贴右，窄屏平滑收缩至 84px 绝不溢出邻列） -->
                                     <Grid x:Name="RxFilterSlot" Grid.Column="1" Margin="8,0,0,0"
                                           VerticalAlignment="Center">
                                         <Grid.ColumnDefinitions>
@@ -1793,7 +2019,7 @@
                                         </Grid.ColumnDefinitions>
 
                                         <Border x:Name="RxFilterPill" Grid.Column="0"
-                                                MinWidth="84" MaxWidth="186"
+                                                MinWidth="84" MaxWidth="228"
                                                 Height="28"
                                                 HorizontalAlignment="Right"
                                                 CornerRadius="14" Padding="2,0,4,0"
@@ -1807,7 +2033,7 @@
                                                         <Trigger Property="IsMouseOver" Value="True">
                                                             <Setter Property="BorderBrush" Value="{DynamicResource ControlBorderBrush}"/>
                                                         </Trigger>
-                                                        <DataTrigger Binding="{Binding FilterEnabled}" Value="True">
+                                                        <DataTrigger Binding="{Binding IsFilteringActive}" Value="True">
                                                             <Setter Property="Background" Value="{DynamicResource TintBgBrush}"/>
                                                             <Setter Property="BorderBrush" Value="{DynamicResource AccentBrush}"/>
                                                         </DataTrigger>
@@ -1824,25 +2050,27 @@
                                                     <ColumnDefinition Width="*"/>
                                                     <ColumnDefinition Width="Auto"/>
                                                 </Grid.ColumnDefinitions>
-                                                <FrameworkElement Grid.ColumnSpan="3" Width="178" Height="0" IsHitTestVisible="False"/>
-                                                <ToggleButton Grid.Column="0"
+                                                <FrameworkElement Grid.ColumnSpan="3" Width="220" Height="0" IsHitTestVisible="False"/>
+                                                <ToggleButton x:Name="RxFilterToggleBtn" Grid.Column="0"
                                                               Style="{StaticResource FilterToggleIconStyle}"
                                                               IsChecked="{Binding FilterEnabled, Mode=TwoWay}"
                                                               VerticalAlignment="Center"
-                                                              ToolTip="启用/关闭接收视图过滤（不影响日志与原始缓冲）"/>
+                                                              ToolTip="启用/暂停接收视图筛选（Ctrl+Shift+F 聚焦；不影响日志与原始缓冲）"
+                                                              Click="RxFilterToggleBtn_Click"/>
                                                 <TextBox x:Name="RxFilterBox" Grid.Column="1"
                                                          MinWidth="32" MinHeight="22"
                                                          FontSize="12"
                                                          Style="{StaticResource FilterPillTextBox}"
                                                          ctl:UiProps.Placeholder="过滤 HEX / 文本…"
-                                                         Text="{Binding RxFilterText, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}"/>
+                                                         Text="{Binding RxFilterText, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}"
+                                                         PreviewKeyDown="RxFilterBox_PreviewKeyDown"/>
                                                 <Button Grid.Column="2"
                                                         Style="{StaticResource BorderlessIconButton}"
                                                         Width="20" Height="20"
                                                         ctl:UiProps.CornerRadius="10"
                                                         ctl:UiProps.IconData="{StaticResource IcoXmarkCircle}"
                                                         ctl:UiProps.IconSize="13"
-                                                        ToolTip="清空过滤词"
+                                                        ToolTip="清空筛选词"
                                                         Visibility="{Binding RxFilterText, Converter={StaticResource StringNotEmptyToVis}}"
                                                         Click="ClearFilter_Click"/>
                                             </Grid>
@@ -1855,7 +2083,7 @@
                                                 ctl:UiProps.CornerRadius="13"
                                                 ctl:UiProps.IconData="{StaticResource IcoInfo}"
                                                 ctl:UiProps.IconSize="14.5"
-                                                ToolTip="接收过滤使用说明"
+                                                ToolTip="接收筛选与查找使用说明"
                                                 Click="RxFilterHelpBtn_Click">
                                             <Button.Style>
                                                 <Style TargetType="Button" BasedOn="{StaticResource BorderlessIconButton}">
@@ -1879,7 +2107,7 @@
                                                    PopupAnimation="Fade"
                                                    Opened="RxFilterHelpPopup_Opened"
                                                    Closed="RxFilterHelpPopup_Closed">
-                                                <Grid Width="384" Margin="20,18,26,26">
+                                                <Grid Width="396" Margin="20,18,26,26">
                                                     <Border CornerRadius="14"
                                                             Background="{DynamicResource PopBgBrush}"
                                                             Effect="{StaticResource HelpPopupShadowEffect}"
@@ -1905,7 +2133,7 @@
                                                                 <ctl:LineIcon Grid.Column="0" Data="{StaticResource IcoInfo}" Size="15"
                                                                               Foreground="{DynamicResource TintTextBrush}" Margin="0,0,7,0"/>
                                                                 <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
-                                                                    <TextBlock Text="接收过滤 · 使用说明"
+                                                                    <TextBlock Text="接收筛选与查找 · 说明"
                                                                                FontWeight="SemiBold" FontSize="13"
                                                                                Foreground="{DynamicResource TextBrush}" VerticalAlignment="Center"/>
                                                                     <Border Style="{StaticResource PillBadge}" Margin="8,0,0,0">
@@ -1937,9 +2165,9 @@
                                                                                HorizontalAlignment="Center" VerticalAlignment="Center"/>
                                                                 </Border>
                                                                 <StackPanel Grid.Column="1">
-                                                                    <TextBlock Text="输入即生效 · 无损视图过滤" FontSize="12.5" FontWeight="SemiBold"
+                                                                    <TextBlock Text="快捷筛选 (Ctrl+Shift+F) 与快速查找 (Ctrl+F)" FontSize="12.5" FontWeight="SemiBold"
                                                                                Foreground="{DynamicResource TextBrush}"/>
-                                                                    <TextBlock Text="键入关键词会自动开启过滤；点击左侧圆形漏斗可随时暂停或恢复，点右侧 × 清空并复位。原始缓冲与会话日志始终全量保存。"
+                                                                    <TextBlock Text="键入关键词自动筛选（Enter 立即刷新、Esc 清空/退焦）；Ctrl+F 呼出浮动查找条，支持 Aa 区分大小写、.* 正则表达式与智能 HEX 字节匹配（F3 / Shift+F3 逐处跳转）。"
                                                                                FontSize="11.5" LineHeight="18" Margin="0,2,0,0" TextWrapping="Wrap"
                                                                                Foreground="{DynamicResource MutedBrush}"/>
                                                                 </StackPanel>
@@ -1957,9 +2185,9 @@
                                                                                HorizontalAlignment="Center" VerticalAlignment="Center"/>
                                                                 </Border>
                                                                 <StackPanel Grid.Column="1">
-                                                                    <TextBlock Text="HEX 字节对齐匹配（自动识别）" FontSize="12.5" FontWeight="SemiBold"
+                                                                    <TextBlock Text="HEX ↔ 文本跨模式字节精准映射" FontSize="12.5" FontWeight="SemiBold"
                                                                                Foreground="{DynamicResource TextBrush}"/>
-                                                                    <TextBlock Text="输入偶数位合法 HEX（支持空格、逗号、短横或冒号分隔，如 AA 55、0103、0D-0A）时，自动在原始字节中按整字节对齐匹配，避免跨字节半字节误命中。"
+                                                                    <TextBlock Text="偶数位 HEX（如 AA 55、0103、0D-0A）按整字节对齐匹配；HEX 视图输入纯文本（如 OK / 中文）会按当前编码（UTF-8/GBK）反推高亮对应字节，严格跳过时间戳与方向前缀。"
                                                                                FontSize="11.5" LineHeight="18" Margin="0,2,0,0" TextWrapping="Wrap"
                                                                                Foreground="{DynamicResource MutedBrush}"/>
                                                                 </StackPanel>
@@ -1977,9 +2205,9 @@
                                                                                HorizontalAlignment="Center" VerticalAlignment="Center"/>
                                                                 </Border>
                                                                 <StackPanel Grid.Column="1">
-                                                                    <TextBlock Text="纯文本包含匹配（不区分大小写）" FontSize="12.5" FontWeight="SemiBold"
+                                                                    <TextBlock Text="协议解析帧元数据匹配与跨段高亮" FontSize="12.5" FontWeight="SemiBold"
                                                                                Foreground="{DynamicResource TextBrush}"/>
-                                                                    <TextBlock Text="输入普通关键字（如 OK、ERROR、temp、中文）或奇数位字符时，自动对接收区解码文本执行不区分大小写的包含匹配。"
+                                                                    <TextBlock Text="已解析协议帧支持按 [模板名]、载荷子字段摘要、校验错误说明及跨 │ 分隔字节联合筛选与精准行内高亮。"
                                                                                FontSize="11.5" LineHeight="18" Margin="0,2,0,0" TextWrapping="Wrap"
                                                                                Foreground="{DynamicResource MutedBrush}"/>
                                                                 </StackPanel>
@@ -1997,9 +2225,9 @@
                                                                                HorizontalAlignment="Center" VerticalAlignment="Center"/>
                                                                 </Border>
                                                                 <StackPanel Grid.Column="1">
-                                                                    <TextBlock Text="实时命中计数与零命中复位" FontSize="12.5" FontWeight="SemiBold"
+                                                                    <TextBlock Text="「仅看匹配 / 高亮全部」双模式切换" FontSize="12.5" FontWeight="SemiBold"
                                                                                Foreground="{DynamicResource TextBrush}"/>
-                                                                    <TextBlock Text="过滤生效时，标题旁胶囊实时显示「命中 / 总行数」；无匹配记录时可在接收区直接一键清除过滤恢复全部报文。"
+                                                                    <TextBlock Text="输入筛选词后顶部按需展开筛选状态条，可一键切换「仅看匹配」或「高亮全部（保留上下文与左侧强调边）」、暂停/恢复或清除。原始缓冲与日志始终全量保存。"
                                                                                FontSize="11.5" LineHeight="18" Margin="0,2,0,0" TextWrapping="Wrap"
                                                                                Foreground="{DynamicResource MutedBrush}"/>
                                                                 </StackPanel>
@@ -2052,22 +2280,171 @@
                                 </Grid>
                             </Border>
 
-                            <!-- 接收流内容 + 空态遮罩 + 过滤无命中空态 + 浮动「回到底部」胶囊 -->
-                            <Grid Grid.Row="1">
-                                <RichTextBox x:Name="RxOutput"
-                                             Style="{StaticResource MonoRich}"
-                                             Background="Transparent"
-                                             BorderThickness="0"
-                                             Padding="12,8"
-                                             VerticalScrollBarVisibility="Auto"
-                                             HorizontalScrollBarVisibility="Disabled">
-                                    <RichTextBox.Resources>
-                                        <Style TargetType="Paragraph">
-                                            <Setter Property="Margin" Value="0,1.5,0,1.5"/>
-                                            <Setter Property="LineHeight" Value="20"/>
-                                        </Style>
-                                    </RichTextBox.Resources>
-                                </RichTextBox>
+                            <!-- 按需展开的筛选状态条（仅输入非空筛选词时可见，常态 Collapsed 零占位；680px 窄窗下优雅截断绝不水平溢出） -->
+                            <Border x:Name="RxFilterStatusBar" Grid.Row="1"
+                                    Background="{DynamicResource SubCardBrush}"
+                                    BorderBrush="{DynamicResource SeparatorBrush}"
+                                    BorderThickness="0,0,0,1"
+                                    Padding="10,4"
+                                    MinHeight="32"
+                                    ClipToBounds="True"
+                                    Visibility="{Binding HasFilterText, Converter={StaticResource BoolToVis}}">
+                                <DockPanel LastChildFill="True">
+                                    <!-- 右侧：模式分段切换 + 暂停/恢复 + 清除（固定靠右不裁切） -->
+                                    <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center" Margin="8,0,0,0">
+                                        <Border Background="{DynamicResource SegBgBrush}"
+                                                CornerRadius="7" Padding="2" Height="24"
+                                                VerticalAlignment="Center" SnapsToDevicePixels="True">
+                                            <StackPanel Orientation="Horizontal">
+                                                <Button x:Name="FilterModeMatchesOnlyBtn"
+                                                        Content="仅看匹配"
+                                                        Command="{Binding SetFilterMatchesOnlyCommand}"
+                                                        ToolTip="仅显示命中当前筛选词的行">
+                                                    <Button.Style>
+                                                        <Style TargetType="Button" BasedOn="{StaticResource FilterBarSegBtnStyle}">
+                                                            <Style.Triggers>
+                                                                <DataTrigger Binding="{Binding IsMatchesOnlyFilterMode}" Value="True">
+                                                                    <Setter Property="Background" Value="{DynamicResource SegActiveBrush}"/>
+                                                                    <Setter Property="Foreground" Value="{DynamicResource TextBrush}"/>
+                                                                    <Setter Property="FontWeight" Value="SemiBold"/>
+                                                                </DataTrigger>
+                                                            </Style.Triggers>
+                                                        </Style>
+                                                    </Button.Style>
+                                                </Button>
+                                                <Button x:Name="FilterModeHighlightAllBtn"
+                                                        Content="高亮全部"
+                                                        Margin="2,0,0,0"
+                                                        Command="{Binding SetFilterHighlightAllCommand}"
+                                                        ToolTip="保留全部报文上下文，对命中行与关键字高亮">
+                                                    <Button.Style>
+                                                        <Style TargetType="Button" BasedOn="{StaticResource FilterBarSegBtnStyle}">
+                                                            <Style.Triggers>
+                                                                <DataTrigger Binding="{Binding IsHighlightAllFilterMode}" Value="True">
+                                                                    <Setter Property="Background" Value="{DynamicResource SegActiveBrush}"/>
+                                                                    <Setter Property="Foreground" Value="{DynamicResource TextBrush}"/>
+                                                                    <Setter Property="FontWeight" Value="SemiBold"/>
+                                                                </DataTrigger>
+                                                            </Style.Triggers>
+                                                        </Style>
+                                                    </Button.Style>
+                                                </Button>
+                                            </StackPanel>
+                                        </Border>
+
+                                        <Button x:Name="FilterPauseBtn"
+                                                Margin="5,0,0,0"
+                                                Command="{Binding ToggleFilterPausedCommand}"
+                                                ToolTip="暂停或恢复筛选（保留当前筛选词）">
+                                            <Button.Style>
+                                                <Style TargetType="Button" BasedOn="{StaticResource FilterBarActionBtnStyle}">
+                                                    <Setter Property="Content" Value="暂停"/>
+                                                    <Style.Triggers>
+                                                        <DataTrigger Binding="{Binding IsFilterPaused}" Value="True">
+                                                            <Setter Property="Content" Value="恢复"/>
+                                                            <Setter Property="Background" Value="{DynamicResource TintBgBrush}"/>
+                                                            <Setter Property="Foreground" Value="{DynamicResource TintTextBrush}"/>
+                                                            <Setter Property="FontWeight" Value="SemiBold"/>
+                                                        </DataTrigger>
+                                                    </Style.Triggers>
+                                                </Style>
+                                            </Button.Style>
+                                        </Button>
+
+                                        <Button x:Name="FilterStatusClearBtn"
+                                                Content="清除"
+                                                Margin="2,0,0,0"
+                                                Style="{StaticResource FilterBarActionBtnStyle}"
+                                                Command="{Binding ClearFilterCommand}"
+                                                ToolTip="清除筛选词并恢复全部显示"/>
+                                    </StackPanel>
+
+                                    <!-- 左侧：自动识别模式徽章 -->
+                                    <Border DockPanel.Dock="Left"
+                                            CornerRadius="6" Padding="6,1.5" Margin="0,0,6,0"
+                                            VerticalAlignment="Center" SnapsToDevicePixels="True"
+                                            Visibility="{Binding FilterModeBadgeText, Converter={StaticResource StringNotEmptyToVis}}">
+                                        <Border.Style>
+                                            <Style TargetType="Border">
+                                                <Setter Property="Background" Value="{DynamicResource TintBgBrush}"/>
+                                                <Style.Triggers>
+                                                    <DataTrigger Binding="{Binding IsFilterPaused}" Value="True">
+                                                        <Setter Property="Background" Value="{DynamicResource FillBrush}"/>
+                                                    </DataTrigger>
+                                                </Style.Triggers>
+                                            </Style>
+                                        </Border.Style>
+                                        <TextBlock Text="{Binding FilterModeBadgeText}" FontSize="10.5" FontWeight="SemiBold">
+                                            <TextBlock.Style>
+                                                <Style TargetType="TextBlock">
+                                                    <Setter Property="Foreground" Value="{DynamicResource TintTextBrush}"/>
+                                                    <Style.Triggers>
+                                                        <DataTrigger Binding="{Binding IsFilterPaused}" Value="True">
+                                                            <Setter Property="Foreground" Value="{DynamicResource MutedBrush}"/>
+                                                        </DataTrigger>
+                                                    </Style.Triggers>
+                                                </Style>
+                                            </TextBlock.Style>
+                                        </TextBlock>
+                                    </Border>
+
+                                    <!-- 中部：完整筛选词（窄窗自动省略 + 悬停完整提示） + 实时统计文案 -->
+                                    <Grid VerticalAlignment="Center">
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="*"/>
+                                            <ColumnDefinition Width="Auto"/>
+                                        </Grid.ColumnDefinitions>
+                                        <TextBlock Grid.Column="0"
+                                                   Text="{Binding FilterQueryText}"
+                                                   FontFamily="{DynamicResource MonoFont}"
+                                                   FontSize="11.5"
+                                                   TextTrimming="CharacterEllipsis"
+                                                   TextWrapping="NoWrap"
+                                                   VerticalAlignment="Center"
+                                                   ToolTip="{Binding FilterQueryText}">
+                                            <TextBlock.Style>
+                                                <Style TargetType="TextBlock">
+                                                    <Setter Property="Foreground" Value="{DynamicResource TextBrush}"/>
+                                                    <Style.Triggers>
+                                                        <DataTrigger Binding="{Binding IsFilterPaused}" Value="True">
+                                                            <Setter Property="Foreground" Value="{DynamicResource MutedBrush}"/>
+                                                            <Setter Property="Opacity" Value="0.72"/>
+                                                        </DataTrigger>
+                                                    </Style.Triggers>
+                                                </Style>
+                                            </TextBlock.Style>
+                                        </TextBlock>
+                                        <TextBlock Grid.Column="1"
+                                                   Text="{Binding FilterSummaryText}"
+                                                   FontSize="11.5"
+                                                   Foreground="{DynamicResource MutedBrush}"
+                                                   TextTrimming="CharacterEllipsis"
+                                                   TextWrapping="NoWrap"
+                                                   VerticalAlignment="Center"
+                                                   Margin="8,0,0,0"
+                                                   ToolTip="{Binding FilterSummaryText}"/>
+                                    </Grid>
+                                </DockPanel>
+                            </Border>
+
+                            <!-- 接收流内容（局部 AdornerDecorator 裁剪查找高亮层） + 空态遮罩 + 浮动 Ctrl+F 查找条 + 回底胶囊 -->
+                            <Grid Grid.Row="2">
+                                <AdornerDecorator x:Name="RxAdornerHost" ClipToBounds="True">
+                                    <RichTextBox x:Name="RxOutput"
+                                                 Style="{StaticResource MonoRich}"
+                                                 Background="Transparent"
+                                                 BorderThickness="0"
+                                                 Padding="12,8"
+                                                 VerticalScrollBarVisibility="Auto"
+                                                 HorizontalScrollBarVisibility="Disabled">
+                                        <RichTextBox.Resources>
+                                            <Style TargetType="Paragraph">
+                                                <Setter Property="Margin" Value="0,1.5,0,1.5"/>
+                                                <Setter Property="LineHeight" Value="20"/>
+                                            </Style>
+                                        </RichTextBox.Resources>
+                                    </RichTextBox>
+                                </AdornerDecorator>
 
                                 <!-- 暂无数据空状态（极简线条空文件夹图标） -->
                                 <StackPanel VerticalAlignment="Center" HorizontalAlignment="Center"
@@ -2089,7 +2466,7 @@
                                                HorizontalAlignment="Center"/>
                                 </StackPanel>
 
-                                <!-- 过滤无匹配结果空态（带一键清除过滤） -->
+                                <!-- 过滤无匹配结果空态（仅「仅看匹配」零命中时显示，展示过滤词/模式/总行数 + 一键清除） -->
                                 <StackPanel VerticalAlignment="Center" HorizontalAlignment="Center"
                                             Visibility="{Binding IsFilterNoMatch, Converter={StaticResource BoolToVis}}">
                                     <Border Width="52" Height="52" CornerRadius="15"
@@ -2099,12 +2476,13 @@
                                                       StrokeThickness="1.6"
                                                       Foreground="{DynamicResource MutedBrush}"/>
                                     </Border>
-                                    <TextBlock Text="无匹配过滤结果" FontSize="14" FontWeight="SemiBold"
+                                    <TextBlock Text="无匹配筛选结果" FontSize="14" FontWeight="SemiBold"
                                                Foreground="{DynamicResource TextBrush}"
                                                HorizontalAlignment="Center" Margin="0,0,0,4"/>
-                                    <TextBlock Text="当前过滤词未命中任何收发记录（原始缓冲与日志完整保留）"
+                                    <TextBlock Text="{Binding FilterEmptyDetailText}"
                                                FontSize="12" Foreground="{DynamicResource MutedBrush}"
-                                               TextWrapping="Wrap" TextAlignment="Center" Margin="16,0,16,12"
+                                               TextWrapping="Wrap" TextAlignment="Center"
+                                               MaxWidth="420" Margin="16,0,16,12"
                                                HorizontalAlignment="Center"/>
                                     <Button Content="清除过滤"
                                             Style="{StaticResource TintedButton}"
@@ -2112,6 +2490,109 @@
                                             HorizontalAlignment="Center"
                                             Command="{Binding ClearFilterCommand}"/>
                                 </StackPanel>
+
+                                <!-- 右上角浮动 Ctrl+F 快速查找条（视觉对齐终端查找条，支持 Aa / .* / 智能 HEX 与隐藏命中一键展开） -->
+                                <Grid x:Name="RxFindBar"
+                                      HorizontalAlignment="Right"
+                                      VerticalAlignment="Top"
+                                      Margin="10,10,22,0"
+                                      Panel.ZIndex="20"
+                                      Visibility="Collapsed"
+                                      TextElement.FontSize="12.5">
+                                    <Border CornerRadius="10"
+                                            Background="{DynamicResource PopBgBrush}"
+                                            Effect="{StaticResource PopupShadow18}"
+                                            IsHitTestVisible="False"
+                                            SnapsToDevicePixels="True"/>
+                                    <Border CornerRadius="10"
+                                            Padding="7,5"
+                                            Background="{DynamicResource PopBgBrush}"
+                                            BorderBrush="{DynamicResource ControlBorderBrush}"
+                                            BorderThickness="1"
+                                            SnapsToDevicePixels="True">
+                                        <Grid VerticalAlignment="Center">
+                                            <Grid.ColumnDefinitions>
+                                                <ColumnDefinition Width="Auto"/>
+                                                <ColumnDefinition Width="*"/>
+                                                <ColumnDefinition Width="Auto"/>
+                                            </Grid.ColumnDefinitions>
+
+                                            <ctl:LineIcon Grid.Column="0"
+                                                          Data="{StaticResource IcoSearch}" Size="13.5"
+                                                          Foreground="{DynamicResource MutedBrush}"
+                                                          VerticalAlignment="Center" Margin="2,0,6,0"/>
+
+                                            <Grid Grid.Column="1" VerticalAlignment="Center">
+                                                <FrameworkElement Width="168" Height="0" IsHitTestVisible="False"/>
+                                                <TextBox x:Name="RxFindBox"
+                                                         Style="{StaticResource RxFindTextBoxStyle}"
+                                                         MinWidth="76" MaxWidth="208"
+                                                         Height="26" MinHeight="26"
+                                                         ctl:UiProps.CornerRadius="7"
+                                                         ctl:UiProps.Placeholder="查找文本 / HEX / 正则..."
+                                                         TextChanged="RxFindBox_TextChanged"
+                                                         PreviewKeyDown="RxFindBox_PreviewKeyDown"/>
+                                            </Grid>
+
+                                            <StackPanel Grid.Column="2" Orientation="Horizontal" VerticalAlignment="Center">
+                                                <TextBlock x:Name="RxFindCountText"
+                                                           Text=""
+                                                           FontFamily="{DynamicResource MonoFont}"
+                                                           FontSize="11.5"
+                                                           Foreground="{DynamicResource MutedBrush}"
+                                                           MinWidth="38"
+                                                           TextAlignment="Center"
+                                                           VerticalAlignment="Center"
+                                                           Margin="6,0,3,0"/>
+                                                <Button x:Name="RxFindExpandAllBtn"
+                                                        Style="{StaticResource RxFindExpandPillStyle}"
+                                                        Margin="2,0,4,0"
+                                                        Visibility="Collapsed"
+                                                        ToolTip="当前「仅看匹配」筛选隐藏了更多命中，点击切换为「高亮全部」查看全部命中"
+                                                        Click="RxFindExpandAllBtn_Click"/>
+                                                <ToggleButton x:Name="RxFindCaseBtn"
+                                                              Style="{StaticResource RxFindOptionToggleStyle}"
+                                                              Content="Aa"
+                                                              FontSize="11.5"
+                                                              FontWeight="SemiBold"
+                                                              ToolTip="区分大小写"
+                                                              Checked="RxFindOption_Changed"
+                                                              Unchecked="RxFindOption_Changed"/>
+                                                <ToggleButton x:Name="RxFindRegexBtn"
+                                                              Style="{StaticResource RxFindOptionToggleStyle}"
+                                                              Content=".*"
+                                                              FontFamily="{DynamicResource MonoFont}"
+                                                              FontSize="11.5"
+                                                              FontWeight="SemiBold"
+                                                              Margin="2,0,0,0"
+                                                              ToolTip="正则表达式（支持超时防卡死）"
+                                                              Checked="RxFindOption_Changed"
+                                                              Unchecked="RxFindOption_Changed"/>
+                                                <Border Width="1" Height="15"
+                                                        Background="{DynamicResource SeparatorBrush}"
+                                                        Margin="5,0,3,0"/>
+                                                <Button Style="{StaticResource BorderlessIconButton}"
+                                                        Width="24" Height="24"
+                                                        ctl:UiProps.IconData="{StaticResource IcoChevronUp}"
+                                                        ctl:UiProps.IconSize="11.5"
+                                                        ToolTip="上一处 (Shift+Enter / Shift+F3)"
+                                                        Click="RxFindPrev_Click"/>
+                                                <Button Style="{StaticResource BorderlessIconButton}"
+                                                        Width="24" Height="24" Margin="1,0,0,0"
+                                                        ctl:UiProps.IconData="{StaticResource IcoChevronDown}"
+                                                        ctl:UiProps.IconSize="11.5"
+                                                        ToolTip="下一处 (Enter / F3)"
+                                                        Click="RxFindNext_Click"/>
+                                                <Button Style="{StaticResource BorderlessIconButton}"
+                                                        Width="24" Height="24" Margin="2,0,0,0"
+                                                        ctl:UiProps.IconData="{StaticResource IcoXmark}"
+                                                        ctl:UiProps.IconSize="11"
+                                                        ToolTip="关闭查找 (Esc)"
+                                                        Click="RxFindClose_Click"/>
+                                            </StackPanel>
+                                        </Grid>
+                                    </Border>
+                                </Grid>
 
                                 <!-- 向上回看历史时右下角浮现的「↓ 回到底部」胶囊 -->
                                 <Button x:Name="RxJumpBottomBtn"

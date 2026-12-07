@@ -64,6 +64,7 @@ public partial class TerminalViewPanel : UserControl, IDisposable
 
     private readonly MainViewModel _vm;
     private readonly TerminalView _mainView;
+    private readonly TerminalSession _mainSession;
     private readonly SavedSessionsStore _saved;
     private readonly List<SessionTab> _tabs = new();
     private readonly DispatcherTimer _searchDebounceTimer;
@@ -74,7 +75,7 @@ public partial class TerminalViewPanel : UserControl, IDisposable
     private TextBlock? _mainOverlayHint;
 
     private bool _disposed;
-    private bool _mainHasUnbrokenRx;
+    private volatile bool _mainHasUnbrokenRx;
     private bool _telnetConnecting;
     private bool _rttConnecting;
     private readonly PopupToggleGuard _newSessGuard;
@@ -134,8 +135,8 @@ public partial class TerminalViewPanel : UserControl, IDisposable
         // 主连接固定标签：字节流经 MainViewModel.RawRxTap 旁路，输入回写 SendTerminalBytes；
         // 非 SSH（串口 / TCP）下开启 ConvertEol 将裸 LF 折算为 CRLF 防止嵌入式 printf("...\n") 阶梯缩进
         _mainView = new TerminalView { ConvertEol = !_vm.IsSsh };
-        var mainSession = TerminalSession.ForMain(_mainView, "主连接（未连接）");
-        var mainTab = AddTab(mainSession, SessionKind.Main, closable: false, BuildMainInfoText);
+        _mainSession = TerminalSession.ForMain(_mainView, "主连接（未连接）");
+        var mainTab = AddTab(_mainSession, SessionKind.Main, closable: false, BuildMainInfoText);
 
         _mainView.InputEmitted += bytes => _vm.SendTerminalBytes(bytes);
         _mainView.Resized += (cols, rows) => _vm.NotifyTerminalResized(cols, rows);
@@ -191,7 +192,7 @@ public partial class TerminalViewPanel : UserControl, IDisposable
     {
         if (_disposed || bytes.Length == 0) return;
         _mainHasUnbrokenRx = bytes[^1] != (byte)'\n';
-        _mainView.EnqueueBytes(bytes);
+        _mainSession.FeedMainBytes(bytes);
     }
 
     /// <summary>主连接分帧完成换行通知：非全屏 TUI 备用缓冲且当前行存在未换行接收字节时，注入回车换行。</summary>
@@ -200,6 +201,7 @@ public partial class TerminalViewPanel : UserControl, IDisposable
         if (_disposed || !_mainHasUnbrokenRx || _mainView.IsAltBuffer)
             return;
         _mainHasUnbrokenRx = false;
+        _mainSession.NotifyLineBreak();
         _mainView.EnqueueBytes(TerminalView.FrameBreakCrLf);
     }
 
@@ -269,15 +271,19 @@ public partial class TerminalViewPanel : UserControl, IDisposable
                     ? $"实时记录中 → {s.LogPath}（点击停止）"
                     : "开启当前标签的实时日志（接收数据落盘 Logs/terminal/，开启即倾倒当前全部内容含滚回）";
 
-        // 时间戳胶囊开关
+        // 时间戳胶囊开关（主连接与独立会话统一支持；主连接支持打开前预开启与连接后实时切换）
         var ts = s is { TimestampsEnabled: true };
-        TsToggleBtn.IsEnabled = s is { IsMain: false };
+        TsToggleBtn.IsEnabled = s is not null;
         UiProps.SetIsLive(TsToggleBtn, ts);
-        TsToggleBtn.ToolTip = s is null || s.IsMain
-            ? "选择一个独立会话标签（SSH / Telnet / 本地 / RTT）后可开启时间戳"
-            : ts
-                ? "时间戳已开启：每行行首 [HH:mm:ss.fff]（点击关闭）"
-                : "开启时间戳：每行行首注入 [HH:mm:ss.fff]（显示/日志/导出一致）";
+        TsToggleBtn.ToolTip = s is null
+            ? "暂无活动会话"
+            : s.IsMain
+                ? (ts
+                    ? "主连接时间戳已开启：每行行首 [HH:mm:ss.fff]（点击关闭）"
+                    : "开启主连接实时时间戳：每行行首注入 [HH:mm:ss.fff]（显示与导出一致）")
+                : (ts
+                    ? "时间戳已开启：每行行首 [HH:mm:ss.fff]（点击关闭）"
+                    : "开启时间戳：每行行首注入 [HH:mm:ss.fff]（显示/日志/导出一致）");
 
         ExportBtn.IsEnabled = s is not null && !isLazy;
 
@@ -547,10 +553,13 @@ public partial class TerminalViewPanel : UserControl, IDisposable
     private void TsToggle_Click(object sender, RoutedEventArgs e)
     {
         var s = ActiveSession;
-        if (s is null || s.IsMain) return;
+        if (s is null) return;
         s.TimestampsEnabled = !s.TimestampsEnabled;
+        if (s.TimestampsEnabled && (s.View.Terminal.Buffer.X == 0 || (s.IsMain && !_mainHasUnbrokenRx)))
+            s.NotifyLineBreak();
         AppLog.Info($"终端会话时间戳{(s.TimestampsEnabled ? "开启" : "关闭")}：{s.Title}");
         UpdateToolbarAndStatus();
+        FocusActiveView();
     }
 
     private void LogToggle_Click(object sender, RoutedEventArgs e)
@@ -595,6 +604,8 @@ public partial class TerminalViewPanel : UserControl, IDisposable
     {
         if (e.PropertyName == nameof(MainViewModel.IsPortOpen))
         {
+            _mainHasUnbrokenRx = false;
+            _mainSession.NotifyLineBreak();
             if (_mainOverlay is not null)
                 _mainOverlay.Visibility = _vm.IsPortOpen ? Visibility.Collapsed : Visibility.Visible;
             if (_vm.IsPortOpen && IsVisible && _activeTab?.Session.IsMain == true)
@@ -895,6 +906,22 @@ public partial class TerminalViewPanel : UserControl, IDisposable
             if (!_disposed && ReferenceEquals(_activeTab?.Session, session))
                 OpenSearchBar();
         };
+        if (view.ContextMenu is not null)
+        {
+            foreach (var item in view.ContextMenu.Items)
+            {
+                if (item is MenuItem { Header: string header } clearItem && header == "清屏")
+                {
+                    clearItem.Click += (_, _) =>
+                    {
+                        session.NotifyLineBreak();
+                        if (session.IsMain)
+                            _mainHasUnbrokenRx = false;
+                    };
+                    break;
+                }
+            }
+        }
 
         session.StatusChanged += () =>
         {

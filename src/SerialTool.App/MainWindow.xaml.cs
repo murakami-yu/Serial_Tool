@@ -21,8 +21,10 @@ namespace SerialTool.App;
 
 public partial class MainWindow : Window
 {
-    private const int RxTrimThreshold = 240_000;
-    private const int RxTrimKeep = 140_000;
+    private const int RxTrimThreshold = 480_000;
+    private const int RxTrimKeep = 360_000;
+    private const int RxFindDebounceMs = 80;
+    private const int RxFindHiddenCountThrottleMs = 250;
 
     private static readonly CubicEase CubicOut = CreateFrozenCubicOut();
     private static readonly QuadraticEase QuadIn = CreateFrozenQuadIn();
@@ -71,8 +73,62 @@ public partial class MainWindow : Window
     private double _dragDisplayToolsW;
     private TimeSpan _lastResizeRenderTime = TimeSpan.MinValue;
 
+    private sealed class RxRenderedLineEntry
+    {
+        public long LineId { get; }
+        public Paragraph Paragraph { get; }
+        public string FullText { get; }
+        public int CharCost { get; }
+        public int BodyCharStart { get; }
+        public int BodyCharLength { get; }
+        public byte[]? RawBytes { get; }
+        public bool IsHexBody { get; }
+        public HexRenderSegment[]? HexSegments { get; }
+        public string? ContinuationIndentPrefix { get; }
+        public double BaseLeftPadding { get; }
+
+        public RxRenderedLineEntry(
+            long lineId,
+            Paragraph paragraph,
+            string fullText,
+            int charCost,
+            int bodyCharStart,
+            int bodyCharLength,
+            byte[]? rawBytes,
+            bool isHexBody,
+            HexRenderSegment[]? hexSegments,
+            string? continuationIndentPrefix = null,
+            double baseLeftPadding = 0.0)
+        {
+            LineId = lineId;
+            Paragraph = paragraph;
+            FullText = fullText;
+            CharCost = charCost;
+            BodyCharStart = bodyCharStart;
+            BodyCharLength = bodyCharLength;
+            RawBytes = rawBytes;
+            IsHexBody = isHexBody;
+            HexSegments = hexSegments;
+            ContinuationIndentPrefix = continuationIndentPrefix;
+            BaseLeftPadding = baseLeftPadding;
+        }
+    }
+
     private int _rxChars;
-    private readonly Queue<int> _rxParagraphLengths = new();
+    private readonly List<RxRenderedLineEntry> _rxRenderedLines = new();
+    private readonly List<RxFindMatchVisual> _rxFindMatches = new();
+    private readonly Dictionary<(string FontSource, double FontSize, double Dpi, string Template), double> _continuationIndentCache = new();
+    private long _nextRxLineId = 1;
+    private int _rxCurrentMatchIndex = -1;
+    private RxTextSearch _rxCurrentSearch = RxTextSearch.Compile(null);
+    private RxFindHighlightAdorner? _rxFindAdorner;
+    private DispatcherTimer? _rxFindDebounceTimer;
+    private bool _rxFindOpen;
+    private bool _rxFindSuppressTextChanged;
+    private bool _rxFindScrollOnNextFull;
+    private int _rxFindScrollVersion;
+    private long _lastHiddenCountTick;
+    private int _cachedFullBufferMatchCount;
     private ScrollViewer? _rxScroll;
     private ScrollViewer? _multiFramesScroll;
     private bool _rxPinnedToBottom = true;
@@ -290,9 +346,18 @@ public partial class MainWindow : Window
                 UpdateMultiFramesMaxHeight();
         };
 
-        // 清掉 RichTextBox 初始空段落并挂载现代圆角右键菜单
+        // 清掉 RichTextBox 初始空段落并挂载现代圆角右键菜单、Adorner 查找高亮层与 80ms 防抖计时器
         RxOutput.Document.Blocks.Clear();
         RxOutput.ContextMenu = BuildRxContextMenu();
+        _rxFindDebounceTimer = new DispatcherTimer(DispatcherPriority.Background)
+        {
+            Interval = TimeSpan.FromMilliseconds(RxFindDebounceMs),
+        };
+        _rxFindDebounceTimer.Tick += (_, _) =>
+        {
+            _rxFindDebounceTimer.Stop();
+            ExecuteRxFind(scrollToCurrent: true);
+        };
         RxOutput.Loaded += (_, _) =>
         {
             if (_rxScroll is null && RxOutput.Template?.FindName("PART_ContentHost", RxOutput) is ScrollViewer sv)
@@ -300,6 +365,20 @@ public partial class MainWindow : Window
                 _rxScroll = sv;
                 sv.ScrollChanged += RxScroll_Changed;
             }
+            if (_rxFindAdorner is null && AdornerLayer.GetAdornerLayer(RxOutput) is { } layer)
+            {
+                _rxFindAdorner = new RxFindHighlightAdorner(RxOutput);
+                layer.Add(_rxFindAdorner);
+                if (_rxFindMatches.Count > 0)
+                    _rxFindAdorner.UpdateMatches(_rxFindMatches, _rxCurrentMatchIndex);
+            }
+            if (_rxRenderedLines.Count > 0)
+                RefreshContinuationIndents();
+        };
+        RxOutput.SizeChanged += (_, _) =>
+        {
+            if (_rxFindMatches.Count > 0)
+                _rxFindAdorner?.ScheduleRender();
         };
 
         // 注册 WM_DEVICECHANGE 热插拔钩子（300ms 防抖静默刷新串口与可选自动重连）
@@ -323,7 +402,11 @@ public partial class MainWindow : Window
             UpdateMaximizedFramePadding();
         };
         StateChanged += (_, _) => UpdateMaximizedFramePadding();
-        DpiChanged += (_, _) => UpdateMaximizedFramePadding();
+        DpiChanged += (_, _) =>
+        {
+            UpdateMaximizedFramePadding();
+            RefreshContinuationIndents();
+        };
 
         if (DataContext is MainViewModel vm)
         {
@@ -353,6 +436,13 @@ public partial class MainWindow : Window
         Closed += (_, _) =>
         {
             _deviceChangeTimer?.Stop();
+            _rxFindDebounceTimer?.Stop();
+            if (_rxFindAdorner is not null)
+            {
+                _rxFindAdorner.Detach();
+                AdornerLayer.GetAdornerLayer(RxOutput)?.Remove(_rxFindAdorner);
+                _rxFindAdorner = null;
+            }
             if (_wndHwndSource is not null)
             {
                 _wndHwndSource.RemoveHook(WndProcHook);
@@ -775,6 +865,8 @@ public partial class MainWindow : Window
                     ? Math.Max(80.0, RxOutput.ViewportWidth > 1 ? RxOutput.ViewportWidth : Math.Max(80.0, RxOutput.ActualWidth - 24.0))
                     : double.NaN;
             }
+            if (!squeezeActive && _rxFindMatches.Count > 0)
+                _rxFindAdorner?.ScheduleRender();
         }
 
         if (DataContext is MainViewModel vm)
@@ -973,7 +1065,12 @@ public partial class MainWindow : Window
         if (view == AppWindowKind.Debug)
         {
             RebuildParseChipsIfDirty();
-            Dispatcher.BeginInvoke(() => RefreshCenterColumnConstraints(), DispatcherPriority.Loaded);
+            Dispatcher.BeginInvoke(() =>
+            {
+                RefreshCenterColumnConstraints();
+                if (_rxFindMatches.Count > 0)
+                    _rxFindAdorner?.ScheduleRender();
+            }, DispatcherPriority.Loaded);
         }
     }
 
@@ -999,6 +1096,7 @@ public partial class MainWindow : Window
                 RefreshCenterColumnConstraints();
                 UpdateSendHeaderHint();
                 UpdateStatusBarLayout();
+                RefreshContinuationIndents();
             }, DispatcherPriority.Loaded);
         }
     }
@@ -1080,6 +1178,16 @@ public partial class MainWindow : Window
             case nameof(MainViewModel.SshAuthIndex):
                 if (DataContext is MainViewModel vmAuth)
                     AnimateSshAuthForm(vmAuth.SshAuthIndex);
+                break;
+            case nameof(MainViewModel.RxLineCount):
+                if (_rxFindOpen && DataContext is MainViewModel vmLines
+                    && vmLines.IsFilteringActive
+                    && vmLines.FilterDisplayMode == RxFilterDisplayMode.MatchesOnly
+                    && !_rxCurrentSearch.IsEmpty && _rxCurrentSearch.IsValid
+                    && Environment.TickCount64 - _lastHiddenCountTick >= RxFindHiddenCountThrottleMs)
+                {
+                    UpdateRxFindCounterUi(refreshHiddenCount: true);
+                }
                 break;
         }
     }
@@ -2782,12 +2890,41 @@ public partial class MainWindow : Window
             vm.ClearFilter();
     }
 
+    private void RxFilterToggleBtn_Click(object sender, RoutedEventArgs e)
+    {
+        if (DataContext is not MainViewModel vm) return;
+        if (!vm.HasFilterText)
+        {
+            RxFilterToggleBtn.GetBindingExpression(ToggleButton.IsCheckedProperty)?.UpdateTarget();
+            RxFilterBox.Focus();
+        }
+    }
+
+    private void RxFilterBox_PreviewKeyDown(object sender, KeyEventArgs e)
+    {
+        if (DataContext is not MainViewModel vm) return;
+        if (e.Key is Key.Enter or Key.Return)
+        {
+            e.Handled = true;
+            vm.ApplyFilterImmediate();
+            return;
+        }
+        if (e.Key == Key.Escape)
+        {
+            e.Handled = true;
+            if (!string.IsNullOrEmpty(vm.RxFilterText))
+                vm.ClearFilter();
+            else
+                RxOutput.Focus();
+        }
+    }
+
     private void RxFilterHelpBtn_Click(object sender, RoutedEventArgs e)
     {
         if (!_rxFilterHelpGuard.TryBeginOpen(RxFilterHelpBtn))
             return;
 
-        RxFilterHelpPopup.HorizontalOffset = RxFilterHelpBtn.ActualWidth - 392;
+        RxFilterHelpPopup.HorizontalOffset = RxFilterHelpBtn.ActualWidth - 404;
         RxFilterHelpPopup.IsOpen = true;
     }
 
@@ -3627,7 +3764,10 @@ public partial class MainWindow : Window
     private void RxScroll_Changed(object sender, ScrollChangedEventArgs e)
     {
         var sv = (ScrollViewer)sender;
-        if (e.ExtentHeightChange != 0)
+        if (_rxFindMatches.Count > 0)
+            _rxFindAdorner?.ScheduleRender();
+
+        if (e.ExtentHeightChange != 0 || e.ViewportHeightChange != 0)
         {
             if (FollowLatest())
             {
@@ -3664,6 +3804,7 @@ public partial class MainWindow : Window
 
     private void JumpRxToBottom()
     {
+        _rxFindScrollVersion++;
         _rxPinnedToBottom = true;
         RxJumpBottomBtn.Visibility = Visibility.Collapsed;
         if (DataContext is MainViewModel vm && !vm.AutoScroll)
@@ -3686,29 +3827,77 @@ public partial class MainWindow : Window
         switch (r.Kind)
         {
             case RxRenderKind.Clear:
+                _rxFindScrollVersion++;
+                _rxSuppressScrollCheck = false;
                 RxOutput.BeginChange();
                 try
                 {
                     RxOutput.Document.Blocks.Clear();
-                    _rxParagraphLengths.Clear();
+                    _rxRenderedLines.Clear();
                     _rxChars = 0;
                 }
                 finally { RxOutput.EndChange(); }
+                _rxFindMatches.Clear();
+                _rxCurrentMatchIndex = -1;
+                _cachedFullBufferMatchCount = 0;
+                _rxFindAdorner?.Clear();
+                if (_rxFindOpen)
+                    UpdateRxFindCounterUi(refreshHiddenCount: true);
                 _rxPinnedToBottom = true;
                 RxJumpBottomBtn.Visibility = Visibility.Collapsed;
                 break;
 
             case RxRenderKind.Append:
+                var prevLineCount = _rxRenderedLines.Count;
+                var matchesChanged = false;
                 RxOutput.BeginChange();
                 try
                 {
                     AppendSegments(r.Segments);
-                    TrimIfNeeded();
+                    if (_rxFindOpen && !_rxCurrentSearch.IsEmpty && _rxCurrentSearch.IsValid)
+                    {
+                        for (var i = prevLineCount; i < _rxRenderedLines.Count; i++)
+                        {
+                            if (AppendMatchesForLine(_rxRenderedLines[i], _rxCurrentSearch))
+                                matchesChanged = true;
+                        }
+                        if (_rxCurrentMatchIndex < 0 && _rxFindMatches.Count > 0)
+                            _rxCurrentMatchIndex = 0;
+                    }
+                    if (TrimIfNeeded())
+                        matchesChanged = true;
                 }
                 finally { RxOutput.EndChange(); }
+
+                if (_rxFindOpen)
+                {
+                    if (matchesChanged)
+                        _rxFindAdorner?.UpdateMatches(_rxFindMatches, _rxCurrentMatchIndex);
+
+                    var refreshHidden = ShouldRefreshHiddenCountOnAppend();
+                    if (matchesChanged || refreshHidden)
+                        UpdateRxFindCounterUi(refreshHiddenCount: refreshHidden);
+                }
                 break;
 
             case RxRenderKind.Full:
+                string? anchorText = null;
+                var anchorCharStart = -1;
+                if (_rxFindOpen && _rxCurrentMatchIndex >= 0 && _rxCurrentMatchIndex < _rxFindMatches.Count)
+                {
+                    var curVisual = _rxFindMatches[_rxCurrentMatchIndex];
+                    var entry = FindRenderedEntryByLineId(curVisual.LineId);
+                    if (entry is not null)
+                    {
+                        anchorText = entry.FullText;
+                        anchorCharStart = curVisual.Spans.Count > 0 ? curVisual.Spans[0].CharStart : 0;
+                    }
+                }
+
+                var scrollAfterFull = _rxFindOpen && _rxFindScrollOnNextFull;
+                _rxFindScrollOnNextFull = false;
+                _rxFindScrollVersion++;
+
                 var wasPinned = _rxPinnedToBottom;
                 var offset = RxOutput.VerticalOffset;
                 _rxSuppressScrollCheck = true;
@@ -3718,25 +3907,39 @@ public partial class MainWindow : Window
                     try
                     {
                         RxOutput.Document.Blocks.Clear();
-                        _rxParagraphLengths.Clear();
+                        _rxRenderedLines.Clear();
                         _rxChars = 0;
                         AppendSegments(r.Segments);
                         TrimIfNeeded();
                     }
                     finally { RxOutput.EndChange(); }
 
-                    if (wasPinned && DataContext is MainViewModel { AutoScroll: true })
+                    if (!scrollAfterFull)
                     {
-                        _rxScroll?.ScrollToBottom();
-                        RxOutput.ScrollToEnd();
-                    }
-                    else
-                    {
-                        RxOutput.ScrollToVerticalOffset(offset);
+                        if (wasPinned && DataContext is MainViewModel { AutoScroll: true })
+                        {
+                            _rxScroll?.ScrollToBottom();
+                            RxOutput.ScrollToEnd();
+                        }
+                        else
+                        {
+                            RxOutput.ScrollToVerticalOffset(offset);
+                        }
                     }
                 }
                 finally { _rxSuppressScrollCheck = false; }
                 UpdateRxJumpBottomVisibility(_rxScroll);
+
+                if (_rxFindOpen)
+                {
+                    RunRxFindOnRenderedLines(scrollToCurrent: scrollAfterFull, anchorText: anchorText, anchorCharStart: anchorCharStart);
+                }
+                else if (_rxFindMatches.Count > 0)
+                {
+                    _rxFindMatches.Clear();
+                    _rxCurrentMatchIndex = -1;
+                    _rxFindAdorner?.Clear();
+                }
                 break;
         }
     }
@@ -3792,6 +3995,14 @@ public partial class MainWindow : Window
         };
         selectAllItem.Click += (_, _) => RxOutput.SelectAll();
 
+        var findItem = new MenuItem
+        {
+            Icon = MakeRxMenuIcon("IcoSearch"),
+            Header = "查找",
+            InputGestureText = "Ctrl+F",
+        };
+        findItem.Click += (_, _) => OpenRxFindBar();
+
         var toggleFmtItem = new MenuItem
         {
             Icon = MakeRxMenuIcon("IcoSwap"),
@@ -3823,6 +4034,7 @@ public partial class MainWindow : Window
 
         menu.Items.Add(copyItem);
         menu.Items.Add(selectAllItem);
+        menu.Items.Add(findItem);
         menu.Items.Add(new Separator());
         menu.Items.Add(toggleFmtItem);
         menu.Items.Add(bottomItem);
@@ -3860,16 +4072,21 @@ public partial class MainWindow : Window
         var autoBrush = ResBrush("AutoBrush", Brushes.DeepPink);
         var tintTextBrush = ResBrush("TintTextBrush", okBrush);
 
+        var filtering = vm.IsFilteringActive;
+        var filter = vm.ActiveCompiledFilter;
+        var highlightAll = filtering && vm.FilterDisplayMode == RxFilterDisplayMode.HighlightAll;
+
         foreach (var seg in segs)
         {
             if (seg.Kind is RxSegKind.FrameOk or RxSegKind.FrameErr && seg.Frame is { } frame)
             {
-                var (p, frameLen) = BuildParsedFrameParagraph(
-                    frame, seg.SubFieldSummary, vm, seg.Timestamp,
+                var lineId = _nextRxLineId++;
+                var (p, entry) = BuildParsedFrameParagraph(
+                    lineId, frame, seg.SubFieldSummary, seg.IsFilterMatch, vm, seg.Timestamp,
                     mutedBrush, okBrush, errBrush, errBgBrush, cmdBrush, tailBrush, tintTextBrush);
                 doc.Blocks.Add(p);
-                _rxParagraphLengths.Enqueue(frameLen);
-                _rxChars += frameLen;
+                _rxRenderedLines.Add(entry);
+                _rxChars += entry.CharCost;
                 continue;
             }
 
@@ -3878,22 +4095,55 @@ public partial class MainWindow : Window
 
             if (seg.Kind is RxSegKind.SystemInfo or RxSegKind.SystemError)
             {
-                var clean = text.Trim();
                 var isErr = seg.Kind == RxSegKind.SystemError;
+                var sysFg = isErr ? errBrush : mutedBrush;
                 var p = new Paragraph
                 {
                     TextAlignment = TextAlignment.Center,
                     Margin = new Thickness(16, 4, 16, 4),
                     Padding = new Thickness(10, 3, 10, 3),
                     Background = isErr ? errBgBrush : fillBrush,
-                    Foreground = isErr ? errBrush : mutedBrush,
+                    Foreground = sysFg,
                     FontSize = Math.Max(11, FontSize - 1),
                 };
-                p.Inlines.Add(new Run(clean));
+
+                if (highlightAll && seg.IsFilterMatch && !isErr)
+                {
+                    p.SetResourceReference(Block.BorderBrushProperty, "AccentBrush");
+                    p.BorderThickness = new Thickness(2.5, 0, 0, 0);
+                }
+
+                var bodyStart = Math.Clamp(seg.SystemBodyOffset, 0, text.Length);
+                var bodyLen = Math.Clamp(seg.SystemBodyLength, 0, text.Length - bodyStart);
+                if (filtering && seg.IsFilterMatch && bodyLen > 0)
+                {
+                    var body = text.Substring(bodyStart, bodyLen);
+                    var spans = filter.FindTextSpans(body, 64);
+                    if (bodyStart > 0)
+                        p.Inlines.Add(new Run(text[..bodyStart]) { Foreground = sysFg });
+                    AddHighlightedRuns(p, body, spans, sysFg);
+                    var tailPos = bodyStart + bodyLen;
+                    if (tailPos < text.Length)
+                        p.Inlines.Add(new Run(text[tailPos..]) { Foreground = sysFg });
+                }
+                else
+                {
+                    p.Inlines.Add(new Run(text) { Foreground = sysFg });
+                }
+
                 doc.Blocks.Add(p);
-                var sysLen = Math.Max(1, clean.Length + 1);
-                _rxParagraphLengths.Enqueue(sysLen);
-                _rxChars += sysLen;
+                var sysCost = Math.Max(1, text.Length + 1);
+                _rxRenderedLines.Add(new RxRenderedLineEntry(
+                    lineId: _nextRxLineId++,
+                    paragraph: p,
+                    fullText: text,
+                    charCost: sysCost,
+                    bodyCharStart: bodyStart,
+                    bodyCharLength: bodyLen,
+                    rawBytes: null,
+                    isHexBody: false,
+                    hexSegments: null));
+                _rxChars += sysCost;
                 continue;
             }
 
@@ -3901,40 +4151,237 @@ public partial class MainWindow : Window
                 ? autoBrush
                 : (seg.IsTx ? vm.TxBrush : vm.RxBrush);
 
+            // 标准分段为单行（不含 \n），仍兼容防御性拆分以保证单段落模型绝对稳健
             var start = 0;
             for (var i = 0; i <= text.Length; i++)
             {
                 if (i != text.Length && text[i] != '\n') continue;
                 if (i > start)
                 {
-                    var line = text[start..i];
+                    var line = start == 0 && i == text.Length ? text : text[start..i];
+                    var tsLen = Math.Clamp(seg.TimestampLength, 0, line.Length);
+                    var prefixLen = Math.Clamp(seg.PrefixLength, tsLen, line.Length);
+                    var body = line[prefixLen..];
+
+                    IReadOnlyList<TextSpan> bodySpans = Array.Empty<TextSpan>();
+                    var applyFilter = filtering && seg.IsFilterMatch;
+                    if (applyFilter && body.Length > 0)
+                    {
+                        if (seg.IsHexBody && seg.RawBytes is { Length: > 0 } raw)
+                        {
+                            var byteSpans = filter.FindAllMatchingByteSpans(raw, vm.CurrentTextEncodingMode);
+                            if (byteSpans.Count > 0)
+                                bodySpans = RxFilter.ProjectByteSpansToHexCharSpans(byteSpans, raw.Length, 64);
+                        }
+                        else
+                        {
+                            bodySpans = filter.FindTextSpans(body, 64);
+                        }
+                    }
+
+                    var hasLeftAccent = false;
                     var p = new Paragraph { Foreground = lineBrush };
-                    if (line.Length > 15 && line[0] == '[' && line[13] == ']')
+                    if (highlightAll && seg.IsFilterMatch)
                     {
-                        p.Inlines.Add(new Run(line[..15]) { Foreground = mutedBrush });
-                        p.Inlines.Add(new Run(line[15..]) { Foreground = lineBrush });
+                        p.SetResourceReference(TextElement.BackgroundProperty, "FilterMatchRowBgBrush");
+                        p.SetResourceReference(Block.BorderBrushProperty, "AccentBrush");
+                        p.BorderThickness = new Thickness(2.5, 0, 0, 0);
+                        hasLeftAccent = true;
                     }
-                    else
+                    else if (applyFilter && bodySpans.Count == 0 && !seg.HasFrameInlineMatch)
                     {
-                        p.Inlines.Add(new Run(line) { Foreground = lineBrush });
+                        // 跨模式回退指示：文本视图命中原始 HEX 字节或 HEX 视图跨包汉字命中时保留左侧强调竖边
+                        p.SetResourceReference(Block.BorderBrushProperty, "AccentBrush");
+                        p.BorderThickness = new Thickness(2.5, 0, 0, 0);
+                        hasLeftAccent = true;
                     }
+
+                    var baseLeftPad = hasLeftAccent ? 6.0 : 0.0;
+                    var indentTpl = seg.ContinuationIndentPrefix;
+                    if (!string.IsNullOrEmpty(indentTpl))
+                    {
+                        var indentW = MeasureContinuationIndentWidth(indentTpl);
+                        p.Padding = new Thickness(baseLeftPad + indentW, 0, 0, 0);
+                        p.Margin = new Thickness(0, 0, 0, 1.5);
+                    }
+                    else if (hasLeftAccent)
+                    {
+                        p.Padding = new Thickness(baseLeftPad, 0, 0, 0);
+                    }
+
+                    if (tsLen > 0)
+                        p.Inlines.Add(new Run(line[..tsLen]) { Foreground = mutedBrush });
+                    if (prefixLen > tsLen)
+                        p.Inlines.Add(new Run(line[tsLen..prefixLen]) { Foreground = lineBrush });
+                    AddHighlightedRuns(p, body, bodySpans, lineBrush);
+
                     doc.Blocks.Add(p);
-                    var paraLen = line.Length + 1;
-                    _rxParagraphLengths.Enqueue(paraLen);
-                    _rxChars += paraLen;
+                    var paraCost = line.Length + 1;
+                    _rxRenderedLines.Add(new RxRenderedLineEntry(
+                        lineId: _nextRxLineId++,
+                        paragraph: p,
+                        fullText: line,
+                        charCost: paraCost,
+                        bodyCharStart: prefixLen,
+                        bodyCharLength: body.Length,
+                        rawBytes: seg.RawBytes,
+                        isHexBody: seg.IsHexBody,
+                        hexSegments: null,
+                        continuationIndentPrefix: indentTpl,
+                        baseLeftPadding: baseLeftPad));
+                    _rxChars += paraCost;
                 }
                 start = i + 1;
             }
         }
     }
 
-    private static (Paragraph Para, int CharLen) BuildParsedFrameParagraph(
-        ParsedFrame frame, string? precomputedSubSummary, MainViewModel vm, DateTime ts,
-        Brush mutedBrush, Brush okBrush, Brush errBrush, Brush errBgBrush,
-        Brush cmdBrush, Brush tailBrush, Brush tintTextBrush)
+    private static readonly NumberSubstitution DefaultNumberSubstitution = new();
+
+    private double MeasureContinuationIndentWidth(string indentTemplate)
     {
+        var fontFamily = RxOutput.FontFamily;
+        var fontSize = RxOutput.FontSize;
+        var dpi = VisualTreeHelper.GetDpi(RxOutput).PixelsPerDip;
+        if (!double.IsFinite(dpi) || dpi <= 0) dpi = 1.0;
+
+        var key = (fontFamily.Source ?? string.Empty, fontSize, dpi, indentTemplate);
+        if (_continuationIndentCache.TryGetValue(key, out var cached))
+            return cached;
+
+        if (_continuationIndentCache.Count >= 32)
+            _continuationIndentCache.Clear();
+
+        var typeface = new Typeface(fontFamily, RxOutput.FontStyle, RxOutput.FontWeight, RxOutput.FontStretch);
+        var ft = new FormattedText(
+            indentTemplate,
+            System.Globalization.CultureInfo.CurrentUICulture,
+            FlowDirection.LeftToRight,
+            typeface,
+            fontSize,
+            Brushes.Black,
+            DefaultNumberSubstitution,
+            TextOptions.GetTextFormattingMode(RxOutput),
+            pixelsPerDip: dpi);
+
+        var width = ft.WidthIncludingTrailingWhitespace;
+        _continuationIndentCache[key] = width;
+        return width;
+    }
+
+    private void RefreshContinuationIndents()
+    {
+        _continuationIndentCache.Clear();
+        var updated = false;
+        for (var i = 0; i < _rxRenderedLines.Count; i++)
+        {
+            var entry = _rxRenderedLines[i];
+            if (string.IsNullOrEmpty(entry.ContinuationIndentPrefix))
+                continue;
+            var indentW = MeasureContinuationIndentWidth(entry.ContinuationIndentPrefix);
+            entry.Paragraph.Padding = new Thickness(entry.BaseLeftPadding + indentW, 0, 0, 0);
+            updated = true;
+        }
+        if (updated && _rxFindMatches.Count > 0)
+            _rxFindAdorner?.ScheduleRender();
+    }
+
+    private static void AddHighlightedRuns(
+        Paragraph p,
+        string text,
+        IReadOnlyList<TextSpan>? spans,
+        Brush foreground,
+        FontWeight? fontWeight = null)
+    {
+        if (string.IsNullOrEmpty(text))
+            return;
+
+        if (spans is null || spans.Count == 0)
+        {
+            var plain = new Run(text) { Foreground = foreground };
+            if (fontWeight.HasValue) plain.FontWeight = fontWeight.Value;
+            p.Inlines.Add(plain);
+            return;
+        }
+
+        var cursor = 0;
+        for (var i = 0; i < spans.Count; i++)
+        {
+            var sp = spans[i];
+            if (sp.Length <= 0) continue;
+            var s = Math.Clamp(sp.Start, cursor, text.Length);
+            var e = Math.Clamp(sp.Start + sp.Length, s, text.Length);
+            if (e <= s) continue;
+
+            if (s > cursor)
+            {
+                var before = new Run(text[cursor..s]) { Foreground = foreground };
+                if (fontWeight.HasValue) before.FontWeight = fontWeight.Value;
+                p.Inlines.Add(before);
+            }
+
+            var hit = new Run(text[s..e]) { Foreground = foreground };
+            if (fontWeight.HasValue) hit.FontWeight = fontWeight.Value;
+            hit.SetResourceReference(TextElement.BackgroundProperty, "FilterMatchBgBrush");
+            p.Inlines.Add(hit);
+            cursor = e;
+        }
+
+        if (cursor < text.Length)
+        {
+            var tail = new Run(text[cursor..]) { Foreground = foreground };
+            if (fontWeight.HasValue) tail.FontWeight = fontWeight.Value;
+            p.Inlines.Add(tail);
+        }
+    }
+
+    private static IReadOnlyList<TextSpan> SliceLocalSpans(
+        IReadOnlyList<TextSpan> globalSpans,
+        int segmentCharStart,
+        int segmentCharLength)
+    {
+        var segEnd = segmentCharStart + segmentCharLength;
+        List<TextSpan>? local = null;
+        for (var i = 0; i < globalSpans.Count; i++)
+        {
+            var sp = globalSpans[i];
+            var spEnd = sp.Start + sp.Length;
+            if (spEnd <= segmentCharStart) continue;
+            if (sp.Start >= segEnd) break;
+            var oStart = Math.Max(sp.Start, segmentCharStart);
+            var oEnd = Math.Min(spEnd, segEnd);
+            if (oEnd > oStart)
+            {
+                local ??= new List<TextSpan>(4);
+                local.Add(new TextSpan(oStart - segmentCharStart, oEnd - oStart));
+            }
+        }
+        return local is { Count: > 0 } ? local : Array.Empty<TextSpan>();
+    }
+
+    private static (Paragraph Para, RxRenderedLineEntry Entry) BuildParsedFrameParagraph(
+        long lineId,
+        ParsedFrame frame,
+        string? precomputedSubSummary,
+        bool isFilterMatch,
+        MainViewModel vm,
+        DateTime ts,
+        Brush mutedBrush,
+        Brush okBrush,
+        Brush errBrush,
+        Brush errBgBrush,
+        Brush cmdBrush,
+        Brush tailBrush,
+        Brush tintTextBrush)
+    {
+        var summary = frame.Ok ? (precomputedSubSummary ?? vm.GetFrameSubFieldSummary(frame)) : string.Empty;
+        var spec = MainViewModel.BuildParsedFrameDisplaySpec(frame, ts, vm.ShowTimestamp, summary);
+        var filtering = vm.IsFilteringActive;
+        var filter = vm.ActiveCompiledFilter;
+        var highlightAll = filtering && vm.FilterDisplayMode == RxFilterDisplayMode.HighlightAll;
+        var applyFilter = filtering && isFilterMatch;
+
         var p = new Paragraph();
-        var charCount = 1;
         if (!frame.Ok)
         {
             p.Background = errBgBrush;
@@ -3942,102 +4389,569 @@ public partial class MainWindow : Window
             p.BorderThickness = new Thickness(2.5, 0, 0, 0);
             p.Padding = new Thickness(6, 2, 4, 2);
         }
-
-        if (vm.ShowTimestamp)
+        else if (highlightAll && isFilterMatch)
         {
-            var stamp = ts == default ? frame.Ts : ts;
-            var tsStr = $"[{stamp:HH:mm:ss.fff}] ";
-            p.Inlines.Add(new Run(tsStr) { Foreground = mutedBrush });
-            charCount += tsStr.Length;
+            p.SetResourceReference(TextElement.BackgroundProperty, "FilterMatchRowBgBrush");
+            p.SetResourceReference(Block.BorderBrushProperty, "AccentBrush");
+            p.BorderThickness = new Thickness(2.5, 0, 0, 0);
+            p.Padding = new Thickness(6, 0, 0, 0);
         }
 
-        p.Inlines.Add(new Run(frame.Ok ? "✓ " : "✗ ")
+        if (spec.TimestampText.Length > 0)
+            p.Inlines.Add(new Run(spec.TimestampText) { Foreground = mutedBrush });
+
+        var statusBrush = frame.Ok ? okBrush : errBrush;
+        p.Inlines.Add(new Run(spec.StatusPrefix)
         {
-            Foreground = frame.Ok ? okBrush : errBrush,
-            FontWeight = FontWeights.SemiBold
+            Foreground = statusBrush,
+            FontWeight = FontWeights.SemiBold,
         });
-        charCount += 2;
 
-        var tplStr = $"[{frame.TemplateName}] ";
-        p.Inlines.Add(new Run(tplStr)
+        var anyInlineHighlight = false;
+        if (spec.TemplateText.Length > 0)
         {
-            Foreground = frame.Ok ? okBrush : errBrush,
-            FontWeight = FontWeights.SemiBold
-        });
-        charCount += tplStr.Length;
-
-        var raw = frame.Raw;
-        var cmdStart = Math.Clamp(frame.CommandOffset, 0, raw.Length);
-        var payStart = Math.Clamp(frame.PayloadOffset, cmdStart, raw.Length);
-        var payEnd = Math.Clamp(payStart + frame.PayloadLength, payStart, raw.Length);
-
-        var hasPrev = false;
-        void AddSegment(int s, int e, Brush brush, bool bold = false)
-        {
-            if (e <= s) return;
-            if (hasPrev)
+            var bracketed = spec.TemplateText[..^1];
+            if (applyFilter)
             {
-                p.Inlines.Add(new Run(" │ ") { Foreground = mutedBrush });
-                charCount += 3;
+                var tplSpans = filter.FindTextSpans(bracketed, 64);
+                if (tplSpans.Count > 0) anyInlineHighlight = true;
+                AddHighlightedRuns(p, bracketed, tplSpans, statusBrush, FontWeights.SemiBold);
+                p.Inlines.Add(new Run(" ") { Foreground = statusBrush, FontWeight = FontWeights.SemiBold });
             }
-            var hex = Hex.Encode(raw.AsSpan(s, e - s));
-            p.Inlines.Add(new Run(hex)
+            else
             {
-                Foreground = brush,
-                FontWeight = bold ? FontWeights.SemiBold : FontWeights.Normal
-            });
-            charCount += hex.Length;
-            hasPrev = true;
-        }
-
-        AddSegment(0, cmdStart, mutedBrush);
-        AddSegment(cmdStart, payStart, cmdBrush, bold: true);
-        AddSegment(payStart, payEnd, vm.RxBrush, bold: true);
-        AddSegment(payEnd, raw.Length, frame.Ok ? tailBrush : errBrush);
-
-        if (!frame.Ok && !string.IsNullOrWhiteSpace(frame.Error))
-        {
-            var errStr = $"  ← {frame.Error}";
-            p.Inlines.Add(new Run(errStr)
-            {
-                Foreground = errBrush,
-                FontWeight = FontWeights.SemiBold
-            });
-            charCount += errStr.Length;
-        }
-        else if (frame.Ok)
-        {
-            var summary = precomputedSubSummary ?? vm.GetFrameSubFieldSummary(frame);
-            if (!string.IsNullOrEmpty(summary))
-            {
-                p.Inlines.Add(new Run("  │ ") { Foreground = mutedBrush });
-                p.Inlines.Add(new Run(summary)
+                p.Inlines.Add(new Run(spec.TemplateText)
                 {
-                    Foreground = tintTextBrush,
-                    FontWeight = FontWeights.Medium
+                    Foreground = statusBrush,
+                    FontWeight = FontWeights.SemiBold,
                 });
-                charCount += 4 + summary.Length;
             }
         }
 
-        return (p, charCount);
+        IReadOnlyList<TextSpan> segCharSpans = Array.Empty<TextSpan>();
+        if (applyFilter && frame.Raw.Length > 0 && spec.HexSegments.Length > 0)
+        {
+            var byteSpans = filter.FindAllMatchingByteSpans(frame.Raw, vm.CurrentTextEncodingMode);
+            if (byteSpans.Count > 0)
+            {
+                segCharSpans = RxFilter.ProjectByteSpansToSegmentedHexCharSpans(
+                    byteSpans, frame.Raw.Length, spec.HexSegments, 64);
+                if (segCharSpans.Count > 0)
+                    anyInlineHighlight = true;
+            }
+        }
+
+        var ranges = spec.Ranges;
+        var raw = frame.Raw;
+        Span<(int Start, int End, int StyleIdx)> parts = stackalloc (int, int, int)[4];
+        parts[0] = (0, Math.Clamp(ranges.HeaderEnd, 0, raw.Length), 0);
+        parts[1] = (Math.Clamp(ranges.CmdStart, 0, raw.Length), Math.Clamp(ranges.CmdEnd, 0, raw.Length), 1);
+        parts[2] = (Math.Clamp(ranges.PayloadStart, 0, raw.Length), Math.Clamp(ranges.PayloadEnd, 0, raw.Length), 2);
+        parts[3] = (Math.Clamp(ranges.TailStart, 0, raw.Length), raw.Length, 3);
+
+        var segIdx = 0;
+        for (var i = 0; i < 4; i++)
+        {
+            var (s, e, styleIdx) = parts[i];
+            if (e <= s) continue;
+            if (segIdx > 0)
+                p.Inlines.Add(new Run(" │ ") { Foreground = mutedBrush });
+
+            var hex = Hex.Encode(raw.AsSpan(s, e - s));
+            var brush = styleIdx switch
+            {
+                0 => mutedBrush,
+                1 => cmdBrush,
+                2 => vm.RxBrush,
+                _ => frame.Ok ? tailBrush : errBrush,
+            };
+            var weight = styleIdx is 1 or 2 ? FontWeights.SemiBold : FontWeights.Normal;
+
+            if (segCharSpans.Count > 0 && segIdx < spec.HexSegments.Length)
+            {
+                var hs = spec.HexSegments[segIdx];
+                var localSpans = SliceLocalSpans(segCharSpans, hs.CharStart, hex.Length);
+                AddHighlightedRuns(p, hex, localSpans, brush, weight);
+            }
+            else
+            {
+                p.Inlines.Add(new Run(hex) { Foreground = brush, FontWeight = weight });
+            }
+            segIdx++;
+        }
+
+        if (spec.ErrorText.Length > 0)
+        {
+            p.Inlines.Add(new Run(spec.ErrorPrefix) { Foreground = errBrush, FontWeight = FontWeights.SemiBold });
+            if (applyFilter)
+            {
+                var errSpans = filter.FindTextSpans(spec.ErrorText, 64);
+                if (errSpans.Count > 0) anyInlineHighlight = true;
+                AddHighlightedRuns(p, spec.ErrorText, errSpans, errBrush, FontWeights.SemiBold);
+            }
+            else
+            {
+                p.Inlines.Add(new Run(spec.ErrorText) { Foreground = errBrush, FontWeight = FontWeights.SemiBold });
+            }
+        }
+        else if (spec.SummaryText.Length > 0)
+        {
+            p.Inlines.Add(new Run(spec.SummaryPrefix) { Foreground = mutedBrush });
+            if (applyFilter)
+            {
+                var sumSpans = filter.FindTextSpans(spec.SummaryText, 64);
+                if (sumSpans.Count > 0) anyInlineHighlight = true;
+                AddHighlightedRuns(p, spec.SummaryText, sumSpans, tintTextBrush, FontWeights.Medium);
+            }
+            else
+            {
+                p.Inlines.Add(new Run(spec.SummaryText) { Foreground = tintTextBrush, FontWeight = FontWeights.Medium });
+            }
+        }
+
+        if (applyFilter && !anyInlineHighlight && frame.Ok && !highlightAll)
+        {
+            p.SetResourceReference(Block.BorderBrushProperty, "AccentBrush");
+            p.BorderThickness = new Thickness(2.5, 0, 0, 0);
+            p.Padding = new Thickness(6, 0, 0, 0);
+        }
+
+        var entry = new RxRenderedLineEntry(
+            lineId: lineId,
+            paragraph: p,
+            fullText: spec.FullText,
+            charCost: Math.Max(1, spec.FullText.Length + 1),
+            bodyCharStart: spec.FirstHexCharStart,
+            bodyCharLength: spec.HexBodyLength,
+            rawBytes: frame.Raw,
+            isHexBody: true,
+            hexSegments: spec.HexSegments);
+        return (p, entry);
     }
 
-    private void TrimIfNeeded()
+    private bool TrimIfNeeded()
     {
-        if (_rxChars <= RxTrimThreshold) return;
+        if (_rxChars <= RxTrimThreshold) return false;
         var blocks = RxOutput.Document.Blocks;
-        while (_rxChars > RxTrimKeep && blocks.Count > 1 && blocks.FirstBlock is Block first)
+        var removedLines = 0;
+        while (_rxChars > RxTrimKeep && blocks.Count > 1 && blocks.FirstBlock is Block first && removedLines < _rxRenderedLines.Count)
         {
             blocks.Remove(first);
-            var len = _rxParagraphLengths.Count > 0 ? _rxParagraphLengths.Dequeue() : 1;
-            _rxChars = Math.Max(0, _rxChars - len);
+            _rxChars = Math.Max(0, _rxChars - _rxRenderedLines[removedLines].CharCost);
+            removedLines++;
         }
+
+        if (removedLines > 0)
+            _rxRenderedLines.RemoveRange(0, removedLines);
+
+        if (removedLines == 0 || _rxFindMatches.Count == 0)
+            return false;
+
+        var firstKeptLineId = _rxRenderedLines.Count > 0 ? _rxRenderedLines[0].LineId : long.MaxValue;
+        var pruned = 0;
+        while (pruned < _rxFindMatches.Count && _rxFindMatches[pruned].LineId < firstKeptLineId)
+            pruned++;
+
+        if (pruned == 0)
+            return false;
+
+        _rxFindMatches.RemoveRange(0, pruned);
+        if (_rxFindMatches.Count == 0)
+        {
+            _rxCurrentMatchIndex = -1;
+        }
+        else if (_rxCurrentMatchIndex >= 0)
+        {
+            _rxCurrentMatchIndex = Math.Clamp(_rxCurrentMatchIndex - pruned, 0, _rxFindMatches.Count - 1);
+        }
+        return true;
+    }
+
+    // ==================== 接收区 Ctrl+F 浮动快速查找 + Adorner 覆盖层 + 视口 40% 平滑定位 ====================
+
+    private RxRenderedLineEntry? FindRenderedEntryByLineId(long lineId)
+    {
+        int lo = 0, hi = _rxRenderedLines.Count - 1;
+        while (lo <= hi)
+        {
+            var mid = lo + ((hi - lo) >> 1);
+            var id = _rxRenderedLines[mid].LineId;
+            if (id == lineId) return _rxRenderedLines[mid];
+            if (id < lineId) lo = mid + 1;
+            else hi = mid - 1;
+        }
+        return null;
+    }
+
+    private bool AppendMatchesForLine(RxRenderedLineEntry entry, RxTextSearch search)
+    {
+        var rawSpan = entry.RawBytes is { Length: > 0 } rb ? rb.AsSpan() : ReadOnlySpan<byte>.Empty;
+        var hexSegs = entry.HexSegments is { Length: > 0 } hs ? hs.AsSpan() : ReadOnlySpan<HexRenderSegment>.Empty;
+        var found = search.FindMatchesInLine(
+            entry.FullText,
+            entry.BodyCharStart,
+            entry.BodyCharLength,
+            rawSpan,
+            entry.IsHexBody,
+            hexSegs);
+
+        if (found.Count == 0)
+            return false;
+
+        for (var i = 0; i < found.Count; i++)
+        {
+            var m = found[i];
+            var vSpans = m.VisualSpans;
+            var adornerSpans = new RxAdornerCharSpan[vSpans.Count];
+            for (var s = 0; s < vSpans.Count; s++)
+                adornerSpans[s] = new RxAdornerCharSpan(vSpans[s].Start, vSpans[s].Length);
+            _rxFindMatches.Add(new RxFindMatchVisual(entry.LineId, entry.Paragraph, adornerSpans));
+        }
+        return true;
+    }
+
+    private bool ShouldRefreshHiddenCountOnAppend()
+        => _rxFindOpen
+           && !_rxCurrentSearch.IsEmpty
+           && _rxCurrentSearch.IsValid
+           && DataContext is MainViewModel { IsFilteringActive: true, FilterDisplayMode: RxFilterDisplayMode.MatchesOnly }
+           && Environment.TickCount64 - _lastHiddenCountTick >= RxFindHiddenCountThrottleMs;
+
+    private void OpenRxFindBar()
+    {
+        var sel = RxOutput.Selection?.Text;
+        if (!string.IsNullOrEmpty(sel)
+            && sel.Length <= 200
+            && sel.IndexOfAny(['\r', '\n']) < 0)
+        {
+            _rxFindSuppressTextChanged = true;
+            try { RxFindBox.Text = sel; }
+            finally { _rxFindSuppressTextChanged = false; }
+        }
+
+        var wasClosed = !_rxFindOpen;
+        _rxFindOpen = true;
+        RxFindBar.Visibility = Visibility.Visible;
+
+        _rxFindDebounceTimer?.Stop();
+        ExecuteRxFind(scrollToCurrent: !string.IsNullOrEmpty(RxFindBox.Text));
+
+        void FocusFindBox()
+        {
+            if (!_rxFindOpen) return;
+            RxFindBox.Focus();
+            RxFindBox.SelectAll();
+        }
+
+        if (wasClosed)
+            Dispatcher.BeginInvoke(FocusFindBox, DispatcherPriority.Input);
+        else
+            FocusFindBox();
+    }
+
+    private void CloseRxFindBar(bool refocusRxOutput)
+    {
+        _rxFindDebounceTimer?.Stop();
+        _rxFindScrollVersion++;
+        _rxSuppressScrollCheck = false;
+        _rxFindOpen = false;
+        RxFindBar.Visibility = Visibility.Collapsed;
+        _rxFindMatches.Clear();
+        _rxCurrentMatchIndex = -1;
+        _cachedFullBufferMatchCount = 0;
+        _rxFindAdorner?.Clear();
+        RxFindExpandAllBtn.Visibility = Visibility.Collapsed;
+        UpdateRxJumpBottomVisibility(_rxScroll);
+        if (refocusRxOutput)
+            RxOutput.Focus();
+    }
+
+    private void ExecuteRxFind(bool scrollToCurrent)
+    {
+        if (!_rxFindOpen) return;
+
+        var query = RxFindBox.Text ?? string.Empty;
+        var options = new RxSearchOptions(
+            MatchCase: RxFindCaseBtn.IsChecked == true,
+            UseRegex: RxFindRegexBtn.IsChecked == true,
+            SmartHexBytes: true);
+
+        _rxCurrentSearch = RxTextSearch.Compile(query, options);
+        UpdateRxFindBoxValidationVisual();
+        RunRxFindOnRenderedLines(scrollToCurrent: scrollToCurrent, anchorText: null, anchorCharStart: -1);
+    }
+
+    private void UpdateRxFindBoxValidationVisual()
+    {
+        if (!_rxCurrentSearch.IsValid)
+        {
+            RxFindBox.Tag = "Invalid";
+            RxFindBox.ToolTip = _rxCurrentSearch.ErrorMessage;
+        }
+        else
+        {
+            RxFindBox.Tag = null;
+            RxFindBox.ToolTip = null;
+        }
+    }
+
+    private void RunRxFindOnRenderedLines(bool scrollToCurrent, string? anchorText, int anchorCharStart)
+    {
+        _rxFindMatches.Clear();
+        _rxCurrentMatchIndex = -1;
+
+        if (!_rxCurrentSearch.IsEmpty && _rxCurrentSearch.IsValid)
+        {
+            var matchedAnchorIdx = -1;
+            var fallbackLineAnchorIdx = -1;
+
+            for (var i = 0; i < _rxRenderedLines.Count; i++)
+            {
+                var entry = _rxRenderedLines[i];
+                var beforeCount = _rxFindMatches.Count;
+                if (!AppendMatchesForLine(entry, _rxCurrentSearch))
+                    continue;
+
+                if (anchorText is not null && matchedAnchorIdx < 0 && string.Equals(entry.FullText, anchorText, StringComparison.Ordinal))
+                {
+                    if (fallbackLineAnchorIdx < 0)
+                        fallbackLineAnchorIdx = beforeCount;
+                    for (var m = beforeCount; m < _rxFindMatches.Count; m++)
+                    {
+                        var spans = _rxFindMatches[m].Spans;
+                        if (spans.Count > 0 && spans[0].CharStart == anchorCharStart)
+                        {
+                            matchedAnchorIdx = m;
+                            break;
+                        }
+                    }
+                }
+            }
+
+            if (_rxFindMatches.Count > 0)
+                _rxCurrentMatchIndex = matchedAnchorIdx >= 0 ? matchedAnchorIdx : (fallbackLineAnchorIdx >= 0 ? fallbackLineAnchorIdx : 0);
+        }
+
+        _rxFindAdorner?.UpdateMatches(_rxFindMatches, _rxCurrentMatchIndex);
+        UpdateRxFindCounterUi(refreshHiddenCount: true);
+
+        if (scrollToCurrent && _rxCurrentMatchIndex >= 0 && _rxCurrentMatchIndex < _rxFindMatches.Count)
+            ScrollMatchIntoView(_rxFindMatches[_rxCurrentMatchIndex]);
+    }
+
+    private void UpdateRxFindCounterUi(bool refreshHiddenCount)
+    {
+        if (_rxCurrentSearch.IsEmpty)
+        {
+            RxFindCountText.Text = string.Empty;
+            RxFindCountText.SetResourceReference(TextBlock.ForegroundProperty, "MutedBrush");
+            RxFindCountText.ToolTip = null;
+            RxFindExpandAllBtn.Visibility = Visibility.Collapsed;
+            return;
+        }
+
+        if (!_rxCurrentSearch.IsValid)
+        {
+            RxFindCountText.Text = "正则错误";
+            RxFindCountText.SetResourceReference(TextBlock.ForegroundProperty, "DangerBrush");
+            RxFindCountText.ToolTip = _rxCurrentSearch.ErrorMessage;
+            RxFindExpandAllBtn.Visibility = Visibility.Collapsed;
+            return;
+        }
+
+        var total = _rxFindMatches.Count;
+        var cur = total > 0 && _rxCurrentMatchIndex >= 0 ? _rxCurrentMatchIndex + 1 : 0;
+        RxFindCountText.Text = $"{cur}/{total}";
+        RxFindCountText.ToolTip = null;
+        RxFindCountText.SetResourceReference(TextBlock.ForegroundProperty, total == 0 ? "DangerBrush" : "MutedBrush");
+
+        if (DataContext is MainViewModel vm
+            && vm.IsFilteringActive
+            && vm.FilterDisplayMode == RxFilterDisplayMode.MatchesOnly)
+        {
+            if (refreshHiddenCount)
+            {
+                _cachedFullBufferMatchCount = vm.CountSearchMatchesInAllLines(_rxCurrentSearch);
+                _lastHiddenCountTick = Environment.TickCount64;
+            }
+            if (_cachedFullBufferMatchCount > total)
+            {
+                RxFindExpandAllBtn.Content = $"全量 {_cachedFullBufferMatchCount} · 展开";
+                RxFindExpandAllBtn.Visibility = Visibility.Visible;
+            }
+            else
+            {
+                RxFindExpandAllBtn.Visibility = Visibility.Collapsed;
+            }
+        }
+        else
+        {
+            RxFindExpandAllBtn.Visibility = Visibility.Collapsed;
+        }
+    }
+
+    private void NavigateRxFindMatch(int delta)
+    {
+        if (!_rxFindOpen) return;
+
+        if (_rxFindDebounceTimer is { IsEnabled: true })
+        {
+            _rxFindDebounceTimer.Stop();
+            ExecuteRxFind(scrollToCurrent: true);
+            return;
+        }
+
+        if (_rxFindMatches.Count == 0)
+            return;
+
+        if (_rxCurrentMatchIndex < 0)
+            _rxCurrentMatchIndex = delta >= 0 ? 0 : _rxFindMatches.Count - 1;
+        else
+            _rxCurrentMatchIndex = (_rxCurrentMatchIndex + delta + _rxFindMatches.Count) % _rxFindMatches.Count;
+
+        _rxFindAdorner?.SetCurrentIndex(_rxCurrentMatchIndex);
+        UpdateRxFindCounterUi(refreshHiddenCount: false);
+        ScrollMatchIntoView(_rxFindMatches[_rxCurrentMatchIndex]);
+    }
+
+    private void ScrollMatchIntoView(RxFindMatchVisual match)
+    {
+        if (!ReferenceEquals(match.Paragraph.Parent, RxOutput.Document))
+            return;
+
+        var scrollVersion = ++_rxFindScrollVersion;
+        _rxPinnedToBottom = false;
+        UpdateRxJumpBottomVisibility(_rxScroll);
+
+        // 若目标段落已在当前布局中有效，直接一步定位至视口 ~40% 处，避免先 BringIntoView 再二次跳动
+        if (_rxScroll is { ViewportHeight: > 1.0 } sv && _rxFindAdorner is not null)
+        {
+            var existingRect = _rxFindAdorner.TryGetMatchViewportRect(match);
+            if (existingRect is { } r)
+            {
+                ApplyMatchViewportScroll(sv, r, scrollVersion);
+                return;
+            }
+        }
+
+        // 段落尚未布局（离屏较远）：先 BringIntoView 触发局部布局，再在 Loaded 阶段精确定位至 ~40% 视口处
+        _rxSuppressScrollCheck = true;
+        try
+        {
+            match.Paragraph.BringIntoView();
+        }
+        finally
+        {
+            Dispatcher.BeginInvoke(DispatcherPriority.Loaded, new Action(() =>
+            {
+                if (scrollVersion != _rxFindScrollVersion)
+                    return;
+
+                if (_rxFindOpen && _rxScroll is { ViewportHeight: > 1.0 } svLater && _rxFindAdorner is not null
+                    && ReferenceEquals(match.Paragraph.Parent, RxOutput.Document))
+                {
+                    RxOutput.UpdateLayout();
+                    var rect = _rxFindAdorner.TryGetMatchViewportRect(match);
+                    if (rect is { } rLater)
+                    {
+                        ApplyMatchViewportScroll(svLater, rLater, scrollVersion);
+                        return;
+                    }
+                }
+
+                _rxSuppressScrollCheck = false;
+                UpdateRxJumpBottomVisibility(_rxScroll);
+                _rxFindAdorner?.ScheduleRender();
+            }));
+        }
+    }
+
+    private void ApplyMatchViewportScroll(ScrollViewer sv, Rect matchViewportRect, int scrollVersion)
+    {
+        var targetY = sv.ViewportHeight * 0.40;
+        var matchCenterY = matchViewportRect.Top + matchViewportRect.Height * 0.5;
+        var delta = matchCenterY - targetY;
+
+        _rxSuppressScrollCheck = true;
+        if (Math.Abs(delta) > 2.0 && sv.ScrollableHeight > 0.5)
+        {
+            var nextOffset = Math.Clamp(sv.VerticalOffset + delta, 0.0, sv.ScrollableHeight);
+            sv.ScrollToVerticalOffset(nextOffset);
+        }
+
+        _rxFindAdorner?.ScheduleRender();
+        Dispatcher.BeginInvoke(DispatcherPriority.Background, new Action(() =>
+        {
+            if (scrollVersion != _rxFindScrollVersion) return;
+            _rxSuppressScrollCheck = false;
+            UpdateRxJumpBottomVisibility(_rxScroll);
+            _rxFindAdorner?.ScheduleRender();
+        }));
+    }
+
+    private void RxFindBox_TextChanged(object sender, TextChangedEventArgs e)
+    {
+        if (_rxFindSuppressTextChanged || !_rxFindOpen) return;
+        if (string.IsNullOrEmpty(RxFindBox.Text))
+        {
+            _rxFindDebounceTimer?.Stop();
+            ExecuteRxFind(scrollToCurrent: false);
+            return;
+        }
+        _rxFindDebounceTimer?.Stop();
+        _rxFindDebounceTimer?.Start();
+    }
+
+    private void RxFindBox_PreviewKeyDown(object sender, KeyEventArgs e)
+    {
+        var key = e.Key == Key.System ? e.SystemKey : e.Key;
+        var mods = Keyboard.Modifiers;
+
+        if (key is Key.Enter or Key.Return)
+        {
+            e.Handled = true;
+            if (_rxFindDebounceTimer is { IsEnabled: true })
+            {
+                _rxFindDebounceTimer.Stop();
+                ExecuteRxFind(scrollToCurrent: true);
+                return;
+            }
+            NavigateRxFindMatch(mods == ModifierKeys.Shift ? -1 : +1);
+            return;
+        }
+
+        if (key == Key.Escape)
+        {
+            e.Handled = true;
+            CloseRxFindBar(refocusRxOutput: true);
+        }
+    }
+
+    private void RxFindOption_Changed(object sender, RoutedEventArgs e)
+    {
+        if (!_rxFindOpen) return;
+        _rxFindDebounceTimer?.Stop();
+        ExecuteRxFind(scrollToCurrent: true);
+    }
+
+    private void RxFindPrev_Click(object sender, RoutedEventArgs e) => NavigateRxFindMatch(-1);
+
+    private void RxFindNext_Click(object sender, RoutedEventArgs e) => NavigateRxFindMatch(+1);
+
+    private void RxFindClose_Click(object sender, RoutedEventArgs e) => CloseRxFindBar(refocusRxOutput: true);
+
+    private void RxFindExpandAllBtn_Click(object sender, RoutedEventArgs e)
+    {
+        if (DataContext is not MainViewModel vm) return;
+        _rxFindScrollOnNextFull = true;
+        vm.FilterDisplayMode = RxFilterDisplayMode.HighlightAll;
     }
 
     private void AutoScroll_OnChecked(object sender, RoutedEventArgs e)
     {
         if (RxOutput is null) return;
+        _rxFindScrollVersion++;
+        _rxSuppressScrollCheck = false;
         _rxPinnedToBottom = true;
         RxJumpBottomBtn.Visibility = Visibility.Collapsed;
         ScrollRxToEnd();
@@ -4193,12 +5107,36 @@ public partial class MainWindow : Window
 
         if (activeView == AppWindowKind.Debug && DataContext is MainViewModel vm)
         {
-            // Ctrl + F：聚焦接收过滤框并全选
-            if (key == Key.F && mods == ModifierKeys.Control)
+            // Ctrl + Shift + F：聚焦接收筛选框并全选
+            if (key == Key.F && mods == (ModifierKeys.Control | ModifierKeys.Shift))
             {
                 e.Handled = true;
                 RxFilterBox.Focus();
                 RxFilterBox.SelectAll();
+                return;
+            }
+            // Ctrl + F：打开/聚焦接收区浮动快速查找条
+            if (key == Key.F && mods == ModifierKeys.Control)
+            {
+                e.Handled = true;
+                OpenRxFindBar();
+                return;
+            }
+            // F3 / Shift + F3：查找条打开期间全局跳转下一处/上一处（焦点在正文时同样生效）
+            if (_rxFindOpen && key == Key.F3 && mods is ModifierKeys.None or ModifierKeys.Shift)
+            {
+                e.Handled = true;
+                NavigateRxFindMatch(mods == ModifierKeys.Shift ? -1 : +1);
+                return;
+            }
+            // Esc：无弹层打开且焦点不在筛选输入框时，关闭浮动查找条并还焦接收区
+            if (_rxFindOpen && key == Key.Escape && mods == ModifierKeys.None
+                && !RxFilterBox.IsKeyboardFocusWithin
+                && !RxFilterHelpPopup.IsOpen && !TxHistoryPopup.IsOpen
+                && !BaudCombo.IsDropDownOpen && !RxColorPop.IsOpen)
+            {
+                e.Handled = true;
+                CloseRxFindBar(refocusRxOutput: true);
                 return;
             }
             // Ctrl + L：清空接收区

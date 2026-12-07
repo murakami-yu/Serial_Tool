@@ -67,7 +67,33 @@ public enum RxRenderKind
     Full,
 }
 
-/// <summary>接收区渲染分段（同方向原始行可合并减少着色开销；帧/应答/系统分隔行保留元信息便于精细着色）。</summary>
+/// <summary>接收区筛选展示模式。</summary>
+public enum RxFilterDisplayMode
+{
+    /// <summary>仅看匹配行（默认）。</summary>
+    MatchesOnly = 0,
+
+    /// <summary>高亮全部（保留全量上下文，对匹配行与关键字高亮）。</summary>
+    HighlightAll = 1,
+}
+
+/// <summary>协议解析帧统一显示规格（保证 ViewModel 全量查找统计与 MainWindow 富文本着色 100% 字符偏移对齐）。</summary>
+internal readonly record struct ParsedFrameDisplaySpec(
+    string FullText,
+    string TimestampText,
+    string StatusPrefix,
+    string TemplateName,
+    string TemplateText,
+    ParsedFrameByteRanges Ranges,
+    HexRenderSegment[] HexSegments,
+    int FirstHexCharStart,
+    int HexBodyLength,
+    string ErrorPrefix,
+    string ErrorText,
+    string SummaryPrefix,
+    string SummaryText);
+
+/// <summary>接收区渲染分段（保留每行精确前缀偏移、原始字节、筛选命中态与续行缩进模板，供视图精准着色与查找索引对齐）。</summary>
 public sealed record RxSeg(
     string Text,
     bool IsTx,
@@ -75,7 +101,16 @@ public sealed record RxSeg(
     ParsedFrame? Frame = null,
     DateTime Timestamp = default,
     string? Tag = null,
-    string? SubFieldSummary = null);
+    string? SubFieldSummary = null,
+    byte[]? RawBytes = null,
+    int TimestampLength = 0,
+    int PrefixLength = 0,
+    bool IsHexBody = false,
+    bool IsFilterMatch = false,
+    int SystemBodyOffset = 0,
+    int SystemBodyLength = 0,
+    string? ContinuationIndentPrefix = null,
+    bool HasFrameInlineMatch = false);
 
 public sealed record RxRender(RxRenderKind Kind, IReadOnlyList<RxSeg> Segments);
 
@@ -183,6 +218,7 @@ public partial class MainViewModel : ObservableObject, IDisposable
     private readonly StreamTextDecoder _rxTextDecoder = new();
     private CompiledRxFilter _compiledFilter = CompiledRxFilter.Compile(null);
     private int _cachedFilteredCount;
+    private int _cachedFilterSpanCount;
 
     /// <summary>窗口与面板几何持久化状态（供 MainWindow 启动恢复与关闭写回）。</summary>
     public WindowGeometryState SavedWindowGeometry { get; } = new();
@@ -249,6 +285,7 @@ public partial class MainViewModel : ObservableObject, IDisposable
     private bool _syncingColors;
     private bool _clearingFilter;
     private bool _filterAutoEnabled;
+    private bool _suppressFilterEnabledRefresh;
     private bool _applyingHistory;
     private bool _customLogPathPending;
     private string? _savedPortName;
@@ -414,7 +451,11 @@ public partial class MainViewModel : ObservableObject, IDisposable
     private int _rxTimeoutMs = 20;
 
     [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(RxTotalLines))]
     private int _rxLineCount;
+
+    /// <summary>当前接收历史缓冲总行数（等价于 <see cref="RxLineCount"/>）。</summary>
+    public int RxTotalLines => RxLineCount;
 
     [ObservableProperty]
     private string _rxLineCountText = "0 行";
@@ -422,13 +463,42 @@ public partial class MainViewModel : ObservableObject, IDisposable
     [ObservableProperty]
     private bool _hasRxLines;
 
-    /// <summary>当前过滤后的可见行数。</summary>
+    /// <summary>当前过滤后的命中行数（未启用过滤时等于总行数）。</summary>
     [ObservableProperty]
     private int _filteredRxCount;
 
-    /// <summary>存在历史数据但过滤无命中结果（用于显示「无匹配过滤结果」空态与清除按钮）。</summary>
+    /// <summary>当前筛选命中行数（未启用筛选时为 0 或总行数，启用筛选时与 <see cref="FilteredRxCount"/> 一致）。</summary>
+    [ObservableProperty]
+    private int _rxMatchedLines;
+
+    /// <summary>当前接收区实际可见行数（「仅看匹配」为命中行数，「高亮全部」或未筛选为总行数）。</summary>
+    [ObservableProperty]
+    private int _rxVisibleLines;
+
+    /// <summary>存在历史数据且「仅看匹配」筛选零命中（用于显示零命中空态与一键清除按钮）。</summary>
     [ObservableProperty]
     private bool _isFilterNoMatch;
+
+    /// <summary>当前筛选展示模式：仅看匹配行（默认）或高亮全部。</summary>
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(IsMatchesOnlyFilterMode))]
+    [NotifyPropertyChangedFor(nameof(IsHighlightAllFilterMode))]
+    private RxFilterDisplayMode _filterDisplayMode = RxFilterDisplayMode.MatchesOnly;
+
+    public bool IsMatchesOnlyFilterMode => FilterDisplayMode == RxFilterDisplayMode.MatchesOnly;
+    public bool IsHighlightAllFilterMode => FilterDisplayMode == RxFilterDisplayMode.HighlightAll;
+
+    /// <summary>当前筛选命中的行内高亮片段总数。</summary>
+    [ObservableProperty]
+    private int _filterMatchSpanCount;
+
+    /// <summary>筛选状态条中部统计文案（如 "命中 12 / 200 行 · 18 处" 或 "已暂停 · 共 200 行"）。</summary>
+    [ObservableProperty]
+    private string _filterSummaryText = string.Empty;
+
+    /// <summary>零命中空态详情文案（展示当前筛选词、识别模式与缓冲总行数）。</summary>
+    [ObservableProperty]
+    private string _filterEmptyDetailText = string.Empty;
 
     // ---------- 接收区 TX/RX 行颜色（与 Appearance.Instance.TxHex/RxHex 双向同步） ----------
 
@@ -3561,7 +3631,7 @@ public partial class MainViewModel : ObservableObject, IDisposable
         {
             ReDecodeLinesForCurrentEncoding();
             RecountFilteredLines();
-            if (!ShowHex)
+            if (!ShowHex || IsFilteringActive)
                 RxRendered?.Invoke(this, new RxRender(RxRenderKind.Full, BuildFullSegs()));
             SaveUiSettings();
             var label = RxEncodingOptions[value];
@@ -3857,6 +3927,7 @@ public partial class MainViewModel : ObservableObject, IDisposable
         _linesBytes = 0;
         _hasUndecodedLines = false;
         _cachedFilteredCount = 0;
+        _cachedFilterSpanCount = 0;
         RxCount = 0;
         TxCount = 0;
         FrameOkCount = 0;
@@ -4303,6 +4374,7 @@ public partial class MainViewModel : ObservableObject, IDisposable
         }
 
         var filtering = IsFilteringActive;
+        var hideUnmatched = filtering && FilterDisplayMode == RxFilterDisplayMode.MatchesOnly;
         var removeCount = 0;
         var pendingBytes = _linesBytes;
         while ((_lines.Count - removeCount > MaxLines || pendingBytes > MaxHistoryBytes)
@@ -4310,8 +4382,11 @@ public partial class MainViewModel : ObservableObject, IDisposable
         {
             var old = _lines[removeCount];
             pendingBytes -= old.Bytes.Length;
-            if (filtering && PassFilter(old))
-                _cachedFilteredCount--;
+            if (filtering && EvaluateFilterItem(old, out var oldSpans))
+            {
+                _cachedFilteredCount = Math.Max(0, _cachedFilteredCount - 1);
+                _cachedFilterSpanCount = Math.Max(0, _cachedFilterSpanCount - oldSpans);
+            }
             removeCount++;
         }
         if (removeCount > 0)
@@ -4340,53 +4415,63 @@ public partial class MainViewModel : ObservableObject, IDisposable
         }
         FlushAutoReplyPendingHits();
 
-        var segs = new SegBuilder();
+        var segList = new List<RxSeg>(newItems.Count);
         foreach (var item in newItems)
         {
-            var matched = !filtering || PassFilter(item);
-            if (filtering && matched)
-                _cachedFilteredCount++;
+            var sub = item.Frame is { Ok: true } okFrame ? GetFrameSubFieldSummary(okFrame) : string.Empty;
+            var isFilterMatch = false;
+            if (filtering)
+            {
+                isFilterMatch = EvaluateFilterItem(item, out var itemSpans, sub);
+                if (isFilterMatch)
+                {
+                    _cachedFilteredCount++;
+                    _cachedFilterSpanCount += itemSpans;
+                }
+            }
+
+            var visible = !hideUnmatched || isFilterMatch;
 
             if (item.Frame is { } f)
             {
-                if (logActive || matched)
+                if (logActive)
                 {
-                    var sub = f.Ok ? GetFrameSubFieldSummary(f) : string.Empty;
-                    if (logActive)
+                    var frameLine = FormatFrameLine(item.Ts, f, sub);
+                    if (!string.IsNullOrEmpty(frameLine))
                     {
-                        var frameLine = FormatFrameLine(item.Ts, f, sub);
-                        if (!string.IsNullOrEmpty(frameLine))
-                        {
-                            _logger.WriteLine(frameLine);
-                            loggedAny = true;
-                        }
+                        _logger.WriteLine(frameLine);
+                        loggedAny = true;
                     }
-                    if (matched)
-                        segs.AddFrame(item, sub);
                 }
+                if (visible)
+                    AppendItemSegments(segList, item, isFilterMatch, sub);
                 continue;
             }
 
-            if (!logActive && !matched) continue;
-
-            var line = FormatLine(item);
-            if (logActive && !string.IsNullOrEmpty(line))
+            if (logActive)
             {
-                _logger.WriteLine(line);
-                loggedAny = true;
+                var line = FormatLine(item);
+                if (!string.IsNullOrEmpty(line))
+                {
+                    _logger.WriteLine(line);
+                    loggedAny = true;
+                }
             }
-            if (matched && !string.IsNullOrEmpty(line))
-                segs.Add(line, item);
+
+            if (visible)
+                AppendItemSegments(segList, item, isFilterMatch);
         }
 
         if (loggedAny)
             _logger.Flush();
 
         if (!filtering)
+        {
             _cachedFilteredCount = _lines.Count;
+            _cachedFilterSpanCount = 0;
+        }
 
         ApplyRxLineStatsFromCache();
-        var segList = segs.ToList();
         if (segList.Count > 0)
             RxRendered?.Invoke(this, new RxRender(RxRenderKind.Append, segList));
         if (_isWaveViewActive)
@@ -4403,14 +4488,119 @@ public partial class MainViewModel : ObservableObject, IDisposable
             AutoReplies[i].FlushPendingHits();
     }
 
+    /// <summary>当前预编译接收过滤器（供视图执行行内高亮投影）。</summary>
+    public CompiledRxFilter ActiveCompiledFilter => _compiledFilter;
+
+    /// <summary>筛选是否正在生效（开关开启且过滤词非空）。</summary>
+    public bool IsFilteringActive => FilterEnabled && !_compiledFilter.IsEmpty;
+
+    /// <summary>过滤框是否含非空白筛选词（用于驱动顶部筛选状态条按需显隐）。</summary>
+    public bool HasFilterText => !string.IsNullOrWhiteSpace(RxFilterText);
+
+    /// <summary>已填写筛选词但处于暂停态。</summary>
+    public bool IsFilterPaused => HasFilterText && !FilterEnabled;
+
+    /// <summary>去除首尾空白后的当前筛选词（供状态条完整展示与 ToolTip 使用）。</summary>
+    public string FilterQueryText => _compiledFilter.NeedleText;
+
+    /// <summary>自动识别的筛选模式徽章文案（"HEX+文本" / "文本" / ""）。</summary>
+    public string FilterModeBadgeText => _compiledFilter.Mode switch
+    {
+        RxFilterMode.HexAndText => "HEX+文本",
+        RxFilterMode.TextOnly => "文本",
+        _ => string.Empty,
+    };
+
+    private void NotifyFilterStateProperties()
+    {
+        OnPropertyChanged(nameof(ActiveCompiledFilter));
+        OnPropertyChanged(nameof(IsFilteringActive));
+        OnPropertyChanged(nameof(HasFilterText));
+        OnPropertyChanged(nameof(IsFilterPaused));
+        OnPropertyChanged(nameof(FilterQueryText));
+        OnPropertyChanged(nameof(FilterModeBadgeText));
+    }
+
     partial void OnRxFilterTextChanged(string value)
     {
         _compiledFilter = CompiledRxFilter.Compile(value);
-        if (!_clearingFilter && !string.IsNullOrWhiteSpace(value) && !FilterEnabled)
+        if (!_clearingFilter)
         {
-            _filterAutoEnabled = true;
-            FilterEnabled = true;
+            if (string.IsNullOrWhiteSpace(value))
+            {
+                _filterDebounceTimer.Stop();
+                if (FilterEnabled)
+                {
+                    FilterEnabled = false;
+                }
+                else
+                {
+                    ApplyRxLineStatsFromCache();
+                }
+            }
+            else if (!FilterEnabled)
+            {
+                _filterAutoEnabled = true;
+                FilterEnabled = true;
+            }
         }
+        NotifyFilterStateProperties();
+    }
+
+    partial void OnFilterEnabledChanged(bool value)
+    {
+        if (value && _compiledFilter.IsEmpty)
+        {
+            _filterEnabled = false;
+            _suppressFilterEnabledRefresh = true;
+            NotifyFilterStateProperties();
+            return;
+        }
+        if (value && _filterAutoEnabled && FilterSummaryText.StartsWith("已暂停", StringComparison.Ordinal))
+            FilterSummaryText = string.Empty;
+        NotifyFilterStateProperties();
+    }
+
+    partial void OnFilterDisplayModeChanged(RxFilterDisplayMode value)
+    {
+        ApplyRxLineStatsFromCache();
+        if (IsFilteringActive)
+            RxRendered?.Invoke(this, new RxRender(RxRenderKind.Full, BuildFullSegs()));
+    }
+
+    [RelayCommand]
+    private void SetFilterMatchesOnly() => FilterDisplayMode = RxFilterDisplayMode.MatchesOnly;
+
+    [RelayCommand]
+    private void SetFilterHighlightAll() => FilterDisplayMode = RxFilterDisplayMode.HighlightAll;
+
+    [RelayCommand]
+    private void ToggleFilterPaused()
+    {
+        if (!HasFilterText)
+        {
+            if (FilterEnabled)
+                FilterEnabled = false;
+            return;
+        }
+        FilterEnabled = !FilterEnabled;
+    }
+
+    /// <summary>立即应用当前筛选词（供筛选框按 Enter 跳过防抖立即刷新）。</summary>
+    public void ApplyFilterImmediate()
+    {
+        if (!HasFilterText)
+        {
+            if (FilterEnabled)
+                FilterEnabled = false;
+            return;
+        }
+        if (!FilterEnabled)
+        {
+            FilterEnabled = true;
+            return;
+        }
+        ApplyFilterRefreshImmediate();
     }
 
     private void ScheduleFilterRefresh()
@@ -4431,7 +4621,7 @@ public partial class MainViewModel : ObservableObject, IDisposable
     [RelayCommand]
     public void ClearFilter()
     {
-        var wasFiltering = FilterEnabled;
+        var wasFiltering = IsFilteringActive;
         _filterDebounceTimer.Stop();
         _clearingFilter = true;
         try
@@ -4443,14 +4633,14 @@ public partial class MainViewModel : ObservableObject, IDisposable
         {
             _clearingFilter = false;
             _filterAutoEnabled = false;
+            _suppressFilterEnabledRefresh = false;
         }
+        NotifyFilterStateProperties();
         if (wasFiltering)
             ApplyFilterRefreshImmediate();
         else
             RecountFilteredLines();
     }
-
-    private bool IsFilteringActive => FilterEnabled && !_compiledFilter.IsEmpty;
 
     private void UpdateRxLineStats() => RecountFilteredLines();
 
@@ -4460,13 +4650,22 @@ public partial class MainViewModel : ObservableObject, IDisposable
         {
             EnsureLinesDecoded();
             var vis = 0;
+            var spans = 0;
             foreach (var it in _lines)
-                if (PassFilter(it)) vis++;
+            {
+                if (EvaluateFilterItem(it, out var itemSpans))
+                {
+                    vis++;
+                    spans += itemSpans;
+                }
+            }
             _cachedFilteredCount = vis;
+            _cachedFilterSpanCount = spans;
         }
         else
         {
             _cachedFilteredCount = _lines.Count;
+            _cachedFilterSpanCount = 0;
         }
         ApplyRxLineStatsFromCache();
     }
@@ -4478,78 +4677,166 @@ public partial class MainViewModel : ObservableObject, IDisposable
         HasRxLines = total > 0;
         if (IsFilteringActive)
         {
-            var vis = Math.Clamp(_cachedFilteredCount, 0, total);
-            FilteredRxCount = vis;
-            IsFilterNoMatch = total > 0 && vis == 0;
-            RxLineCountText = $"{vis} / {total} 行";
+            var matched = Math.Clamp(_cachedFilteredCount, 0, total);
+            var spanTotal = Math.Max(0, _cachedFilterSpanCount);
+            FilteredRxCount = matched;
+            RxMatchedLines = matched;
+            RxVisibleLines = FilterDisplayMode == RxFilterDisplayMode.MatchesOnly ? matched : total;
+            FilterMatchSpanCount = spanTotal;
+            IsFilterNoMatch = FilterDisplayMode == RxFilterDisplayMode.MatchesOnly && total > 0 && matched == 0;
+            RxLineCountText = $"{matched} / {total} 行";
+            FilterSummaryText = $"命中 {matched} / {total} 行 · {spanTotal} 处";
+
+            var queryDisplay = _compiledFilter.NeedleText.Length > 48
+                ? _compiledFilter.NeedleText[..48] + "…"
+                : _compiledFilter.NeedleText;
+            var modeDesc = _compiledFilter.HasHexBytes ? "HEX+文本" : "文本";
+            FilterEmptyDetailText = $"筛选词「{queryDisplay}」（{modeDesc}）在当前 {total} 行缓冲中未命中任何记录（原始缓冲与日志完整保留）";
         }
         else
         {
             FilteredRxCount = total;
+            RxMatchedLines = 0;
+            RxVisibleLines = total;
+            FilterMatchSpanCount = 0;
             IsFilterNoMatch = false;
             RxLineCountText = $"{total} 行";
+            FilterSummaryText = IsFilterPaused ? $"已暂停 · 共 {total} 行" : string.Empty;
+            FilterEmptyDetailText = string.Empty;
         }
     }
 
-    /// <summary>分段合并器：连续普通 RX/TX 行合并；帧/应答/系统分隔行保留独立语义段便于富着色。</summary>
-    private sealed class SegBuilder
+    private void AppendItemSegments(List<RxSeg> segs, RxItem item, bool isFilterMatch, string? precomputedSubSummary = null)
     {
-        private readonly List<RxSeg> _segs = new();
-        private StringBuilder? _cur;
-        private bool _curTx;
-        private RxSegKind _curKind;
-
-        public void Add(string line, RxItem item)
+        if (item.Frame is { } f)
         {
-            var kind = ResolveKind(item);
-            bool mergeable = kind is RxSegKind.Rx or RxSegKind.Tx && item.Frame is null && item.Tag is null;
+            var sub = f.Ok ? (precomputedSubSummary ?? GetFrameSubFieldSummary(f)) : string.Empty;
+            var kind = f.Ok ? RxSegKind.FrameOk : RxSegKind.FrameErr;
+            segs.Add(new RxSeg(
+                Text: string.Empty,
+                IsTx: item.IsTx,
+                Kind: kind,
+                Frame: f,
+                Timestamp: item.Ts,
+                Tag: item.Tag,
+                SubFieldSummary: sub,
+                RawBytes: f.Raw,
+                IsHexBody: true,
+                IsFilterMatch: isFilterMatch));
+            return;
+        }
 
-            if (!mergeable)
+        if (item.IsSystem)
+        {
+            var tsStr = ShowTimestamp ? $"[{item.Ts:HH:mm:ss.fff}] " : string.Empty;
+            var sysBody = item.SystemText ?? string.Empty;
+            var lead = item.IsError ? $"{tsStr}⚠ " : $"{tsStr}─── ";
+            var full = item.IsError ? $"{lead}{sysBody}" : $"{lead}{sysBody} ───";
+            segs.Add(new RxSeg(
+                Text: full,
+                IsTx: false,
+                Kind: item.IsError ? RxSegKind.SystemError : RxSegKind.SystemInfo,
+                Timestamp: item.Ts,
+                TimestampLength: tsStr.Length,
+                PrefixLength: lead.Length,
+                IsHexBody: false,
+                IsFilterMatch: isFilterMatch,
+                SystemBodyOffset: lead.Length,
+                SystemBodyLength: sysBody.Length));
+            return;
+        }
+
+        var lineKind = item.IsTx && item.Tag == "⇄ "
+            ? RxSegKind.AutoReply
+            : (item.IsTx ? RxSegKind.Tx : RxSegKind.Rx);
+
+        var tsPrefix = ShowTimestamp ? $"[{item.Ts:HH:mm:ss.fff}] " : string.Empty;
+        var dirPrefix = item.Tag ?? (item.IsTx ? "→ " : "← ");
+        var prefix = tsPrefix + dirPrefix;
+
+        if (ShowHex)
+        {
+            var hexBody = Hex.Encode(item.Bytes);
+            segs.Add(new RxSeg(
+                Text: prefix + hexBody,
+                IsTx: item.IsTx,
+                Kind: lineKind,
+                Timestamp: item.Ts,
+                Tag: item.Tag,
+                RawBytes: item.Bytes,
+                TimestampLength: tsPrefix.Length,
+                PrefixLength: prefix.Length,
+                IsHexBody: true,
+                IsFilterMatch: isFilterMatch));
+            return;
+        }
+
+        var decoded = item.DecodedText ?? TextDecode.ToDisplay(item.Bytes, CurrentTextEncodingMode, preserveNewlines: true);
+        if (decoded.Length == 0)
+            return;
+
+        var nlIdx = decoded.IndexOf('\n');
+        if (nlIdx < 0)
+        {
+            segs.Add(new RxSeg(
+                Text: prefix + decoded,
+                IsTx: item.IsTx,
+                Kind: lineKind,
+                Timestamp: item.Ts,
+                Tag: item.Tag,
+                RawBytes: item.Bytes,
+                TimestampLength: tsPrefix.Length,
+                PrefixLength: prefix.Length,
+                IsHexBody: false,
+                IsFilterMatch: isFilterMatch));
+            return;
+        }
+
+        if (nlIdx == decoded.Length - 1)
+        {
+            if (nlIdx == 0) return;
+            segs.Add(new RxSeg(
+                Text: prefix + decoded[..nlIdx],
+                IsTx: item.IsTx,
+                Kind: lineKind,
+                Timestamp: item.Ts,
+                Tag: item.Tag,
+                RawBytes: item.Bytes,
+                TimestampLength: tsPrefix.Length,
+                PrefixLength: prefix.Length,
+                IsHexBody: false,
+                IsFilterMatch: isFilterMatch));
+            return;
+        }
+
+        var hasAnySublineTextMatch = isFilterMatch && IsFilteringActive && _compiledFilter.FindTextSpans(decoded, 1).Count > 0;
+        var indentTemplate = ShowTimestamp ? "[00:00:00.000] " + dirPrefix : dirPrefix;
+        var segStart = 0;
+        var emitted = 0;
+        for (var i = 0; i <= decoded.Length; i++)
+        {
+            if (i != decoded.Length && decoded[i] != '\n') continue;
+            var len = i - segStart;
+            if (len > 0)
             {
-                Flush();
-                _segs.Add(new RxSeg(line + '\n', item.IsTx, kind, item.Frame, item.Ts, item.Tag));
-                return;
+                var subline = decoded.Substring(segStart, len);
+                var isFirst = emitted == 0;
+                segs.Add(new RxSeg(
+                    Text: isFirst ? prefix + subline : subline,
+                    IsTx: item.IsTx,
+                    Kind: lineKind,
+                    Timestamp: item.Ts,
+                    Tag: item.Tag,
+                    RawBytes: item.Bytes,
+                    TimestampLength: isFirst ? tsPrefix.Length : 0,
+                    PrefixLength: isFirst ? prefix.Length : 0,
+                    IsHexBody: false,
+                    IsFilterMatch: isFilterMatch,
+                    ContinuationIndentPrefix: isFirst ? null : indentTemplate,
+                    HasFrameInlineMatch: hasAnySublineTextMatch));
+                emitted++;
             }
-
-            if (_cur is null || _curKind != kind || _curTx != item.IsTx)
-            {
-                Flush();
-                _cur = new StringBuilder(line.Length + 1);
-                _curTx = item.IsTx;
-                _curKind = kind;
-            }
-            _cur.Append(line).Append('\n');
-        }
-
-        public void AddFrame(RxItem item, string? subFieldSummary)
-        {
-            Flush();
-            var kind = item.Frame!.Ok ? RxSegKind.FrameOk : RxSegKind.FrameErr;
-            _segs.Add(new RxSeg(string.Empty, item.IsTx, kind, item.Frame, item.Ts, item.Tag, SubFieldSummary: subFieldSummary));
-        }
-
-        public List<RxSeg> ToList()
-        {
-            Flush();
-            return _segs;
-        }
-
-        private void Flush()
-        {
-            if (_cur is null) return;
-            _segs.Add(new RxSeg(_cur.ToString(), _curTx, _curKind));
-            _cur = null;
-        }
-
-        private static RxSegKind ResolveKind(RxItem item)
-        {
-            if (item.IsSystem)
-                return item.IsError ? RxSegKind.SystemError : RxSegKind.SystemInfo;
-            if (item.Frame is { } f)
-                return f.Ok ? RxSegKind.FrameOk : RxSegKind.FrameErr;
-            if (item.IsTx && item.Tag == "⇄ ")
-                return RxSegKind.AutoReply;
-            return item.IsTx ? RxSegKind.Tx : RxSegKind.Rx;
+            segStart = i + 1;
         }
     }
 
@@ -4592,13 +4879,277 @@ public partial class MainViewModel : ObservableObject, IDisposable
         }
     }
 
-    private bool PassFilter(RxItem it)
+    private bool PassFilter(RxItem it, string? precomputedSubSummary = null)
     {
         if (!IsFilteringActive)
             return true;
         if (it.IsSystem)
-            return it.SystemText.Contains(RxFilterText.Trim(), StringComparison.OrdinalIgnoreCase);
-        return _compiledFilter.IsMatch(it.Bytes, it.DecodedText);
+            return !string.IsNullOrEmpty(it.SystemText)
+                   && it.SystemText.Contains(_compiledFilter.NeedleText, StringComparison.OrdinalIgnoreCase);
+        if (it.Frame is { } f)
+        {
+            if (_compiledFilter.IsMatch(f.Raw, CurrentTextEncodingMode))
+                return true;
+            var sub = f.Ok ? (precomputedSubSummary ?? GetFrameSubFieldSummary(f)) : null;
+            var err = f.Ok ? null : f.Error;
+            return _compiledFilter.MatchesParsedFrameMeta(f.TemplateName, sub, err);
+        }
+        return _compiledFilter.IsMatch(it.Bytes, CurrentTextEncodingMode, it.DecodedText);
+    }
+
+    private bool EvaluateFilterItem(RxItem item, out int spanCount, string? precomputedSubSummary = null)
+    {
+        spanCount = 0;
+        if (!IsFilteringActive)
+            return true;
+
+        var sub = item.Frame is { Ok: true } okFrame
+            ? (precomputedSubSummary ?? GetFrameSubFieldSummary(okFrame))
+            : null;
+        if (!PassFilter(item, sub))
+            return false;
+
+        spanCount = CountFilterMatchSpans(item, sub);
+        return true;
+    }
+
+    private int CountFilterMatchSpans(RxItem item, string? precomputedSubSummary = null)
+    {
+        if (!IsFilteringActive)
+            return 0;
+
+        if (item.IsSystem)
+            return _compiledFilter.FindTextSpans(item.SystemText, 64).Count;
+
+        if (item.Frame is { } f)
+        {
+            var count = 0;
+            var ranges = ParsedFrameByteRanges.From(f);
+            var segments = ranges.BuildHexSegments(f.Raw.Length);
+            var byteSpans = _compiledFilter.FindAllMatchingByteSpans(f.Raw, CurrentTextEncodingMode);
+            count += RxFilter.ProjectByteSpansToSegmentedHexCharSpans(byteSpans, f.Raw.Length, segments, 64).Count;
+
+            if (!string.IsNullOrEmpty(f.TemplateName))
+                count += _compiledFilter.FindTextSpans($"[{f.TemplateName}]", 64).Count;
+
+            if (!f.Ok && !string.IsNullOrWhiteSpace(f.Error))
+            {
+                count += _compiledFilter.FindTextSpans(f.Error, 64).Count;
+            }
+            else if (f.Ok)
+            {
+                var sub = precomputedSubSummary ?? GetFrameSubFieldSummary(f);
+                if (!string.IsNullOrEmpty(sub))
+                    count += _compiledFilter.FindTextSpans(sub, 64).Count;
+            }
+            return count;
+        }
+
+        if (ShowHex)
+        {
+            if (item.Bytes.Length == 0)
+                return 0;
+            var byteSpans = _compiledFilter.FindAllMatchingByteSpans(item.Bytes, CurrentTextEncodingMode);
+            return RxFilter.ProjectByteSpansToHexCharSpans(byteSpans, item.Bytes.Length, 64).Count;
+        }
+
+        var decoded = item.DecodedText ?? TextDecode.ToDisplay(item.Bytes, CurrentTextEncodingMode, preserveNewlines: true);
+        if (decoded.Length == 0)
+            return 0;
+
+        var nlIdx = decoded.IndexOf('\n');
+        if (nlIdx < 0)
+            return _compiledFilter.FindTextSpans(decoded, 64).Count;
+        if (nlIdx == decoded.Length - 1)
+            return nlIdx == 0 ? 0 : _compiledFilter.FindTextSpans(decoded[..nlIdx], 64).Count;
+
+        var total = 0;
+        var segStart = 0;
+        for (var i = 0; i <= decoded.Length; i++)
+        {
+            if (i != decoded.Length && decoded[i] != '\n') continue;
+            var len = i - segStart;
+            if (len > 0)
+                total += _compiledFilter.FindTextSpans(decoded.Substring(segStart, len), 64).Count;
+            segStart = i + 1;
+        }
+        return total;
+    }
+
+    /// <summary>统计全量历史缓冲中所有行的查找命中总数（格式与接收区渲染 100% 一致，供 Ctrl+F 提示被筛选隐藏的命中数）。</summary>
+    public int CountSearchMatchesInAllLines(RxTextSearch search)
+    {
+        ArgumentNullException.ThrowIfNull(search);
+        if (search.IsEmpty || !search.IsValid || _lines.Count == 0)
+            return 0;
+        if (!ShowHex)
+            EnsureLinesDecoded();
+
+        var total = 0;
+        for (var i = 0; i < _lines.Count; i++)
+            total += CountSearchMatchesInItem(_lines[i], search);
+        return total;
+    }
+
+    /// <summary>仅在「仅看匹配」筛选生效时，统计被筛选隐藏行中的查找命中数。</summary>
+    public int CountHiddenSearchMatches(RxTextSearch search)
+    {
+        ArgumentNullException.ThrowIfNull(search);
+        if (search.IsEmpty || !search.IsValid || !IsFilteringActive || FilterDisplayMode != RxFilterDisplayMode.MatchesOnly)
+            return 0;
+        if (!ShowHex)
+            EnsureLinesDecoded();
+
+        var hidden = 0;
+        for (var i = 0; i < _lines.Count; i++)
+        {
+            var item = _lines[i];
+            if (!PassFilter(item))
+                hidden += CountSearchMatchesInItem(item, search);
+        }
+        return hidden;
+    }
+
+    private int CountSearchMatchesInItem(RxItem item, RxTextSearch search)
+    {
+        const int maxPerLine = 512;
+
+        if (item.Frame is { } f)
+        {
+            var sub = f.Ok ? GetFrameSubFieldSummary(f) : string.Empty;
+            var spec = BuildParsedFrameDisplaySpec(f, item.Ts, ShowTimestamp, sub);
+            var c = search.CountMatchesInLine(
+                spec.FullText,
+                spec.FirstHexCharStart,
+                spec.HexBodyLength,
+                f.Raw,
+                isHexBody: true,
+                spec.HexSegments);
+            return Math.Min(c, maxPerLine);
+        }
+
+        if (item.IsSystem)
+        {
+            var tsStr = ShowTimestamp ? $"[{item.Ts:HH:mm:ss.fff}] " : string.Empty;
+            var sysBody = item.SystemText ?? string.Empty;
+            var lead = item.IsError ? $"{tsStr}⚠ " : $"{tsStr}─── ";
+            var full = item.IsError ? $"{lead}{sysBody}" : $"{lead}{sysBody} ───";
+            var c = search.CountMatchesInLine(full, lead.Length, sysBody.Length, ReadOnlySpan<byte>.Empty, isHexBody: false);
+            return Math.Min(c, maxPerLine);
+        }
+
+        var tsPrefix = ShowTimestamp ? $"[{item.Ts:HH:mm:ss.fff}] " : string.Empty;
+        var dirPrefix = item.Tag ?? (item.IsTx ? "→ " : "← ");
+        var prefix = tsPrefix + dirPrefix;
+
+        if (ShowHex)
+        {
+            var hexBody = Hex.Encode(item.Bytes);
+            var full = prefix + hexBody;
+            var c = search.CountMatchesInLine(full, prefix.Length, hexBody.Length, item.Bytes, isHexBody: true);
+            return Math.Min(c, maxPerLine);
+        }
+
+        var decoded = item.DecodedText ?? TextDecode.ToDisplay(item.Bytes, CurrentTextEncodingMode, preserveNewlines: true);
+        if (decoded.Length == 0)
+            return 0;
+
+        var nlIdx = decoded.IndexOf('\n');
+        if (nlIdx < 0)
+        {
+            var full = prefix + decoded;
+            return Math.Min(search.CountMatchesInLine(full, prefix.Length, decoded.Length, ReadOnlySpan<byte>.Empty, isHexBody: false), maxPerLine);
+        }
+
+        if (nlIdx == decoded.Length - 1)
+        {
+            if (nlIdx == 0) return 0;
+            var sub = decoded[..nlIdx];
+            var full = prefix + sub;
+            return Math.Min(search.CountMatchesInLine(full, prefix.Length, sub.Length, ReadOnlySpan<byte>.Empty, isHexBody: false), maxPerLine);
+        }
+
+        var total = 0;
+        var segStart = 0;
+        var emitted = 0;
+        for (var i = 0; i <= decoded.Length; i++)
+        {
+            if (i != decoded.Length && decoded[i] != '\n') continue;
+            var len = i - segStart;
+            if (len > 0)
+            {
+                var sub = decoded.Substring(segStart, len);
+                var isFirst = emitted == 0;
+                var full = isFirst ? prefix + sub : sub;
+                var bodyStart = isFirst ? prefix.Length : 0;
+                total += Math.Min(search.CountMatchesInLine(full, bodyStart, sub.Length, ReadOnlySpan<byte>.Empty, isHexBody: false), maxPerLine);
+                emitted++;
+            }
+            segStart = i + 1;
+        }
+        return total;
+    }
+
+    internal static ParsedFrameDisplaySpec BuildParsedFrameDisplaySpec(
+        ParsedFrame frame,
+        DateTime ts,
+        bool showTimestamp,
+        string? subFieldSummary)
+    {
+        var stamp = ts == default ? frame.Ts : ts;
+        var tsText = showTimestamp ? $"[{stamp:HH:mm:ss.fff}] " : string.Empty;
+        var statusPrefix = frame.Ok ? "✓ " : "✗ ";
+        var tplName = frame.TemplateName ?? string.Empty;
+        var tplText = tplName.Length > 0 ? $"[{tplName}] " : string.Empty;
+
+        var firstHexStart = tsText.Length + statusPrefix.Length + tplText.Length;
+        var ranges = ParsedFrameByteRanges.From(frame);
+        var hexSegments = ranges.BuildHexSegments(frame.Raw.Length, firstSegmentCharStart: firstHexStart, separatorCharLength: 3);
+
+        var sb = new StringBuilder(64 + frame.Raw.Length * 3);
+        sb.Append(tsText).Append(statusPrefix).Append(tplText);
+
+        var hexBodyStart = sb.Length;
+        for (var i = 0; i < hexSegments.Length; i++)
+        {
+            if (i > 0) sb.Append(" │ ");
+            var seg = hexSegments[i];
+            sb.Append(Hex.Encode(frame.Raw.AsSpan(seg.ByteStart, seg.ByteEnd - seg.ByteStart)));
+        }
+        var hexBodyLen = sb.Length - hexBodyStart;
+
+        var errPrefix = string.Empty;
+        var errText = string.Empty;
+        var sumPrefix = string.Empty;
+        var sumText = string.Empty;
+
+        if (!frame.Ok && !string.IsNullOrWhiteSpace(frame.Error))
+        {
+            errPrefix = "  ← ";
+            errText = frame.Error;
+            sb.Append(errPrefix).Append(errText);
+        }
+        else if (frame.Ok && !string.IsNullOrEmpty(subFieldSummary))
+        {
+            sumPrefix = "  │ ";
+            sumText = subFieldSummary;
+            sb.Append(sumPrefix).Append(sumText);
+        }
+
+        return new ParsedFrameDisplaySpec(
+            FullText: sb.ToString(),
+            TimestampText: tsText,
+            StatusPrefix: statusPrefix,
+            TemplateName: tplName,
+            TemplateText: tplText,
+            Ranges: ranges,
+            HexSegments: hexSegments,
+            FirstHexCharStart: firstHexStart,
+            HexBodyLength: hexBodyLen,
+            ErrorPrefix: errPrefix,
+            ErrorText: errText,
+            SummaryPrefix: sumPrefix,
+            SummaryText: sumText);
     }
 
     // ---------- 自动应答调度 ----------
@@ -4835,6 +5386,7 @@ public partial class MainViewModel : ObservableObject, IDisposable
             return nlIdx == 0 ? string.Empty : prefix + decoded[..nlIdx];
 
         var sbLines = new StringBuilder(decoded.Length + prefix.Length * 2);
+        var indentSpaces = new string(' ', prefix.Length);
         var segStart = 0;
         var emitted = 0;
         for (var i = 0; i <= decoded.Length; i++)
@@ -4844,7 +5396,7 @@ public partial class MainViewModel : ObservableObject, IDisposable
             if (len > 0)
             {
                 if (emitted > 0) sbLines.Append('\n');
-                sbLines.Append(prefix);
+                sbLines.Append(emitted == 0 ? prefix : indentSpaces);
                 sbLines.Append(decoded, segStart, len);
                 emitted++;
             }
@@ -4862,14 +5414,15 @@ public partial class MainViewModel : ObservableObject, IDisposable
         if (f.TemplateName.Length > 0)
             sb.Append('[').Append(f.TemplateName).Append("] ");
 
-        var headLen = f.CommandOffset >= 0 ? f.CommandOffset : f.PayloadOffset;
-        sb.Append(Hex.Encode(f.Raw.AsSpan(0, headLen)));
-        if (f.CommandOffset >= 0)
-            sb.Append(" |").Append(Hex.Encode(f.Raw.AsSpan(f.CommandOffset, f.PayloadOffset - f.CommandOffset))).Append('|');
-        sb.Append(' ').Append(Hex.Encode(f.Raw.AsSpan(f.PayloadOffset, f.PayloadLength)));
-        var tail = Hex.Encode(f.Raw.AsSpan(f.PayloadOffset + f.PayloadLength));
-        if (tail.Length > 0)
-            sb.Append(" | ").Append(tail);
+        var ranges = ParsedFrameByteRanges.From(f);
+        if (ranges.HeaderEnd > 0)
+            sb.Append(Hex.Encode(f.Raw.AsSpan(0, ranges.HeaderEnd)));
+        if (ranges.CmdEnd > ranges.CmdStart)
+            sb.Append(" |").Append(Hex.Encode(f.Raw.AsSpan(ranges.CmdStart, ranges.CmdEnd - ranges.CmdStart))).Append('|');
+        if (ranges.PayloadEnd > ranges.PayloadStart)
+            sb.Append(' ').Append(Hex.Encode(f.Raw.AsSpan(ranges.PayloadStart, ranges.PayloadEnd - ranges.PayloadStart)));
+        if (ranges.TailStart < f.Raw.Length)
+            sb.Append(" | ").Append(Hex.Encode(f.Raw.AsSpan(ranges.TailStart)));
         if (!f.Ok)
         {
             sb.Append("   ← ").Append(f.Error);
@@ -4888,21 +5441,17 @@ public partial class MainViewModel : ObservableObject, IDisposable
         if (!ShowHex || IsFilteringActive)
             EnsureLinesDecoded();
 
-        var segs = new SegBuilder();
+        var filtering = IsFilteringActive;
+        var hideUnmatched = filtering && FilterDisplayMode == RxFilterDisplayMode.MatchesOnly;
+        var segs = new List<RxSeg>(_lines.Count);
         foreach (var item in _lines)
         {
-            if (!PassFilter(item)) continue;
-            if (item.Frame is { } f)
-            {
-                var sub = f.Ok ? GetFrameSubFieldSummary(f) : string.Empty;
-                segs.AddFrame(item, sub);
-                continue;
-            }
-            var line = FormatLine(item);
-            if (!string.IsNullOrEmpty(line))
-                segs.Add(line, item);
+            var sub = item.Frame is { Ok: true } okFrame ? GetFrameSubFieldSummary(okFrame) : string.Empty;
+            var matched = filtering && PassFilter(item, sub);
+            if (hideUnmatched && !matched) continue;
+            AppendItemSegments(segs, item, matched, sub);
         }
-        return segs.ToList();
+        return segs;
     }
 
     private void OnBackendError(object? sender, string msg)
@@ -4998,11 +5547,20 @@ public partial class MainViewModel : ObservableObject, IDisposable
                     ScheduleFilterRefresh();
                     break;
                 }
-                if (!FilterEnabled) break;
+                if (!FilterEnabled)
+                {
+                    ApplyRxLineStatsFromCache();
+                    break;
+                }
                 ScheduleFilterRefresh();
                 break;
             case nameof(FilterEnabled):
                 if (_clearingFilter) break;
+                if (_suppressFilterEnabledRefresh)
+                {
+                    _suppressFilterEnabledRefresh = false;
+                    break;
+                }
                 if (_filterAutoEnabled)
                     ScheduleFilterRefresh();
                 else

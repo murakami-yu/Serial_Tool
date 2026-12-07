@@ -73,17 +73,31 @@ public sealed class TerminalSession : IDisposable
     // ---------- 时间戳（RTT-T「时间戳」同款）：每行行首注入 [HH:mm:ss.fff]，用户开关 ----------
 
     private volatile bool _timestamps;
-    private bool _tsNeedPrefix = true; // 行首状态（读线程独占写；会话首行即注入）
+    private volatile bool _tsNeedPrefix = true; // 行首状态（跨读线程/UI 线程安全可见；会话首行即注入）
 
     /// <summary>时间戳开关：开启后每行行首注入 [HH:mm:ss.fff]（显示/日志/导出一致）。</summary>
     public bool TimestampsEnabled
     {
         get => _timestamps;
-        set
+        set => _timestamps = value;
+    }
+
+    /// <summary>标记终端已归位新行首（分帧换行、清屏或连接/断开后调用），确保下一行立即注入时间戳。</summary>
+    internal void NotifyLineBreak() => _tsNeedPrefix = true;
+
+    /// <summary>主连接字节流入口（由 MainViewModel.RawRxTap 旁路串行调用）：
+    /// 全屏 TUI 备用缓冲下原样透传避免破坏界面；常规缓冲按时间戳开关在行首注入 [HH:mm:ss.fff] 后入队渲染。</summary>
+    internal void FeedMainBytes(byte[] bytes)
+    {
+        if (bytes.Length == 0) return;
+        if (View.IsAltBuffer)
         {
-            _timestamps = value;
-            if (value) _tsNeedPrefix = true; // 开启后下一行即生效
+            _tsNeedPrefix = true;
+            View.EnqueueBytes(bytes);
+            return;
         }
+        var transformed = TransformPacket(bytes);
+        View.EnqueueBytes(transformed);
     }
 
     /// <summary>读线程回调：接收字节流的会话级转换（当前仅时间戳注入）。
@@ -91,13 +105,25 @@ public sealed class TerminalSession : IDisposable
     /// 不触碰行内 ANSI 转义与多字节 UTF-8 序列。</summary>
     internal byte[] Transform(ReadOnlySpan<byte> data)
     {
-        if (!_timestamps || data.IsEmpty) return data.ToArray();
+        if (data.IsEmpty) return Array.Empty<byte>();
+        if (!_timestamps)
+        {
+            _tsNeedPrefix = data[^1] is (byte)'\n' or (byte)'\r';
+            return data.ToArray();
+        }
         return InjectTimestamps(data);
     }
 
     private byte[] TransformPacket(byte[] packet)
     {
-        if (!_timestamps || packet.Length == 0) return packet;
+        if (packet.Length == 0) return packet;
+        if (!_timestamps)
+        {
+            // 关闭期间以 O(1) 跟踪行尾状态：半行途中开启时不打断当前行，而在下一新行首干净注入；
+            // 已处行首或经历分帧换行/清屏时，开启后下一包立即生效。
+            _tsNeedPrefix = packet[^1] is (byte)'\n' or (byte)'\r';
+            return packet;
+        }
         if (!_tsNeedPrefix && packet.AsSpan().IndexOfAny((byte)'\n', (byte)'\r') < 0)
             return packet;
         return InjectTimestamps(packet);
@@ -107,10 +133,11 @@ public sealed class TerminalSession : IDisposable
     {
         Span<byte> prefix = stackalloc byte[15];
         var prefixBuilt = false;
+        var needPrefix = _tsNeedPrefix;
         var result = new List<byte>(data.Length + 32);
         foreach (var b in data)
         {
-            if (_tsNeedPrefix && b != (byte)'\n' && b != (byte)'\r')
+            if (needPrefix && b != (byte)'\n' && b != (byte)'\r')
             {
                 if (!prefixBuilt)
                 {
@@ -119,11 +146,12 @@ public sealed class TerminalSession : IDisposable
                 }
                 for (var i = 0; i < prefix.Length; i++)
                     result.Add(prefix[i]);
-                _tsNeedPrefix = false;
+                needPrefix = false;
             }
             result.Add(b);
-            if (b == (byte)'\n' || b == (byte)'\r') _tsNeedPrefix = true; // \r\n 只注入一次（\n 到达时仍处行首守卫）
+            if (b == (byte)'\n' || b == (byte)'\r') needPrefix = true; // \r\n 只注入一次（\n 到达时仍处行首守卫）
         }
+        _tsNeedPrefix = needPrefix;
         return result.ToArray();
     }
 
@@ -339,6 +367,7 @@ public sealed class TerminalSession : IDisposable
 
         _backend = backend;
         _isDisconnected = false;
+        _tsNeedPrefix = true;
         Interlocked.Exchange(ref _disconnectedNotified, 0);
         Interlocked.Exchange(ref _backendDisposed, 0);
         Status = "";
@@ -346,7 +375,16 @@ public sealed class TerminalSession : IDisposable
         EventHandler<TimedData> dataHandler = (_, e) =>
         {
             if (!ReferenceEquals(_backend, backend)) return;
-            var t = TransformPacket(e.Bytes);
+            byte[] t;
+            if (View.IsAltBuffer)
+            {
+                _tsNeedPrefix = true;
+                t = e.Bytes;
+            }
+            else
+            {
+                t = TransformPacket(e.Bytes);
+            }
             LogBytes(t);
             View.EnqueueBytes(t);
         };
@@ -429,6 +467,7 @@ public sealed class TerminalSession : IDisposable
 
         // 终端视口末尾注入柔和提示行（ANSI 90 = 主题 TermMuted，兼容深浅色与高对比）
         View.EnqueueBytes(Encoding.UTF8.GetBytes($"\r\n\x1b[90m── [{displayLine}] ──\x1b[0m\r\n"));
+        _tsNeedPrefix = true;
 
         if (isInfo)
             Services.AppLog.Info($"{logPrefix}（{Title}）：{cleanMsg}");
