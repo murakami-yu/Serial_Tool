@@ -68,6 +68,9 @@ public sealed record ReleaseCandidate
 
 public static class GitHubReleaseParser
 {
+    /// <summary>官方单文件发布包固定资产名（v1.7.1 起统一为无版本号固定名，避免 GitHub Releases 空格转点并保住原位覆盖/快捷方式）。</summary>
+    public const string DefaultReleaseAssetName = "SerialTool.exe";
+
     private static readonly JsonSerializerOptions JsonOpts = new()
     {
         PropertyNameCaseInsensitive = true,
@@ -269,13 +272,8 @@ public static class GitHubReleaseParser
         if (string.IsNullOrEmpty(rawTag) || !AppSemVer.TryParse(rawTag, out var ver) || ver.IsPrerelease)
             return false;
 
-        var archToken = osArch switch
-        {
-            Architecture.X86 => "win-x86",
-            _ => "win-x64", // 本仓库标准产物均为 win-x64，ARM64 亦兼容运行 win-x64
-        };
-        var pkgLabel = rawTag.StartsWith('v') || rawTag.StartsWith('V') ? rawTag[1..] : rawTag;
-        var assetName = $"SerialTool_v{pkgLabel}_{archToken}.exe";
+        _ = osArch; // 本仓库当前标准产物统一为 win-x64 固定包名（ARM64 亦兼容运行）
+        const string assetName = DefaultReleaseAssetName;
         var escapedTag = Uri.EscapeDataString(rawTag);
 
         candidate = new ReleaseCandidate

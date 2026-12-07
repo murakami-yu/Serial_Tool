@@ -1033,6 +1033,7 @@
 
                                                     <TextBlock Text="波特率" Style="{StaticResource CardFieldLabel}"/>
                                                     <ctl:InlineBaudComboBox x:Name="BaudCombo"
+                                                                            AutomationProperties.Name="波特率"
                                                                             BaudValue="{Binding BaudRate, Mode=TwoWay}"
                                                                             BaudText="{Binding BaudText, Mode=TwoWay}"
                                                                             Margin="0,0,0,8"/>

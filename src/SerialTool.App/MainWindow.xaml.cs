@@ -355,6 +355,7 @@ public partial class MainWindow : Window
                 _wndHwndSource.RemoveHook(WndProcHook);
                 _wndHwndSource = null;
             }
+            BaudCombo.CloseDropDown();
             TxHistoryPopup.IsOpen = false;
             RxFilterHelpPopup.IsOpen = false;
             StopToolsResizeLoop(finalize: false);
@@ -816,6 +817,7 @@ public partial class MainWindow : Window
 
         if (view != AppWindowKind.Debug)
         {
+            BaudCombo.CloseDropDown();
             RxColorPop.Close();
             TxHistoryPopup.IsOpen = false;
             RxFilterHelpPopup.IsOpen = false;
@@ -1846,6 +1848,7 @@ public partial class MainWindow : Window
 
     private void ApplySidebarCollapsedStateImmediate()
     {
+        BaudCombo.CloseDropDown();
         RxColorPop.Close();
         ClearCardDragGhost(resetTransforms: true);
         var collapsed = DataContext is MainViewModel { SidebarCollapsed: true };
@@ -1902,6 +1905,7 @@ public partial class MainWindow : Window
         if (_sidebarCollapsedState == collapsed && !_isAnimatingSidebar)
             return;
 
+        BaudCombo.CloseDropDown();
         RxColorPop.Close();
         ClearCardDragGhost(resetTransforms: true);
 
@@ -2521,7 +2525,10 @@ public partial class MainWindow : Window
 
     private void SidebarScroll_ScrollChanged(object sender, ScrollChangedEventArgs e)
     {
-        if (RxColorPop.IsOpen && Math.Abs(e.VerticalChange) > 0.5)
+        if (Math.Abs(e.VerticalChange) <= 0.5) return;
+        if (BaudCombo.IsDropDownOpen)
+            BaudCombo.CloseDropDown();
+        if (RxColorPop.IsOpen)
             RxColorPop.Close();
     }
 

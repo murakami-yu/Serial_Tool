@@ -205,7 +205,8 @@ public partial class MainViewModel : ObservableObject, IDisposable
         public double[] AltYs = Array.Empty<double>();
     }
 
-    private readonly SerialBackend _serialBackend = new();
+    private readonly ISerialBackend _serialBackend;
+    private readonly bool _disablePersistence;
     private readonly TcpBackend _tcpBackend = new();
     private readonly SshBackend _sshBackend = new();
 
@@ -784,8 +785,12 @@ public partial class MainViewModel : ObservableObject, IDisposable
 
     private readonly List<(DateTime Due, byte[] Bytes, string Label)> _pendingReplies = new();
 
-    public MainViewModel()
+    public MainViewModel() : this(new SerialBackend(), disablePersistence: false) { }
+
+    internal MainViewModel(ISerialBackend serialBackend, bool disablePersistence = false)
     {
+        _serialBackend = serialBackend ?? throw new ArgumentNullException(nameof(serialBackend));
+        _disablePersistence = disablePersistence;
         _serialBackend.DataReceived += OnDataReceived;
         _serialBackend.ErrorOccurred += OnBackendError;
         _tcpBackend.DataReceived += OnDataReceived;
@@ -842,10 +847,13 @@ public partial class MainViewModel : ObservableObject, IDisposable
         Templates.CollectionChanged += (_, _) => SyncTemplateNameOptions();
         AutoReplies.CollectionChanged += (_, _) => OnPropertyChanged(nameof(HasAutoReplies));
 
-        try { Directory.CreateDirectory(System.IO.Path.GetDirectoryName(LogFilePath)!); }
-        catch { /* 目录创建失败时打开按钮会提示 */ }
+        if (!_disablePersistence)
+        {
+            try { Directory.CreateDirectory(System.IO.Path.GetDirectoryName(LogFilePath)!); }
+            catch { /* 目录创建失败时打开按钮会提示 */ }
 
-        LoadUiSettings();
+            LoadUiSettings();
+        }
 
         // 外观单例变化：同步 TX/RX 配色、刷新接收区帧色并按批次/实时预览合并持久化
         Services.Appearance.Instance.PropertyChanged += OnAppearancePropertyChanged;
@@ -856,11 +864,14 @@ public partial class MainViewModel : ObservableObject, IDisposable
         UpdateWaveBaudHint();
         UpdateTxValidation();
         UpdateRxLineStats();
-        LoadTemplates();
-        _ = LoadPortsAsync();
-        LoadFrames();
-        LoadPlots();
-        LoadReplies();
+        if (!_disablePersistence)
+        {
+            LoadTemplates();
+            _ = LoadPortsAsync();
+            LoadFrames();
+            LoadPlots();
+            LoadReplies();
+        }
         UpdateFlushTimerInterval();
         UpdateBackgroundActivitySummary();
         UpdateMainLinkBadgeText();
@@ -3402,7 +3413,7 @@ public partial class MainViewModel : ObservableObject, IDisposable
 
     private void SaveUiSettings()
     {
-        if (_loadingSettings) return;
+        if (_loadingSettings || _disablePersistence) return;
         try
         {
             ConfigStorage.ScheduleWriteJson(UiSettingsPath, () =>
@@ -3728,7 +3739,6 @@ public partial class MainViewModel : ObservableObject, IDisposable
 
         OnPropertyChanged(nameof(SelectedBaud));
         UpdateWaveBaudHint();
-        SaveUiSettings();
 
         if (!_loadingSettings && !_suppressHotSwitch && IsPortOpen && IsSerial && oldBaud != baud)
         {
@@ -3749,6 +3759,8 @@ public partial class MainViewModel : ObservableObject, IDisposable
                 }
             });
         }
+
+        SaveUiSettings();
         return true;
     }
 
@@ -3773,7 +3785,6 @@ public partial class MainViewModel : ObservableObject, IDisposable
 
         OnPropertyChanged(nameof(SelectedBaud));
         UpdateWaveBaudHint();
-        SaveUiSettings();
 
         if (!_loadingSettings && !_suppressHotSwitch && IsPortOpen && IsSerial && oldValue != newValue)
         {
@@ -3791,6 +3802,8 @@ public partial class MainViewModel : ObservableObject, IDisposable
                 UpdateWaveBaudHint();
             });
         }
+
+        SaveUiSettings();
     }
 
     partial void OnBaudTextChanged(string value)

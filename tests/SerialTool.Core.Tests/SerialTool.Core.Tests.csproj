@@ -1,8 +1,9 @@
 ﻿<Project Sdk="Microsoft.NET.Sdk">
 
   <PropertyGroup>
-    <!-- 对齐 App/Backends（net10.0-windows）：引用 Backends（known_hosts 等 SSH 纯逻辑单测） -->
+    <!-- 对齐 App/Backends（net10.0-windows）：支持 WPF 控件、MainViewModel 与 Backends 回归单测 -->
     <TargetFramework>net10.0-windows</TargetFramework>
+    <UseWPF>true</UseWPF>
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
     <IsPackable>false</IsPackable>
@@ -22,7 +23,7 @@
   <ItemGroup>
     <ProjectReference Include="..\..\src\SerialTool.Core\SerialTool.Core.csproj" />
     <ProjectReference Include="..\..\src\SerialTool.Backends\SerialTool.Backends.csproj" />
-    <Compile Include="..\..\src\SerialTool.App\Services\ConPtySession.cs" Link="ConPtySession.cs" />
+    <ProjectReference Include="..\..\src\SerialTool.App\SerialTool.App.csproj" />
   </ItemGroup>
 
 </Project>

@@ -627,6 +627,7 @@
                                                VerticalAlignment="Center"
                                                Margin="0,0,6,0"/>
                                     <ctl:InlineBaudComboBox x:Name="WaveBaudBox"
+                                                            AutomationProperties.Name="解码波特率"
                                                             BaudValue="{Binding WaveDecodeBaud, Mode=TwoWay}"
                                                             Width="112"
                                                             VerticalAlignment="Center"

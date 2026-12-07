@@ -36,6 +36,15 @@ public interface ISerialBackend : IBusBackend
 
     /// <summary>原子热切换端口：先开新口，成功后再接管并关闭旧口；失败保持原连接不受影响。</summary>
     void SwitchPort(SerialPortConfig cfg);
+
+    /// <summary>RTS 输出电平。</summary>
+    bool RtsEnabled { get; set; }
+
+    /// <summary>DTR 输出电平。</summary>
+    bool DtrEnabled { get; set; }
+
+    /// <summary>输入引脚状态（CTS / DSR）。</summary>
+    (bool Cts, bool Dsr) Signals { get; }
 }
 
 /// <summary>
@@ -155,13 +164,15 @@ public sealed partial class SerialBackend : ISerialBackend
             var oldData = p.DataBits;
             var oldParity = p.Parity;
             var oldStop = p.StopBits;
+            var nextParity = MapParity(parity);
+            var nextStop = MapStopBits(stopBits);
 
             try
             {
-                p.BaudRate = baudRate;
-                p.DataBits = dataBits;
-                p.Parity = MapParity(parity);
-                p.StopBits = MapStopBits(stopBits);
+                if (p.BaudRate != baudRate) p.BaudRate = baudRate;
+                if (p.DataBits != dataBits) p.DataBits = dataBits;
+                if (p.Parity != nextParity) p.Parity = nextParity;
+                if (p.StopBits != nextStop) p.StopBits = nextStop;
                 _currentConfig = new SerialPortConfig(p.PortName, baudRate, dataBits, parity, stopBits);
             }
             catch
@@ -171,10 +182,10 @@ public sealed partial class SerialBackend : ISerialBackend
                 {
                     if (p.IsOpen)
                     {
-                        p.BaudRate = oldBaud;
-                        p.DataBits = oldData;
-                        p.Parity = oldParity;
-                        p.StopBits = oldStop;
+                        if (p.BaudRate != oldBaud) p.BaudRate = oldBaud;
+                        if (p.DataBits != oldData) p.DataBits = oldData;
+                        if (p.Parity != oldParity) p.Parity = oldParity;
+                        if (p.StopBits != oldStop) p.StopBits = oldStop;
                     }
                 }
                 catch { /* 恢复失败忽略，外层抛出原始异常 */ }
@@ -208,12 +219,14 @@ public sealed partial class SerialBackend : ISerialBackend
                 var oldData = p.DataBits;
                 var oldParity = p.Parity;
                 var oldStop = p.StopBits;
+                var nextParity = MapParity(cfg.Parity);
+                var nextStop = MapStopBits(cfg.StopBits);
                 try
                 {
-                    p.BaudRate = cfg.BaudRate;
-                    p.DataBits = cfg.DataBits;
-                    p.Parity = MapParity(cfg.Parity);
-                    p.StopBits = MapStopBits(cfg.StopBits);
+                    if (p.BaudRate != cfg.BaudRate) p.BaudRate = cfg.BaudRate;
+                    if (p.DataBits != cfg.DataBits) p.DataBits = cfg.DataBits;
+                    if (p.Parity != nextParity) p.Parity = nextParity;
+                    if (p.StopBits != nextStop) p.StopBits = nextStop;
                     _currentConfig = cfg;
                 }
                 catch
@@ -222,10 +235,10 @@ public sealed partial class SerialBackend : ISerialBackend
                     {
                         if (p.IsOpen)
                         {
-                            p.BaudRate = oldBaud;
-                            p.DataBits = oldData;
-                            p.Parity = oldParity;
-                            p.StopBits = oldStop;
+                            if (p.BaudRate != oldBaud) p.BaudRate = oldBaud;
+                            if (p.DataBits != oldData) p.DataBits = oldData;
+                            if (p.Parity != oldParity) p.Parity = oldParity;
+                            if (p.StopBits != oldStop) p.StopBits = oldStop;
                         }
                     }
                     catch { /* ignore */ }

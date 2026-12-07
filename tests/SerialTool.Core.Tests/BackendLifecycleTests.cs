@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.IO;
 using System.Net;
 using System.Net.Sockets;
 using System.Text;
@@ -13,6 +14,7 @@ using SerialTool.Backends.Telnet;
 namespace SerialTool.Core.Tests;
 
 /// <summary>TCP / Telnet / SSH / RTT 后端生命周期、超时配置与正常 EOF 断线通知回归测试。</summary>
+[Collection("ProcessExclusive")]
 public class BackendLifecycleTests
 {
     [Fact]

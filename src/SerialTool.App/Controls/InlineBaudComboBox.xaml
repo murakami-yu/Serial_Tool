@@ -6,6 +6,43 @@
              IsTabStop="True"
              FocusVisualStyle="{DynamicResource SoftFocusVisual}"
              PreviewKeyDown="UserControl_PreviewKeyDown">
+    <UserControl.Resources>
+        <!-- 下拉预设项极简按钮样式：保持与原行像素级一致，同时具备标准 Button.Click（释放触发）与 UIA InvokePattern -->
+        <Style x:Key="BaudPresetButtonStyle" TargetType="Button">
+            <Setter Property="Background" Value="Transparent"/>
+            <Setter Property="BorderThickness" Value="0"/>
+            <Setter Property="MinWidth" Value="0"/>
+            <Setter Property="MinHeight" Value="0"/>
+            <Setter Property="Padding" Value="10,6,10,6"/>
+            <Setter Property="Margin" Value="0,1,0,1"/>
+            <Setter Property="HorizontalContentAlignment" Value="Stretch"/>
+            <Setter Property="VerticalContentAlignment" Value="Center"/>
+            <Setter Property="Cursor" Value="Hand"/>
+            <Setter Property="Focusable" Value="False"/>
+            <Setter Property="IsTabStop" Value="False"/>
+            <Setter Property="ClickMode" Value="Release"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="Button">
+                        <Border x:Name="Bd"
+                                CornerRadius="7"
+                                Background="{TemplateBinding Background}"
+                                Padding="{TemplateBinding Padding}"
+                                SnapsToDevicePixels="True">
+                            <ContentPresenter HorizontalAlignment="{TemplateBinding HorizontalContentAlignment}"
+                                              VerticalAlignment="{TemplateBinding VerticalContentAlignment}"/>
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsPressed" Value="True">
+                                <Setter TargetName="Bd" Property="Opacity" Value="0.82"/>
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+    </UserControl.Resources>
+
     <!-- Style A 波特率自定义下拉框：仅 6 档常用预设 + 下拉底部内联自定义输入（零弹窗） -->
     <Grid>
         <Border x:Name="TriggerBd"
@@ -14,12 +51,8 @@
                 Background="{DynamicResource SelBgBrush}"
                 BorderBrush="{DynamicResource ControlBorderBrush}"
                 BorderThickness="1"
-                Cursor="Hand"
-                SnapsToDevicePixels="True"
-                MouseEnter="Trigger_MouseEnter"
-                MouseLeave="Trigger_MouseLeave"
-                MouseLeftButtonDown="Trigger_Click">
-            <Grid>
+                SnapsToDevicePixels="True">
+            <Grid IsHitTestVisible="False">
                 <Grid.ColumnDefinitions>
                     <ColumnDefinition Width="*"/>
                     <ColumnDefinition Width="Auto"/>
@@ -46,6 +79,24 @@
             </Grid>
         </Border>
 
+        <!-- 透明触发按钮（ClickMode=Release）：释放鼠标后才打开 StaysOpen=False 的 Popup，彻底避免 WPF Popup.OnPreviewMouseLeftButtonUp 立即收起弹层 -->
+        <Button x:Name="TriggerBtn"
+                AutomationProperties.AutomationId="BaudTriggerBtn"
+                AutomationProperties.Name="展开波特率选项"
+                Focusable="False"
+                IsTabStop="False"
+                ClickMode="Release"
+                Cursor="Hand"
+                MouseEnter="Trigger_MouseEnter"
+                MouseLeave="Trigger_MouseLeave"
+                Click="TriggerBtn_Click">
+            <Button.Template>
+                <ControlTemplate TargetType="Button">
+                    <Border Background="Transparent"/>
+                </ControlTemplate>
+            </Button.Template>
+        </Button>
+
         <Popup x:Name="MenuPopup"
                PlacementTarget="{Binding ElementName=TriggerBd}"
                Placement="Bottom"
@@ -57,10 +108,12 @@
                Focusable="True"
                Opened="MenuPopup_Opened"
                Closed="MenuPopup_Closed">
-            <Grid Margin="14,12,18,18"
+            <Grid x:Name="PopupContentGrid"
+                  Margin="14,12,18,18"
                   MinWidth="168"
                   TextElement.FontSize="{DynamicResource UiFontSize}"
-                  SnapsToDevicePixels="True">
+                  SnapsToDevicePixels="True"
+                  PreviewKeyDown="PopupContent_PreviewKeyDown">
                 <Border CornerRadius="12"
                         Background="{DynamicResource PopBgBrush}"
                         Effect="{StaticResource PopupShadow16}"
@@ -82,13 +135,16 @@
                                 <ColumnDefinition Width="Auto"/>
                             </Grid.ColumnDefinitions>
                             <TextBox x:Name="CustomInput" Grid.Column="0"
+                                     AutomationProperties.AutomationId="BaudCustomInput"
+                                     AutomationProperties.Name="自定义波特率"
                                      Style="{StaticResource CompactTextBox}"
                                      FontFamily="{DynamicResource MonoFont}"
                                      ctl:UiProps.Placeholder="自定义波特率…"
                                      InputMethod.IsInputMethodEnabled="False"
                                      PreviewKeyDown="CustomInput_PreviewKeyDown"
                                      TextChanged="CustomInput_TextChanged"/>
-                            <Button Grid.Column="2"
+                            <Button x:Name="ApplyCustomBtn" Grid.Column="2"
+                                    AutomationProperties.AutomationId="BaudApplyBtn"
                                     Content="应用"
                                     Style="{StaticResource PrimaryButton}"
                                     MinHeight="26" MinWidth="46"

@@ -6,7 +6,7 @@ namespace SerialTool.Core.Updating;
 /// <summary>
 /// 在线更新核心纯函数决策器：
 /// 1. 结合正式版/预览版通道与「跳过此版本」选出最高可用新版本；
-/// 2. 智能文件名策略（固定名保留原名保住快捷方式；带旧版本号包名升级为新版文件名）；
+/// 2. 智能文件名策略（固定名保留原名保住快捷方式；带旧版本号包名自动迁移为新版固定名 SerialTool.exe）；
 /// 3. Windows PE64 可执行文件头部校验（防认证网关返回 HTML 页面损坏本地程序）。
 /// </summary>
 public static class UpdatePlanResolver
@@ -48,7 +48,7 @@ public static class UpdatePlanResolver
     }
 
     /// <summary>
-    /// 判断当前 exe 文件名是否属于带版本号的官方发布包命名（如 "SerialTool_v1.6.0_win-x64.exe"）。
+    /// 判断当前 exe 文件名是否属于带版本号的旧版官方发布包命名（如 "SerialTool_v1.7.0_win-x64.exe"）。
     /// </summary>
     public static bool IsVersionedPackageFileName(string? fileName)
     {
@@ -76,23 +76,24 @@ public static class UpdatePlanResolver
 
     /// <summary>
     /// 根据当前 exe 文件名与远端资产名计算更新后的目标文件名：
-    /// - 若用户将 exe 改为了固定名（如 "SerialTool.exe" / "串口助手.exe"），保持原文件名不变以保护桌面快捷方式与任务栏固定；
-    /// - 若当前仍是带旧版本号的发布包名（如 "SerialTool_v1.6.0_win-x64.exe"），则升级为新版文件名。
+    /// - 若当前已是固定名或用户自定义名（如 "SerialTool.exe" / "Serial Tool.exe" / "串口助手.exe"），保持原文件名不变以保护桌面快捷方式与任务栏固定；
+    /// - 若当前仍是带旧版本号的发布包名（如 "SerialTool_v1.7.0_win-x64.exe"），则自动迁移为远端资产文件名（默认 "SerialTool.exe"）。
     /// </summary>
     public static string ResolveTargetExecutableFileName(
         string currentExePathOrName,
         string? remoteAssetFileName,
         AppSemVer newVersion)
     {
-        var currentName = SanitizeExeFileName(currentExePathOrName, fallback: "SerialTool.exe");
+        _ = newVersion;
+        const string defaultFixedName = GitHubReleaseParser.DefaultReleaseAssetName;
+        var currentName = SanitizeExeFileName(currentExePathOrName, fallback: defaultFixedName);
         if (!IsVersionedPackageFileName(currentName))
             return currentName;
 
-        var fallbackVersioned = $"SerialTool_v{newVersion.ToNormalizedString()}_win-x64.exe";
         if (string.IsNullOrWhiteSpace(remoteAssetFileName))
-            return fallbackVersioned;
+            return defaultFixedName;
 
-        return SanitizeExeFileName(remoteAssetFileName, fallback: fallbackVersioned);
+        return SanitizeExeFileName(remoteAssetFileName, fallback: defaultFixedName);
     }
 
     private static string SanitizeExeFileName(string rawName, string fallback)

@@ -12,18 +12,18 @@
 2. **Git 提交并推送主分支**
    - 使用 **UTF-8 中文提交信息** 将本版源码与文档 `git commit` 提交，并执行 `git push origin main` 推送至远端仓库。
 3. **构建自包含单文件 Release 产物**
-   - 执行 `./scripts/publish.ps1` 生成自包含单文件产物：`dist/v<版本号>/SerialTool_v<版本号>_win-x64.exe`。
+   - 执行 `./scripts/publish.ps1` 生成自包含单文件产物：`dist/v<版本号>/SerialTool.exe`（v1.7.1 起固定无版本号单文件名，避免 GitHub Releases 空格转点并保住原位覆盖/快捷方式）。
    - `dist/` 已在 `.gitignore` 中，**切勿将大体积构建二进制提交至 Git**。
 4. **创建并推送版本标签**
    - 执行 `git tag -a v<版本号> -m "<中文版本说明>"` 并 `git push origin v<版本号>`。
 5. **推送 GitHub Release 与单文件附件**
    - 将版本更新说明保存为 **UTF-8 无 BOM** 文件后，执行：
      ```powershell
-     gh release create v<版本号> "dist/v<版本号>/SerialTool_v<版本号>_win-x64.exe" `
+     gh release create v<版本号> "dist/v<版本号>/SerialTool.exe" `
        --title "Serial Tool v<版本号> — <一句话摘要>" `
        --notes-file "<utf8说明文件>"
      ```
-   - 确认远端 GitHub Releases 页面可正常下载该版本单文件 exe。
+   - 确认远端 GitHub Releases 页面可正常下载该版本单文件 exe（下载文件名恒为 `SerialTool.exe`）。
 
 ## 本机开发环境注意
 

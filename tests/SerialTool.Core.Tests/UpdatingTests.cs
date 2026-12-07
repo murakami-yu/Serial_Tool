@@ -146,6 +146,63 @@ public sealed class UpdatingTests
     }
 
     [Fact]
+    public void GitHubReleaseParser_SingleReleaseJson_FixedAssetName_WorksAcrossArchitectures()
+    {
+        const string json = """
+        {
+          "tag_name": "v1.7.1",
+          "name": "Serial Tool v1.7.1",
+          "body": "固定发布包名测试",
+          "draft": false,
+          "prerelease": false,
+          "html_url": "https://github.com/murakami-yu/Serial_Tool/releases/tag/v1.7.1",
+          "published_at": "2026-12-07T02:00:00Z",
+          "assets": [
+            {
+              "name": "SerialTool.exe",
+              "size": 76320000,
+              "browser_download_url": "https://github.com/murakami-yu/Serial_Tool/releases/download/v1.7.1/SerialTool.exe",
+              "digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+            }
+          ]
+        }
+        """;
+
+        foreach (var arch in new[] { Architecture.X64, Architecture.Arm64, Architecture.X86 })
+        {
+            Assert.True(GitHubReleaseParser.TryParseSingleReleaseJson(json, arch, out var candidate));
+            Assert.NotNull(candidate);
+            Assert.Equal(AppSemVer.Parse("1.7.1"), candidate!.Version);
+            Assert.Equal("SerialTool.exe", candidate.AssetName);
+            Assert.Equal("https://github.com/murakami-yu/Serial_Tool/releases/download/v1.7.1/SerialTool.exe", candidate.DownloadUrl);
+            Assert.Equal("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", candidate.Sha256Hex);
+        }
+    }
+
+    [Fact]
+    public void GitHubReleaseParser_SelectBestExeAsset_FixedGenericAssetWithOptionalArm64()
+    {
+        var assets = new[]
+        {
+            new GitHubReleaseAssetDto
+            {
+                Name = "SerialTool-arm64.exe",
+                Size = 70_000_000,
+                BrowserDownloadUrl = "https://github.com/murakami-yu/Serial_Tool/releases/download/v1.8.0/SerialTool-arm64.exe",
+            },
+            new GitHubReleaseAssetDto
+            {
+                Name = "SerialTool.exe",
+                Size = 76_000_000,
+                BrowserDownloadUrl = "https://github.com/murakami-yu/Serial_Tool/releases/download/v1.8.0/SerialTool.exe",
+            },
+        };
+
+        Assert.Equal("SerialTool.exe", GitHubReleaseParser.SelectBestExeAsset(assets, Architecture.X64)?.Name);
+        Assert.Equal("SerialTool-arm64.exe", GitHubReleaseParser.SelectBestExeAsset(assets, Architecture.Arm64)?.Name);
+    }
+
+    [Fact]
     public void GitHubReleaseParser_RejectsUntrustedDownloadDomain()
     {
         const string json = """
@@ -175,8 +232,8 @@ public sealed class UpdatingTests
         Assert.NotNull(c);
         Assert.True(c!.IsFallbackRedirect);
         Assert.Equal(AppSemVer.Parse("1.7.2"), c.Version);
-        Assert.Equal("SerialTool_v1.7.2_win-x64.exe", c.AssetName);
-        Assert.Equal("https://github.com/murakami-yu/Serial_Tool/releases/download/v1.7.2/SerialTool_v1.7.2_win-x64.exe", c.DownloadUrl);
+        Assert.Equal("SerialTool.exe", c.AssetName);
+        Assert.Equal("https://github.com/murakami-yu/Serial_Tool/releases/download/v1.7.2/SerialTool.exe", c.DownloadUrl);
         Assert.Null(c.Sha256Hex);
     }
 
@@ -226,14 +283,17 @@ public sealed class UpdatingTests
     }
 
     [Theory]
-    [InlineData(@"D:\Tools\SerialTool.exe", "SerialTool_v1.7.0_win-x64.exe", "1.7.0", "SerialTool.exe")]
-    [InlineData(@"D:\Tools\串口调试助手.exe", "SerialTool_v1.7.0_win-x64.exe", "1.7.0", "串口调试助手.exe")]
+    [InlineData(@"D:\Tools\SerialTool.exe", "SerialTool.exe", "1.7.1", "SerialTool.exe")]
+    [InlineData(@"D:\Tools\Serial Tool.exe", "SerialTool.exe", "1.7.1", "Serial Tool.exe")]
+    [InlineData(@"D:\Tools\串口调试助手.exe", "SerialTool.exe", "1.7.1", "串口调试助手.exe")]
+    [InlineData(@"D:\Tools\SerialTool_v1.7.0_win-x64.exe", "SerialTool.exe", "1.7.1", "SerialTool.exe")]
+    [InlineData(@"D:\Tools\SerialTool_v1.6.0-preview.4_win-x64.exe", "SerialTool.exe", "1.7.1", "SerialTool.exe")]
     [InlineData(@"D:\Tools\SerialTool_v1.6.0_win-x64.exe", "SerialTool_v1.7.0_win-x64.exe", "1.7.0", "SerialTool_v1.7.0_win-x64.exe")]
-    [InlineData(@"D:\Tools\SerialTool_v1.6.0-preview.4_win-x64.exe", "SerialTool_v1.6.0_win-x64.exe", "1.6.0", "SerialTool_v1.6.0_win-x64.exe")]
-    [InlineData(@"D:\Tools\SerialTool_v1.6.0_win-x64.exe", "../evil.txt", "1.7.0", "SerialTool_v1.7.0_win-x64.exe")]
+    [InlineData(@"D:\Tools\SerialTool_v1.7.0_win-x64.exe", "../evil.txt", "1.7.1", "SerialTool.exe")]
+    [InlineData(@"D:\Tools\SerialTool_v1.7.0_win-x64.exe", null, "1.7.1", "SerialTool.exe")]
     public void UpdatePlanResolver_ResolveTargetExecutableFileName_SmartStrategy(
         string currentPath,
-        string remoteAsset,
+        string? remoteAsset,
         string newVer,
         string expectedFileName)
     {
@@ -272,9 +332,9 @@ public sealed class UpdatingTests
             ReleaseNotes = "notes",
             IsPrerelease = prerelease,
             HtmlUrl = $"https://github.com/murakami-yu/Serial_Tool/releases/tag/{tag}",
-            AssetName = $"SerialTool_{tag}_win-x64.exe",
+            AssetName = "SerialTool.exe",
             AssetSize = 76_000_000,
-            DownloadUrl = $"https://github.com/murakami-yu/Serial_Tool/releases/download/{tag}/SerialTool_{tag}_win-x64.exe",
+            DownloadUrl = $"https://github.com/murakami-yu/Serial_Tool/releases/download/{tag}/SerialTool.exe",
             Sha256Hex = "394a4a6480d7ee065f2359037fea0142f9d61f4be3f2a2afcb8b8dee38c2559d",
         };
     }
