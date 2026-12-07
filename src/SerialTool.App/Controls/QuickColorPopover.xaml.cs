@@ -37,10 +37,9 @@ public partial class QuickColorPopover : UserControl
     private TimeSpan _lastVsyncTime = TimeSpan.MinValue;
     private string _defaultHex = "#007AFF";
     private Action<string>? _onColorChanged;
+    private readonly PopupToggleGuard _popupGuard;
     private Action? _onClosed;
     private FrameworkElement? _alignRightOf;
-    private FrameworkElement? _lastAnchor;
-    private long _closedTick;
 
     private const uint MONITOR_DEFAULTTONEAREST = 0x00000002;
 
@@ -64,9 +63,12 @@ public partial class QuickColorPopover : UserControl
 
     public bool IsOpen => HostPopup.IsOpen;
 
+    internal PopupToggleGuard ToggleGuard => _popupGuard;
+
     public QuickColorPopover()
     {
         InitializeComponent();
+        _popupGuard = new PopupToggleGuard(HostPopup, this);
         PreviewDot.Background = _previewBrush;
         SvThumb.Fill = _svThumbBrush;
         HueThumb.Fill = _hueThumbBrush;
@@ -77,8 +79,8 @@ public partial class QuickColorPopover : UserControl
         Unloaded += (_, _) => UnhookVsync();
     }
 
-    /// <summary>打开快捷取色浮层（同锚点再次点击自动收起并防 StaysOpen 重弹；多屏按当前显示器工作区钳制）。
-    /// 返回 true 表示实际打开，false 表示本次点击执行了关闭或防重弹忽略。</summary>
+    /// <summary>打开快捷取色浮层（同锚点再次点击确定性收起不重弹，不同锚点无缝切换；多屏按当前显示器工作区钳制）。
+    /// 返回 true 表示实际打开，false 表示本次点击执行了关闭或抑制重弹。</summary>
     public bool Open(
         FrameworkElement anchor,
         string title,
@@ -88,20 +90,15 @@ public partial class QuickColorPopover : UserControl
         Action? onClosed = null,
         FrameworkElement? alignRightOf = null)
     {
-        if (HostPopup.IsOpen && ReferenceEquals(_lastAnchor, anchor))
-        {
-            HostPopup.IsOpen = false;
-            return false;
-        }
-        if (ReferenceEquals(_lastAnchor, anchor) && Environment.TickCount64 - _closedTick < 180)
+        if (!_popupGuard.TryBeginOpen(anchor))
             return false;
 
+        FinishLivePreview();
         TitleText.Text = title;
         _defaultHex = defaultHex;
         _onColorChanged = onColorChanged;
         _onClosed = onClosed;
         _alignRightOf = alignRightOf;
-        _lastAnchor = anchor;
 
         var c = Appearance.Instance.ResolveOpaqueColor(currentHex);
         LoadColorIntoUi(c, emit: false);
@@ -112,7 +109,7 @@ public partial class QuickColorPopover : UserControl
         return true;
     }
 
-    public void Close() => HostPopup.IsOpen = false;
+    public void Close() => _popupGuard.Close();
 
     private CustomPopupPlacement[] ComputePlacement(Size popupSize, Size targetSize, Point offset)
     {
@@ -463,11 +460,10 @@ public partial class QuickColorPopover : UserControl
         LoadColorIntoUi(c, emit: true);
     }
 
-    private void Close_Click(object sender, RoutedEventArgs e) => HostPopup.IsOpen = false;
+    private void Close_Click(object sender, RoutedEventArgs e) => _popupGuard.Close();
 
     private void HostPopup_Closed(object? sender, EventArgs e)
     {
-        _closedTick = Environment.TickCount64;
         _draggingSv = false;
         _draggingHue = false;
         FinishLivePreview();

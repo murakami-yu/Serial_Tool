@@ -20,12 +20,8 @@ namespace SerialTool.Core.Tests;
 [CollectionDefinition("ProcessExclusive", DisableParallelization = true)]
 public sealed class ProcessExclusiveCollection { }
 
-/// <summary>
-/// InlineBaudComboBox 下拉弹层交互、UIA 无障碍模式与串口已连接状态下波特率实时热更新/回滚回归测试。
-/// 所有 WPF 用例均在隔离后台 STA 线程、不可激活离屏测试窗中运行，零焦点抢占、零 Config 落盘污染。
-/// </summary>
-[Collection("ProcessExclusive")]
-public class BaudComboBoxAndLiveReconfigTests
+/// <summary>所有 WPF STA 单元测试共享的单例后台调度线程（避免跨 STA 线程访问 Application.Current 触发线程归属异常）。</summary>
+internal static class WpfStaTestHost
 {
     private static readonly object WpfTestLock = new();
     private static Dispatcher? _staDispatcher;
@@ -57,7 +53,25 @@ public class BaudComboBoxAndLiveReconfigTests
         return created;
     }
 
-    private static void RunOnSta(Action<Window> body)
+    private static Application EnsureWpfAppResources()
+    {
+        if (Application.Current is { } existing)
+            return existing;
+
+        var app = new Application { ShutdownMode = ShutdownMode.OnExplicitShutdown };
+        app.Resources.MergedDictionaries.Add(new ResourceDictionary
+        {
+            Source = new Uri("pack://application:,,,/SerialTool.App;component/Themes/Icons.xaml")
+        });
+        app.Resources.MergedDictionaries.Add(new ResourceDictionary
+        {
+            Source = new Uri("pack://application:,,,/SerialTool.App;component/Themes/DesignSystem.xaml")
+        });
+        Appearance.Instance.ApplyAllToApplication(app);
+        return app;
+    }
+
+    public static void RunOnSta(Action<Window> body, double width = 340, double height = 220)
     {
         lock (WpfTestLock)
         {
@@ -70,8 +84,8 @@ public class BaudComboBoxAndLiveReconfigTests
                 {
                     host = new Window
                     {
-                        Width = 340,
-                        Height = 220,
+                        Width = width,
+                        Height = height,
                         Left = -10000,
                         Top = -10000,
                         ShowActivated = false,
@@ -98,25 +112,7 @@ public class BaudComboBoxAndLiveReconfigTests
         }
     }
 
-    private static Application EnsureWpfAppResources()
-    {
-        if (Application.Current is { } existing)
-            return existing;
-
-        var app = new Application { ShutdownMode = ShutdownMode.OnExplicitShutdown };
-        app.Resources.MergedDictionaries.Add(new ResourceDictionary
-        {
-            Source = new Uri("pack://application:,,,/SerialTool.App;component/Themes/Icons.xaml")
-        });
-        app.Resources.MergedDictionaries.Add(new ResourceDictionary
-        {
-            Source = new Uri("pack://application:,,,/SerialTool.App;component/Themes/DesignSystem.xaml")
-        });
-        Appearance.Instance.ApplyAllToApplication(app);
-        return app;
-    }
-
-    private static void PumpDispatcher(int ms = 40)
+    public static void PumpDispatcher(int ms = 40)
     {
         var frame = new DispatcherFrame();
         var timer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(ms) };
@@ -128,6 +124,18 @@ public class BaudComboBoxAndLiveReconfigTests
         timer.Start();
         Dispatcher.PushFrame(frame);
     }
+}
+
+/// <summary>
+/// InlineBaudComboBox 下拉弹层交互、UIA 无障碍模式与串口已连接状态下波特率实时热更新/回滚回归测试。
+/// 所有 WPF 用例均在隔离后台 STA 线程、不可激活离屏测试窗中运行，零焦点抢占、零 Config 落盘污染。
+/// </summary>
+[Collection("ProcessExclusive")]
+public class BaudComboBoxAndLiveReconfigTests
+{
+    private static void RunOnSta(Action<Window> body) => WpfStaTestHost.RunOnSta(body);
+
+    private static void PumpDispatcher(int ms = 40) => WpfStaTestHost.PumpDispatcher(ms);
 
     private static InlineBaudComboBox MountBox(Window host, InlineBaudComboBox? box = null)
     {

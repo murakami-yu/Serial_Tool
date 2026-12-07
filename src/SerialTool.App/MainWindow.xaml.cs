@@ -80,7 +80,8 @@ public partial class MainWindow : Window
     private bool _parseChipsDirty = true;
     private bool _isAnimatingView;
     private bool _rxPageWidthLocked;
-    private long _historyPopupClosedTick;
+    private readonly PopupToggleGuard _rxFilterHelpGuard;
+    private readonly PopupToggleGuard _txHistoryGuard;
 
     // WM_DEVICECHANGE 串口热插拔 + WM_NCHITTEST HTMAXBUTTON (Win11 Snap Layouts)
     private const int WM_DEVICECHANGE = 0x0219;
@@ -230,6 +231,8 @@ public partial class MainWindow : Window
     public MainWindow()
     {
         InitializeComponent();
+        _rxFilterHelpGuard = new PopupToggleGuard(RxFilterHelpPopup, this, () => RxFilterHelpBtn);
+        _txHistoryGuard = new PopupToggleGuard(TxHistoryPopup, this, () => TxHistoryBtn);
 
         // 启用 Windows 11 DWM 原生圆角边框 + 投影 + 实时主题边框/深浅沉浸同步
         WindowChromeHelper.EnableRoundedCorners(this);
@@ -356,8 +359,10 @@ public partial class MainWindow : Window
                 _wndHwndSource = null;
             }
             BaudCombo.CloseDropDown();
-            TxHistoryPopup.IsOpen = false;
-            RxFilterHelpPopup.IsOpen = false;
+            _txHistoryGuard.Close();
+            _rxFilterHelpGuard.Close();
+            _txHistoryGuard.Dispose();
+            _rxFilterHelpGuard.Dispose();
             StopToolsResizeLoop(finalize: false);
             WindowCoordinator.Instance.ActiveViewChanged -= OnActiveViewChanged;
             Appearance.Instance.PropertyChanged -= OnAppearancePropertyChanged;
@@ -819,8 +824,8 @@ public partial class MainWindow : Window
         {
             BaudCombo.CloseDropDown();
             RxColorPop.Close();
-            TxHistoryPopup.IsOpen = false;
-            RxFilterHelpPopup.IsOpen = false;
+            _txHistoryGuard.Close();
+            _rxFilterHelpGuard.Close();
             if (_isDraggingToolsResize || _isToolsResizeLoopActive || _isAnimatingToolsResize)
             {
                 _isDraggingToolsResize = false;
@@ -2777,16 +2782,9 @@ public partial class MainWindow : Window
             vm.ClearFilter();
     }
 
-    private long _rxFilterHelpClosedTick;
-
     private void RxFilterHelpBtn_Click(object sender, RoutedEventArgs e)
     {
-        if (RxFilterHelpPopup.IsOpen)
-        {
-            RxFilterHelpPopup.IsOpen = false;
-            return;
-        }
-        if (Environment.TickCount64 - _rxFilterHelpClosedTick < 180)
+        if (!_rxFilterHelpGuard.TryBeginOpen(RxFilterHelpBtn))
             return;
 
         RxFilterHelpPopup.HorizontalOffset = RxFilterHelpBtn.ActualWidth - 392;
@@ -2797,20 +2795,17 @@ public partial class MainWindow : Window
         => UiProps.SetIsLive(RxFilterHelpBtn, true);
 
     private void RxFilterHelpPopup_Closed(object? sender, EventArgs e)
-    {
-        _rxFilterHelpClosedTick = Environment.TickCount64;
-        UiProps.SetIsLive(RxFilterHelpBtn, false);
-    }
+        => UiProps.SetIsLive(RxFilterHelpBtn, false);
 
     private void RxFilterHelpClose_Click(object sender, RoutedEventArgs e)
-        => RxFilterHelpPopup.IsOpen = false;
+        => _rxFilterHelpGuard.Close();
 
     private void RxFilterExampleChip_Click(object sender, RoutedEventArgs e)
     {
         if (sender is FrameworkElement fe && fe.Tag is string sample && DataContext is MainViewModel vm)
         {
             vm.RxFilterText = sample;
-            RxFilterHelpPopup.IsOpen = false;
+            _rxFilterHelpGuard.Close();
             RxFilterBox.Focus();
             RxFilterBox.CaretIndex = RxFilterBox.Text.Length;
         }
@@ -4087,12 +4082,7 @@ public partial class MainWindow : Window
 
     private void TxHistoryBtn_Click(object sender, RoutedEventArgs e)
     {
-        if (TxHistoryPopup.IsOpen)
-        {
-            TxHistoryPopup.IsOpen = false;
-            return;
-        }
-        if (Environment.TickCount64 - _historyPopupClosedTick < 180)
+        if (!_txHistoryGuard.TryBeginOpen(TxHistoryBtn))
             return;
 
         TxHistoryPopup.HorizontalOffset = TxHistoryBtn.ActualWidth - 340;
@@ -4100,14 +4090,15 @@ public partial class MainWindow : Window
     }
 
     private void TxHistoryPopup_Closed(object? sender, EventArgs e)
-        => _historyPopupClosedTick = Environment.TickCount64;
+    {
+    }
 
     private void TxHistoryItem_Click(object sender, RoutedEventArgs e)
     {
         if (sender is FrameworkElement { DataContext: SendHistoryItem item } && DataContext is MainViewModel vm)
         {
             vm.ApplyHistoryItemCommand.Execute(item);
-            TxHistoryPopup.IsOpen = false;
+            _txHistoryGuard.Close();
             TxInputBox.Focus();
             TxInputBox.CaretIndex = TxInputBox.Text.Length;
         }

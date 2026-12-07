@@ -56,16 +56,21 @@ public partial class PaletteFlyout : UserControl
     private string? _pendingTokenProp;
     private string? _pendingTokenHex;
     private TimeSpan _lastVsyncTime = TimeSpan.MinValue;
-    private long _closedTick;
-    private long _fontMenuClosedTick;
+    private readonly PopupToggleGuard _hostGuard;
+    private readonly PopupToggleGuard _fontMenuGuard;
 
     public bool IsOpen => HostPopup.IsOpen;
+
+    internal PopupToggleGuard HostToggleGuard => _hostGuard;
+    internal PopupToggleGuard FontMenuToggleGuard => _fontMenuGuard;
 
     public event EventHandler<bool>? OpenStateChanged;
 
     public PaletteFlyout()
     {
         InitializeComponent();
+        _hostGuard = new PopupToggleGuard(HostPopup, this);
+        _fontMenuGuard = new PopupToggleGuard(FontMenuPopup, this);
 
         EditPreviewDot.Background = _editPreviewBrush;
         SvThumb.Fill = _svThumbBrush;
@@ -123,13 +128,7 @@ public partial class PaletteFlyout : UserControl
 
     public void Toggle(FrameworkElement anchor)
     {
-        if (HostPopup.IsOpen)
-        {
-            HostPopup.IsOpen = false;
-            return;
-        }
-        // StaysOpen=False 在点击触发按钮按下瞬间刚收起浮层时，避免 Click 紧接着重新弹开
-        if (Environment.TickCount64 - _closedTick < 180)
+        if (!_hostGuard.TryBeginOpen(anchor))
             return;
         HostPopup.PlacementTarget = anchor;
         HostPopup.HorizontalOffset = anchor.ActualWidth - 404;
@@ -138,8 +137,8 @@ public partial class PaletteFlyout : UserControl
 
     public void Close()
     {
-        FontMenuPopup.IsOpen = false;
-        HostPopup.IsOpen = false;
+        _fontMenuGuard.Close();
+        _hostGuard.Close();
     }
 
     private void HostPopup_Opened(object? sender, EventArgs e)
@@ -151,11 +150,10 @@ public partial class PaletteFlyout : UserControl
 
     private void HostPopup_Closed(object? sender, EventArgs e)
     {
-        _closedTick = Environment.TickCount64;
         _draggingSv = false;
         _draggingHue = false;
         FinishLivePreview();
-        FontMenuPopup.IsOpen = false;
+        _fontMenuGuard.Close();
         OpenStateChanged?.Invoke(this, false);
     }
 
@@ -498,7 +496,7 @@ public partial class PaletteFlyout : UserControl
             {
                 e.Handled = true;
                 ApplyFontSize(s);
-                FontMenuPopup.IsOpen = false;
+                _fontMenuGuard.Close();
             };
             FontSizeList.Children.Add(row);
         }
@@ -550,19 +548,14 @@ public partial class PaletteFlyout : UserControl
     {
         if (e.Index < 4)
         {
-            FontMenuPopup.IsOpen = false;
+            _fontMenuGuard.Close();
             ApplyFontSize(QuickFontPresets[e.Index]);
             return;
         }
 
-        // 第 5 段「其他 ⌄」：锚定在该分段正下方弹出 9~24 px 选单（带防重弹去抖）
+        // 第 5 段「其他 ⌄」：锚定在该分段正下方弹出 9~24 px 选单（确定性开关守卫，支持慢按与即时重开）
         e.Handled = true;
-        if (FontMenuPopup.IsOpen)
-        {
-            FontMenuPopup.IsOpen = false;
-            return;
-        }
-        if (Environment.TickCount64 - _fontMenuClosedTick < 180)
+        if (!_fontMenuGuard.TryBeginOpen(e.Element))
             return;
         RefreshFontMenuHighlights((int)Math.Round(Appearance.Instance.EffectiveFontSize));
         FontMenuPopup.PlacementTarget = e.Element;
@@ -570,7 +563,8 @@ public partial class PaletteFlyout : UserControl
     }
 
     private void FontMenuPopup_Closed(object? sender, EventArgs e)
-        => _fontMenuClosedTick = Environment.TickCount64;
+    {
+    }
 
     private void ApplyFontSize(int size)
     {

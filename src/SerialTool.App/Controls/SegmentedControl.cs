@@ -452,11 +452,39 @@ public sealed class SegmentedControl : ContentControl
                     bd.SetResourceReference(Border.BackgroundProperty, "HoverBrush");
             };
             bd.MouseLeave += (_, _) => bd.Background = Brushes.Transparent;
-            bd.MouseLeftButtonDown += (_, args) =>
+            if (item.HasChevron)
             {
-                args.Handled = true;
-                ActivateSlot();
-            };
+                // 带下拉箭头的分段（如「其他 ⌄」）在鼠标释放时触发，避免按下期间打开 StaysOpen=False 弹层后
+                // 被紧随其后的 MouseLeftButtonUp 经 Popup.OnPreviewMouseButton 立即收起
+                var slotPressed = false;
+                bd.MouseLeftButtonDown += (_, args) =>
+                {
+                    args.Handled = true;
+                    slotPressed = true;
+                    bd.CaptureMouse();
+                };
+                bd.MouseLeftButtonUp += (_, args) =>
+                {
+                    args.Handled = true;
+                    var wasPressed = slotPressed;
+                    slotPressed = false;
+                    if (bd.IsMouseCaptured)
+                        bd.ReleaseMouseCapture();
+                    if (!wasPressed) return;
+                    var pt = args.GetPosition(bd);
+                    if (pt.X >= 0 && pt.Y >= 0 && pt.X <= bd.ActualWidth && pt.Y <= bd.ActualHeight)
+                        ActivateSlot();
+                };
+                bd.LostMouseCapture += (_, _) => slotPressed = false;
+            }
+            else
+            {
+                bd.MouseLeftButtonDown += (_, args) =>
+                {
+                    args.Handled = true;
+                    ActivateSlot();
+                };
+            }
 
             _itemsHost.Children.Add(bd);
             _slots.Add(new SegmentSlot(bd, tb, icon, dot, item));

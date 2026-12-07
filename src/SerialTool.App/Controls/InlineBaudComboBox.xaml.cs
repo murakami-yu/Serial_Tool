@@ -58,26 +58,29 @@ public partial class InlineBaudComboBox : UserControl
         set
         {
             if (value) OpenDropDownInternal();
-            else MenuPopup.IsOpen = false;
+            else _popupGuard.Close();
         }
     }
 
     /// <summary>立即收起下拉弹层（供侧栏滚动、视图切换或关窗调用）。</summary>
-    public void CloseDropDown() => MenuPopup.IsOpen = false;
+    public void CloseDropDown() => _popupGuard.Close();
+
+    internal PopupToggleGuard ToggleGuard => _popupGuard;
 
     /// <summary>用户选择预设或内联应用合法自定义波特率时触发。</summary>
     public event EventHandler<int>? BaudCommitted;
 
+    private readonly PopupToggleGuard _popupGuard;
     private bool _syncing;
     private bool _hovered;
     private bool _wasPopupOpen;
     private int _kbdHighlightIdx = -1;
-    private long _popupClosedByPointerDownTick;
     private string _lastDisplayText = "115200";
 
     public InlineBaudComboBox()
     {
         InitializeComponent();
+        _popupGuard = new PopupToggleGuard(MenuPopup, this, () => TriggerBtn);
         BuildPresetRows();
         SyncDisplay();
         GotKeyboardFocus += (_, _) => UpdateTriggerBorder();
@@ -85,12 +88,12 @@ public partial class InlineBaudComboBox : UserControl
         IsVisibleChanged += (_, _) =>
         {
             if (!IsVisible && MenuPopup.IsOpen)
-                MenuPopup.IsOpen = false;
+                _popupGuard.Close();
         };
         Unloaded += (_, _) =>
         {
             if (MenuPopup.IsOpen)
-                MenuPopup.IsOpen = false;
+                _popupGuard.Close();
         };
     }
 
@@ -285,7 +288,7 @@ public partial class InlineBaudComboBox : UserControl
     internal void CommitBaud(int baud)
     {
         ErrorHint.Visibility = Visibility.Collapsed;
-        MenuPopup.IsOpen = false;
+        _popupGuard.Close();
 
         _syncing = true;
         try
@@ -345,13 +348,7 @@ public partial class InlineBaudComboBox : UserControl
     private void TriggerBtn_Click(object sender, RoutedEventArgs e)
     {
         e.Handled = true;
-        if (MenuPopup.IsOpen)
-        {
-            MenuPopup.IsOpen = false;
-            return;
-        }
-        // StaysOpen=False 在按下触发器瞬间刚因指针按下外部而收起弹层时，防止同一次点击释放立即重弹
-        if (Environment.TickCount64 - _popupClosedByPointerDownTick < 180)
+        if (!_popupGuard.TryBeginOpen(TriggerBtn))
             return;
         OpenDropDownInternal();
     }
@@ -375,8 +372,6 @@ public partial class InlineBaudComboBox : UserControl
 
     private void MenuPopup_Closed(object? sender, EventArgs e)
     {
-        if (Mouse.LeftButton == MouseButtonState.Pressed || Mouse.RightButton == MouseButtonState.Pressed)
-            _popupClosedByPointerDownTick = Environment.TickCount64;
         _kbdHighlightIdx = -1;
         UpdateTriggerBorder();
 
@@ -427,7 +422,7 @@ public partial class InlineBaudComboBox : UserControl
         {
             case Key.Escape:
                 e.Handled = true;
-                MenuPopup.IsOpen = false;
+                _popupGuard.Close();
                 Focus();
                 break;
             case Key.Down:
@@ -446,7 +441,7 @@ public partial class InlineBaudComboBox : UserControl
                 if (_kbdHighlightIdx >= 0 && _kbdHighlightIdx < Presets.Length)
                     CommitBaud(Presets[_kbdHighlightIdx]);
                 else
-                    MenuPopup.IsOpen = false;
+                    _popupGuard.Close();
                 Focus();
                 break;
         }
@@ -465,7 +460,7 @@ public partial class InlineBaudComboBox : UserControl
         else if (e.Key == Key.Escape)
         {
             e.Handled = true;
-            MenuPopup.IsOpen = false;
+            _popupGuard.Close();
             Focus();
         }
     }

@@ -1,15 +1,17 @@
 <UserControl x:Class="SerialTool.App.Controls.UpdateFlyout"
              xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
              xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:shell="clr-namespace:System.Windows.Shell;assembly=PresentationFramework"
              xmlns:ctl="clr-namespace:SerialTool.App.Controls"
              Visibility="Collapsed"
              Focusable="True"
              PreviewKeyDown="Flyout_PreviewKeyDown">
     <!-- 主窗内嵌顶层在线自更新浮层（纯 WPF GPU 硬件合成：无跨应用 HWND_TOPMOST 遮挡、零 UpdateLayeredWindow 软件回读、完整接入主窗无障碍树） -->
     <Grid x:Name="OverlayRoot">
-        <!-- 全窗透明点击外部即关遮罩层 -->
+        <!-- 全窗透明点击外部即关遮罩层（声明 IsHitTestVisibleInChrome 确保覆盖顶栏 44px 标题区时点击更新按钮也能精准收起而非触发标题栏拖动） -->
         <Border x:Name="DismissBackdrop"
                 Background="Transparent"
+                shell:WindowChrome.IsHitTestVisibleInChrome="True"
                 MouseLeftButtonDown="DismissBackdrop_MouseDown"
                 MouseRightButtonDown="DismissBackdrop_MouseDown"/>
 
@@ -19,6 +21,7 @@
               HorizontalAlignment="Right"
               VerticalAlignment="Top"
               Margin="12,42,36,12"
+              shell:WindowChrome.IsHitTestVisibleInChrome="True"
               TextElement.FontSize="13"
               SnapsToDevicePixels="True">
             <Grid.RenderTransform>

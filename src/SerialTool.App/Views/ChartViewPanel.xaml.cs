@@ -115,7 +115,7 @@ public partial class ChartViewPanel : UserControl, IDisposable
     private bool _fieldPaneRenderedOnce;
     private long _lastWaveRenderTick;
     private long _lastFieldRenderTick;
-    private long _helpClosedTick;
+    private readonly PopupToggleGuard _helpGuard;
     private Point? _waveDragStart;
     private Point? _fieldDragStart;
     private double? _waveAnchorSec;
@@ -168,6 +168,7 @@ public partial class ChartViewPanel : UserControl, IDisposable
     public ChartViewPanel(MainViewModel vm)
     {
         InitializeComponent();
+        _helpGuard = new PopupToggleGuard(HelpPopup, this, () => HelpBtn);
         _vm = vm;
         DataContext = vm;
 
@@ -368,7 +369,7 @@ public partial class ChartViewPanel : UserControl, IDisposable
             _fieldThrottle.Stop();
             _waveDirty = false;
             _fieldDirty = false;
-            HelpPopup.IsOpen = false;
+            _helpGuard.Close();
             CurveColorPop.Close();
             SnapChartTabImmediate(ChartTabSeg.SelectedIndex);
         }
@@ -403,7 +404,8 @@ public partial class ChartViewPanel : UserControl, IDisposable
         _waveDirty = false;
         _fieldDirty = false;
         _flashTimer?.Stop();
-        HelpPopup.IsOpen = false;
+        _helpGuard.Close();
+        _helpGuard.Dispose();
         CurveColorPop.Close();
         _curveBrushCache.Clear();
 
@@ -596,12 +598,7 @@ public partial class ChartViewPanel : UserControl, IDisposable
 
     private void HelpBtn_Click(object sender, RoutedEventArgs e)
     {
-        if (HelpPopup.IsOpen)
-        {
-            HelpPopup.IsOpen = false;
-            return;
-        }
-        if (Environment.TickCount64 - _helpClosedTick < 180)
+        if (!_helpGuard.TryBeginOpen(HelpBtn))
             return;
 
         PopulateHelpContent(ChartTabSeg.SelectedIndex);
@@ -612,12 +609,9 @@ public partial class ChartViewPanel : UserControl, IDisposable
     private void HelpPopup_Opened(object? sender, EventArgs e) => UiProps.SetIsLive(HelpBtn, true);
 
     private void HelpPopup_Closed(object? sender, EventArgs e)
-    {
-        _helpClosedTick = Environment.TickCount64;
-        UiProps.SetIsLive(HelpBtn, false);
-    }
+        => UiProps.SetIsLive(HelpBtn, false);
 
-    private void HelpClose_Click(object sender, RoutedEventArgs e) => HelpPopup.IsOpen = false;
+    private void HelpClose_Click(object sender, RoutedEventArgs e) => _helpGuard.Close();
 
     private void PopulateHelpContent(int tabIndex)
     {

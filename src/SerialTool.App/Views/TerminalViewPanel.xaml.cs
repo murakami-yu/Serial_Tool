@@ -77,9 +77,8 @@ public partial class TerminalViewPanel : UserControl, IDisposable
     private bool _mainHasUnbrokenRx;
     private bool _telnetConnecting;
     private bool _rttConnecting;
-    private UIElement? _popupTarget;
-    private long _popupClosedTick;
-    private long _savePopupClosedTick;
+    private readonly PopupToggleGuard _newSessGuard;
+    private readonly PopupToggleGuard _saveSessGuard;
     private SavedSession? _pendingSaveTemplate;
 
     /// <summary>当前键盘焦点是否位于终端画布输入内（供主窗视图感知快捷键精准避让）。</summary>
@@ -108,6 +107,8 @@ public partial class TerminalViewPanel : UserControl, IDisposable
     public TerminalViewPanel(MainViewModel vm)
     {
         InitializeComponent();
+        _newSessGuard = new PopupToggleGuard(NewSessPopup, this, () => TabPlusBtn);
+        _saveSessGuard = new PopupToggleGuard(SaveSessPopup, this, () => SaveCurrentBtn);
         _vm = vm;
 
         var sessionsPath = ConfigStorage.GetPath("terminal_sessions.json");
@@ -177,8 +178,8 @@ public partial class TerminalViewPanel : UserControl, IDisposable
             }
             else
             {
-                NewSessPopup.IsOpen = false;
-                SaveSessPopup.IsOpen = false;
+                _newSessGuard.Close();
+                _saveSessGuard.Close();
             }
         };
 
@@ -215,29 +216,19 @@ public partial class TerminalViewPanel : UserControl, IDisposable
     private void TabPlusBtn_Click(object sender, RoutedEventArgs e)
         => ToggleNewSessionMenu(TabPlusBtn);
 
-    private void ToggleNewSessionMenu(UIElement anchor)
+    private void ToggleNewSessionMenu(FrameworkElement anchor)
     {
-        if (NewSessPopup.IsOpen && ReferenceEquals(_popupTarget, anchor))
-        {
-            NewSessPopup.IsOpen = false;
-            return;
-        }
-        // StaysOpen=False 在点击按钮按下瞬间刚收起菜单时，防止 Click 立即重新弹开
-        if (ReferenceEquals(_popupTarget, anchor) && Environment.TickCount64 - _popupClosedTick < 180)
+        if (!_newSessGuard.TryBeginOpen(anchor))
             return;
 
-        SaveSessPopup.IsOpen = false;
-        _popupTarget = anchor;
+        _saveSessGuard.Close();
         NewSessPopup.PlacementTarget = anchor;
         NewSessPopup.IsOpen = true;
         UiProps.SetIsLive(TabPlusBtn, true);
     }
 
     private void NewSessPopup_Closed(object? sender, EventArgs e)
-    {
-        _popupClosedTick = Environment.TickCount64;
-        UiProps.SetIsLive(TabPlusBtn, false);
-    }
+        => UiProps.SetIsLive(TabPlusBtn, false);
 
     private void TabsScroll_PreviewMouseWheel(object sender, MouseWheelEventArgs e)
     {
@@ -1619,31 +1610,31 @@ public partial class TerminalViewPanel : UserControl, IDisposable
 
     private void NewSsh_Click(object sender, RoutedEventArgs e)
     {
-        NewSessPopup.IsOpen = false;
+        _newSessGuard.Close();
         OpenSshDialog(prefill: null);
     }
 
     private void NewTelnet_Click(object sender, RoutedEventArgs e)
     {
-        NewSessPopup.IsOpen = false;
+        _newSessGuard.Close();
         OpenTelnetDialog(prefill: null);
     }
 
     private void NewLocal_Click(object sender, RoutedEventArgs e)
     {
-        NewSessPopup.IsOpen = false;
+        _newSessGuard.Close();
         StartLocalSession();
     }
 
     private void NewCmd_Click(object sender, RoutedEventArgs e)
     {
-        NewSessPopup.IsOpen = false;
+        _newSessGuard.Close();
         StartLocalSession(customTitle: "cmd", commandLine: "cmd.exe");
     }
 
     private void NewRtt_Click(object sender, RoutedEventArgs e)
     {
-        NewSessPopup.IsOpen = false;
+        _newSessGuard.Close();
         OpenRttDialog(prefill: null);
     }
 
@@ -1919,18 +1910,13 @@ public partial class TerminalViewPanel : UserControl, IDisposable
 
     private void SaveCurrentBtn_Click(object sender, RoutedEventArgs e)
     {
-        if (SaveSessPopup.IsOpen)
-        {
-            SaveSessPopup.IsOpen = false;
-            return;
-        }
-        if (Environment.TickCount64 - _savePopupClosedTick < 180)
+        if (!_saveSessGuard.TryBeginOpen(SaveCurrentBtn))
             return;
 
         var tpl = ResolveActiveSaveTemplate();
         if (tpl is null) return;
 
-        NewSessPopup.IsOpen = false;
+        _newSessGuard.Close();
         _pendingSaveTemplate = tpl;
 
         var (badge, brushKey, desc) = FormatSavedSessionMeta(tpl);
@@ -1949,13 +1935,10 @@ public partial class TerminalViewPanel : UserControl, IDisposable
     }
 
     private void SaveSessPopup_Closed(object? sender, EventArgs e)
-    {
-        _savePopupClosedTick = Environment.TickCount64;
-        _pendingSaveTemplate = null;
-    }
+        => _pendingSaveTemplate = null;
 
     private void CancelSaveSession_Click(object sender, RoutedEventArgs e)
-        => SaveSessPopup.IsOpen = false;
+        => _saveSessGuard.Close();
 
     private void ConfirmSaveSession_Click(object sender, RoutedEventArgs e)
         => ConfirmSaveSession();
@@ -1970,7 +1953,7 @@ public partial class TerminalViewPanel : UserControl, IDisposable
         else if (e.Key == Key.Escape)
         {
             e.Handled = true;
-            SaveSessPopup.IsOpen = false;
+            _saveSessGuard.Close();
         }
     }
 
@@ -1979,7 +1962,7 @@ public partial class TerminalViewPanel : UserControl, IDisposable
         var tpl = _pendingSaveTemplate ?? ResolveActiveSaveTemplate();
         if (tpl is null)
         {
-            SaveSessPopup.IsOpen = false;
+            _saveSessGuard.Close();
             return;
         }
 
@@ -1994,7 +1977,7 @@ public partial class TerminalViewPanel : UserControl, IDisposable
         _saved.AddOrUpdate(toSave);
         AppLog.Info($"终端会话已保存：{toSave.Name}（{toSave.Kind} · {toSave.Host}）");
         RefreshSavedCombo(selectName: toSave.Name);
-        SaveSessPopup.IsOpen = false;
+        _saveSessGuard.Close();
     }
 
     private void ConnectSaved_Click(object sender, RoutedEventArgs e)
@@ -2436,8 +2419,10 @@ public partial class TerminalViewPanel : UserControl, IDisposable
         _disposed = true;
 
         _searchDebounceTimer.Stop();
-        NewSessPopup.IsOpen = false;
-        SaveSessPopup.IsOpen = false;
+        _newSessGuard.Close();
+        _saveSessGuard.Close();
+        _newSessGuard.Dispose();
+        _saveSessGuard.Dispose();
         _vm.RawRxTap -= OnRawRx;
         _vm.MainTerminalFrameBreak -= OnMainTerminalFrameBreak;
         _vm.PropertyChanged -= OnVmPropertyChanged;
