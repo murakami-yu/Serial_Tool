@@ -17,7 +17,7 @@
               SnapsToDevicePixels="True">
             <Border CornerRadius="14"
                     Background="{DynamicResource PopBgBrush}"
-                    Effect="{StaticResource PopupShadow20}"
+                    Effect="{DynamicResource PopupShadow20}"
                     IsHitTestVisible="False"
                     SnapsToDevicePixels="True"/>
             <Border CornerRadius="14"

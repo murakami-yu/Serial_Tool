@@ -128,6 +128,9 @@ public class TerminalView : Grid
 
     private readonly Dictionary<int, SolidColorBrush> _brushCache = new();
     private readonly Dictionary<int, Pen> _penCache = new();
+    private HashSet<XTerm.Buffer.BufferLine> _renderedRowCacheSet = new(ReferenceEqualityComparer.Instance);
+    private HashSet<XTerm.Buffer.BufferLine> _nextRowCacheSet = new(ReferenceEqualityComparer.Instance);
+    private bool _perfProfileSubscribed;
     private TranslateTransform[] _rowTransforms = Array.Empty<TranslateTransform>();
     private double _rowTransformsCellH;
     private Color _cachedSelColor;
@@ -200,13 +203,13 @@ public class TerminalView : Grid
     public int SearchMatchCount => _searchMatches.Count;
     public int CurrentSearchMatchIndex => _currentSearchMatchIndex;
 
-    public TerminalView()
+    public TerminalView(int? scrollback = null)
     {
         _terminal = new Terminal(new TerminalOptions
         {
             Cols = 80,
             Rows = 24,
-            Scrollback = 5000,
+            Scrollback = Math.Max(0, scrollback ?? PerformanceProfile.Instance.TerminalScrollback),
             CursorBlink = true,
             Theme = BuildTheme(),
         });
@@ -274,9 +277,12 @@ public class TerminalView : Grid
 
         var (initFont, initSize) = ResolveFont(); // 构造即对齐外观设置当前字体
         SetFont(initFont, initSize);
+        SubscribePerformanceProfile();
 
         Loaded += (_, _) =>
         {
+            SubscribePerformanceProfile();
+            ApplyPerformanceProfile();
             AttachImeHook();
             AttachHostWindowEvents();
             UpdateBlinkTimerState();
@@ -286,18 +292,26 @@ public class TerminalView : Grid
         };
         Unloaded += (_, _) =>
         {
+            UnsubscribePerformanceProfile();
             _pump.Stop();
             _blink.Stop();
             _dragScrollTimer.Stop();
             _resizeTimer.Stop();
             DetachImeHook();
             DetachHostWindowEvents();
+            EvictAllRowCaches();
         };
         IsVisibleChanged += (_, _) =>
         {
             if (_disposed) return;
             UpdateBlinkTimerState();
-            if (IsVisible && _needsRepaintOnVisible)
+            if (!IsVisible)
+            {
+                EvictAllRowCaches();
+                _needsRepaintOnVisible = true;
+                return;
+            }
+            if (_needsRepaintOnVisible)
             {
                 _needsRepaintOnVisible = false;
                 RedrawAllLayers();
@@ -348,6 +362,7 @@ public class TerminalView : Grid
     {
         if (_disposed) return;
         _disposed = true;
+        UnsubscribePerformanceProfile();
         DetachImeHook();
         DetachHostWindowEvents();
         _pump.Stop();
@@ -356,6 +371,7 @@ public class TerminalView : Grid
         _resizeTimer.Stop();
         while (_inbox.TryDequeue(out _)) { }
         Interlocked.Exchange(ref _inboxBytes, 0);
+        EvictAllRowCaches();
         _ftCache.Clear();
         _brushCache.Clear();
         _penCache.Clear();
@@ -651,6 +667,53 @@ public class TerminalView : Grid
         _rowTransformsCellH = _cellH;
     }
 
+    private void SubscribePerformanceProfile()
+    {
+        if (_perfProfileSubscribed || _disposed) return;
+        _perfProfileSubscribed = true;
+        PerformanceProfile.Instance.Changed += OnPerformanceProfileChanged;
+    }
+
+    private void UnsubscribePerformanceProfile()
+    {
+        if (!_perfProfileSubscribed) return;
+        _perfProfileSubscribed = false;
+        PerformanceProfile.Instance.Changed -= OnPerformanceProfileChanged;
+    }
+
+    private void OnPerformanceProfileChanged(object? sender, EventArgs e) => ApplyPerformanceProfile();
+
+    /// <summary>响应全局性能档案切换：同步更新终端滚回配置、收紧字形缓存上限并在隐藏态释放行缓存。</summary>
+    public void ApplyPerformanceProfile()
+    {
+        if (_disposed) return;
+        if (!Dispatcher.CheckAccess())
+        {
+            if (!Dispatcher.HasShutdownStarted)
+                Dispatcher.BeginInvoke(ApplyPerformanceProfile);
+            return;
+        }
+
+        var profile = PerformanceProfile.Instance;
+        _terminal.Options.Scrollback = Math.Max(0, profile.TerminalScrollback);
+        var maxFt = profile.IsLowPower ? 1000 : 4000;
+        if (_ftCache.Count > maxFt)
+            _ftCache.Clear();
+        if (!IsVisible)
+            EvictAllRowCaches();
+    }
+
+    private void EvictAllRowCaches()
+    {
+        if (_renderedRowCacheSet.Count > 0)
+        {
+            foreach (var line in _renderedRowCacheSet)
+                line.Cache = null;
+            _renderedRowCacheSet.Clear();
+        }
+        _nextRowCacheSet.Clear();
+    }
+
     private void RenderTextLayer()
     {
         EnsureMetrics();
@@ -666,7 +729,11 @@ public class TerminalView : Grid
 
         using var dc = _visualHost.TextVisual.RenderOpen();
         var size = RenderSize;
-        if (size.Width < 1 || size.Height < 1) return;
+        if (size.Width < 1 || size.Height < 1)
+        {
+            EvictAllRowCaches();
+            return;
+        }
 
         var bgDef = ResolveColor(_terminal.Colors.Background, _fallbackBg);
         dc.DrawRectangle(bgDef, null, new Rect(0, 0, size.Width, size.Height));
@@ -675,6 +742,7 @@ public class TerminalView : Grid
         var width = _terminal.Cols;
         var rows = _terminal.Rows;
         EnsureRowTransforms(rows);
+        _nextRowCacheSet.Clear();
 
         for (var r = 0; r < rows; r++)
         {
@@ -699,6 +767,8 @@ public class TerminalView : Grid
                 line.Cache = cached;
             }
 
+            _nextRowCacheSet.Add(line);
+
             if (cached.Group.Children.Count > 0)
             {
                 dc.PushTransform(_rowTransforms[r]);
@@ -706,6 +776,18 @@ public class TerminalView : Grid
                 dc.Pop();
             }
         }
+
+        // 及时淘汰滑出视口的历史行 DrawingGroup 缓存，避免 5000 行滚回 × 多标签长期钉住大量图形对象
+        if (_renderedRowCacheSet.Count > 0)
+        {
+            foreach (var prevLine in _renderedRowCacheSet)
+            {
+                if (!_nextRowCacheSet.Contains(prevLine))
+                    prevLine.Cache = null;
+            }
+            _renderedRowCacheSet.Clear();
+        }
+        (_renderedRowCacheSet, _nextRowCacheSet) = (_nextRowCacheSet, _renderedRowCacheSet);
     }
 
     private void RenderOverlayLayer()
@@ -796,7 +878,8 @@ public class TerminalView : Grid
     {
         var key = (text, bold, italic, fg);
         if (_ftCache.TryGetValue(key, out var cached)) return cached;
-        if (_ftCache.Count > 4000) _ftCache.Clear(); // 防御：长会话组合爆炸时从头再来
+        var maxFt = PerformanceProfile.Instance.IsLowPower ? 1000 : 4000;
+        if (_ftCache.Count > maxFt) _ftCache.Clear(); // 防御：长会话组合爆炸时从头再来
         var face = bold
             ? (italic ? _typefaceBoldItalic : _typefaceBold)
             : (italic ? _typefaceItalic : _typeface);
@@ -2230,6 +2313,7 @@ public class TerminalView : Grid
 
     public void ClearScreen()
     {
+        EvictAllRowCaches();
         _terminal.Write("\x1b[H\x1b[2J\x1b[3J"); // 光标归位 + 清屏 + 清滚回
         _terminal.Buffer.ClearScrollback();
         _isAltBufferCached = _terminal.IsAlternateBufferActive;

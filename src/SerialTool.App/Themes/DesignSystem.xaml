@@ -907,7 +907,7 @@
                                   SnapsToDevicePixels="True">
                                 <Border CornerRadius="12"
                                         Background="{DynamicResource PopBgBrush}"
-                                        Effect="{StaticResource PopupShadow16}"
+                                        Effect="{DynamicResource PopupShadow16}"
                                         IsHitTestVisible="False"
                                         SnapsToDevicePixels="True"/>
                                 <Border CornerRadius="12"
@@ -1259,7 +1259,7 @@
                     <Grid Margin="4" SnapsToDevicePixels="True">
                         <Border CornerRadius="9"
                                 Background="{TemplateBinding Background}"
-                                Effect="{StaticResource PopupShadow12}"
+                                Effect="{DynamicResource PopupShadow12}"
                                 IsHitTestVisible="False"
                                 SnapsToDevicePixels="True"/>
                         <Border CornerRadius="9"
@@ -1561,7 +1561,7 @@
                           SnapsToDevicePixels="True">
                         <Border CornerRadius="12"
                                 Background="{DynamicResource PopBgBrush}"
-                                Effect="{StaticResource PopupShadow18}"
+                                Effect="{DynamicResource PopupShadow18}"
                                 IsHitTestVisible="False"
                                 SnapsToDevicePixels="True"/>
                         <Border x:Name="MenuSurface"

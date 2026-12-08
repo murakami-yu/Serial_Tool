@@ -385,7 +385,7 @@
                                 <Grid Margin="14,12,18,18" MinWidth="{TemplateBinding ActualWidth}">
                                     <Border CornerRadius="10"
                                             Background="{DynamicResource PopBgBrush}"
-                                            Effect="{StaticResource ComboPopupShadowEffect}"
+                                            Effect="{DynamicResource ComboPopupShadowEffect}"
                                             IsHitTestVisible="False"
                                             SnapsToDevicePixels="True"/>
                                     <Border CornerRadius="10"
@@ -592,7 +592,7 @@
                         <Grid>
                             <Border CornerRadius="15"
                                     Background="{DynamicResource PopBgBrush}"
-                                    Effect="{StaticResource JumpBottomShadowEffect}"
+                                    Effect="{DynamicResource JumpBottomShadowEffect}"
                                     IsHitTestVisible="False"
                                     SnapsToDevicePixels="True"/>
                             <Border x:Name="Bd" CornerRadius="15"
@@ -1932,7 +1932,7 @@
                     <Canvas x:Name="CardDragGhostCanvas" Grid.Row="1" Panel.ZIndex="20"
                             ClipToBounds="False" IsHitTestVisible="False" Visibility="Collapsed">
                         <Border x:Name="CardDragGhost" CornerRadius="14" Opacity="0.90"
-                                Effect="{StaticResource DragGhostShadowEffect}"
+                                Effect="{DynamicResource DragGhostShadowEffect}"
                                 RenderTransformOrigin="0.5,0.5" SnapsToDevicePixels="True">
                             <Border.RenderTransform>
                                 <ScaleTransform x:Name="CardDragGhostScale" ScaleX="1" ScaleY="1"/>
@@ -2110,7 +2110,7 @@
                                                 <Grid Width="396" Margin="20,18,26,26">
                                                     <Border CornerRadius="14"
                                                             Background="{DynamicResource PopBgBrush}"
-                                                            Effect="{StaticResource HelpPopupShadowEffect}"
+                                                            Effect="{DynamicResource HelpPopupShadowEffect}"
                                                             IsHitTestVisible="False"
                                                             SnapsToDevicePixels="True"/>
                                                     <Border CornerRadius="14"
@@ -2501,7 +2501,7 @@
                                       TextElement.FontSize="12.5">
                                     <Border CornerRadius="10"
                                             Background="{DynamicResource PopBgBrush}"
-                                            Effect="{StaticResource PopupShadow18}"
+                                            Effect="{DynamicResource PopupShadow18}"
                                             IsHitTestVisible="False"
                                             SnapsToDevicePixels="True"/>
                                     <Border CornerRadius="10"
@@ -2780,7 +2780,7 @@
                                                 <Grid Width="340" Margin="18,18,24,24">
                                                     <Border CornerRadius="12"
                                                             Background="{DynamicResource PopBgBrush}"
-                                                            Effect="{StaticResource HistoryPopupShadowEffect}"
+                                                            Effect="{DynamicResource HistoryPopupShadowEffect}"
                                                             IsHitTestVisible="False"
                                                             SnapsToDevicePixels="True"/>
                                                     <Border CornerRadius="12"

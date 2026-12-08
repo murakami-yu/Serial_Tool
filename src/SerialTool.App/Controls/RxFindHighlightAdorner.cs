@@ -34,7 +34,9 @@ public sealed class RxFindMatchVisual
 /// </summary>
 public sealed class RxFindHighlightAdorner : Adorner
 {
-    private const int MaxRectsPerFrame = 400;
+    private const int DefaultMaxRectsPerFrame = 400;
+    private const int MaxMatchesExaminedPerFrame = 1200;
+    private const int FallbackWindowHalfSize = 128;
     private const int MaxCurrentMatchRects = 64;
     private const int MaxVisualLinesPerSpan = 128;
     private const int MaxViewportQueryLinesPerSpan = 16;
@@ -79,15 +81,26 @@ public sealed class RxFindHighlightAdorner : Adorner
 
         Appearance.Instance.BatchCommitted += OnAppearanceBatchCommitted;
         Appearance.Instance.PropertyChanged += OnAppearancePropertyChanged;
+        PerformanceProfile.Instance.Changed += OnPerformanceProfileChanged;
     }
 
     /// <summary>替换当前查找命中集与焦点序号并调度合帧重绘。</summary>
     public void UpdateMatches(IReadOnlyList<RxFindMatchVisual> matches, int currentIndex)
+        => UpdateMatches(matches, currentIndex, assumeOrdered: false);
+
+    /// <summary>
+    /// 替换当前查找命中集与焦点序号并调度合帧重绘。
+    /// 调用方保证按文档段落递增序排列时传入 <paramref name="assumeOrdered"/> = <see langword="true"/>，
+    /// 避免在流式追加场景下逐帧 O(N) 校验段落顺序。
+    /// </summary>
+    public void UpdateMatches(IReadOnlyList<RxFindMatchVisual> matches, int currentIndex, bool assumeOrdered)
     {
         if (_detached) return;
         _matches = matches ?? Array.Empty<RxFindMatchVisual>();
         _currentIndex = currentIndex >= 0 && currentIndex < _matches.Count ? currentIndex : -1;
-        _matchesAreOrdered = CheckParagraphOrdering(_matches, _rtb.Document);
+        _matchesAreOrdered = _matches.Count <= 1
+            || assumeOrdered
+            || CheckParagraphOrdering(_matches, _rtb.Document);
         ScheduleRender();
     }
 
@@ -204,6 +217,7 @@ public sealed class RxFindHighlightAdorner : Adorner
 
         Appearance.Instance.BatchCommitted -= OnAppearanceBatchCommitted;
         Appearance.Instance.PropertyChanged -= OnAppearancePropertyChanged;
+        PerformanceProfile.Instance.Changed -= OnPerformanceProfileChanged;
 
         _matches = Array.Empty<RxFindMatchVisual>();
         _currentIndex = -1;
@@ -246,6 +260,12 @@ public sealed class RxFindHighlightAdorner : Adorner
     }
 
     private void OnAppearanceBatchCommitted()
+    {
+        if (_matches.Count > 0)
+            ScheduleRender();
+    }
+
+    private void OnPerformanceProfileChanged(object? sender, EventArgs e)
     {
         if (_matches.Count > 0)
             ScheduleRender();
@@ -299,7 +319,9 @@ public sealed class RxFindHighlightAdorner : Adorner
 
         TryResolveVisiblePointerRange(doc, clipRect, out var visStartPtr, out var visEndPtr);
 
-        // 1. 优先收集当前焦点命中的可见矩形，确保在 400 矩形预算内永远预留当前焦点额度且最后置顶绘制
+        var maxRectsPerFrame = Math.Clamp(PerformanceProfile.Instance.AdornerMaxRects, 64, DefaultMaxRectsPerFrame);
+
+        // 1. 优先收集当前焦点命中的可见矩形，确保在单帧矩形预算内永远预留当前焦点额度且最后置顶绘制
         _currentRects.Clear();
         Paragraph? cachedPara = null;
         var cachedParaLen = 0;
@@ -307,20 +329,27 @@ public sealed class RxFindHighlightAdorner : Adorner
         var currentIdx = _currentIndex >= 0 && _currentIndex < _matches.Count ? _currentIndex : -1;
         if (currentIdx >= 0)
         {
-            var curMatch = _matches[currentIdx];
-            if (IsParagraphInVisibleRange(curMatch.Paragraph, doc, visStartPtr, visEndPtr))
+            try
             {
-                EnsureRunTableForParagraph(curMatch.Paragraph, ref cachedPara, ref cachedParaLen);
-                if (cachedParaLen > 0)
+                var curMatch = _matches[currentIdx];
+                if (IsParagraphInVisibleRange(curMatch.Paragraph, doc, visStartPtr, visEndPtr))
                 {
-                    CollectMatchVisibleRects(
-                        curMatch, _runTable, cachedParaLen, visStartPtr, visEndPtr, clipRect,
-                        MaxCurrentMatchRects, _currentRects);
+                    EnsureRunTableForParagraph(curMatch.Paragraph, ref cachedPara, ref cachedParaLen);
+                    if (cachedParaLen > 0)
+                    {
+                        CollectMatchVisibleRects(
+                            curMatch, _runTable, cachedParaLen, visStartPtr, visEndPtr, clipRect,
+                            MaxCurrentMatchRects, _currentRects);
+                    }
                 }
+            }
+            catch
+            {
+                _currentRects.Clear();
             }
         }
 
-        var otherBudget = Math.Max(0, MaxRectsPerFrame - _currentRects.Count);
+        var otherBudget = Math.Max(0, maxRectsPerFrame - _currentRects.Count);
         var otherDrawn = 0;
 
         var clipGeo = new RectangleGeometry(clipRect);
@@ -328,11 +357,12 @@ public sealed class RxFindHighlightAdorner : Adorner
         dc.PushClip(clipGeo);
         try
         {
-            // 2. 绘制非当前命中（视口首尾指针双向裁剪 + 有序二分快进 + 单帧剩余预算约束）
+            // 2. 绘制非当前命中（视口首尾指针双向裁剪 + 有序二分快进 + 单帧剩余预算与考察数双封顶）
             if (otherBudget > 0)
             {
                 var useOrderedFastPath = _matchesAreOrdered && visStartPtr is not null && visEndPtr is not null;
                 var startIdx = 0;
+                var endIdxExclusive = _matches.Count;
                 if (useOrderedFastPath && _matches.Count > 32)
                 {
                     var found = TryBinarySearchFirstVisible(_matches, doc, visStartPtr!, out var lo);
@@ -341,9 +371,24 @@ public sealed class RxFindHighlightAdorner : Adorner
                     else
                         useOrderedFastPath = false;
                 }
-
-                for (var i = startIdx; i < _matches.Count && otherDrawn < otherBudget; i++)
+                else if (visStartPtr is null || visEndPtr is null)
                 {
+                    // 视口首尾指针暂不可用时严禁从 0 扫全量离屏命中：仅扫描焦点附近或尾部小窗口
+                    if (currentIdx >= 0)
+                    {
+                        startIdx = Math.Max(0, currentIdx - FallbackWindowHalfSize);
+                        endIdxExclusive = Math.Min(_matches.Count, currentIdx + FallbackWindowHalfSize);
+                    }
+                    else
+                    {
+                        startIdx = Math.Max(0, _matches.Count - FallbackWindowHalfSize * 2);
+                    }
+                }
+
+                var examined = 0;
+                for (var i = startIdx; i < endIdxExclusive && otherDrawn < otherBudget && examined < MaxMatchesExaminedPerFrame; i++)
+                {
+                    examined++;
                     if (i == currentIdx)
                         continue;
 
@@ -738,20 +783,27 @@ public sealed class RxFindHighlightAdorner : Adorner
         if (doc is null || matches.Count <= 1)
             return true;
 
-        Paragraph? prevPara = null;
-        for (var i = 0; i < matches.Count; i++)
+        try
         {
-            var para = matches[i].Paragraph;
-            if (!ReferenceEquals(para.Parent, doc))
-                return false;
-            if (prevPara is not null && !ReferenceEquals(prevPara, para))
+            Paragraph? prevPara = null;
+            for (var i = 0; i < matches.Count; i++)
             {
-                if (prevPara.ContentStart.CompareTo(para.ContentStart) > 0)
+                var para = matches[i].Paragraph;
+                if (!ReferenceEquals(para.Parent, doc))
                     return false;
+                if (prevPara is not null && !ReferenceEquals(prevPara, para))
+                {
+                    if (prevPara.ContentStart.CompareTo(para.ContentStart) > 0)
+                        return false;
+                }
+                prevPara = para;
             }
-            prevPara = para;
+            return true;
         }
-        return true;
+        catch
+        {
+            return false;
+        }
     }
 
     private static bool TryBinarySearchFirstVisible(

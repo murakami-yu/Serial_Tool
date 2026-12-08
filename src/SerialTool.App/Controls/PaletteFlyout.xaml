@@ -21,7 +21,7 @@
                   SnapsToDevicePixels="True">
                 <Border CornerRadius="16"
                         Background="{DynamicResource PopBgBrush}"
-                        Effect="{StaticResource PopupShadow24}"
+                        Effect="{DynamicResource PopupShadow24}"
                         IsHitTestVisible="False"
                         SnapsToDevicePixels="True"/>
                 <Border CornerRadius="16"
@@ -75,7 +75,15 @@
                             <TextBlock x:Name="FontSizeReadout" Text="默认 · 13 px" FontSize="11"
                                        Foreground="{DynamicResource MutedBrush}" HorizontalAlignment="Right"/>
                         </Grid>
-                        <ctl:SegmentedControl x:Name="FontSeg" Compact="True" UniformWidth="True"/>
+                        <ctl:SegmentedControl x:Name="FontSeg" Compact="True" UniformWidth="True" Margin="0,0,0,12"/>
+
+                        <Grid x:Name="PerfHeaderGrid" Margin="2,0,2,6">
+                            <TextBlock Text="性能" FontSize="11.5" FontWeight="SemiBold"
+                                       Foreground="{DynamicResource MutedBrush}" HorizontalAlignment="Left"/>
+                            <TextBlock x:Name="PerfModeReadout" Text="自动 · 当前标准" FontSize="11"
+                                       Foreground="{DynamicResource MutedBrush}" HorizontalAlignment="Right"/>
+                        </Grid>
+                        <ctl:SegmentedControl x:Name="PerfSeg" Compact="True" UniformWidth="True"/>
                     </StackPanel>
 
                     <!-- ==================== Tab 2: 精细调色（6 分类 · 51 全量令牌 + 不透明度滑条） ==================== -->
@@ -326,7 +334,7 @@
                   SnapsToDevicePixels="True">
                 <Border CornerRadius="11"
                         Background="{DynamicResource PopBgBrush}"
-                        Effect="{StaticResource PopupShadow14}"
+                        Effect="{DynamicResource PopupShadow14}"
                         IsHitTestVisible="False"
                         SnapsToDevicePixels="True"/>
                 <Border CornerRadius="11"

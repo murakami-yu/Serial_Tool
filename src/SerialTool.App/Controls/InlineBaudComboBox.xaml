@@ -116,7 +116,7 @@
                   PreviewKeyDown="PopupContent_PreviewKeyDown">
                 <Border CornerRadius="12"
                         Background="{DynamicResource PopBgBrush}"
-                        Effect="{StaticResource PopupShadow16}"
+                        Effect="{DynamicResource PopupShadow16}"
                         IsHitTestVisible="False"
                         SnapsToDevicePixels="True"/>
                 <Border CornerRadius="12"

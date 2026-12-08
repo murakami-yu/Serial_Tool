@@ -430,7 +430,7 @@
                               TextElement.FontSize="13">
                             <Border CornerRadius="12"
                                     Background="{DynamicResource PopBgBrush}"
-                                    Effect="{StaticResource PopupShadow20}"
+                                    Effect="{DynamicResource PopupShadow20}"
                                     IsHitTestVisible="False"/>
                             <Border CornerRadius="12"
                                     Background="{DynamicResource PopBgBrush}"
@@ -646,7 +646,7 @@
                               TextElement.FontSize="13">
                             <Border CornerRadius="12"
                                     Background="{DynamicResource PopBgBrush}"
-                                    Effect="{StaticResource PopupShadow20}"
+                                    Effect="{DynamicResource PopupShadow20}"
                                     IsHitTestVisible="False"/>
                             <Border CornerRadius="12"
                                     Background="{DynamicResource PopBgBrush}"
@@ -769,7 +769,7 @@
                           TextElement.FontSize="12.5">
                         <Border CornerRadius="10"
                                 Background="{DynamicResource PopBgBrush}"
-                                Effect="{StaticResource PopupShadow18}"
+                                Effect="{DynamicResource PopupShadow18}"
                                 IsHitTestVisible="False"/>
                         <Border CornerRadius="10"
                                 Padding="8,5"

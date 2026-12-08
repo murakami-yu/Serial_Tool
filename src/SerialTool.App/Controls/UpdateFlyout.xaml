@@ -29,7 +29,7 @@
             </Grid.RenderTransform>
             <Border CornerRadius="16"
                     Background="{DynamicResource PopBgBrush}"
-                    Effect="{StaticResource PopupShadow24}"
+                    Effect="{DynamicResource PopupShadow24}"
                     IsHitTestVisible="False"
                     SnapsToDevicePixels="True"/>
             <Border CornerRadius="16"

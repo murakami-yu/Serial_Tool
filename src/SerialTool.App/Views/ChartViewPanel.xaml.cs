@@ -27,8 +27,6 @@ public partial class ChartViewPanel : UserControl, IDisposable
     private const double RxHigh = 1.6, RxLow = 1.0;
     private const double TxHigh = 0.2, TxLow = -0.4;
     private const double WaveYMin = -0.9, WaveYMax = 2.35;
-    private const int WaveThrottleMs = 100;             // 时序图渲染节流：最高 10 Hz
-    private const int FieldThrottleMs = 66;             // 字段曲线渲染节流：最高 ~15 Hz
     private const int MaxVisibleAnnotatedBytes = 120;
     private const int MaxVisibleFeRects = 200;
     private const int MaxResultChipCount = 160;
@@ -98,6 +96,11 @@ public partial class ChartViewPanel : UserControl, IDisposable
     private readonly DispatcherTimer _keepAlive;
     private readonly DispatcherTimer _waveThrottle;
     private readonly DispatcherTimer _fieldThrottle;
+
+    private int _waveThrottleMs = PerformanceProfile.Instance.ChartWaveIntervalMs;
+    private int _fieldThrottleMs = PerformanceProfile.Instance.ChartFieldIntervalMs;
+    private int _maxWavePoints = PerformanceProfile.Instance.ChartMaxWavePoints;
+    private bool _perfProfileSubscribed;
 
     private Window? _hostWindow;
     private bool _disposed;
@@ -211,10 +214,10 @@ public partial class ChartViewPanel : UserControl, IDisposable
         InitByteChipPools();
         PreviewKeyDown += ChartViewPanel_PreviewKeyDown;
 
-        // 100ms（10Hz）时序图渲染节流定时器：高频吞吐下合并重绘，空窗后自动停止
+        // 时序图渲染节流定时器（标准 100ms / 省电 250ms）：高频吞吐下合并重绘，空窗后自动停止
         _waveThrottle = new DispatcherTimer(DispatcherPriority.Background)
         {
-            Interval = TimeSpan.FromMilliseconds(WaveThrottleMs),
+            Interval = TimeSpan.FromMilliseconds(_waveThrottleMs),
         };
         _waveThrottle.Tick += (_, _) =>
         {
@@ -235,10 +238,10 @@ public partial class ChartViewPanel : UserControl, IDisposable
             }
         };
 
-        // 66ms（~15Hz）字段曲线渲染节流定时器：高频协议帧涌入时合并重绘，隐藏或切页时立即休眠
+        // 字段曲线渲染节流定时器（标准 66ms / 省电 200ms）：高频协议帧涌入时合并重绘，隐藏或切页时立即休眠
         _fieldThrottle = new DispatcherTimer(DispatcherPriority.Background)
         {
-            Interval = TimeSpan.FromMilliseconds(FieldThrottleMs),
+            Interval = TimeSpan.FromMilliseconds(_fieldThrottleMs),
         };
         _fieldThrottle.Tick += (_, _) =>
         {
@@ -264,6 +267,7 @@ public partial class ChartViewPanel : UserControl, IDisposable
         _vm.PropertyChanged += OnVmPropertyChanged;
         Appearance.Instance.PropertyChanged += OnAppearanceChanged;
         Appearance.Instance.BatchCommitted += OnAppearanceBatchCommitted;
+        SubscribePerformanceProfile();
 
         // 首次挂载未渲染兜底检查：仅当可见且当前活动画布 RenderCount == 0 时补调一次 Refresh，随后自动停止（零空载轮询重绘）
         _keepAlive = new DispatcherTimer(DispatcherPriority.Background)
@@ -304,6 +308,8 @@ public partial class ChartViewPanel : UserControl, IDisposable
     private void OnLoaded(object sender, RoutedEventArgs e)
     {
         if (_disposed) return;
+        SubscribePerformanceProfile();
+        ApplyPerformanceProfile();
         var win = Window.GetWindow(this);
         if (!ReferenceEquals(_hostWindow, win))
         {
@@ -331,6 +337,7 @@ public partial class ChartViewPanel : UserControl, IDisposable
 
     private void OnUnloaded(object sender, RoutedEventArgs e)
     {
+        UnsubscribePerformanceProfile();
         _keepAlive.Stop();
         _waveThrottle.Stop();
         _fieldThrottle.Stop();
@@ -421,6 +428,74 @@ public partial class ChartViewPanel : UserControl, IDisposable
         _vm.PropertyChanged -= OnVmPropertyChanged;
         Appearance.Instance.PropertyChanged -= OnAppearanceChanged;
         Appearance.Instance.BatchCommitted -= OnAppearanceBatchCommitted;
+        UnsubscribePerformanceProfile();
+    }
+
+    private void SubscribePerformanceProfile()
+    {
+        if (_perfProfileSubscribed || _disposed) return;
+        _perfProfileSubscribed = true;
+        PerformanceProfile.Instance.Changed += OnPerformanceProfileChanged;
+    }
+
+    private void UnsubscribePerformanceProfile()
+    {
+        if (!_perfProfileSubscribed) return;
+        _perfProfileSubscribed = false;
+        PerformanceProfile.Instance.Changed -= OnPerformanceProfileChanged;
+    }
+
+    private void OnPerformanceProfileChanged(object? sender, EventArgs e) => ApplyPerformanceProfile();
+
+    private void ApplyPerformanceProfile()
+    {
+        if (_disposed) return;
+        if (!Dispatcher.CheckAccess())
+        {
+            if (!Dispatcher.HasShutdownStarted)
+                Dispatcher.BeginInvoke(ApplyPerformanceProfile);
+            return;
+        }
+
+        var profile = PerformanceProfile.Instance;
+        var nextWaveMs = profile.ChartWaveIntervalMs;
+        var nextFieldMs = profile.ChartFieldIntervalMs;
+        var nextMaxWave = profile.ChartMaxWavePoints;
+
+        if (_waveThrottleMs != nextWaveMs)
+        {
+            _waveThrottleMs = nextWaveMs;
+            _waveThrottle.Interval = TimeSpan.FromMilliseconds(_waveThrottleMs);
+        }
+        if (_fieldThrottleMs != nextFieldMs)
+        {
+            _fieldThrottleMs = nextFieldMs;
+            _fieldThrottle.Interval = TimeSpan.FromMilliseconds(_fieldThrottleMs);
+        }
+        if (_maxWavePoints != nextMaxWave)
+        {
+            _maxWavePoints = nextMaxWave;
+            _lastRxEdgeSig = default;
+            _lastTxEdgeSig = default;
+            if (IsVisible && ChartTabSeg.SelectedIndex == 0)
+            {
+                _waveDataDirty = true;
+                RefreshAllDeferred();
+            }
+            else if (!IsVisible)
+            {
+                if (_rxStepXs.Length > _maxWavePoints + 4)
+                {
+                    _rxStepXs = Array.Empty<double>();
+                    _rxStepYs = Array.Empty<double>();
+                }
+                if (_txStepXs.Length > _maxWavePoints + 4)
+                {
+                    _txStepXs = Array.Empty<double>();
+                    _txStepYs = Array.Empty<double>();
+                }
+            }
+        }
     }
 
     // ---------- 页签切换（同款方向滑入滑出动效）与上下文「使用说明」浮层 ----------
@@ -506,7 +581,7 @@ public partial class ChartViewPanel : UserControl, IDisposable
         if (HelpPopup.IsOpen)
             PopulateHelpContent(idx);
 
-        if (!IsLoaded || !IsVisible || prevIdx == idx || ChartPaneHost.ActualWidth <= 20)
+        if (!IsLoaded || !IsVisible || prevIdx == idx || ChartPaneHost.ActualWidth <= 20 || !PerformanceProfile.Instance.AnimationsEnabled)
         {
             SnapChartTabImmediate(idx);
             RefreshAllDeferred();
@@ -904,14 +979,16 @@ public partial class ChartViewPanel : UserControl, IDisposable
 
     private static void BuildStepSignalInPlace(
         IReadOnlyList<WaveEdge> edges,
+        int startIndex,
         double high,
         double low,
         double tailEndSec,
         ref double[] bufXs,
         ref double[] bufYs)
     {
-        var neededMax = edges.Count + 3;
-        if (bufXs.Length < neededMax || (bufXs.Length > 2048 && neededMax * 4 < bufXs.Length))
+        var effectiveCount = edges.Count - startIndex;
+        var neededMax = effectiveCount + 3;
+        if (bufXs.Length < neededMax || (bufXs.Length > 2048 && neededMax * 2 < bufXs.Length))
         {
             var newCap = Math.Max(256, (int)BitOperations.RoundUpToPowerOf2((uint)neededMax));
             bufXs = new double[newCap];
@@ -920,14 +997,14 @@ public partial class ChartViewPanel : UserControl, IDisposable
 
         var count = 0;
         var prevLevel = high; // UART 空闲默认高电平 (1)
-        var t0 = edges[0].TimeSec;
+        var t0 = edges[startIndex].TimeSec;
         var leadX = t0 - 1e-9;
         bufXs[count] = leadX;
         bufYs[count] = prevLevel;
         count++;
         var lastX = leadX;
 
-        for (var i = 0; i < edges.Count; i++)
+        for (var i = startIndex; i < edges.Count; i++)
         {
             var e = edges[i];
             var lvl = e.Level > 0 ? high : low;
@@ -959,6 +1036,7 @@ public partial class ChartViewPanel : UserControl, IDisposable
     private static void UpdateWaveSignalTrace(
         ScottPlot.Plottables.SignalXY? sig,
         IReadOnlyList<WaveEdge> edges,
+        int maxPoints,
         double high,
         double low,
         double tailEndSec,
@@ -982,10 +1060,13 @@ public partial class ChartViewPanel : UserControl, IDisposable
             return;
         }
 
-        var curSig = (edges.Count, edges[0].TimeSec, edges[^1].TimeSec, tailEndSec);
+        var cap = Math.Max(256, maxPoints);
+        var startIndex = edges.Count > cap ? edges.Count - cap : 0;
+        var effectiveCount = edges.Count - startIndex;
+        var curSig = (effectiveCount, edges[startIndex].TimeSec, edges[^1].TimeSec, tailEndSec);
         if (curSig != lastSig || bufXs.Length == 0)
         {
-            BuildStepSignalInPlace(edges, high, low, tailEndSec, ref bufXs, ref bufYs);
+            BuildStepSignalInPlace(edges, startIndex, high, low, tailEndSec, ref bufXs, ref bufYs);
             sig.Data = new ScottPlot.DataSources.SignalXYSourceDoubleArray(bufXs, bufYs);
             lastSig = curSig;
         }
@@ -998,7 +1079,7 @@ public partial class ChartViewPanel : UserControl, IDisposable
         if (_disposed || !IsVisible || WavePlot is null || ChartTabSeg.SelectedIndex != 0) return;
 
         var now = Environment.TickCount64;
-        if (now - _lastWaveRenderTick >= WaveThrottleMs && !_waveThrottle.IsEnabled)
+        if (now - _lastWaveRenderTick >= _waveThrottleMs && !_waveThrottle.IsEnabled)
         {
             RenderWaveNow();
         }
@@ -1038,8 +1119,8 @@ public partial class ChartViewPanel : UserControl, IDisposable
 
         var rxColor = ToScottColor(Appearance.Instance.WaveRxHex, Color.FromRgb(0x00, 0x7A, 0xFF));
         var txColor = ToScottColor(Appearance.Instance.WaveTxHex, Color.FromRgb(0xE0, 0x82, 0x00));
-        UpdateWaveSignalTrace(_waveRx, _lastRxEdges, RxHigh, RxLow, rxEnd, rxColor, ref _rxStepXs, ref _rxStepYs, ref _lastRxEdgeSig);
-        UpdateWaveSignalTrace(_waveTx, _lastTxEdges, TxHigh, TxLow, txEnd, txColor, ref _txStepXs, ref _txStepYs, ref _lastTxEdgeSig);
+        UpdateWaveSignalTrace(_waveRx, _lastRxEdges, _maxWavePoints, RxHigh, RxLow, rxEnd, rxColor, ref _rxStepXs, ref _rxStepYs, ref _lastRxEdgeSig);
+        UpdateWaveSignalTrace(_waveTx, _lastTxEdges, _maxWavePoints, TxHigh, TxLow, txEnd, txColor, ref _txStepXs, ref _txStepYs, ref _lastTxEdgeSig);
 
         if (_vm.WaveFollow)
         {
@@ -1497,7 +1578,7 @@ public partial class ChartViewPanel : UserControl, IDisposable
         if (_disposed || !IsVisible || FieldPlotCtl is null || ChartTabSeg.SelectedIndex != 1) return;
 
         var now = Environment.TickCount64;
-        if (now - _lastFieldRenderTick >= FieldThrottleMs && !_fieldThrottle.IsEnabled)
+        if (now - _lastFieldRenderTick >= _fieldThrottleMs && !_fieldThrottle.IsEnabled)
         {
             RenderFieldNow();
         }

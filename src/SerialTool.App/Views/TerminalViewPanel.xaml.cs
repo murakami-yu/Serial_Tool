@@ -134,7 +134,7 @@ public partial class TerminalViewPanel : UserControl, IDisposable
 
         // 主连接固定标签：字节流经 MainViewModel.RawRxTap 旁路，输入回写 SendTerminalBytes；
         // 非 SSH（串口 / TCP）下开启 ConvertEol 将裸 LF 折算为 CRLF 防止嵌入式 printf("...\n") 阶梯缩进
-        _mainView = new TerminalView { ConvertEol = !_vm.IsSsh };
+        _mainView = new TerminalView(PerformanceProfile.Instance.TerminalScrollback) { ConvertEol = !_vm.IsSsh };
         _mainSession = TerminalSession.ForMain(_mainView, "主连接（未连接）");
         var mainTab = AddTab(_mainSession, SessionKind.Main, closable: false, BuildMainInfoText);
 
@@ -1700,7 +1700,7 @@ public partial class TerminalViewPanel : UserControl, IDisposable
                 ? "PowerShell 5"
                 : "cmd";
 
-        var view = new TerminalView();
+        var view = new TerminalView(PerformanceProfile.Instance.TerminalScrollback);
         var session = TerminalSession.LazyLocal(view, title);
         var saveTpl = new SavedSession(title, "local", preferredCmd, 0, "", 0, "");
 
@@ -1885,7 +1885,7 @@ public partial class TerminalViewPanel : UserControl, IDisposable
     /// <summary>新建本地终端会话（ConPTY 承载 pwsh → powershell 探测兜底，或按已保存命令行拉起，支持断线原位重连）。</summary>
     private void StartLocalSession(string? customTitle = null, string? commandLine = null)
     {
-        var view = new TerminalView();
+        var view = new TerminalView(PerformanceProfile.Instance.TerminalScrollback);
         ConPtySession con;
         var title = "本地终端";
         try
@@ -2162,7 +2162,7 @@ public partial class TerminalViewPanel : UserControl, IDisposable
 
         var backend = new SshBackend();
         backend.HostKeyVerifying += (_, e) => Dispatcher.Invoke(() => _vm.VerifyHostKey(e));
-        var view = new TerminalView();
+        var view = new TerminalView(PerformanceProfile.Instance.TerminalScrollback);
         var session = TerminalSession.Ssh(backend, view, title);
 
         try
@@ -2270,7 +2270,7 @@ public partial class TerminalViewPanel : UserControl, IDisposable
         }
 
         var backend = new Backends.Telnet.TelnetBackend();
-        var view = new TerminalView();
+        var view = new TerminalView(PerformanceProfile.Instance.TerminalScrollback);
         var title = !string.IsNullOrWhiteSpace(customTitle) ? customTitle.Trim() : $"telnet {host}:{port}";
         var session = TerminalSession.Telnet(backend, view, title);
 
@@ -2354,7 +2354,7 @@ public partial class TerminalViewPanel : UserControl, IDisposable
 
         var title = !string.IsNullOrWhiteSpace(req.SaveName) ? req.SaveName.Trim() : $"{req.Device} · RTT{req.Channel}";
         var backend = new Backends.Rtt.RttBackend();
-        var view = new TerminalView { ConvertEol = true };
+        var view = new TerminalView(PerformanceProfile.Instance.TerminalScrollback) { ConvertEol = true };
         var session = TerminalSession.Rtt(backend, view, title);
 
         var ifaceName = req.Iface == 1 ? "JTAG" : "SWD";

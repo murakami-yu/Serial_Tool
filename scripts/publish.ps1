@@ -43,6 +43,7 @@ if ($pkgLabel -ne $version) {
 & $dotnet publish src/SerialTool.App `
   -c Release -r win-x64 --self-contained `
   -p:PublishSingleFile=true `
+  -p:PublishReadyToRun=true `
   -p:EnableCompressionInSingleFile=true `
   -p:IncludeNativeLibrariesForSelfExtract=true `
   -p:InformationalVersion=$pkgLabel `

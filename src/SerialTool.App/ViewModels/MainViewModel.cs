@@ -52,7 +52,28 @@ public sealed record RxItem(
     bool IsSystem = false,
     bool IsError = false,
     string SystemText = "",
-    string? DecodedText = null);
+    string? DecodedText = null)
+{
+    private int _cachedSubFieldVersion = -1;
+    private string? _cachedSubFieldSummary;
+
+    internal bool TryGetCachedSubFieldSummary(int version, out string summary)
+    {
+        if (Volatile.Read(ref _cachedSubFieldVersion) == version && _cachedSubFieldSummary is not null)
+        {
+            summary = _cachedSubFieldSummary;
+            return true;
+        }
+        summary = string.Empty;
+        return false;
+    }
+
+    internal void SetCachedSubFieldSummary(int version, string summary)
+    {
+        _cachedSubFieldSummary = summary;
+        Volatile.Write(ref _cachedSubFieldVersion, version);
+    }
+}
 
 /// <summary>接收框渲染指令（事件驱动，视图直接操作文本以保留滚动位置）。</summary>
 public enum RxRenderKind
@@ -149,13 +170,13 @@ public sealed class WindowGeometryState
 /// <summary>主窗口视图模型：端口管理 + 全配置热切换 + SSCOM 超时分帧 + 波形物理重解码 + 26 令牌外观持久化。</summary>
 public partial class MainViewModel : ObservableObject, IDisposable
 {
-    private const int MaxLines = 2000;               // 行缓冲上限（超出丢弃最旧行）
     private const int MaxHistoryBytes = 4 * 1024 * 1024; // 历史行缓冲总字节上限（4 MB，防大包撑爆内存）
     private const int MaxQueuedItems = 4096;         // 待刷 UI 队列包数上限
     private const int MaxQueuedBytes = 4 * 1024 * 1024;  // 待刷 UI 队列字节上限（4 MB）
     private const int EmergencyMaxQueuedBytes = 32 * 1024 * 1024; // 开启会话日志但磁盘极端阻塞时的安全熔断上限
-    private const int FlushIntervalMs = 50;          // 未启用超时分帧时的 UI 刷新周期
+    private const int FlushIntervalMs = 50;          // 未启用超时分帧时的活跃 UI 刷新周期
     private const int FastFlushIntervalMs = 16;      // 启用超时分帧时的高频轮询周期（确保 20ms 及时刷出）
+    private const int IdleFlushIntervalMs = 250;     // 已连接但无收发/无待结算超时时的空闲退避周期（降低空闲唤醒频率）
     private const int MaxFlushPacketsPerTick = 200;  // 单 tick 最大消费包数（防止高波特率突发卡死 UI）
     private const int MaxFlushBytesPerTick = 64 * 1024; // 单 tick 最大消费字节预算
     private const int TransitionFlushPacketsPerTick = 24; // 面板/视图过渡动画期收紧单帧包预算，保障满帧动画
@@ -163,10 +184,12 @@ public partial class MainViewModel : ObservableObject, IDisposable
     private const int FilterDebounceMs = 120;        // 接收过滤输入防抖毫秒数
     private const int AutoReplyLogThrottleMs = 1000; // 单条自动应答规则运行日志限频窗口
     private const int CyclicTickMs = 50;             // 循环发送调度粒度（也是最小周期）
-    private const int MaxWavePoints = 60_000;        // 波形物理边沿上限（超出丢最旧一半）
-    private const int WaveTrimKeep = 30_000;
     private const int MaxWaveRecentPackets = 512;    // 按需波形最近包环形缓冲上限（包数）
     private const int MaxWaveRecentBytes = 16 * 1024; // 按需波形最近包环形缓冲上限（字节）
+
+    private static int EffectiveMaxLines => Services.PerformanceProfile.Instance.RxMaxLines;
+    private static int EffectiveMaxWavePoints => Services.PerformanceProfile.Instance.ChartMaxWavePoints;
+    private static int EffectiveWaveTrimKeep => Math.Max(4000, EffectiveMaxWavePoints / 2);
     private const int MaxSendHistory = 50;           // 发送历史条数上限
     private const int TcpNominalBaud = 115200;       // TCP/SSH 无物理波特率，按标称值编码位宽
     private const int MinCustomBaud = 50;
@@ -183,6 +206,11 @@ public partial class MainViewModel : ObservableObject, IDisposable
     private readonly DispatcherTimer _filterDebounceTimer;
     private readonly Action _startFlushTimerAction;
     private int _flushWakeScheduled;
+    private int _flushTimerIsIdle;
+    private long _lastRxUtcTicks;
+    private bool _hasTimeoutTemplates;
+    private int _maxTemplateTimeoutMs;
+    private int _templateLookupVersion = 1;
     private bool _disposed;
 
     /// <summary>主窗是否正执行侧栏/工具栏/视图切换过渡动画（动画期间临时收紧 FlushRx 单帧配额让路渲染）。</summary>
@@ -878,7 +906,9 @@ public partial class MainViewModel : ObservableObject, IDisposable
         _startFlushTimerAction = () =>
         {
             Volatile.Write(ref _flushWakeScheduled, 0);
-            if (!_disposed && !_flushTimer.IsEnabled)
+            if (_disposed) return;
+            RestoreActiveFlushTimerInterval();
+            if (!_flushTimer.IsEnabled)
                 _flushTimer.Start();
         };
 
@@ -925,10 +955,11 @@ public partial class MainViewModel : ObservableObject, IDisposable
             LoadUiSettings();
         }
 
-        // 外观单例变化：同步 TX/RX 配色、刷新接收区帧色并按批次/实时预览合并持久化
+        // 外观与性能档案单例变化：同步 TX/RX 配色、按需裁剪缓冲并合并持久化
         Services.Appearance.Instance.PropertyChanged += OnAppearancePropertyChanged;
         Services.Appearance.Instance.BatchCommitted += OnAppearanceCommitted;
         Services.Appearance.Instance.LivePreviewCommitted += OnAppearanceCommitted;
+        Services.PerformanceProfile.Instance.Changed += OnPerformanceProfileChanged;
 
         SyncBaudSelection();
         UpdateWaveBaudHint();
@@ -967,23 +998,77 @@ public partial class MainViewModel : ObservableObject, IDisposable
             try { RxColorHex = ap.RxHex; }
             finally { _syncingColors = false; }
         }
-        else if (!ap.IsLivePreviewing && a.PropertyName is nameof(Services.Appearance.AutoHex)
-                 or nameof(Services.Appearance.CmdHex)
-                 or nameof(Services.Appearance.TailHex)
-                 or nameof(Services.Appearance.OkHex)
-                 or nameof(Services.Appearance.ErrHex)
-                 or nameof(Services.Appearance.MutedHex))
-        {
-            // RxOutput 已全面绑定 DynamicResource 实时换肤，仅非实时预览态兼容保留一次全量刷新
-            RxRendered?.Invoke(this, new RxRender(RxRenderKind.Full, BuildFullSegs()));
-        }
 
         if (ap.IsLivePreviewing) return;
 
         SaveUiSettings();
-        var v = a.PropertyName is null ? null
-            : ap.GetType().GetProperty(a.PropertyName)?.GetValue(ap)?.ToString();
+        var v = FormatAppearanceValueForLog(ap, a.PropertyName);
         AppLog.Info($"外观变更：{a.PropertyName} = {v}");
+    }
+
+    private static string? FormatAppearanceValueForLog(Services.Appearance ap, string? propName)
+    {
+        if (string.IsNullOrEmpty(propName))
+            return null;
+        return propName switch
+        {
+            nameof(Services.Appearance.UiFontFamily) => ap.UiFontFamily,
+            nameof(Services.Appearance.UiFontSize) => ap.UiFontSize,
+            nameof(Services.Appearance.ActivePresetName) => ap.ActivePresetName,
+            _ => ap.GetTokenHex(propName),
+        };
+    }
+
+    private void OnPerformanceProfileChanged(object? sender, EventArgs e)
+    {
+        if (_disposed || _loadingSettings) return;
+        var profile = Services.PerformanceProfile.Instance;
+        SaveUiSettings();
+        AppLog.Info($"性能模式变更：{Services.PerformanceProfile.FormatMode(profile.Mode)}（当前{(profile.IsLowPower ? "省电" : "标准")}档，硬件：{profile.AutoDetectedReason}）");
+
+        var d = _flushTimer.Dispatcher;
+        if (d.CheckAccess())
+            ApplyPerformanceLimitsOnUiThread();
+        else
+            d.BeginInvoke(DispatcherPriority.Background, ApplyPerformanceLimitsOnUiThread);
+    }
+
+    private void ApplyPerformanceLimitsOnUiThread()
+    {
+        if (_disposed) return;
+
+        var maxLines = EffectiveMaxLines;
+        if (_lines.Count > maxLines)
+        {
+            var filtering = IsFilteringActive;
+            var removeCount = _lines.Count - maxLines;
+            var removedBytes = 0L;
+            for (var i = 0; i < removeCount; i++)
+            {
+                var old = _lines[i];
+                removedBytes += old.Bytes.Length;
+                if (filtering && EvaluateFilterItem(old, out var oldSpans))
+                {
+                    _cachedFilteredCount = Math.Max(0, _cachedFilteredCount - 1);
+                    _cachedFilterSpanCount = Math.Max(0, _cachedFilterSpanCount - oldSpans);
+                }
+            }
+            _lines.RemoveRange(0, removeCount);
+            _linesBytes = Math.Max(0, _linesBytes - removedBytes);
+            ApplyRxLineStatsFromCache();
+        }
+
+        var maxWave = EffectiveMaxWavePoints;
+        var waveKeep = EffectiveWaveTrimKeep;
+        lock (_waveLock)
+        {
+            if (_rxEdges.Count > maxWave)
+                _rxEdges.RemoveRange(0, _rxEdges.Count - waveKeep);
+            if (_txEdges.Count > maxWave)
+                _txEdges.RemoveRange(0, _txEdges.Count - waveKeep);
+        }
+
+        UpdateFlushTimerState();
     }
 
     private void OnAppearanceCommitted()
@@ -999,7 +1084,6 @@ public partial class MainViewModel : ObservableObject, IDisposable
         }
         finally { _syncingColors = false; }
 
-        RxRendered?.Invoke(this, new RxRender(RxRenderKind.Full, BuildFullSegs()));
         SaveUiSettings();
         AppLog.Info($"外观配置已保存（预设：{ap.ActivePresetName}）");
     }
@@ -1086,6 +1170,7 @@ public partial class MainViewModel : ObservableObject, IDisposable
                 map[t.Name] = t;
         }
         _templateLookup = map;
+        Interlocked.Increment(ref _templateLookupVersion);
     }
 
     /// <summary>按已解析帧的来源模板计算载荷子字段物理量摘要（无子字段或校验失败返回空串）。</summary>
@@ -1098,13 +1183,59 @@ public partial class MainViewModel : ObservableObject, IDisposable
         return FrameTester.FormatSubFieldSummary(tpl, frame);
     }
 
-    private void UpdateFlushTimerInterval()
+    private string GetItemSubFieldSummary(RxItem item)
     {
-        var needFast = RxTimeoutMs > 0 || (ParseEnabled && Templates.Any(t =>
-            t.Enabled && string.Equals(t.FramingMode, "timeout", StringComparison.OrdinalIgnoreCase) && t.TimeoutMs > 0));
-        var target = TimeSpan.FromMilliseconds(needFast ? FastFlushIntervalMs : FlushIntervalMs);
+        if (item.Frame is not { Ok: true } frame)
+            return string.Empty;
+        var ver = Volatile.Read(ref _templateLookupVersion);
+        if (item.TryGetCachedSubFieldSummary(ver, out var cached))
+            return cached;
+        var computed = GetFrameSubFieldSummary(frame);
+        item.SetCachedSubFieldSummary(ver, computed);
+        return computed;
+    }
+
+    private int GetActiveFlushIntervalMs()
+        => (RxTimeoutMs > 0 || (ParseEnabled && _hasTimeoutTemplates))
+            ? FastFlushIntervalMs
+            : FlushIntervalMs;
+
+    private void RestoreActiveFlushTimerInterval()
+    {
+        Volatile.Write(ref _flushTimerIsIdle, 0);
+        var target = TimeSpan.FromMilliseconds(GetActiveFlushIntervalMs());
         if (_flushTimer.Interval != target)
             _flushTimer.Interval = target;
+    }
+
+    private void UpdateFlushTimerInterval()
+    {
+        var hasTimeout = false;
+        var maxTimeout = 0;
+        if (ParseEnabled)
+        {
+            for (var i = 0; i < Templates.Count; i++)
+            {
+                var t = Templates[i];
+                if (t.Enabled
+                    && string.Equals(t.FramingMode, "timeout", StringComparison.OrdinalIgnoreCase)
+                    && t.TimeoutMs > 0)
+                {
+                    hasTimeout = true;
+                    if (t.TimeoutMs > maxTimeout)
+                        maxTimeout = t.TimeoutMs;
+                }
+            }
+        }
+        _hasTimeoutTemplates = hasTimeout;
+        _maxTemplateTimeoutMs = maxTimeout;
+
+        if (Volatile.Read(ref _flushTimerIsIdle) == 0)
+        {
+            var target = TimeSpan.FromMilliseconds(GetActiveFlushIntervalMs());
+            if (_flushTimer.Interval != target)
+                _flushTimer.Interval = target;
+        }
     }
 
     /// <summary>按启用模板集合重建多模板解析器（编辑器保存后亦调用）。</summary>
@@ -3073,11 +3204,15 @@ public partial class MainViewModel : ObservableObject, IDisposable
 
     private void EnsureFlushTimerRunning()
     {
-        if (_disposed || _flushTimer.IsEnabled) return;
+        if (_disposed) return;
+        if (_flushTimer.IsEnabled && Volatile.Read(ref _flushTimerIsIdle) == 0)
+            return;
         var d = _flushTimer.Dispatcher;
         if (d.CheckAccess())
         {
-            _flushTimer.Start();
+            RestoreActiveFlushTimerInterval();
+            if (!_flushTimer.IsEnabled)
+                _flushTimer.Start();
         }
         else if (Interlocked.CompareExchange(ref _flushWakeScheduled, 1, 0) == 0)
         {
@@ -3085,34 +3220,84 @@ public partial class MainViewModel : ObservableObject, IDisposable
         }
     }
 
+    private bool HasActiveFlushWork()
+    {
+        if (!_rxQueue.IsEmpty || _pendingReplies.Count > 0 || Volatile.Read(ref _pendingRxBytes) > 0)
+            return true;
+
+        bool asmPending;
+        lock (_rxAsmLock)
+            asmPending = _rxAssembler.HasPending;
+        if (asmPending)
+            return true;
+
+        bool termBreakPending;
+        lock (_mainTermTapLock)
+            termBreakPending = _mainTermBreakTracker.HasPendingTimeoutBreak;
+        if (termBreakPending)
+            return true;
+
+        if (ParseEnabled && _hasTimeoutTemplates)
+        {
+            var lastRx = Volatile.Read(ref _lastRxUtcTicks);
+            if (lastRx > 0)
+            {
+                var holdTicks = TimeSpan.FromMilliseconds(Math.Max(250, _maxTemplateTimeoutMs + 100)).Ticks;
+                if (DateTime.UtcNow.Ticks - lastRx < holdTicks)
+                    return true;
+            }
+        }
+
+        return false;
+    }
+
     private void UpdateFlushTimerState()
     {
         if (_disposed)
         {
+            Volatile.Write(ref _flushTimerIsIdle, 0);
             if (_flushTimer.IsEnabled)
                 _flushTimer.Stop();
             return;
         }
 
-        var shouldRun = IsPortOpen
-            || !_rxQueue.IsEmpty
-            || _rxAssembler.HasPending
-            || _pendingReplies.Count > 0
-            || Volatile.Read(ref _pendingRxBytes) > 0
-            || _rateWindow.Count > 0;
+        var hasActiveWork = HasActiveFlushWork();
+        var shouldRun = IsPortOpen || hasActiveWork || _rateWindow.Count > 0;
 
-        if (shouldRun)
+        if (!shouldRun)
         {
-            if (!_flushTimer.IsEnabled)
-                _flushTimer.Start();
+            Volatile.Write(ref _flushTimerIsIdle, 0);
+            if (_flushTimer.IsEnabled)
+            {
+                _flushTimer.Stop();
+                Thread.MemoryBarrier();
+                if (HasActiveFlushWork())
+                {
+                    RestoreActiveFlushTimerInterval();
+                    _flushTimer.Start();
+                }
+            }
+            return;
         }
-        else if (_flushTimer.IsEnabled)
+
+        if (hasActiveWork)
         {
-            _flushTimer.Stop();
+            RestoreActiveFlushTimerInterval();
+        }
+        else
+        {
+            // 已连接且队列/分帧器/待应答全空闲时退避至 250ms（4 Hz），显著降低空闲 CPU 唤醒
+            var idleInterval = TimeSpan.FromMilliseconds(IdleFlushIntervalMs);
+            if (_flushTimer.Interval != idleInterval)
+                _flushTimer.Interval = idleInterval;
+            Volatile.Write(ref _flushTimerIsIdle, 1);
             Thread.MemoryBarrier();
-            if (!_rxQueue.IsEmpty || _rxAssembler.HasPending || Volatile.Read(ref _pendingRxBytes) > 0)
-                _flushTimer.Start();
+            if (HasActiveFlushWork())
+                RestoreActiveFlushTimerInterval();
         }
+
+        if (!_flushTimer.IsEnabled)
+            _flushTimer.Start();
     }
 
     [RelayCommand]
@@ -3294,6 +3479,7 @@ public partial class MainViewModel : ObservableObject, IDisposable
         public string? WaveTxHex { get; set; }
         public string? UiFontFamily { get; set; }
         public string? UiFontSize { get; set; }
+        public string? PerformanceMode { get; set; }
     }
 
     private static string UiSettingsPath => ConfigStorage.GetPath("ui_settings.json");
@@ -3487,6 +3673,8 @@ public partial class MainViewModel : ObservableObject, IDisposable
                         RxColorHex = rxHex;
                     }
                     finally { _syncingColors = false; }
+
+                    Services.PerformanceProfile.Instance.Mode = Services.PerformanceProfile.ParseMode(s.PerformanceMode);
                 }
                 else
                 {
@@ -3628,6 +3816,7 @@ public partial class MainViewModel : ObservableObject, IDisposable
                     WaveTxHex = ap.WaveTxHex,
                     UiFontFamily = ap.UiFontFamily,
                     UiFontSize = ap.UiFontSize,
+                    PerformanceMode = Services.PerformanceProfile.FormatMode(Services.PerformanceProfile.Instance.Mode),
                 };
             });
         }
@@ -3669,9 +3858,15 @@ public partial class MainViewModel : ObservableObject, IDisposable
         if (!_loadingSettings)
         {
             ReDecodeLinesForCurrentEncoding();
-            RecountFilteredLines();
             if (!ShowHex || IsFilteringActive)
-                RxRendered?.Invoke(this, new RxRender(RxRenderKind.Full, BuildFullSegs()));
+            {
+                var segs = BuildFullSegsAndRefreshFilterStats();
+                RxRendered?.Invoke(this, new RxRender(RxRenderKind.Full, segs));
+            }
+            else
+            {
+                RecountFilteredLines();
+            }
             SaveUiSettings();
             var label = RxEncodingOptions[value];
             AppLog.Info($"接收文本编码切换：{label}");
@@ -4185,6 +4380,7 @@ public partial class MainViewModel : ObservableObject, IDisposable
 
     private void OnDataReceived(object? sender, TimedData e)
     {
+        Volatile.Write(ref _lastRxUtcTicks, DateTime.UtcNow.Ticks);
         Interlocked.Add(ref _pendingRxBytes, e.Bytes.Length);
         RecordWavePacket(isTx: false, e.Bytes, e.Timestamp);
 
@@ -4296,7 +4492,8 @@ public partial class MainViewModel : ObservableObject, IDisposable
     private void FlushRx(object? sender, EventArgs e)
     {
         var now = DateTime.Now;
-        if ((now - _lastStatsUpdate).TotalMilliseconds >= FlushIntervalMs)
+        var statsIntervalMs = Services.PerformanceProfile.Instance.StatsIntervalMs;
+        if ((now - _lastStatsUpdate).TotalMilliseconds >= statsIntervalMs)
         {
             _lastStatsUpdate = now;
             UpdateStats();
@@ -4414,9 +4611,10 @@ public partial class MainViewModel : ObservableObject, IDisposable
 
         var filtering = IsFilteringActive;
         var hideUnmatched = filtering && FilterDisplayMode == RxFilterDisplayMode.MatchesOnly;
+        var maxLines = EffectiveMaxLines;
         var removeCount = 0;
         var pendingBytes = _linesBytes;
-        while ((_lines.Count - removeCount > MaxLines || pendingBytes > MaxHistoryBytes)
+        while ((_lines.Count - removeCount > maxLines || pendingBytes > MaxHistoryBytes)
                && (_lines.Count - removeCount > 1))
         {
             var old = _lines[removeCount];
@@ -4457,7 +4655,7 @@ public partial class MainViewModel : ObservableObject, IDisposable
         var segList = new List<RxSeg>(newItems.Count);
         foreach (var item in newItems)
         {
-            var sub = item.Frame is { Ok: true } okFrame ? GetFrameSubFieldSummary(okFrame) : string.Empty;
+            var sub = item.Frame is { Ok: true } ? GetItemSubFieldSummary(item) : string.Empty;
             var isFilterMatch = false;
             if (filtering)
             {
@@ -4652,8 +4850,8 @@ public partial class MainViewModel : ObservableObject, IDisposable
     private void ApplyFilterRefreshImmediate()
     {
         _filterDebounceTimer.Stop();
-        RecountFilteredLines();
-        RxRendered?.Invoke(this, new RxRender(RxRenderKind.Full, BuildFullSegs()));
+        var segs = BuildFullSegsAndRefreshFilterStats();
+        RxRendered?.Invoke(this, new RxRender(RxRenderKind.Full, segs));
     }
 
     /// <summary>清空过滤词并复位过滤开关（仅触发一次全量恢复渲染）。</summary>
@@ -4749,7 +4947,7 @@ public partial class MainViewModel : ObservableObject, IDisposable
     {
         if (item.Frame is { } f)
         {
-            var sub = f.Ok ? (precomputedSubSummary ?? GetFrameSubFieldSummary(f)) : string.Empty;
+            var sub = f.Ok ? (precomputedSubSummary ?? GetItemSubFieldSummary(item)) : string.Empty;
             var kind = f.Ok ? RxSegKind.FrameOk : RxSegKind.FrameErr;
             segs.Add(new RxSeg(
                 Text: string.Empty,
@@ -4929,7 +5127,7 @@ public partial class MainViewModel : ObservableObject, IDisposable
         {
             if (_compiledFilter.IsMatch(f.Raw, CurrentTextEncodingMode))
                 return true;
-            var sub = f.Ok ? (precomputedSubSummary ?? GetFrameSubFieldSummary(f)) : null;
+            var sub = f.Ok ? (precomputedSubSummary ?? GetItemSubFieldSummary(it)) : null;
             var err = f.Ok ? null : f.Error;
             return _compiledFilter.MatchesParsedFrameMeta(f.TemplateName, sub, err);
         }
@@ -4942,8 +5140,8 @@ public partial class MainViewModel : ObservableObject, IDisposable
         if (!IsFilteringActive)
             return true;
 
-        var sub = item.Frame is { Ok: true } okFrame
-            ? (precomputedSubSummary ?? GetFrameSubFieldSummary(okFrame))
+        var sub = item.Frame is { Ok: true }
+            ? (precomputedSubSummary ?? GetItemSubFieldSummary(item))
             : null;
         if (!PassFilter(item, sub))
             return false;
@@ -4977,7 +5175,7 @@ public partial class MainViewModel : ObservableObject, IDisposable
             }
             else if (f.Ok)
             {
-                var sub = precomputedSubSummary ?? GetFrameSubFieldSummary(f);
+                var sub = precomputedSubSummary ?? GetItemSubFieldSummary(item);
                 if (!string.IsNullOrEmpty(sub))
                     count += _compiledFilter.FindTextSpans(sub, 64).Count;
             }
@@ -5015,6 +5213,91 @@ public partial class MainViewModel : ObservableObject, IDisposable
         return total;
     }
 
+    /// <summary>后台全量查找计数的线程安全不可变快照（仅在 UI 线程拷贝引用数组，实际扫描在线程池完成）。</summary>
+    internal readonly record struct RxSearchCountSnapshot(
+        RxItem[] Items,
+        bool ShowHex,
+        bool ShowTimestamp,
+        TextEncodingMode EncodingMode,
+        IReadOnlyDictionary<string, FrameTemplate> TemplateLookup,
+        int TemplateLookupVersion = -1);
+
+    /// <summary>有界全量查找计数结果。</summary>
+    internal readonly record struct RxSearchCountResult(int Count, bool Capped, bool TimedOut);
+
+    /// <summary>捕获当前接收缓冲与展示状态的不可变快照供后台线程安全计数（O(N) 引用拷贝 &lt; 0.05 ms）。</summary>
+    internal RxSearchCountSnapshot CaptureSearchCountSnapshot()
+    {
+        if (!ShowHex)
+            EnsureLinesDecoded();
+        return new RxSearchCountSnapshot(
+            _lines.ToArray(),
+            ShowHex,
+            ShowTimestamp,
+            CurrentTextEncodingMode,
+            _templateLookup,
+            Volatile.Read(ref _templateLookupVersion));
+    }
+
+    /// <summary>
+    /// 在线程池上对不可变快照执行有界、可取消、共享时间预算的全量查找命中计数，
+    /// 杜绝「仅看匹配 + Ctrl+F」在高频推流或灾难性回溯正则下卡死 UI 线程。
+    /// </summary>
+    internal static RxSearchCountResult CountSearchMatchesInSnapshot(
+        RxSearchCountSnapshot snapshot,
+        RxTextSearch search,
+        int maxTotalMatches,
+        int maxMatchesPerLine,
+        int timeBudgetMs,
+        CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(search);
+        if (search.IsEmpty || !search.IsValid || snapshot.Items.Length == 0 || maxTotalMatches <= 0)
+            return new RxSearchCountResult(0, Capped: false, TimedOut: false);
+
+        var items = snapshot.Items;
+        var isRegex = search.Options.UseRegex;
+        var sw = timeBudgetMs > 0 ? Stopwatch.StartNew() : null;
+        var total = 0;
+
+        for (var i = 0; i < items.Length; i++)
+        {
+            if (cancellationToken.IsCancellationRequested)
+                return new RxSearchCountResult(total, Capped: true, TimedOut: false);
+
+            if (sw is not null && (isRegex || (i & 15) == 0) && sw.ElapsedMilliseconds >= timeBudgetMs)
+                return new RxSearchCountResult(total, Capped: true, TimedOut: true);
+
+            var remaining = maxTotalMatches - total;
+            if (remaining <= 0)
+                return new RxSearchCountResult(maxTotalMatches, Capped: true, TimedOut: false);
+
+            var perLine = Math.Min(maxMatchesPerLine, remaining);
+            var c = CountSearchMatchesInItemCore(
+                items[i],
+                search,
+                snapshot.ShowHex,
+                snapshot.ShowTimestamp,
+                snapshot.EncodingMode,
+                snapshot.TemplateLookup,
+                snapshot.TemplateLookupVersion,
+                perLine,
+                remaining,
+                sw,
+                timeBudgetMs,
+                cancellationToken,
+                out var timedOut);
+
+            total += c;
+            if (timedOut)
+                return new RxSearchCountResult(Math.Min(total, maxTotalMatches), Capped: true, TimedOut: true);
+            if (total >= maxTotalMatches)
+                return new RxSearchCountResult(maxTotalMatches, Capped: true, TimedOut: false);
+        }
+
+        return new RxSearchCountResult(total, Capped: false, TimedOut: false);
+    }
+
     /// <summary>统计全量历史缓冲中所有行的查找命中总数（格式与接收区渲染 100% 一致，供 Ctrl+F 提示被筛选隐藏的命中数）。</summary>
     public int CountSearchMatchesInAllLines(RxTextSearch search)
     {
@@ -5024,9 +5307,16 @@ public partial class MainViewModel : ObservableObject, IDisposable
         if (!ShowHex)
             EnsureLinesDecoded();
 
+        var isRegex = search.Options.UseRegex;
+        var sw = isRegex ? Stopwatch.StartNew() : null;
+        const int syncRegexCeilingMs = 1000;
         var total = 0;
         for (var i = 0; i < _lines.Count; i++)
+        {
+            if (sw is not null && sw.ElapsedMilliseconds >= syncRegexCeilingMs)
+                break;
             total += CountSearchMatchesInItem(_lines[i], search);
+        }
         return total;
     }
 
@@ -5039,9 +5329,14 @@ public partial class MainViewModel : ObservableObject, IDisposable
         if (!ShowHex)
             EnsureLinesDecoded();
 
+        var isRegex = search.Options.UseRegex;
+        var sw = isRegex ? Stopwatch.StartNew() : null;
+        const int syncRegexCeilingMs = 1000;
         var hidden = 0;
         for (var i = 0; i < _lines.Count; i++)
         {
+            if (sw is not null && sw.ElapsedMilliseconds >= syncRegexCeilingMs)
+                break;
             var item = _lines[i];
             if (!PassFilter(item))
                 hidden += CountSearchMatchesInItem(item, search);
@@ -5050,13 +5345,61 @@ public partial class MainViewModel : ObservableObject, IDisposable
     }
 
     private int CountSearchMatchesInItem(RxItem item, RxTextSearch search)
+        => CountSearchMatchesInItemCore(
+            item,
+            search,
+            ShowHex,
+            ShowTimestamp,
+            CurrentTextEncodingMode,
+            _templateLookup,
+            Volatile.Read(ref _templateLookupVersion),
+            maxPerLine: 512,
+            remainingBudget: int.MaxValue,
+            sw: null,
+            timeBudgetMs: 0,
+            cancellationToken: CancellationToken.None,
+            out _);
+
+    private static string GetItemSubFieldSummaryCore(
+        RxItem item,
+        IReadOnlyDictionary<string, FrameTemplate> templateLookup,
+        int templateLookupVersion)
     {
-        const int maxPerLine = 512;
+        if (item.Frame is not { Ok: true } frame || string.IsNullOrEmpty(frame.TemplateName))
+            return string.Empty;
+        if (templateLookupVersion >= 0 && item.TryGetCachedSubFieldSummary(templateLookupVersion, out var cached))
+            return cached;
+        var summary = templateLookup.TryGetValue(frame.TemplateName, out var tpl)
+            ? FrameTester.FormatSubFieldSummary(tpl, frame)
+            : string.Empty;
+        if (templateLookupVersion >= 0)
+            item.SetCachedSubFieldSummary(templateLookupVersion, summary);
+        return summary;
+    }
+
+    private static int CountSearchMatchesInItemCore(
+        RxItem item,
+        RxTextSearch search,
+        bool showHex,
+        bool showTimestamp,
+        TextEncodingMode encodingMode,
+        IReadOnlyDictionary<string, FrameTemplate> templateLookup,
+        int templateLookupVersion,
+        int maxPerLine,
+        int remainingBudget,
+        Stopwatch? sw,
+        int timeBudgetMs,
+        CancellationToken cancellationToken,
+        out bool timedOut)
+    {
+        timedOut = false;
+        if (remainingBudget <= 0 || maxPerLine <= 0)
+            return 0;
 
         if (item.Frame is { } f)
         {
-            var sub = f.Ok ? GetFrameSubFieldSummary(f) : string.Empty;
-            var spec = BuildParsedFrameDisplaySpec(f, item.Ts, ShowTimestamp, sub);
+            var sub = f.Ok ? GetItemSubFieldSummaryCore(item, templateLookup, templateLookupVersion) : string.Empty;
+            var spec = BuildParsedFrameDisplaySpec(f, item.Ts, showTimestamp, sub);
             var c = search.CountMatchesInLine(
                 spec.FullText,
                 spec.FirstHexCharStart,
@@ -5064,32 +5407,32 @@ public partial class MainViewModel : ObservableObject, IDisposable
                 f.Raw,
                 isHexBody: true,
                 spec.HexSegments);
-            return Math.Min(c, maxPerLine);
+            return Math.Min(c, Math.Min(maxPerLine, remainingBudget));
         }
 
         if (item.IsSystem)
         {
-            var tsStr = ShowTimestamp ? $"[{item.Ts:HH:mm:ss.fff}] " : string.Empty;
+            var tsStr = showTimestamp ? $"[{item.Ts:HH:mm:ss.fff}] " : string.Empty;
             var sysBody = item.SystemText ?? string.Empty;
             var lead = item.IsError ? $"{tsStr}⚠ " : $"{tsStr}─── ";
             var full = item.IsError ? $"{lead}{sysBody}" : $"{lead}{sysBody} ───";
             var c = search.CountMatchesInLine(full, lead.Length, sysBody.Length, ReadOnlySpan<byte>.Empty, isHexBody: false);
-            return Math.Min(c, maxPerLine);
+            return Math.Min(c, Math.Min(maxPerLine, remainingBudget));
         }
 
-        var tsPrefix = ShowTimestamp ? $"[{item.Ts:HH:mm:ss.fff}] " : string.Empty;
+        var tsPrefix = showTimestamp ? $"[{item.Ts:HH:mm:ss.fff}] " : string.Empty;
         var dirPrefix = item.Tag ?? (item.IsTx ? "→ " : "← ");
         var prefix = tsPrefix + dirPrefix;
 
-        if (ShowHex)
+        if (showHex)
         {
             var hexBody = Hex.Encode(item.Bytes);
             var full = prefix + hexBody;
             var c = search.CountMatchesInLine(full, prefix.Length, hexBody.Length, item.Bytes, isHexBody: true);
-            return Math.Min(c, maxPerLine);
+            return Math.Min(c, Math.Min(maxPerLine, remainingBudget));
         }
 
-        var decoded = item.DecodedText ?? TextDecode.ToDisplay(item.Bytes, CurrentTextEncodingMode, preserveNewlines: true);
+        var decoded = item.DecodedText ?? TextDecode.ToDisplay(item.Bytes, encodingMode, preserveNewlines: true);
         if (decoded.Length == 0)
             return 0;
 
@@ -5097,7 +5440,7 @@ public partial class MainViewModel : ObservableObject, IDisposable
         if (nlIdx < 0)
         {
             var full = prefix + decoded;
-            return Math.Min(search.CountMatchesInLine(full, prefix.Length, decoded.Length, ReadOnlySpan<byte>.Empty, isHexBody: false), maxPerLine);
+            return Math.Min(search.CountMatchesInLine(full, prefix.Length, decoded.Length, ReadOnlySpan<byte>.Empty, isHexBody: false), Math.Min(maxPerLine, remainingBudget));
         }
 
         if (nlIdx == decoded.Length - 1)
@@ -5105,7 +5448,7 @@ public partial class MainViewModel : ObservableObject, IDisposable
             if (nlIdx == 0) return 0;
             var sub = decoded[..nlIdx];
             var full = prefix + sub;
-            return Math.Min(search.CountMatchesInLine(full, prefix.Length, sub.Length, ReadOnlySpan<byte>.Empty, isHexBody: false), maxPerLine);
+            return Math.Min(search.CountMatchesInLine(full, prefix.Length, sub.Length, ReadOnlySpan<byte>.Empty, isHexBody: false), Math.Min(maxPerLine, remainingBudget));
         }
 
         var total = 0;
@@ -5117,11 +5460,23 @@ public partial class MainViewModel : ObservableObject, IDisposable
             var len = i - segStart;
             if (len > 0)
             {
+                if (cancellationToken.IsCancellationRequested)
+                    break;
+                if (sw is not null && timeBudgetMs > 0 && sw.ElapsedMilliseconds >= timeBudgetMs)
+                {
+                    timedOut = true;
+                    break;
+                }
                 var sub = decoded.Substring(segStart, len);
                 var isFirst = emitted == 0;
                 var full = isFirst ? prefix + sub : sub;
                 var bodyStart = isFirst ? prefix.Length : 0;
-                total += Math.Min(search.CountMatchesInLine(full, bodyStart, sub.Length, ReadOnlySpan<byte>.Empty, isHexBody: false), maxPerLine);
+                var lineCap = Math.Min(maxPerLine, remainingBudget - total);
+                if (lineCap <= 0)
+                    break;
+                total += Math.Min(search.CountMatchesInLine(full, bodyStart, sub.Length, ReadOnlySpan<byte>.Empty, isHexBody: false), lineCap);
+                if (total >= remainingBudget)
+                    break;
                 emitted++;
             }
             segStart = i + 1;
@@ -5313,8 +5668,8 @@ public partial class MainViewModel : ObservableObject, IDisposable
             if (edges.Count > 0 && t < _rxLastEndSec) t = _rxLastEndSec;
             _rxLastEndSec = UartWaveDecoder.EncodeBytes(data, t, actualBaud, ref _rxPrevLevel, edges, gapBits: 0.25);
         }
-        if (edges.Count > MaxWavePoints)
-            edges.RemoveRange(0, edges.Count - WaveTrimKeep);
+        if (edges.Count > EffectiveMaxWavePoints)
+            edges.RemoveRange(0, edges.Count - EffectiveWaveTrimKeep);
     }
 
     /// <summary>RX 波形快照（兼容旧版图窗）。</summary>
@@ -5475,6 +5830,49 @@ public partial class MainViewModel : ObservableObject, IDisposable
         return sb.ToString();
     }
 
+    /// <summary>单遍扫描更新筛选计数并构建全量渲染分段，避免筛选刷新 / HEX 切换时对 2000 行重复解码与匹配两次。</summary>
+    private IReadOnlyList<RxSeg> BuildFullSegsAndRefreshFilterStats()
+    {
+        var filtering = IsFilteringActive;
+        if (!ShowHex || filtering)
+            EnsureLinesDecoded();
+
+        var hideUnmatched = filtering && FilterDisplayMode == RxFilterDisplayMode.MatchesOnly;
+        var segs = new List<RxSeg>(_lines.Count);
+        var matchedLines = 0;
+        var matchedSpans = 0;
+
+        foreach (var item in _lines)
+        {
+            var sub = item.Frame is { Ok: true } ? GetItemSubFieldSummary(item) : string.Empty;
+            var matched = false;
+            if (filtering)
+            {
+                matched = EvaluateFilterItem(item, out var itemSpans, sub);
+                if (matched)
+                {
+                    matchedLines++;
+                    matchedSpans += itemSpans;
+                }
+            }
+            if (hideUnmatched && !matched) continue;
+            AppendItemSegments(segs, item, matched, sub);
+        }
+
+        if (filtering)
+        {
+            _cachedFilteredCount = matchedLines;
+            _cachedFilterSpanCount = matchedSpans;
+        }
+        else
+        {
+            _cachedFilteredCount = _lines.Count;
+            _cachedFilterSpanCount = 0;
+        }
+        ApplyRxLineStatsFromCache();
+        return segs;
+    }
+
     private IReadOnlyList<RxSeg> BuildFullSegs()
     {
         if (!ShowHex || IsFilteringActive)
@@ -5485,7 +5883,7 @@ public partial class MainViewModel : ObservableObject, IDisposable
         var segs = new List<RxSeg>(_lines.Count);
         foreach (var item in _lines)
         {
-            var sub = item.Frame is { Ok: true } okFrame ? GetFrameSubFieldSummary(okFrame) : string.Empty;
+            var sub = item.Frame is { Ok: true } ? GetItemSubFieldSummary(item) : string.Empty;
             var matched = filtering && PassFilter(item, sub);
             if (hideUnmatched && !matched) continue;
             AppendItemSegments(segs, item, matched, sub);
@@ -5608,19 +6006,14 @@ public partial class MainViewModel : ObservableObject, IDisposable
             case nameof(ShowHex):
                 if (!_loadingSettings) SaveUiSettings();
                 _filterDebounceTimer.Stop();
-                RecountFilteredLines();
-                RxRendered?.Invoke(this, new RxRender(RxRenderKind.Full, BuildFullSegs()));
+                RxRendered?.Invoke(this, new RxRender(RxRenderKind.Full, BuildFullSegsAndRefreshFilterStats()));
                 break;
             case nameof(ShowTimestamp):
                 ApplyRxLineStatsFromCache();
                 RxRendered?.Invoke(this, new RxRender(RxRenderKind.Full, BuildFullSegs()));
                 break;
             case nameof(TxColorHex) or nameof(RxColorHex):
-                if (!Services.Appearance.Instance.IsLivePreviewing)
-                {
-                    ApplyRxLineStatsFromCache();
-                    RxRendered?.Invoke(this, new RxRender(RxRenderKind.Full, BuildFullSegs()));
-                }
+                // RxOutput 段落画刷由 MainWindow 监听 Appearance 增量就地刷新，无需重建全量 FlowDocument
                 break;
             case nameof(LogEnabled):
                 if (LogEnabled)
@@ -5649,6 +6042,7 @@ public partial class MainViewModel : ObservableObject, IDisposable
         Services.Appearance.Instance.PropertyChanged -= OnAppearancePropertyChanged;
         Services.Appearance.Instance.BatchCommitted -= OnAppearanceCommitted;
         Services.Appearance.Instance.LivePreviewCommitted -= OnAppearanceCommitted;
+        Services.PerformanceProfile.Instance.Changed -= OnPerformanceProfileChanged;
         _flushTimer.Stop();
         _cyclicTimer.Stop();
         _filterDebounceTimer.Stop();

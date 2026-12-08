@@ -85,6 +85,7 @@ public partial class PaletteFlyout : UserControl
     private double _v = 1;
     private byte _a = 255;
     private bool _syncing;
+    private bool _syncingPerf;
     private bool _draggingSv;
     private bool _draggingHue;
     private bool _draggingAlpha;
@@ -151,20 +152,44 @@ public partial class PaletteFlyout : UserControl
 
         FontSeg.SegmentClicked += OnFontSegmentClicked;
 
+        PerfSeg.ItemsSource = new[]
+        {
+            new SegmentItem("自动"),
+            new SegmentItem("标准"),
+            new SegmentItem("省电")
+        };
+        PerfSeg.SelectionChanged += (_, idx) =>
+        {
+            if (_syncingPerf) return;
+            PerformanceProfile.Instance.Mode = idx switch
+            {
+                1 => PerformanceMode.Standard,
+                2 => PerformanceMode.LowPower,
+                _ => PerformanceMode.Auto,
+            };
+            RefreshPerformanceSegment();
+        };
+
         BuildThemeCards();
         BuildAccentRings();
         BuildCustomSwatches();
         BuildFontSizeMenu();
         RebuildFontSegments();
+        RefreshPerformanceSegment();
 
         SvArea.SizeChanged += (_, _) => UpdateHsvThumbs();
         HueArea.SizeChanged += (_, _) => UpdateHsvThumbs();
         AlphaArea.SizeChanged += (_, _) => UpdateHsvThumbs();
 
-        Loaded += (_, _) => Appearance.Instance.PropertyChanged += OnAppearancePropertyChanged;
+        Loaded += (_, _) =>
+        {
+            Appearance.Instance.PropertyChanged += OnAppearancePropertyChanged;
+            PerformanceProfile.Instance.Changed += OnPerformanceProfileChanged;
+        };
         Unloaded += (_, _) =>
         {
             Appearance.Instance.PropertyChanged -= OnAppearancePropertyChanged;
+            PerformanceProfile.Instance.Changed -= OnPerformanceProfileChanged;
             UnhookVsync();
         };
     }
@@ -291,10 +316,55 @@ public partial class PaletteFlyout : UserControl
             RebuildFontSegments();
     }
 
+    private void OnPerformanceProfileChanged(object? sender, EventArgs e)
+    {
+        if (!HostPopup.IsOpen) return;
+        if (Dispatcher.CheckAccess())
+            RefreshPerformanceSegment();
+        else
+            Dispatcher.BeginInvoke(RefreshPerformanceSegment);
+    }
+
+    private void RefreshPerformanceSegment()
+    {
+        var profile = PerformanceProfile.Instance;
+        var idx = profile.Mode switch
+        {
+            PerformanceMode.Standard => 1,
+            PerformanceMode.LowPower => 2,
+            _ => 0,
+        };
+
+        _syncingPerf = true;
+        try
+        {
+            if (PerfSeg.SelectedIndex != idx)
+                PerfSeg.SelectedIndex = idx;
+        }
+        finally
+        {
+            _syncingPerf = false;
+        }
+
+        PerfModeReadout.Text = profile.Mode switch
+        {
+            PerformanceMode.Standard => "标准 · 全特效",
+            PerformanceMode.LowPower => "省电 · 低内存/低占用",
+            _ => profile.IsLowPower ? "自动 · 当前省电" : "自动 · 当前标准",
+        };
+
+        var tip = $"硬件自动检测：{profile.AutoDetectedReason}\n" +
+                  "标准档：2000 行 / 240K 字符 / 启用过渡动画与浮层投影\n" +
+                  "省电档：1000 行 / 120K 字符 / 关闭投影与动画并降低刷新率";
+        PerfHeaderGrid.ToolTip = tip;
+        PerfSeg.ToolTip = tip;
+    }
+
     private void RefreshAllUi()
     {
         RefreshPresetAndRingHighlights();
         RebuildFontSegments();
+        RefreshPerformanceSegment();
         BuildTokenChips();
         LoadActiveTokenToPicker();
     }
