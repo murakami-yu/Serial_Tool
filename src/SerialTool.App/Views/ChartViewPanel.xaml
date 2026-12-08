@@ -241,7 +241,7 @@
                                 SnapsToDevicePixels="True">
                             <Border CornerRadius="7"
                                     Background="{TemplateBinding Background}"
-                                    BorderBrush="#33000000"
+                                    BorderBrush="{DynamicResource ControlBorderBrush}"
                                     BorderThickness="0.75"/>
                         </Border>
                         <ControlTemplate.Triggers>
@@ -662,14 +662,14 @@
                                 <!-- 通道图例 -->
                                 <StackPanel Orientation="Horizontal" VerticalAlignment="Center" Margin="0,2,0,2">
                                     <Border Width="14" Height="3.5" CornerRadius="2"
-                                            Background="{DynamicResource TxBrush}"
+                                            Background="{DynamicResource WaveRxBrush}"
                                             VerticalAlignment="Center" Margin="0,0,5,0"/>
                                     <TextBlock Text="RX" FontSize="12" FontWeight="Medium"
                                                Foreground="{DynamicResource MutedBrush}"
                                                VerticalAlignment="Center" Margin="0,0,10,0"/>
 
                                     <Border Width="14" Height="3.5" CornerRadius="2"
-                                            Background="{DynamicResource WarnBrush}"
+                                            Background="{DynamicResource WaveTxBrush}"
                                             VerticalAlignment="Center" Margin="0,0,5,0"/>
                                     <TextBlock Text="TX" FontSize="12" FontWeight="Medium"
                                                Foreground="{DynamicResource MutedBrush}"
@@ -841,7 +841,7 @@
                                             <TextBlock Text="RX"
                                                        FontSize="10.5"
                                                        FontWeight="Bold"
-                                                       Foreground="{DynamicResource TxBrush}"
+                                                       Foreground="{DynamicResource WaveRxBrush}"
                                                        HorizontalAlignment="Center"
                                                        VerticalAlignment="Center"/>
                                         </Border>
@@ -871,7 +871,7 @@
                                             <TextBlock Text="TX"
                                                        FontSize="10.5"
                                                        FontWeight="Bold"
-                                                       Foreground="{DynamicResource WarnTextBrush}"
+                                                       Foreground="{DynamicResource WaveTxBrush}"
                                                        HorizontalAlignment="Center"
                                                        VerticalAlignment="Center"/>
                                         </Border>
@@ -908,7 +908,7 @@
 
                     <!-- 未开启帧解析时的琥珀提醒条（与自动应答面板一致，一键开启帧解析） -->
                     <Border Grid.Row="0" Margin="12,8,12,0" CornerRadius="10" Padding="10,7"
-                            Background="#1FE08200" BorderBrush="{DynamicResource WarnBrush}" BorderThickness="0.8"
+                            Background="{DynamicResource WarnBgBrush}" BorderBrush="{DynamicResource WarnBrush}" BorderThickness="0.8"
                             Visibility="{Binding ParseEnabled, Converter={StaticResource InverseBoolToVis}}">
                         <Grid>
                             <Grid.ColumnDefinitions>

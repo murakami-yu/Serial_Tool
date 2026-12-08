@@ -4055,22 +4055,19 @@ public partial class MainWindow : Window
         return menu;
     }
 
-    private Brush ResBrush(string key, Brush fallback)
-        => TryFindResource(key) as Brush ?? fallback;
+    private static Run CreateResourceRun(string text, string foregroundKey, FontWeight? fontWeight = null)
+    {
+        var run = new Run(text);
+        run.SetResourceReference(TextElement.ForegroundProperty, foregroundKey);
+        if (fontWeight.HasValue)
+            run.FontWeight = fontWeight.Value;
+        return run;
+    }
 
     private void AppendSegments(IReadOnlyList<RxSeg> segs)
     {
         if (DataContext is not MainViewModel vm) return;
         var doc = RxOutput.Document;
-        var mutedBrush = ResBrush("MutedBrush", Brushes.Gray);
-        var okBrush = ResBrush("OkBrush", Brushes.ForestGreen);
-        var errBrush = ResBrush("DangerBrush", Brushes.IndianRed);
-        var errBgBrush = ResBrush("DangerBgBrush", Brushes.Transparent);
-        var fillBrush = ResBrush("FillBrush", Brushes.Transparent);
-        var cmdBrush = ResBrush("CmdBrush", Brushes.MediumOrchid);
-        var tailBrush = ResBrush("TailBrush", Brushes.DarkOrange);
-        var autoBrush = ResBrush("AutoBrush", Brushes.DeepPink);
-        var tintTextBrush = ResBrush("TintTextBrush", okBrush);
 
         var filtering = vm.IsFilteringActive;
         var filter = vm.ActiveCompiledFilter;
@@ -4082,8 +4079,7 @@ public partial class MainWindow : Window
             {
                 var lineId = _nextRxLineId++;
                 var (p, entry) = BuildParsedFrameParagraph(
-                    lineId, frame, seg.SubFieldSummary, seg.IsFilterMatch, vm, seg.Timestamp,
-                    mutedBrush, okBrush, errBrush, errBgBrush, cmdBrush, tailBrush, tintTextBrush);
+                    lineId, frame, seg.SubFieldSummary, seg.IsFilterMatch, vm, seg.Timestamp);
                 doc.Blocks.Add(p);
                 _rxRenderedLines.Add(entry);
                 _rxChars += entry.CharCost;
@@ -4096,16 +4092,16 @@ public partial class MainWindow : Window
             if (seg.Kind is RxSegKind.SystemInfo or RxSegKind.SystemError)
             {
                 var isErr = seg.Kind == RxSegKind.SystemError;
-                var sysFg = isErr ? errBrush : mutedBrush;
+                var sysFgKey = isErr ? "DangerBrush" : "MutedBrush";
                 var p = new Paragraph
                 {
                     TextAlignment = TextAlignment.Center,
                     Margin = new Thickness(16, 4, 16, 4),
                     Padding = new Thickness(10, 3, 10, 3),
-                    Background = isErr ? errBgBrush : fillBrush,
-                    Foreground = sysFg,
                     FontSize = Math.Max(11, FontSize - 1),
                 };
+                p.SetResourceReference(TextElement.BackgroundProperty, isErr ? "DangerBgBrush" : "FillBrush");
+                p.SetResourceReference(TextElement.ForegroundProperty, sysFgKey);
 
                 if (highlightAll && seg.IsFilterMatch && !isErr)
                 {
@@ -4120,15 +4116,15 @@ public partial class MainWindow : Window
                     var body = text.Substring(bodyStart, bodyLen);
                     var spans = filter.FindTextSpans(body, 64);
                     if (bodyStart > 0)
-                        p.Inlines.Add(new Run(text[..bodyStart]) { Foreground = sysFg });
-                    AddHighlightedRuns(p, body, spans, sysFg);
+                        p.Inlines.Add(CreateResourceRun(text[..bodyStart], sysFgKey));
+                    AddHighlightedRuns(p, body, spans, sysFgKey);
                     var tailPos = bodyStart + bodyLen;
                     if (tailPos < text.Length)
-                        p.Inlines.Add(new Run(text[tailPos..]) { Foreground = sysFg });
+                        p.Inlines.Add(CreateResourceRun(text[tailPos..], sysFgKey));
                 }
                 else
                 {
-                    p.Inlines.Add(new Run(text) { Foreground = sysFg });
+                    p.Inlines.Add(CreateResourceRun(text, sysFgKey));
                 }
 
                 doc.Blocks.Add(p);
@@ -4147,9 +4143,9 @@ public partial class MainWindow : Window
                 continue;
             }
 
-            var lineBrush = seg.Kind == RxSegKind.AutoReply
-                ? autoBrush
-                : (seg.IsTx ? vm.TxBrush : vm.RxBrush);
+            var lineBrushKey = seg.Kind == RxSegKind.AutoReply
+                ? "AutoBrush"
+                : (seg.IsTx ? "TxBrush" : "RxBrush");
 
             // 标准分段为单行（不含 \n），仍兼容防御性拆分以保证单段落模型绝对稳健
             var start = 0;
@@ -4180,7 +4176,8 @@ public partial class MainWindow : Window
                     }
 
                     var hasLeftAccent = false;
-                    var p = new Paragraph { Foreground = lineBrush };
+                    var p = new Paragraph();
+                    p.SetResourceReference(TextElement.ForegroundProperty, lineBrushKey);
                     if (highlightAll && seg.IsFilterMatch)
                     {
                         p.SetResourceReference(TextElement.BackgroundProperty, "FilterMatchRowBgBrush");
@@ -4210,10 +4207,10 @@ public partial class MainWindow : Window
                     }
 
                     if (tsLen > 0)
-                        p.Inlines.Add(new Run(line[..tsLen]) { Foreground = mutedBrush });
+                        p.Inlines.Add(CreateResourceRun(line[..tsLen], "MutedBrush"));
                     if (prefixLen > tsLen)
-                        p.Inlines.Add(new Run(line[tsLen..prefixLen]) { Foreground = lineBrush });
-                    AddHighlightedRuns(p, body, bodySpans, lineBrush);
+                        p.Inlines.Add(CreateResourceRun(line[tsLen..prefixLen], lineBrushKey));
+                    AddHighlightedRuns(p, body, bodySpans, lineBrushKey);
 
                     doc.Blocks.Add(p);
                     var paraCost = line.Length + 1;
@@ -4290,7 +4287,7 @@ public partial class MainWindow : Window
         Paragraph p,
         string text,
         IReadOnlyList<TextSpan>? spans,
-        Brush foreground,
+        string foregroundKey,
         FontWeight? fontWeight = null)
     {
         if (string.IsNullOrEmpty(text))
@@ -4298,9 +4295,7 @@ public partial class MainWindow : Window
 
         if (spans is null || spans.Count == 0)
         {
-            var plain = new Run(text) { Foreground = foreground };
-            if (fontWeight.HasValue) plain.FontWeight = fontWeight.Value;
-            p.Inlines.Add(plain);
+            p.Inlines.Add(CreateResourceRun(text, foregroundKey, fontWeight));
             return;
         }
 
@@ -4314,25 +4309,16 @@ public partial class MainWindow : Window
             if (e <= s) continue;
 
             if (s > cursor)
-            {
-                var before = new Run(text[cursor..s]) { Foreground = foreground };
-                if (fontWeight.HasValue) before.FontWeight = fontWeight.Value;
-                p.Inlines.Add(before);
-            }
+                p.Inlines.Add(CreateResourceRun(text[cursor..s], foregroundKey, fontWeight));
 
-            var hit = new Run(text[s..e]) { Foreground = foreground };
-            if (fontWeight.HasValue) hit.FontWeight = fontWeight.Value;
+            var hit = CreateResourceRun(text[s..e], foregroundKey, fontWeight);
             hit.SetResourceReference(TextElement.BackgroundProperty, "FilterMatchBgBrush");
             p.Inlines.Add(hit);
             cursor = e;
         }
 
         if (cursor < text.Length)
-        {
-            var tail = new Run(text[cursor..]) { Foreground = foreground };
-            if (fontWeight.HasValue) tail.FontWeight = fontWeight.Value;
-            p.Inlines.Add(tail);
-        }
+            p.Inlines.Add(CreateResourceRun(text[cursor..], foregroundKey, fontWeight));
     }
 
     private static IReadOnlyList<TextSpan> SliceLocalSpans(
@@ -4365,14 +4351,7 @@ public partial class MainWindow : Window
         string? precomputedSubSummary,
         bool isFilterMatch,
         MainViewModel vm,
-        DateTime ts,
-        Brush mutedBrush,
-        Brush okBrush,
-        Brush errBrush,
-        Brush errBgBrush,
-        Brush cmdBrush,
-        Brush tailBrush,
-        Brush tintTextBrush)
+        DateTime ts)
     {
         var summary = frame.Ok ? (precomputedSubSummary ?? vm.GetFrameSubFieldSummary(frame)) : string.Empty;
         var spec = MainViewModel.BuildParsedFrameDisplaySpec(frame, ts, vm.ShowTimestamp, summary);
@@ -4384,8 +4363,8 @@ public partial class MainWindow : Window
         var p = new Paragraph();
         if (!frame.Ok)
         {
-            p.Background = errBgBrush;
-            p.BorderBrush = errBrush;
+            p.SetResourceReference(TextElement.BackgroundProperty, "DangerBgBrush");
+            p.SetResourceReference(Block.BorderBrushProperty, "DangerBrush");
             p.BorderThickness = new Thickness(2.5, 0, 0, 0);
             p.Padding = new Thickness(6, 2, 4, 2);
         }
@@ -4398,14 +4377,10 @@ public partial class MainWindow : Window
         }
 
         if (spec.TimestampText.Length > 0)
-            p.Inlines.Add(new Run(spec.TimestampText) { Foreground = mutedBrush });
+            p.Inlines.Add(CreateResourceRun(spec.TimestampText, "MutedBrush"));
 
-        var statusBrush = frame.Ok ? okBrush : errBrush;
-        p.Inlines.Add(new Run(spec.StatusPrefix)
-        {
-            Foreground = statusBrush,
-            FontWeight = FontWeights.SemiBold,
-        });
+        var statusBrushKey = frame.Ok ? "OkBrush" : "DangerBrush";
+        p.Inlines.Add(CreateResourceRun(spec.StatusPrefix, statusBrushKey, FontWeights.SemiBold));
 
         var anyInlineHighlight = false;
         if (spec.TemplateText.Length > 0)
@@ -4415,16 +4390,12 @@ public partial class MainWindow : Window
             {
                 var tplSpans = filter.FindTextSpans(bracketed, 64);
                 if (tplSpans.Count > 0) anyInlineHighlight = true;
-                AddHighlightedRuns(p, bracketed, tplSpans, statusBrush, FontWeights.SemiBold);
-                p.Inlines.Add(new Run(" ") { Foreground = statusBrush, FontWeight = FontWeights.SemiBold });
+                AddHighlightedRuns(p, bracketed, tplSpans, statusBrushKey, FontWeights.SemiBold);
+                p.Inlines.Add(CreateResourceRun(" ", statusBrushKey, FontWeights.SemiBold));
             }
             else
             {
-                p.Inlines.Add(new Run(spec.TemplateText)
-                {
-                    Foreground = statusBrush,
-                    FontWeight = FontWeights.SemiBold,
-                });
+                p.Inlines.Add(CreateResourceRun(spec.TemplateText, statusBrushKey, FontWeights.SemiBold));
             }
         }
 
@@ -4455,15 +4426,15 @@ public partial class MainWindow : Window
             var (s, e, styleIdx) = parts[i];
             if (e <= s) continue;
             if (segIdx > 0)
-                p.Inlines.Add(new Run(" │ ") { Foreground = mutedBrush });
+                p.Inlines.Add(CreateResourceRun(" │ ", "MutedBrush"));
 
             var hex = Hex.Encode(raw.AsSpan(s, e - s));
-            var brush = styleIdx switch
+            var brushKey = styleIdx switch
             {
-                0 => mutedBrush,
-                1 => cmdBrush,
-                2 => vm.RxBrush,
-                _ => frame.Ok ? tailBrush : errBrush,
+                0 => "MutedBrush",
+                1 => "CmdBrush",
+                2 => "RxBrush",
+                _ => frame.Ok ? "TailBrush" : "DangerBrush",
             };
             var weight = styleIdx is 1 or 2 ? FontWeights.SemiBold : FontWeights.Normal;
 
@@ -4471,41 +4442,41 @@ public partial class MainWindow : Window
             {
                 var hs = spec.HexSegments[segIdx];
                 var localSpans = SliceLocalSpans(segCharSpans, hs.CharStart, hex.Length);
-                AddHighlightedRuns(p, hex, localSpans, brush, weight);
+                AddHighlightedRuns(p, hex, localSpans, brushKey, weight);
             }
             else
             {
-                p.Inlines.Add(new Run(hex) { Foreground = brush, FontWeight = weight });
+                p.Inlines.Add(CreateResourceRun(hex, brushKey, weight));
             }
             segIdx++;
         }
 
         if (spec.ErrorText.Length > 0)
         {
-            p.Inlines.Add(new Run(spec.ErrorPrefix) { Foreground = errBrush, FontWeight = FontWeights.SemiBold });
+            p.Inlines.Add(CreateResourceRun(spec.ErrorPrefix, "DangerBrush", FontWeights.SemiBold));
             if (applyFilter)
             {
                 var errSpans = filter.FindTextSpans(spec.ErrorText, 64);
                 if (errSpans.Count > 0) anyInlineHighlight = true;
-                AddHighlightedRuns(p, spec.ErrorText, errSpans, errBrush, FontWeights.SemiBold);
+                AddHighlightedRuns(p, spec.ErrorText, errSpans, "DangerBrush", FontWeights.SemiBold);
             }
             else
             {
-                p.Inlines.Add(new Run(spec.ErrorText) { Foreground = errBrush, FontWeight = FontWeights.SemiBold });
+                p.Inlines.Add(CreateResourceRun(spec.ErrorText, "DangerBrush", FontWeights.SemiBold));
             }
         }
         else if (spec.SummaryText.Length > 0)
         {
-            p.Inlines.Add(new Run(spec.SummaryPrefix) { Foreground = mutedBrush });
+            p.Inlines.Add(CreateResourceRun(spec.SummaryPrefix, "MutedBrush"));
             if (applyFilter)
             {
                 var sumSpans = filter.FindTextSpans(spec.SummaryText, 64);
                 if (sumSpans.Count > 0) anyInlineHighlight = true;
-                AddHighlightedRuns(p, spec.SummaryText, sumSpans, tintTextBrush, FontWeights.Medium);
+                AddHighlightedRuns(p, spec.SummaryText, sumSpans, "TintTextBrush", FontWeights.Medium);
             }
             else
             {
-                p.Inlines.Add(new Run(spec.SummaryText) { Foreground = tintTextBrush, FontWeight = FontWeights.Medium });
+                p.Inlines.Add(CreateResourceRun(spec.SummaryText, "TintTextBrush", FontWeights.Medium));
             }
         }
 

@@ -3,7 +3,7 @@
              xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
              xmlns:ctl="clr-namespace:SerialTool.App.Controls"
              Focusable="False">
-    <!-- 现代毛玻璃外观工作室浮层（Width=404，字号恒定 13px 不随应用字号缩放撑破） -->
+    <!-- 现代毛玻璃外观工作室浮层（Width=408，字号恒定 13px 不随应用字号缩放撑破） -->
     <Grid>
         <Popup x:Name="HostPopup"
                StaysOpen="False"
@@ -11,11 +11,11 @@
                PopupAnimation="Fade"
                Focusable="True"
                Placement="Bottom"
-               HorizontalOffset="-376"
+               HorizontalOffset="-380"
                VerticalOffset="-10"
                Opened="HostPopup_Opened"
                Closed="HostPopup_Closed">
-            <Grid Width="404"
+            <Grid Width="408"
                   Margin="20,18,26,26"
                   TextElement.FontSize="13"
                   SnapsToDevicePixels="True">
@@ -78,23 +78,32 @@
                         <ctl:SegmentedControl x:Name="FontSeg" Compact="True" UniformWidth="True"/>
                     </StackPanel>
 
-                    <!-- ==================== Tab 2: 精细调色（4 分类 · 29 令牌） ==================== -->
+                    <!-- ==================== Tab 2: 精细调色（6 分类 · 51 全量令牌 + 不透明度滑条） ==================== -->
                     <StackPanel x:Name="CustomPanel" Visibility="Collapsed">
-                        <ctl:SegmentedControl x:Name="CatSeg" Compact="True" UniformWidth="True" Margin="0,0,0,9"/>
+                        <ctl:SegmentedControl x:Name="CatSeg" Compact="True" UniformWidth="True"
+                                              ItemPadding="6,0" Margin="0,0,0,9"/>
 
-                        <!-- 令牌选择网格 -->
-                        <UniformGrid x:Name="TokenChipsGrid" Columns="2" Margin="-3,0,-3,10"/>
+                        <!-- 令牌选择网格（高条目分类自动平滑滚动，防止弹层超屏） -->
+                        <ScrollViewer x:Name="TokenChipsScroll"
+                                      MaxHeight="144"
+                                      Margin="0,0,0,10"
+                                      VerticalScrollBarVisibility="Auto"
+                                      HorizontalScrollBarVisibility="Disabled">
+                            <UniformGrid x:Name="TokenChipsGrid" Columns="2" Margin="-3,0,1,0"/>
+                        </ScrollViewer>
 
-                        <!-- 当前编辑项抬头 -->
+                        <!-- 当前编辑项抬头（棋盘格底 + 实时 ARGB 预览圆点） -->
                         <Grid Margin="2,0,2,8">
                             <Grid.ColumnDefinitions>
                                 <ColumnDefinition Width="Auto"/>
                                 <ColumnDefinition Width="*"/>
                                 <ColumnDefinition Width="Auto"/>
                             </Grid.ColumnDefinitions>
-                            <Border x:Name="EditPreviewDot" Grid.Column="0" Width="15" Height="15" CornerRadius="7.5"
+                            <Border x:Name="EditPreviewHost" Grid.Column="0" Width="15" Height="15" CornerRadius="7.5"
                                     BorderBrush="{DynamicResource ControlBorderBrush}" BorderThickness="1"
-                                    VerticalAlignment="Center" Margin="0,0,7,0"/>
+                                    ClipToBounds="True" VerticalAlignment="Center" Margin="0,0,7,0">
+                                <Border x:Name="EditPreviewDot" CornerRadius="6.5"/>
+                            </Border>
                             <TextBlock x:Name="EditTokenTitle" Grid.Column="1" Text="调试视图背景"
                                        FontWeight="SemiBold" FontSize="12.5"
                                        Foreground="{DynamicResource TextBrush}" VerticalAlignment="Center"/>
@@ -107,7 +116,7 @@
                         <UniformGrid x:Name="CustomSwatchesGrid" Columns="8" Margin="0,0,0,8"/>
 
                         <!-- 无裁切 2D HSV 色板 -->
-                        <Border x:Name="SvStage" Height="128" Margin="-4,0,-4,6" Padding="7" Background="Transparent"
+                        <Border x:Name="SvStage" Height="116" Margin="-4,0,-4,6" Padding="7" Background="Transparent"
                                 Cursor="Cross"
                                 MouseLeftButtonDown="Sv_MouseDown"
                                 MouseMove="Sv_MouseMove"
@@ -116,7 +125,7 @@
                             <Grid x:Name="SvArea">
                                 <Border CornerRadius="8" ClipToBounds="True">
                                     <Grid>
-                                        <Rectangle>
+                                        <Rectangle RadiusX="8" RadiusY="8">
                                             <Rectangle.Fill>
                                                 <LinearGradientBrush StartPoint="0,0" EndPoint="1,0">
                                                     <GradientStop Color="#FFFFFF" Offset="0"/>
@@ -124,7 +133,7 @@
                                                 </LinearGradientBrush>
                                             </Rectangle.Fill>
                                         </Rectangle>
-                                        <Rectangle>
+                                        <Rectangle RadiusX="8" RadiusY="8">
                                             <Rectangle.Fill>
                                                 <LinearGradientBrush StartPoint="0,0" EndPoint="0,1">
                                                     <GradientStop Color="#00000000" Offset="0"/>
@@ -147,7 +156,7 @@
                         </Border>
 
                         <!-- 彩虹色相条 -->
-                        <Border x:Name="HueStage" Height="22" Margin="-4,0,-4,8" Padding="7,5" Background="Transparent"
+                        <Border x:Name="HueStage" Height="22" Margin="-4,0,-4,4" Padding="7,5" Background="Transparent"
                                 Cursor="Hand"
                                 MouseLeftButtonDown="Hue_MouseDown"
                                 MouseMove="Hue_MouseMove"
@@ -178,10 +187,59 @@
                             </Grid>
                         </Border>
 
-                        <!-- HEX / R / G / B 精确输入 -->
+                        <!-- 不透明度 (Alpha) 滑条（棋盘格底 + 透明至纯色线性渐变 + 百分比读数） -->
+                        <Grid Margin="0,0,0,8">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*"/>
+                                <ColumnDefinition Width="Auto"/>
+                            </Grid.ColumnDefinitions>
+                            <Border x:Name="AlphaStage" Grid.Column="0" Height="22" Margin="-4,0,4,0" Padding="7,5"
+                                    Background="Transparent" Cursor="Hand"
+                                    ToolTip="拖动调整不透明度（支持半透明高亮、悬停与背景）"
+                                    MouseLeftButtonDown="Alpha_MouseDown"
+                                    MouseMove="Alpha_MouseMove"
+                                    MouseLeftButtonUp="Alpha_MouseUp"
+                                    LostMouseCapture="Alpha_LostMouseCapture">
+                                <Grid x:Name="AlphaArea">
+                                    <Border Height="12" CornerRadius="6" ClipToBounds="True" VerticalAlignment="Center">
+                                        <Grid>
+                                            <Rectangle x:Name="AlphaCheckerRect" RadiusX="6" RadiusY="6"/>
+                                            <Rectangle RadiusX="6" RadiusY="6">
+                                                <Rectangle.Fill>
+                                                    <LinearGradientBrush StartPoint="0,0" EndPoint="1,0">
+                                                        <GradientStop x:Name="AlphaStopStart" Color="#00007AFF" Offset="0"/>
+                                                        <GradientStop x:Name="AlphaStopEnd" Color="#FF007AFF" Offset="1"/>
+                                                    </LinearGradientBrush>
+                                                </Rectangle.Fill>
+                                            </Rectangle>
+                                        </Grid>
+                                    </Border>
+                                    <Border Height="12" CornerRadius="6" VerticalAlignment="Center"
+                                            BorderBrush="{DynamicResource ControlBorderBrush}" BorderThickness="0.6"
+                                            IsHitTestVisible="False"/>
+                                    <Canvas IsHitTestVisible="False">
+                                        <Grid x:Name="AlphaThumbWrap" Width="16" Height="16" IsHitTestVisible="False">
+                                            <Ellipse Width="16" Height="16" Stroke="#38000000" StrokeThickness="1.1" Fill="Transparent"/>
+                                            <Ellipse x:Name="AlphaThumbChecker" Width="12" Height="12"
+                                                     HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                                            <Ellipse x:Name="AlphaThumb" Width="14" Height="14"
+                                                     HorizontalAlignment="Center" VerticalAlignment="Center"
+                                                     Fill="#FF007AFF" Stroke="#FFFFFF" StrokeThickness="2.2"/>
+                                        </Grid>
+                                    </Canvas>
+                                </Grid>
+                            </Border>
+                            <TextBlock x:Name="AlphaReadout" Grid.Column="1" Text="100%"
+                                       FontFamily="{DynamicResource MonoFont}" FontSize="11"
+                                       Foreground="{DynamicResource MutedBrush}"
+                                       MinWidth="34" TextAlignment="Right" VerticalAlignment="Center"
+                                       ToolTip="不透明度 (0%–100%)"/>
+                        </Grid>
+
+                        <!-- HEX (#RRGGBB / #AARRGGBB) / R / G / B 精确输入 -->
                         <Grid>
                             <Grid.ColumnDefinitions>
-                                <ColumnDefinition Width="1.6*"/>
+                                <ColumnDefinition Width="1.95*"/>
                                 <ColumnDefinition Width="6"/>
                                 <ColumnDefinition Width="*"/>
                                 <ColumnDefinition Width="5"/>
@@ -191,7 +249,8 @@
                             </Grid.ColumnDefinitions>
                             <StackPanel Grid.Column="0">
                                 <TextBox x:Name="HexBox" Style="{StaticResource CompactTextBox}"
-                                         FontFamily="{DynamicResource MonoFont}" FontSize="11.5" MaxLength="7"
+                                         FontFamily="{DynamicResource MonoFont}" FontSize="11.5" MaxLength="9"
+                                         ToolTip="支持 #RRGGBB（不透明）或 #AARRGGBB（含透明度）"
                                          InputMethod.IsInputMethodEnabled="False"
                                          TextChanged="HexBox_TextChanged"/>
                                 <TextBlock Text="HEX" FontSize="10" Foreground="{DynamicResource MutedBrush}" HorizontalAlignment="Center" Margin="0,2,0,0"/>

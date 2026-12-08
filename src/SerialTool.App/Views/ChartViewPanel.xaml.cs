@@ -263,6 +263,7 @@ public partial class ChartViewPanel : UserControl, IDisposable
         _vm.FieldPlotsRendered += OnFieldPlotsRendered;
         _vm.PropertyChanged += OnVmPropertyChanged;
         Appearance.Instance.PropertyChanged += OnAppearanceChanged;
+        Appearance.Instance.BatchCommitted += OnAppearanceBatchCommitted;
 
         // 首次挂载未渲染兜底检查：仅当可见且当前活动画布 RenderCount == 0 时补调一次 Refresh，随后自动停止（零空载轮询重绘）
         _keepAlive = new DispatcherTimer(DispatcherPriority.Background)
@@ -419,6 +420,7 @@ public partial class ChartViewPanel : UserControl, IDisposable
         _vm.FieldPlotsRendered -= OnFieldPlotsRendered;
         _vm.PropertyChanged -= OnVmPropertyChanged;
         Appearance.Instance.PropertyChanged -= OnAppearanceChanged;
+        Appearance.Instance.BatchCommitted -= OnAppearanceBatchCommitted;
     }
 
     // ---------- 页签切换（同款方向滑入滑出动效）与上下文「使用说明」浮层 ----------
@@ -701,6 +703,14 @@ public partial class ChartViewPanel : UserControl, IDisposable
     // ---------- 外观实时换肤联动 ----------
 
     private void OnAppearanceChanged(object? sender, PropertyChangedEventArgs e)
+    {
+        if (Appearance.Instance.IsBatchUpdating) return;
+        SchedulePlotThemeRefresh();
+    }
+
+    private void OnAppearanceBatchCommitted() => SchedulePlotThemeRefresh();
+
+    private void SchedulePlotThemeRefresh()
     {
         if (_themeRefreshPending) return;
         _themeRefreshPending = true;
@@ -1026,8 +1036,8 @@ public partial class ChartViewPanel : UserControl, IDisposable
             _lastTxEdges.Count > 0 ? _lastTxEdges[^1].TimeSec + byteSec * 0.25 : 0.0,
             _lastTxDec.Count > 0 ? _lastTxDec[^1].StartSec + byteSec : 0.0);
 
-        var rxColor = ToScottColor(Appearance.Instance.TxHex, Color.FromRgb(0x00, 0x7A, 0xFF));
-        var txColor = ToScottColor(Appearance.Instance.WarnHex, Color.FromRgb(0xE0, 0x82, 0x00));
+        var rxColor = ToScottColor(Appearance.Instance.WaveRxHex, Color.FromRgb(0x00, 0x7A, 0xFF));
+        var txColor = ToScottColor(Appearance.Instance.WaveTxHex, Color.FromRgb(0xE0, 0x82, 0x00));
         UpdateWaveSignalTrace(_waveRx, _lastRxEdges, RxHigh, RxLow, rxEnd, rxColor, ref _rxStepXs, ref _rxStepYs, ref _lastRxEdgeSig);
         UpdateWaveSignalTrace(_waveTx, _lastTxEdges, TxHigh, TxLow, txEnd, txColor, ref _txStepXs, ref _txStepYs, ref _lastTxEdgeSig);
 
@@ -1824,8 +1834,8 @@ public partial class ChartViewPanel : UserControl, IDisposable
     {
         WaveReadoutStack.Children.Clear();
         _waveHeaderTb = MakeReadoutHeader("");
-        _waveRxRow = CreateWaveChannelRowSlot("RX", "TxBrush");
-        _waveTxRow = CreateWaveChannelRowSlot("TX", "WarnBrush");
+        _waveRxRow = CreateWaveChannelRowSlot("RX", "WaveRxBrush");
+        _waveTxRow = CreateWaveChannelRowSlot("TX", "WaveTxBrush");
         _waveDeltaTb = MakeReadoutDeltaRow("");
         _waveHintTb = MakeReadoutHint("Shift+点击 放锚点测 Δt");
 

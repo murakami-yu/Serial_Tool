@@ -11,7 +11,7 @@ namespace SerialTool.App.Controls;
 
 /// <summary>现代毛玻璃外观工作室浮层（附着于四窗标题栏右上角常驻调色盘按钮）：
 /// Tab 1「外观预设」（6 张迷你窗口主题卡 + 8 色强调圆环 + 一体化 5 段字号条含 9~24 px 列表）；
-/// Tab 2「精细调色」（4 分类 × 29 项实时可调令牌 + 无裁切 2D HSV 色板 + HEX/RGB）。</summary>
+/// Tab 2「精细调色」（6 分类 × 51 项全量实时可调令牌 + 无裁切 2D HSV 色板 + 不透明度滑条 + HEX/ARGB/RGB）。</summary>
 public partial class PaletteFlyout : UserControl
 {
     private static readonly int[] QuickFontPresets = { 12, 13, 14, 16 };
@@ -20,6 +20,8 @@ public partial class PaletteFlyout : UserControl
     private static readonly SolidColorBrush MiniDotRedBrush = CreateFrozenBrush(Color.FromRgb(255, 95, 86));
     private static readonly SolidColorBrush MiniDotYellowBrush = CreateFrozenBrush(Color.FromRgb(255, 189, 46));
     private static readonly SolidColorBrush MiniDotGreenBrush = CreateFrozenBrush(Color.FromRgb(39, 201, 63));
+    private static readonly DrawingBrush SmallCheckerBrush = CreateCheckerboardBrush(3.5);
+    private static readonly DrawingBrush BarCheckerBrush = CreateCheckerboardBrush(4.5);
 
     private static SolidColorBrush CreateFrozenBrush(Color c, double opacity = 1.0)
     {
@@ -28,6 +30,38 @@ public partial class PaletteFlyout : UserControl
         b.Freeze();
         return b;
     }
+
+    private static DrawingBrush CreateCheckerboardBrush(double tileSize)
+    {
+        var group = new DrawingGroup();
+        group.Children.Add(new GeometryDrawing(
+            CreateFrozenBrush(Color.FromRgb(0xF2, 0xF2, 0xF5)),
+            null,
+            new RectangleGeometry(new Rect(0, 0, tileSize * 2, tileSize * 2))));
+        var darkGeo = new GeometryGroup();
+        darkGeo.Children.Add(new RectangleGeometry(new Rect(0, 0, tileSize, tileSize)));
+        darkGeo.Children.Add(new RectangleGeometry(new Rect(tileSize, tileSize, tileSize, tileSize)));
+        darkGeo.Freeze();
+        group.Children.Add(new GeometryDrawing(
+            CreateFrozenBrush(Color.FromRgb(0xC6, 0xC6, 0xCE)),
+            null,
+            darkGeo));
+        group.Freeze();
+
+        var brush = new DrawingBrush(group)
+        {
+            TileMode = TileMode.Tile,
+            Viewport = new Rect(0, 0, tileSize * 2, tileSize * 2),
+            ViewportUnits = BrushMappingMode.Absolute,
+        };
+        brush.Freeze();
+        return brush;
+    }
+
+    private static string FormatTokenHex(byte a, Color rgb)
+        => a == 255
+            ? $"#{rgb.R:X2}{rgb.G:X2}{rgb.B:X2}"
+            : $"#{a:X2}{rgb.R:X2}{rgb.G:X2}{rgb.B:X2}";
 
     private sealed class TokenChipSlot
     {
@@ -40,17 +74,20 @@ public partial class PaletteFlyout : UserControl
     private readonly SolidColorBrush _editPreviewBrush = new(Color.FromRgb(0, 122, 255));
     private readonly SolidColorBrush _svThumbBrush = new(Color.FromRgb(0, 122, 255));
     private readonly SolidColorBrush _hueThumbBrush = new(Color.FromRgb(0, 122, 255));
+    private readonly SolidColorBrush _alphaThumbBrush = new(Color.FromArgb(255, 0, 122, 255));
     private readonly SolidColorBrush _activeAccentRingBrush = new(Color.FromRgb(0, 122, 255));
-    private readonly List<TokenChipSlot> _tokenChipSlots = new(8);
+    private readonly List<TokenChipSlot> _tokenChipSlots = new(16);
 
     private int _catIndex;
     private string _activeTokenProp = nameof(Appearance.MainBgHex);
     private double _h = 211;
     private double _s = 1;
     private double _v = 1;
+    private byte _a = 255;
     private bool _syncing;
     private bool _draggingSv;
     private bool _draggingHue;
+    private bool _draggingAlpha;
     private bool _inLivePreview;
     private bool _vsyncHooked;
     private string? _pendingTokenProp;
@@ -72,9 +109,13 @@ public partial class PaletteFlyout : UserControl
         _hostGuard = new PopupToggleGuard(HostPopup, this);
         _fontMenuGuard = new PopupToggleGuard(FontMenuPopup, this);
 
+        EditPreviewHost.Background = SmallCheckerBrush;
         EditPreviewDot.Background = _editPreviewBrush;
         SvThumb.Fill = _svThumbBrush;
         HueThumb.Fill = _hueThumbBrush;
+        AlphaCheckerRect.Fill = BarCheckerBrush;
+        AlphaThumbChecker.Fill = SmallCheckerBrush;
+        AlphaThumb.Fill = _alphaThumbBrush;
         InitTokenChipPool();
 
         MainTabSeg.ItemsSource = new[]
@@ -103,6 +144,7 @@ public partial class PaletteFlyout : UserControl
             var items = Appearance.PaletteCategories[_catIndex].Items;
             if (!items.Any(i => i.PropertyName == _activeTokenProp))
                 _activeTokenProp = items[0].PropertyName;
+            TokenChipsScroll.ScrollToTop();
             BuildTokenChips();
             LoadActiveTokenToPicker();
         };
@@ -117,6 +159,7 @@ public partial class PaletteFlyout : UserControl
 
         SvArea.SizeChanged += (_, _) => UpdateHsvThumbs();
         HueArea.SizeChanged += (_, _) => UpdateHsvThumbs();
+        AlphaArea.SizeChanged += (_, _) => UpdateHsvThumbs();
 
         Loaded += (_, _) => Appearance.Instance.PropertyChanged += OnAppearancePropertyChanged;
         Unloaded += (_, _) =>
@@ -131,7 +174,7 @@ public partial class PaletteFlyout : UserControl
         if (!_hostGuard.TryBeginOpen(anchor))
             return;
         HostPopup.PlacementTarget = anchor;
-        HostPopup.HorizontalOffset = anchor.ActualWidth - 404;
+        HostPopup.HorizontalOffset = anchor.ActualWidth - 408;
         HostPopup.IsOpen = true;
     }
 
@@ -152,6 +195,7 @@ public partial class PaletteFlyout : UserControl
     {
         _draggingSv = false;
         _draggingHue = false;
+        _draggingAlpha = false;
         FinishLivePreview();
         _fontMenuGuard.Close();
         OpenStateChanged?.Invoke(this, false);
@@ -201,13 +245,13 @@ public partial class PaletteFlyout : UserControl
 
         if (_pendingTokenHex is null)
         {
-            if (!_draggingSv && !_draggingHue)
+            if (!_draggingSv && !_draggingHue && !_draggingAlpha)
                 UnhookVsync();
             return;
         }
 
         FlushPendingVsyncToken();
-        if (!_draggingSv && !_draggingHue && _pendingTokenHex is null)
+        if (!_draggingSv && !_draggingHue && !_draggingAlpha && _pendingTokenHex is null)
             UnhookVsync();
     }
 
@@ -433,7 +477,8 @@ public partial class PaletteFlyout : UserControl
             {
                 e.Handled = true;
                 var c = Appearance.ParseColorOrDefault(h, Colors.DodgerBlue);
-                LoadColorToPicker(c, applyToAppearance: true);
+                // 快捷色环点击保留当前不透明度 _a（避免半透明高亮瞬间变不透明糊字）
+                LoadColorToPicker(c, preserveAlpha: true, applyToAppearance: true);
             };
             CustomSwatchesGrid.Children.Add(ring);
         }
@@ -610,6 +655,11 @@ public partial class PaletteFlyout : UserControl
         for (int i = 0; i < maxCount; i++)
         {
             var dotBrush = new SolidColorBrush(Colors.DodgerBlue);
+            var dotFill = new Border
+            {
+                CornerRadius = new CornerRadius(6.2),
+                Background = dotBrush,
+            };
             var dot = new Border
             {
                 Width = 14,
@@ -619,7 +669,9 @@ public partial class PaletteFlyout : UserControl
                 BorderThickness = new Thickness(0.8),
                 VerticalAlignment = VerticalAlignment.Center,
                 Margin = new Thickness(0, 0, 7, 0),
-                Background = dotBrush
+                Background = SmallCheckerBrush,
+                ClipToBounds = true,
+                Child = dotFill,
             };
             var lbl = new TextBlock
             {
@@ -692,7 +744,10 @@ public partial class PaletteFlyout : UserControl
         {
             var slot = _tokenChipSlots[i];
             if (slot.Item is not { } tk) continue;
-            slot.DotBrush.Color = Appearance.Instance.ResolveOpaqueColor(Appearance.Instance.GetTokenHex(tk.PropertyName));
+            var rawHex = Appearance.Instance.GetTokenHex(tk.PropertyName);
+            slot.DotBrush.Color = Appearance.TryParseColor(rawHex, out var parsed)
+                ? parsed
+                : Appearance.Instance.ResolveOpaqueColor(rawHex);
             var active = tk.PropertyName == _activeTokenProp;
             slot.Chip.SetResourceReference(Border.BackgroundProperty, active ? "TintBgBrush" : "SubCardBrush");
             slot.Chip.SetResourceReference(Border.BorderBrushProperty, active ? "AccentBrush" : "SeparatorBrush");
@@ -722,36 +777,52 @@ public partial class PaletteFlyout : UserControl
         EditTokenTitle.Text = tokenItem?.Label ?? _activeTokenProp;
 
         var raw = Appearance.Instance.GetTokenHex(_activeTokenProp);
-        var opaque = Appearance.Instance.ResolveOpaqueColor(raw);
-        LoadColorToPicker(opaque, applyToAppearance: false);
+        if (!Appearance.TryParseColor(raw, out var parsed))
+            parsed = Appearance.Instance.ResolveOpaqueColor(raw);
+        LoadColorToPicker(parsed, preserveAlpha: false, applyToAppearance: false);
     }
 
-    private void LoadColorToPicker(Color c, bool applyToAppearance)
+    private void LoadColorToPicker(Color c, bool preserveAlpha, bool applyToAppearance)
     {
         var (h, s, v) = QuickColorPopover.RgbToHsv(c);
         if (s > 0.001) _h = h;
         _s = s;
         _v = v;
+        if (!preserveAlpha)
+            _a = c.A;
         SyncPickerFromHsv(applyToAppearance);
     }
 
     private void SyncPickerFromHsv(bool applyToAppearance)
     {
-        var c = QuickColorPopover.HsvToRgb(_h, _s, _v);
-        var hex = Appearance.FormatRgb(c);
+        var rgb = QuickColorPopover.HsvToRgb(_h, _s, _v);
+        var argb = Color.FromArgb(_a, rgb.R, rgb.G, rgb.B);
+        var hex = FormatTokenHex(_a, rgb);
+        var rgbHex = Appearance.FormatRgb(rgb);
         var pureHue = QuickColorPopover.HsvToRgb(_h, 1, 1);
 
         _syncing = true;
         try
         {
             HueStop.Color = pureHue;
-            _editPreviewBrush.Color = c;
-            _svThumbBrush.Color = c;
+            AlphaStopStart.Color = Color.FromArgb(0, rgb.R, rgb.G, rgb.B);
+            AlphaStopEnd.Color = Color.FromArgb(255, rgb.R, rgb.G, rgb.B);
+            _editPreviewBrush.Color = argb;
+            _svThumbBrush.Color = rgb;
             _hueThumbBrush.Color = pureHue;
-            if (HexBox.Text != hex) HexBox.Text = hex;
-            var rStr = c.R.ToString();
-            var gStr = c.G.ToString();
-            var bStr = c.B.ToString();
+            _alphaThumbBrush.Color = argb;
+            AlphaReadout.Text = $"{(int)Math.Round(_a * 100.0 / 255.0)}%";
+
+            if (!string.Equals(HexBox.Text, hex, StringComparison.OrdinalIgnoreCase))
+            {
+                var wasFocused = HexBox.IsKeyboardFocused;
+                HexBox.Text = hex;
+                if (wasFocused)
+                    HexBox.CaretIndex = hex.Length;
+            }
+            var rStr = rgb.R.ToString();
+            var gStr = rgb.G.ToString();
+            var bStr = rgb.B.ToString();
             if (RBox.Text != rStr) RBox.Text = rStr;
             if (GBox.Text != gStr) GBox.Text = gStr;
             if (BBox.Text != bStr) BBox.Text = bStr;
@@ -759,7 +830,7 @@ public partial class PaletteFlyout : UserControl
             foreach (var child in CustomSwatchesGrid.Children)
             {
                 if (child is not Border ring || ring.Tag is not string h) continue;
-                if (string.Equals(h, hex, StringComparison.OrdinalIgnoreCase))
+                if (string.Equals(h, rgbHex, StringComparison.OrdinalIgnoreCase))
                     ring.SetResourceReference(Border.BorderBrushProperty, "AccentBrush");
                 else
                     ring.BorderBrush = Brushes.Transparent;
@@ -768,7 +839,7 @@ public partial class PaletteFlyout : UserControl
 
             if (applyToAppearance)
             {
-                RefreshActiveTokenChipSwatchColor(c);
+                RefreshActiveTokenChipSwatchColor(argb);
                 if (_inLivePreview)
                 {
                     ScheduleVsyncTokenApply(_activeTokenProp, hex);
@@ -799,6 +870,11 @@ public partial class PaletteFlyout : UserControl
             Canvas.SetLeft(HueThumbWrap, (_h / 360.0) * HueArea.ActualWidth - HueThumbWrap.Width / 2);
             Canvas.SetTop(HueThumbWrap, (HueArea.ActualHeight - HueThumbWrap.Height) / 2);
         }
+        if (AlphaArea.ActualWidth > 1)
+        {
+            Canvas.SetLeft(AlphaThumbWrap, (_a / 255.0) * AlphaArea.ActualWidth - AlphaThumbWrap.Width / 2);
+            Canvas.SetTop(AlphaThumbWrap, (AlphaArea.ActualHeight - AlphaThumbWrap.Height) / 2);
+        }
     }
 
     private void UpdateSvFromPoint(Point pt)
@@ -813,6 +889,13 @@ public partial class PaletteFlyout : UserControl
     {
         if (HueArea.ActualWidth <= 1) return;
         _h = Math.Clamp(pt.X / HueArea.ActualWidth, 0, 1) * 359.99;
+        SyncPickerFromHsv(applyToAppearance: true);
+    }
+
+    private void UpdateAlphaFromPoint(Point pt)
+    {
+        if (AlphaArea.ActualWidth <= 1) return;
+        _a = (byte)Math.Clamp(Math.Round((pt.X / AlphaArea.ActualWidth) * 255.0), 0, 255);
         SyncPickerFromHsv(applyToAppearance: true);
     }
 
@@ -872,13 +955,41 @@ public partial class PaletteFlyout : UserControl
         FinishLivePreview();
     }
 
+    private void Alpha_MouseDown(object sender, MouseButtonEventArgs e)
+    {
+        _draggingAlpha = true;
+        StartLivePreview();
+        AlphaStage.CaptureMouse();
+        UpdateAlphaFromPoint(e.GetPosition(AlphaArea));
+    }
+
+    private void Alpha_MouseMove(object sender, MouseEventArgs e)
+    {
+        if (_draggingAlpha) UpdateAlphaFromPoint(e.GetPosition(AlphaArea));
+    }
+
+    private void Alpha_MouseUp(object sender, MouseButtonEventArgs e)
+    {
+        if (!_draggingAlpha) return;
+        _draggingAlpha = false;
+        AlphaStage.ReleaseMouseCapture();
+        FinishLivePreview();
+    }
+
+    private void Alpha_LostMouseCapture(object sender, MouseEventArgs e)
+    {
+        if (!_draggingAlpha) return;
+        _draggingAlpha = false;
+        FinishLivePreview();
+    }
+
     private void HexBox_TextChanged(object sender, TextChangedEventArgs e)
     {
         if (_syncing) return;
         var raw = HexBox.Text.Trim();
         if (!raw.StartsWith('#')) raw = "#" + raw;
-        if (raw.Length == 7 && Appearance.TryParseColor(raw, out var c))
-            LoadColorToPicker(c, applyToAppearance: true);
+        if ((raw.Length == 7 || raw.Length == 9) && Appearance.TryParseColor(raw, out var c))
+            LoadColorToPicker(c, preserveAlpha: false, applyToAppearance: true);
     }
 
     private void RgbBox_TextChanged(object sender, TextChangedEventArgs e)
@@ -888,7 +999,7 @@ public partial class PaletteFlyout : UserControl
             byte.TryParse(GBox.Text.Trim(), out var g) &&
             byte.TryParse(BBox.Text.Trim(), out var b))
         {
-            LoadColorToPicker(Color.FromRgb(r, g, b), applyToAppearance: true);
+            LoadColorToPicker(Color.FromRgb(r, g, b), preserveAlpha: true, applyToAppearance: true);
         }
     }
 

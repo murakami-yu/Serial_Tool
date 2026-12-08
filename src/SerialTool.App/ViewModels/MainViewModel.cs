@@ -967,13 +967,14 @@ public partial class MainViewModel : ObservableObject, IDisposable
             try { RxColorHex = ap.RxHex; }
             finally { _syncingColors = false; }
         }
-        else if (a.PropertyName is nameof(Services.Appearance.AutoHex)
+        else if (!ap.IsLivePreviewing && a.PropertyName is nameof(Services.Appearance.AutoHex)
                  or nameof(Services.Appearance.CmdHex)
                  or nameof(Services.Appearance.TailHex)
                  or nameof(Services.Appearance.OkHex)
                  or nameof(Services.Appearance.ErrHex)
                  or nameof(Services.Appearance.MutedHex))
         {
+            // RxOutput 已全面绑定 DynamicResource 实时换肤，仅非实时预览态兼容保留一次全量刷新
             RxRendered?.Invoke(this, new RxRender(RxRenderKind.Full, BuildFullSegs()));
         }
 
@@ -3238,7 +3239,7 @@ public partial class MainViewModel : ObservableObject, IDisposable
         public int SshAuthIndex { get; set; }
         public string? SshKeyPath { get; set; }
 
-        // 26+ 配色令牌 + 预设名 + 字体
+        // 51 全量配色令牌 + 预设名 + 字体
         public string? ActivePresetName { get; set; }
         public string? MainBg { get; set; }
         public string? TerminalBg { get; set; }
@@ -3279,6 +3280,18 @@ public partial class MainViewModel : ObservableObject, IDisposable
         public string? Cmd { get; set; }
         public string? Tail { get; set; }
         public string? Auto { get; set; }
+        public string? FilterMatchBgHex { get; set; }
+        public string? FilterMatchRowBgHex { get; set; }
+        public string? FindMatchBgHex { get; set; }
+        public string? FindCurrentBgHex { get; set; }
+        public string? FindCurrentBorderHex { get; set; }
+        public string? OkBgHex { get; set; }
+        public string? DangerBgHex { get; set; }
+        public string? WarnBgHex { get; set; }
+        public string? TermCursorHex { get; set; }
+        public string? TermTabStripBgHex { get; set; }
+        public string? WaveRxHex { get; set; }
+        public string? WaveTxHex { get; set; }
         public string? UiFontFamily { get; set; }
         public string? UiFontSize { get; set; }
     }
@@ -3387,71 +3400,85 @@ public partial class MainViewModel : ObservableObject, IDisposable
                     if (s.SshAuthIndex is 0 or 1) SshAuthIndex = s.SshAuthIndex;
                     SshKeyPath = s.SshKeyPath ?? "";
 
-                    // 29 令牌外观加载：在批量静默保护下先按 ActivePresetName 设定基准预设，再叠加逐项自定义色（抑制 OnBorderHexChanged 覆盖 ControlBorderHex）
+                    // 51 全量令牌外观加载：在批量静默保护下先按 ActivePresetName 设定基准预设，再叠加逐项自定义色（兼容旧版 ui_settings.json）
                     var ap = Services.Appearance.Instance;
                     string txHex = ap.TxHex;
                     string rxHex = ap.RxHex;
-                    ap.RestoreBatch(s.ActivePresetName, _ =>
-                    {
-                        if (IsValidHex(s.MainBg)) ap.MainBgHex = s.MainBg!;
-                        if (IsValidHex(s.TerminalBg)) ap.TerminalBgHex = s.TerminalBg!;
-                        if (IsValidHex(s.ChartBg)) ap.ChartBgHex = s.ChartBg!;
-                        if (IsValidHex(s.TemplateBg)) ap.TemplateBgHex = s.TemplateBg!;
-                        if (IsValidHex(s.TermContentBg)) ap.TermContentBgHex = s.TermContentBg!;
-                        if (IsValidHex(s.TermText)) ap.TermTextHex = s.TermText!;
-                        if (IsValidHex(s.TermMuted)) ap.TermMutedHex = s.TermMuted!;
+                    ap.RestoreBatch(
+                        s.ActivePresetName,
+                        _ =>
+                        {
+                            if (IsValidHex(s.MainBg)) ap.MainBgHex = s.MainBg!;
+                            if (IsValidHex(s.TerminalBg)) ap.TerminalBgHex = s.TerminalBg!;
+                            if (IsValidHex(s.ChartBg)) ap.ChartBgHex = s.ChartBg!;
+                            if (IsValidHex(s.TemplateBg)) ap.TemplateBgHex = s.TemplateBg!;
+                            if (IsValidHex(s.TermContentBg)) ap.TermContentBgHex = s.TermContentBg!;
+                            if (IsValidHex(s.TermText)) ap.TermTextHex = s.TermText!;
+                            if (IsValidHex(s.TermMuted)) ap.TermMutedHex = s.TermMuted!;
 
-                        if (IsValidHex(s.Panel)) ap.PanelHex = s.Panel!;
-                        if (IsValidHex(s.InputBg)) ap.InputBgHex = s.InputBg!;
-                        if (IsValidHex(s.SelBg)) ap.SelBgHex = s.SelBg!;
-                        if (IsValidHex(s.SubCard)) ap.SubCardHex = s.SubCard!;
-                        if (IsValidHex(s.ButtonBg)) ap.ButtonBgHex = s.ButtonBg!;
-                        if (IsValidHex(s.Border)) ap.BorderHex = s.Border!;
-                        if (IsValidHex(s.ControlBorder))
-                            ap.ControlBorderHex = s.ControlBorder!;
-                        else if (IsValidHex(s.Border) && !string.Equals(s.Border, ap.BasePreset.Border, StringComparison.OrdinalIgnoreCase))
-                            ap.ControlBorderHex = ap.ComputeDerivedControlBorder(s.Border!);
+                            if (IsValidHex(s.Panel)) ap.PanelHex = s.Panel!;
+                            if (IsValidHex(s.InputBg)) ap.InputBgHex = s.InputBg!;
+                            if (IsValidHex(s.SelBg)) ap.SelBgHex = s.SelBg!;
+                            if (IsValidHex(s.SubCard)) ap.SubCardHex = s.SubCard!;
+                            if (IsValidHex(s.ButtonBg)) ap.ButtonBgHex = s.ButtonBg!;
+                            if (IsValidHex(s.Border)) ap.BorderHex = s.Border!;
+                            if (IsValidHex(s.ControlBorder))
+                                ap.ControlBorderHex = s.ControlBorder!;
+                            else if (IsValidHex(s.Border) && !string.Equals(s.Border, ap.BasePreset.Border, StringComparison.OrdinalIgnoreCase))
+                                ap.ControlBorderHex = ap.ComputeDerivedControlBorder(s.Border!);
 
-                        if (IsValidHex(s.Separator))
-                            ap.SeparatorHex = s.Separator!;
-                        else if (IsValidHex(s.Border) && !string.Equals(s.Border, ap.BasePreset.Border, StringComparison.OrdinalIgnoreCase))
-                            ap.SeparatorHex = ap.ComputeDerivedSeparator(s.Border!);
+                            if (IsValidHex(s.Separator))
+                                ap.SeparatorHex = s.Separator!;
+                            else if (IsValidHex(s.Border) && !string.Equals(s.Border, ap.BasePreset.Border, StringComparison.OrdinalIgnoreCase))
+                                ap.SeparatorHex = ap.ComputeDerivedSeparator(s.Border!);
 
-                        if (IsValidHex(s.Fill)) ap.FillHex = s.Fill!;
-                        if (IsValidHex(s.Fill2)) ap.Fill2Hex = s.Fill2!;
-                        if (IsValidHex(s.SegBg)) ap.SegBgHex = s.SegBg!;
-                        if (IsValidHex(s.SegActive)) ap.SegActiveHex = s.SegActive!;
-                        if (IsValidHex(s.SwOff)) ap.SwOffHex = s.SwOff!;
-                        if (IsValidHex(s.SwOn)) ap.SwOnHex = s.SwOn!;
-                        if (IsValidHex(s.BarBg)) ap.BarBgHex = s.BarBg!;
-                        if (IsValidHex(s.PopBg)) ap.PopBgHex = s.PopBg!;
+                            if (IsValidHex(s.Fill)) ap.FillHex = s.Fill!;
+                            if (IsValidHex(s.Fill2)) ap.Fill2Hex = s.Fill2!;
+                            if (IsValidHex(s.SegBg)) ap.SegBgHex = s.SegBg!;
+                            if (IsValidHex(s.SegActive)) ap.SegActiveHex = s.SegActive!;
+                            if (IsValidHex(s.SwOff)) ap.SwOffHex = s.SwOff!;
+                            if (IsValidHex(s.SwOn)) ap.SwOnHex = s.SwOn!;
+                            if (IsValidHex(s.BarBg)) ap.BarBgHex = s.BarBg!;
+                            if (IsValidHex(s.PopBg)) ap.PopBgHex = s.PopBg!;
 
-                        if (IsValidHex(s.Text)) ap.TextHex = s.Text!;
-                        if (IsValidHex(s.Muted)) ap.MutedHex = s.Muted!;
-                        if (IsValidHex(s.Accent)) ap.AccentHex = s.Accent!;
-                        if (IsValidHex(s.AccentFg)) ap.AccentFgHex = s.AccentFg!;
-                        if (IsValidHex(s.TintText)) ap.TintTextHex = s.TintText!;
-                        if (IsValidHex(s.TintBg)) ap.TintBgHex = s.TintBg!;
-                        if (IsValidHex(s.Hover)) ap.HoverHex = s.Hover!;
-                        if (IsValidHex(s.Selected)) ap.SelectedHex = s.Selected!;
+                            if (IsValidHex(s.Text)) ap.TextHex = s.Text!;
+                            if (IsValidHex(s.Muted)) ap.MutedHex = s.Muted!;
+                            if (IsValidHex(s.Accent)) ap.AccentHex = s.Accent!;
+                            if (IsValidHex(s.AccentFg)) ap.AccentFgHex = s.AccentFg!;
+                            if (IsValidHex(s.TintText)) ap.TintTextHex = s.TintText!;
+                            if (IsValidHex(s.TintBg)) ap.TintBgHex = s.TintBg!;
+                            if (IsValidHex(s.Hover)) ap.HoverHex = s.Hover!;
+                            if (IsValidHex(s.Selected)) ap.SelectedHex = s.Selected!;
 
-                        if (IsValidHex(s.Ok)) ap.OkHex = s.Ok!;
-                        if (IsValidHex(s.Err)) ap.ErrHex = s.Err!;
-                        if (IsValidHex(s.Warn)) ap.WarnHex = s.Warn!;
-                        if (IsValidHex(s.Cmd)) ap.CmdHex = s.Cmd!;
-                        if (IsValidHex(s.Tail)) ap.TailHex = s.Tail!;
-                        if (IsValidHex(s.Auto)) ap.AutoHex = s.Auto!;
+                            if (IsValidHex(s.Ok)) ap.OkHex = s.Ok!;
+                            if (IsValidHex(s.Err)) ap.ErrHex = s.Err!;
+                            if (IsValidHex(s.Warn)) ap.WarnHex = s.Warn!;
+                            if (IsValidHex(s.Cmd)) ap.CmdHex = s.Cmd!;
+                            if (IsValidHex(s.Tail)) ap.TailHex = s.Tail!;
+                            if (IsValidHex(s.Auto)) ap.AutoHex = s.Auto!;
 
-                        txHex = IsValidHex(s.Tx) ? s.Tx! : (IsValidHex(s.TxColor) ? s.TxColor! : ap.TxHex);
-                        rxHex = IsValidHex(s.Rx) ? s.Rx! : (IsValidHex(s.RxColor) ? s.RxColor! : ap.RxHex);
-                        ap.TxHex = txHex;
-                        ap.RxHex = rxHex;
+                            txHex = IsValidHex(s.Tx) ? s.Tx! : (IsValidHex(s.TxColor) ? s.TxColor! : ap.TxHex);
+                            rxHex = IsValidHex(s.Rx) ? s.Rx! : (IsValidHex(s.RxColor) ? s.RxColor! : ap.RxHex);
+                            ap.TxHex = txHex;
+                            ap.RxHex = rxHex;
 
-                        if (!string.IsNullOrWhiteSpace(s.UiFontFamily) && IsKnownFont(s.UiFontFamily.Trim()))
-                            ap.UiFontFamily = s.UiFontFamily.Trim();
-                        if (!string.IsNullOrWhiteSpace(s.UiFontSize) && IsValidFontSize(s.UiFontSize))
-                            ap.UiFontSize = s.UiFontSize.Trim();
-                    });
+                            if (!string.IsNullOrWhiteSpace(s.UiFontFamily) && IsKnownFont(s.UiFontFamily.Trim()))
+                                ap.UiFontFamily = s.UiFontFamily.Trim();
+                            if (!string.IsNullOrWhiteSpace(s.UiFontSize) && IsValidFontSize(s.UiFontSize))
+                                ap.UiFontSize = s.UiFontSize.Trim();
+                        },
+                        IsValidHex(s.FilterMatchBgHex) ? s.FilterMatchBgHex : null,
+                        IsValidHex(s.FilterMatchRowBgHex) ? s.FilterMatchRowBgHex : null,
+                        IsValidHex(s.FindMatchBgHex) ? s.FindMatchBgHex : null,
+                        IsValidHex(s.FindCurrentBgHex) ? s.FindCurrentBgHex : null,
+                        IsValidHex(s.FindCurrentBorderHex) ? s.FindCurrentBorderHex : null,
+                        IsValidHex(s.OkBgHex) ? s.OkBgHex : null,
+                        IsValidHex(s.DangerBgHex) ? s.DangerBgHex : null,
+                        IsValidHex(s.WarnBgHex) ? s.WarnBgHex : null,
+                        IsValidHex(s.TermCursorHex) ? s.TermCursorHex : null,
+                        IsValidHex(s.TermTabStripBgHex) ? s.TermTabStripBgHex : null,
+                        IsValidHex(s.WaveRxHex) ? s.WaveRxHex : null,
+                        IsValidHex(s.WaveTxHex) ? s.WaveTxHex : null);
 
                     _syncingColors = true;
                     try
@@ -3587,6 +3614,18 @@ public partial class MainViewModel : ObservableObject, IDisposable
                     Cmd = ap.CmdHex,
                     Tail = ap.TailHex,
                     Auto = ap.AutoHex,
+                    FilterMatchBgHex = ap.FilterMatchBgHex,
+                    FilterMatchRowBgHex = ap.FilterMatchRowBgHex,
+                    FindMatchBgHex = ap.FindMatchBgHex,
+                    FindCurrentBgHex = ap.FindCurrentBgHex,
+                    FindCurrentBorderHex = ap.FindCurrentBorderHex,
+                    OkBgHex = ap.OkBgHex,
+                    DangerBgHex = ap.DangerBgHex,
+                    WarnBgHex = ap.WarnBgHex,
+                    TermCursorHex = ap.TermCursorHex,
+                    TermTabStripBgHex = ap.TermTabStripBgHex,
+                    WaveRxHex = ap.WaveRxHex,
+                    WaveTxHex = ap.WaveTxHex,
                     UiFontFamily = ap.UiFontFamily,
                     UiFontSize = ap.UiFontSize,
                 };
@@ -5572,9 +5611,16 @@ public partial class MainViewModel : ObservableObject, IDisposable
                 RecountFilteredLines();
                 RxRendered?.Invoke(this, new RxRender(RxRenderKind.Full, BuildFullSegs()));
                 break;
-            case nameof(ShowTimestamp) or nameof(TxColorHex) or nameof(RxColorHex):
+            case nameof(ShowTimestamp):
                 ApplyRxLineStatsFromCache();
                 RxRendered?.Invoke(this, new RxRender(RxRenderKind.Full, BuildFullSegs()));
+                break;
+            case nameof(TxColorHex) or nameof(RxColorHex):
+                if (!Services.Appearance.Instance.IsLivePreviewing)
+                {
+                    ApplyRxLineStatsFromCache();
+                    RxRendered?.Invoke(this, new RxRender(RxRenderKind.Full, BuildFullSegs()));
+                }
                 break;
             case nameof(LogEnabled):
                 if (LogEnabled)

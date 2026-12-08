@@ -132,26 +132,14 @@ public class TerminalView : Grid
     private double _rowTransformsCellH;
     private Color _cachedSelColor;
     private SolidColorBrush? _cachedSelBrush;
+    private Color _cachedSearchOtherColor;
+    private SolidColorBrush? _cachedSearchOtherBrush;
+    private Color _cachedSearchCurColor;
+    private SolidColorBrush? _cachedSearchCurBrush;
+    private Color _cachedSearchBorderColor;
+    private Pen? _cachedSearchCurPen;
     private int _cachedHollowCursorRgb = -1;
     private Pen? _cachedHollowCursorPen;
-
-    private static readonly SolidColorBrush SearchOtherFillBrush = CreateStaticFrozenBrush(Color.FromArgb(92, 255, 196, 0));
-    private static readonly SolidColorBrush SearchCurFillBrush = CreateStaticFrozenBrush(Color.FromArgb(168, 255, 149, 0));
-    private static readonly Pen SearchCurPen = CreateStaticFrozenPen(Color.FromRgb(255, 224, 130), 1.2);
-
-    private static SolidColorBrush CreateStaticFrozenBrush(Color c)
-    {
-        var b = new SolidColorBrush(c);
-        b.Freeze();
-        return b;
-    }
-
-    private static Pen CreateStaticFrozenPen(Color c, double thickness)
-    {
-        var p = new Pen(CreateStaticFrozenBrush(c), thickness);
-        p.Freeze();
-        return p;
-    }
 
     /// <summary>键入/粘贴/引擎回话（DA/DSR 应答）字节，UI 线程抛出 → 宿主转发后端。</summary>
     public event Action<byte[]>? InputEmitted;
@@ -373,6 +361,9 @@ public class TerminalView : Grid
         _penCache.Clear();
         _searchMatches.Clear();
         _cachedSelBrush = null;
+        _cachedSearchOtherBrush = null;
+        _cachedSearchCurBrush = null;
+        _cachedSearchCurPen = null;
         _cachedHollowCursorPen = null;
         if (_visualHost is not null)
         {
@@ -863,7 +854,7 @@ public class TerminalView : Grid
     private SolidColorBrush GetSelectionBrush()
     {
         var sel = ThemeSelection;
-        var alpha = sel.A == 255 ? (byte)115 : (byte)Math.Clamp((int)sel.A, 92, 160);
+        var alpha = sel.A == 255 ? (byte)115 : (byte)Math.Clamp((int)sel.A, 24, 210);
         var effective = Color.FromArgb(alpha, sel.R, sel.G, sel.B);
         if (_cachedSelBrush is not null && _cachedSelColor == effective)
             return _cachedSelBrush;
@@ -872,6 +863,44 @@ public class TerminalView : Grid
         _cachedSelColor = effective;
         _cachedSelBrush = b;
         return b;
+    }
+
+    private SolidColorBrush GetSearchOtherBrush()
+    {
+        var c = ThemeFindMatchBg;
+        if (_cachedSearchOtherBrush is not null && _cachedSearchOtherColor == c)
+            return _cachedSearchOtherBrush;
+        var b = new SolidColorBrush(c);
+        b.Freeze();
+        _cachedSearchOtherColor = c;
+        _cachedSearchOtherBrush = b;
+        return b;
+    }
+
+    private SolidColorBrush GetSearchCurrentBrush()
+    {
+        var c = ThemeFindCurrentBg;
+        if (_cachedSearchCurBrush is not null && _cachedSearchCurColor == c)
+            return _cachedSearchCurBrush;
+        var b = new SolidColorBrush(c);
+        b.Freeze();
+        _cachedSearchCurColor = c;
+        _cachedSearchCurBrush = b;
+        return b;
+    }
+
+    private Pen GetSearchCurrentPen()
+    {
+        var c = ThemeFindCurrentBorder;
+        if (_cachedSearchCurPen is not null && _cachedSearchBorderColor == c)
+            return _cachedSearchCurPen;
+        var b = new SolidColorBrush(c);
+        b.Freeze();
+        var p = new Pen(b, 1.4) { LineJoin = PenLineJoin.Round };
+        p.Freeze();
+        _cachedSearchBorderColor = c;
+        _cachedSearchCurPen = p;
+        return p;
     }
 
     private void RenderSelection(DrawingContext dc)
@@ -902,6 +931,8 @@ public class TerminalView : Grid
         var buf = _terminal.Buffer;
         var viewStart = buf.ViewportY;
         var viewEnd = viewStart + _terminal.Rows;
+        var otherBrush = GetSearchOtherBrush();
+        Rect? currentRect = null;
 
         for (var i = 0; i < _searchMatches.Count; i++)
         {
@@ -912,15 +943,18 @@ public class TerminalView : Grid
             var c1 = Math.Clamp(m.EndCol, c0 + 1, _terminal.Cols);
             var rect = new Rect(PadH + c0 * _cellW, PadV + r * _cellH, (c1 - c0) * _cellW, _cellH);
             if (i == _currentSearchMatchIndex)
-                dc.DrawRectangle(SearchCurFillBrush, SearchCurPen, rect);
+                currentRect = rect;
             else
-                dc.DrawRectangle(SearchOtherFillBrush, null, rect);
+                dc.DrawRoundedRectangle(otherBrush, null, rect, 2.0, 2.0);
         }
+
+        if (currentRect is { } activeRect)
+            dc.DrawRoundedRectangle(GetSearchCurrentBrush(), GetSearchCurrentPen(), activeRect, 2.5, 2.5);
     }
 
     private Pen GetHollowCursorPen(int cursorRgb, SolidColorBrush cursorBrush)
     {
-        var key = cursorRgb == 0 ? _fallbackFg : cursorRgb;
+        var key = cursorRgb == 0 ? _fallbackCursor : cursorRgb;
         if (_cachedHollowCursorPen is not null && _cachedHollowCursorRgb == key)
             return _cachedHollowCursorPen;
         var p = new Pen(cursorBrush, 1.25);
@@ -962,7 +996,7 @@ public class TerminalView : Grid
         var y = PadV + row * _cellH;
         var w = cellWidth * _cellW;
         var cursorRgb = _terminal.Colors.Cursor;
-        var cursorBrush = ResolveColor(cursorRgb, _fallbackFg);
+        var cursorBrush = ResolveColor(cursorRgb, _fallbackCursor);
 
         // 失焦态：绘制现代终端标准空心线框光标（不闪烁、清晰区分焦点归属）
         if (!focused)
@@ -1030,6 +1064,22 @@ public class TerminalView : Grid
     public static Color ThemeSelection =>
         Appearance.ParseColorOrDefault(Appearance.Instance.SelectedHex, Color.FromRgb(0x26, 0x4F, 0x78));
 
+    /// <summary>终端光标色（读外观设置单例 TermCursorHex，默认跟随终端正文色）。</summary>
+    public static Color ThemeCursor =>
+        Appearance.ParseColorOrDefault(Appearance.Instance.TermCursorHex, ThemeForeground);
+
+    /// <summary>终端查找其他命中叠层色（与接收区 FindMatchBgHex 统一联动）。</summary>
+    public static Color ThemeFindMatchBg =>
+        Appearance.ParseColorOrDefault(Appearance.Instance.FindMatchBgHex, Color.FromArgb(0x42, 0xF4, 0xB3, 0x17));
+
+    /// <summary>终端查找当前命中叠层色（与接收区 FindCurrentBgHex 统一联动）。</summary>
+    public static Color ThemeFindCurrentBg =>
+        Appearance.ParseColorOrDefault(Appearance.Instance.FindCurrentBgHex, Color.FromArgb(0x5A, 0xEE, 0x89, 0x00));
+
+    /// <summary>终端查找当前命中描边色（与接收区 FindCurrentBorderHex 统一联动）。</summary>
+    public static Color ThemeFindCurrentBorder =>
+        Appearance.ParseColorOrDefault(Appearance.Instance.FindCurrentBorderHex, Color.FromRgb(0xC9, 0x69, 0x00));
+
     private static int ToRgb(Color c) => (c.R << 16) | (c.G << 8) | c.B;
 
     /// <summary>外观设置改终端底色时调用：引擎默认背景 + 动态兜底同步更新，画刷缓存整清 + 全量重绘。</summary>
@@ -1044,19 +1094,28 @@ public class TerminalView : Grid
         RequestRedrawAll();
     }
 
-    /// <summary>外观设置改终端正文色时调用：同步更新引擎默认前景、光标色与动态兜底，清画刷与文字缓存并立即重绘。</summary>
+    /// <summary>外观设置改终端正文色时调用：同步更新引擎默认前景与动态兜底，清画刷与文字缓存并立即重绘（不覆盖独立光标色）。</summary>
     public void SetContentForeground(Color fg)
     {
         var rgb = ToRgb(fg);
         _fallbackFg = rgb;
         _terminal.Colors.SetForeground(rgb);
-        _terminal.Colors.SetCursor(rgb);
         _brushCache.Clear();
         _penCache.Clear();
         _ftCache.Clear();
-        _cachedHollowCursorPen = null;
         _themeVersion++;
         RequestRedrawAll();
+    }
+
+    /// <summary>外观设置改终端光标色时调用：仅刷新光标层，正文与覆盖层零重绘。</summary>
+    public void SetCursorColor(Color cursor)
+    {
+        var rgb = ToRgb(cursor);
+        _fallbackCursor = rgb;
+        _terminal.Colors.SetCursor(rgb);
+        _brushCache.Clear();
+        _cachedHollowCursorPen = null;
+        RequestRedrawCursor();
     }
 
     /// <summary>外观设置改终端弱化字颜色时调用：同步更新 ANSI BrightBlack（索引 8，常见于 shell 提示/注释）并立即重绘。</summary>
@@ -1074,6 +1133,15 @@ public class TerminalView : Grid
     public void RefreshSelectionVisual()
     {
         _cachedSelBrush = null;
+        RequestRedrawOverlay();
+    }
+
+    /// <summary>外观设置改查找高亮色时调用：清查找缓存并刷新覆盖层，正文零重绘。</summary>
+    public void RefreshSearchHighlightVisual()
+    {
+        _cachedSearchOtherBrush = null;
+        _cachedSearchCurBrush = null;
+        _cachedSearchCurPen = null;
         RequestRedrawOverlay();
     }
 
@@ -1148,7 +1216,7 @@ public class TerminalView : Grid
     {
         Background = Appearance.FormatRgb(ThemeBackground),
         Foreground = Appearance.FormatRgb(ThemeForeground),
-        Cursor = Appearance.FormatRgb(ThemeForeground),
+        Cursor = Appearance.FormatRgb(ThemeCursor),
         Selection = Appearance.FormatRgb(ThemeSelection),
         Black = "#0C0C0C",
         Red = "#C50F1F",
@@ -1170,6 +1238,7 @@ public class TerminalView : Grid
 
     private int _fallbackFg = ToRgb(ThemeForeground);
     private int _fallbackBg = ToRgb(ThemeBackground);
+    private int _fallbackCursor = ToRgb(ThemeCursor);
 
     /// <summary>0xRRGGBB → 冻结画刷（缓存）。OSC 104/10/11 或外观调色时整缓存失效。</summary>
     private SolidColorBrush ResolveColor(int rgb, int fallback)

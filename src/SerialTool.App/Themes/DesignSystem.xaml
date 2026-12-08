@@ -30,6 +30,7 @@
     <SolidColorBrush x:Key="TermBgBrush" Color="#16161A"/>
     <SolidColorBrush x:Key="TermTextBrush" Color="#D6D9E0"/>
     <SolidColorBrush x:Key="TermMutedBrush" Color="#8E8E93"/>
+    <SolidColorBrush x:Key="TermCursorBrush" Color="#D6D9E0"/>
     <SolidColorBrush x:Key="AccentBrush" Color="#007AFF"/>
     <SolidColorBrush x:Key="AccentFgBrush" Color="#FFFFFF"/>
     <SolidColorBrush x:Key="TintBgBrush" Color="#1F007AFF"/>
@@ -52,6 +53,8 @@
     <SolidColorBrush x:Key="CmdBrush" Color="#AF52DE"/>
     <SolidColorBrush x:Key="TailBrush" Color="#D97706"/>
     <SolidColorBrush x:Key="AutoBrush" Color="#FF2D55"/>
+    <SolidColorBrush x:Key="WaveRxBrush" Color="#007AFF"/>
+    <SolidColorBrush x:Key="WaveTxBrush" Color="#E08200"/>
 
     <!-- 派生辅助画刷（Appearance 变更时自动重算） -->
     <SolidColorBrush x:Key="AccentGlowBrush" Color="#2E007AFF"/>
@@ -252,7 +255,7 @@
 
     <Style x:Key="DangerButton" TargetType="Button" BasedOn="{StaticResource PrimaryButton}">
         <Setter Property="Background" Value="{DynamicResource DangerBrush}"/>
-        <Setter Property="Foreground" Value="#FFFFFF"/>
+        <Setter Property="Foreground" Value="{DynamicResource AccentFgBrush}"/>
     </Style>
 
     <Style x:Key="TintedButton" TargetType="Button">

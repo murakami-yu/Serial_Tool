@@ -1524,10 +1524,30 @@ public partial class TerminalViewPanel : UserControl, IDisposable
                     t.Session.View.SetContentMuted(muted);
                 break;
             }
+            case nameof(Appearance.TermCursorHex):
+            {
+                var cursor = TerminalView.ThemeCursor;
+                foreach (var t in _tabs)
+                    t.Session.View.SetCursorColor(cursor);
+                break;
+            }
+            case nameof(Appearance.TermTabStripBgHex):
+            {
+                RefreshAllTabVisuals();
+                break;
+            }
             case nameof(Appearance.SelectedHex):
             {
                 foreach (var t in _tabs)
                     t.Session.View.RefreshSelectionVisual();
+                break;
+            }
+            case nameof(Appearance.FindMatchBgHex):
+            case nameof(Appearance.FindCurrentBgHex):
+            case nameof(Appearance.FindCurrentBorderHex):
+            {
+                foreach (var t in _tabs)
+                    t.Session.View.RefreshSearchHighlightVisual();
                 break;
             }
             case nameof(Appearance.MutedHex):
@@ -1555,6 +1575,7 @@ public partial class TerminalViewPanel : UserControl, IDisposable
             var bg = TerminalView.ThemeBackground;
             var fg = TerminalView.ThemeForeground;
             var muted = TerminalView.ThemeMuted;
+            var cursor = TerminalView.ThemeCursor;
             var ovBg = CreateFrozenBrush(Color.FromArgb(228, bg.R, bg.G, bg.B));
             var iconBg = CreateFrozenBrush(Color.FromArgb(22, fg.R, fg.G, fg.B));
 
@@ -1564,7 +1585,9 @@ public partial class TerminalViewPanel : UserControl, IDisposable
                 t.Session.View.SetContentBackground(bg);
                 t.Session.View.SetContentForeground(fg);
                 t.Session.View.SetContentMuted(muted);
+                t.Session.View.SetCursorColor(cursor);
                 t.Session.View.RefreshSelectionVisual();
+                t.Session.View.RefreshSearchHighlightVisual();
                 if (t.LazyOverlay is not null) t.LazyOverlay.Background = ovBg;
                 if (t.LazyOverlayIconBox is not null) t.LazyOverlayIconBox.Background = iconBg;
             }
@@ -1572,6 +1595,7 @@ public partial class TerminalViewPanel : UserControl, IDisposable
             if (_mainOverlayIconBox is not null) _mainOverlayIconBox.Background = iconBg;
             ApplyDerivedFontSizes();
             RefreshTabBadgeForegrounds();
+            RefreshAllTabVisuals();
         }
 
         if (Dispatcher.CheckAccess())
