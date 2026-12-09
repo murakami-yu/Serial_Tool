@@ -8,7 +8,7 @@
 
 1. **升级版本号与文档**
    - 递增 `src/SerialTool.App/SerialTool.App.csproj` 中的 `<Version>`（小修 / 体验迭代递增修订号 `1.5.x`，大功能递增次版本号）。标题栏副标题会从程序集版本自动读取显示。
-   - 同步更新 `README.md` 路线图（及单测数量等指标）；若涉及界面交互或视觉决策，同步记录至 `Docs/UI_Redesign/决策记录.md`。
+   - 同步更新 `README.md` 中的当前公开版本号与下载链接（仅在功能、技术栈或构建/依赖变化时同步维护 `README.md` / `BUILDING.md` / `THIRD-PARTY.md`，不在 `README.md` 中堆叠版本提交记录，详细变更写入 GitHub Release 说明）；若涉及界面交互或视觉决策，同步记录至 `Docs/UI_Redesign/决策记录.md`。
 2. **Git 提交并推送主分支**
    - 使用 **UTF-8 中文提交信息** 将本版源码与文档 `git commit` 提交，并执行 `git push origin main` 推送至远端仓库。
 3. **构建自包含单文件 Release 产物**
