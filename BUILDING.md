@@ -29,7 +29,7 @@ dotnet build SerialTool.slnx -c Release
 dotnet run --project src/SerialTool.App
 ```
 
-也可以在 Visual Studio 中打开解决方案文件 `SerialTool.slnx` 进行调试。
+也可以在 Visual Studio 中打开解决方案文件 `SerialTool.slnx` 进行调试。首次还原或构建时出现的 `NU1701`（针对传递依赖 `SkiaSharp.Views.WPF 3.119.0`）为已知上游兼容提示，属正常现象。
 
 ## 3. 测试
 
@@ -56,7 +56,7 @@ dotnet test tests/SerialTool.Core.Tests
 发布行为说明：
 
 - 版本号自动读取自 `src/SerialTool.App/SerialTool.App.csproj` 中的 `<Version>`。
-- 输出路径为 `dist/v<版本号>/SerialTool.exe`（重复发布同版本号时自动追加 `_yyyyMMdd_HHmmss` 后缀，不覆盖历史产物），并在 `dist/LATEST.txt` 记录最新输出目录。
+- 输出路径为 `dist/v<版本号或标签>/SerialTool.exe`（重复发布同版本号或标签时自动追加 `_yyyyMMdd_HHmmss` 后缀，不覆盖历史产物），并在 `dist/LATEST.txt` 记录最新输出目录。
 - 发布参数固定启用 `--self-contained`、`PublishSingleFile=true`、`PublishReadyToRun=true`、`EnableCompressionInSingleFile=true` 与 `IncludeNativeLibrariesForSelfExtract=true`。
 - **切勿开启 `PublishTrimmed`**：WPF 不支持裁剪，开启会导致单文件程序启动崩溃。
 

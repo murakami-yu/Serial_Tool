@@ -2,7 +2,7 @@
 
 > 批次代号：**V1.4**（终端/Shell 功能线，与 V1.3「发送历史/热插拔」并行不冲突）
 > 日期：2026-09-19 ｜ 状态：**计划主体完成：M0-M4（Telnet + 本地终端）全部实现（107 单测全绿）；M2 SSH 已于 2026-09-29 WSL 真机验收通过（验收前修复 SSH.NET 2026 四缺陷，见 §4）；M1 回环/M3 多会话/M4 人工验收清单在 §3.3/§5.3/§6.1；SFTP 与端口转发按「可选按需」待需求确认后独立批次**
-> 关联：[Serial_Tool_Design.md](Serial_Tool_Design.md) ｜ [README 路线图](../README.md) ｜ [功能增强执行计划](功能增强执行计划.md)
+> 关联：[Serial_Tool_Design.md](Serial_Tool_Design.md) ｜ [项目 README](../README.md) ｜ [功能增强执行计划](功能增强执行计划.md)
 
 ## 0. 完成度跟踪（每完成一个阶段更新此表）
 
