@@ -32,6 +32,12 @@
        --notes-file "<utf8说明文件>"
      ```
    - 确认远端 GitHub Releases 页面可正常下载该版本单文件 exe（下载文件名恒为 `SerialTool.exe`）。
+6. **同步更新 VPS 官方高速镜像（`https://app.cor2m4tes.com`）**
+   - 执行 `E:\AI_Build\LOG_TRACKER\scripts\deploy-vps.ps1 -App serial-tool -SerialToolVersion <版本号>`，原子覆盖 `serial-tool/latest/SerialTool.exe`、`.sha256` 与 `serial-tool/manifest.json`（仅托管最新版，不堆积旧版）。
+7. **同步更新知识库（强制）**
+   - **每完成一个项目阶段或发版，必须同步更新 `E:\AI_Build\知识库`**：
+     - 更新 `E:\AI_Build\知识库\项目\Serial_Tool.md`（`status`/`updated`、技术栈、路线图、关键决策与踩坑记录）；
+     - 更新 `E:\AI_Build\知识库\HOME.md`（项目总览表、`updated` 与当前待办条目）。
 
 ## 本机开发环境注意
 

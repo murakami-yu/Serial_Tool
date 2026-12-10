@@ -4,7 +4,7 @@ Windows 10/11 专用通用串口与多协议调试工具，采用单窗口四视
 
 发行版采用自包含单文件程序（`SerialTool.exe`），零外部运行时依赖，免安装双击即用。
 
-**当前公开版本：v1.8.3** · [下载 Windows x64 单文件程序](https://github.com/murakami-yu/Serial_Tool/releases/download/v1.8.3/SerialTool.exe) · [版本说明](https://github.com/murakami-yu/Serial_Tool/releases/tag/v1.8.3) · [构建说明](BUILDING.md)
+**当前公开版本：v1.8.3** · [官方高速镜像下载 (Windows x64)](https://app.cor2m4tes.com/serial-tool/latest/SerialTool.exe) · [GitHub Releases 下载](https://github.com/murakami-yu/Serial_Tool/releases/download/v1.8.3/SerialTool.exe) · [版本说明](https://github.com/murakami-yu/Serial_Tool/releases/tag/v1.8.3) · [构建说明](BUILDING.md)
 
 ## 功能
 
@@ -15,7 +15,7 @@ Windows 10/11 专用通用串口与多协议调试工具，采用单窗口四视
 - **多会话终端与 SEGGER RTT**：内置原生 WPF 自绘 VT100/xterm 终端，支持主连接透传监控、本地 PowerShell / CMD（ConPTY）、SSH（密码、OpenSSH/PEM 私钥、Keyboard-Interactive 认证与主机指纹 TOFU 校验）、Telnet（RFC 854 IAC 协商）及 J-Link SEGGER RTT 会话，支持多标签管理、会话收藏、UTF-8 / GB18030 编码切换、中文 IME 光标跟随、滚回搜索、实时时间戳、会话日志与滚回导出。
 - **时序波形与字段实时曲线**：提供逻辑分析仪式 UART 8N1 逐位方波时序图（支持手动波特率重解码与帧错误检出）以及协议帧字段实时物理量曲线，支持悬停十字游标与锚点差值测量（时间差、等效频率与幅值差），支持导出 CSV 与高清 PNG。
 - **外观定制与性能模式**：采用 Windows 11 DWM 原生圆角单主窗，顶栏原地切换「调试 / 终端 / 图表 / 模板」四视图；内置 6 套主题预设、51 项支持透明通道（`#AARRGGBB`）的全元素实时调色与全局字体字号联动，并提供自动 / 标准 / 省电三档性能配置。
-- **在线自更新与运行诊断**：内置基于 GitHub Releases 的增量版本检测（ETag 条件请求与限流降级）、流式 SHA-256 校验与无黑框 NTFS 原子替换重启，集成按天滚动的运行日志、全局异常捕获与 UI 挂起看门狗（支持自动生成 `.dmp` 线程转储）。
+- **多源在线自更新与运行诊断**：内置支持用户自由切换下载源的在线更新引擎（`自动（优先官方镜像 app.cor2m4tes.com，失败自动回退 GitHub）` / `仅官方镜像` / `仅 GitHub Releases`），配合 ETag 条件请求、流式 SHA-256 与 PE64 完整性校验及无黑框 NTFS 原子替换重启；集成按天滚动的运行日志、全局异常捕获与 UI 挂起看门狗（支持自动生成 `.dmp` 线程转储）。
 - **反馈与诊断日志**：标题栏内嵌「提交日志 / 意见反馈」双页签浮层，自动提示未读崩溃与卡顿日志，支持自动隐私脱敏、脱敏摘要预览与免登录 HTTP 一键直传（「一键提交日志」自动打包 `.zip` 直传、「提交反馈」JSON 直传，内置服务器地址配置与连通性测试，配套零费用 Cloudflare Workers 中转服务端 [`server/cloudflare-worker/`](server/cloudflare-worker/)）；同时保留离线导出 `.zip` 诊断包（`.dmp` 与会话日志按需勾选）、复制摘要 / Markdown 与打开日志目录作为断网兜底。
 
 ## 技术
@@ -31,7 +31,7 @@ Windows 10/11 专用通用串口与多协议调试工具，采用单窗口四视
 | 波形与曲线渲染 | ScottPlot.WPF 5.1.59（基于 SkiaSharp，常驻 `SignalXY` 零大对象堆原位更新） |
 | 核心解析引擎 | 纯 C# 零外部依赖核心库（`Span<T>`、`SearchValues`、`System.Text.Json`，涵盖帧状态机、查表校验、流式解码、波形重解码、过滤与查找） |
 | 异步存储与运行保障 | `Channel<T>` 异步日志批量落盘、防抖原子配置写盘与损坏备份、按天滚动运行日志、`dbghelp.dll` 崩溃/挂起自转储 |
-| 系统集成与在线更新 | Windows 11 DWM 原生圆角与沉浸式主题（`dwmapi.dll`）、`WindowChrome` 分屏贴靠、GitHub Releases ETag 增量检测、流式 SHA-256 校验与 NTFS 原位替换 |
+| 系统集成与在线更新 | Windows 11 DWM 原生圆角与沉浸式主题（`dwmapi.dll`）、`WindowChrome` 分屏贴靠、官方镜像（`app.cor2m4tes.com`）与 GitHub Releases 双源 ETag 增量检测、流式 SHA-256 + PE64 校验与 NTFS 原位替换 |
 | 测试框架 | xUnit 2.9.3（覆盖核心解析、后端生命周期与 WPF 控件/视图模型回归测试） |
 
 完整的第三方开源组件版本与许可明细见 [`THIRD-PARTY.md`](THIRD-PARTY.md)。
