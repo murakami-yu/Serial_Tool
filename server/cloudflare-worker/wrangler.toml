@@ -1,0 +1,41 @@
+name = "serialtool-intake"
+main = "src/index.mjs"
+compatibility_date = "2025-10-01"
+workers_dev = true
+
+[observability]
+enabled = true
+
+[vars]
+# 意见反馈默认目标仓库（公开仓库即可，用户无需登录 GitHub）
+ISSUES_OWNER = "murakami-yu"
+ISSUES_REPO = "Serial_Tool"
+
+# 私有诊断日志归档仓库（强烈建议在 GitHub 创建免费的 Private 仓库，例如 Serial_Tool_Logs）
+# 配置后，POST /api/v1/logs 会将 .zip 诊断包上传至该私有仓库的 logs/YYYY/MM/ 目录，
+# 且默认在同一私有仓库内创建诊断 Issue，确保日志与环境信息仅开发者可见。
+# 启用私有归档前请先创建仓库并初始化 main 分支，再取消以下两行注释：
+# LOG_REPO_OWNER = "murakami-yu"
+# LOG_REPO_NAME = "Serial_Tool_Logs"
+
+# 可选：指定私有归档仓库的目标分支（留空则使用仓库默认分支）
+# LOG_REPO_BRANCH = "main"
+
+# 控制日志 Issue 创建位置：
+# - "false"（默认）：配置了 LOG_REPO_* 时在私有日志仓库创建 Issue（推荐，最安全）
+# - "true"：在 ISSUES_OWNER/ISSUES_REPO 中创建 Issue，正文仅附私有归档链接（仅仓库所有者可下载）
+LOG_ISSUE_IN_MAIN_REPO = "false"
+
+# 单次诊断压缩包体积上限（字节），默认 12 MB（12582912），与客户端默认上限保持一致
+MAX_UPLOAD_BYTES = "12582912"
+
+# 单 IP 每小时最大提交次数（同时作用于反馈与日志上报接口）
+RATE_LIMIT_PER_HOUR = "20"
+
+# ==============================================================================
+# 敏感密钥（严禁写入此文件或提交至 Git！请通过 wrangler secret put 命令配置）
+# ==============================================================================
+# 1. 必填：GitHub Fine-Grained Personal Access Token
+#    npx wrangler secret put GITHUB_TOKEN
+# 2. 可选：客户端共享防滥用密钥（非空时服务端校验请求头 X-SerialTool-App-Key）
+#    npx wrangler secret put APP_CLIENT_KEY

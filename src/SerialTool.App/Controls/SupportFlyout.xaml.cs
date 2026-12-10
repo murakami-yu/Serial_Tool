@@ -15,8 +15,9 @@ namespace SerialTool.App.Controls;
 
 /// <summary>
 /// 主窗内嵌顶层「反馈与诊断日志」浮层（纯 WPF GPU 硬件合成，无独立 HWND_TOPMOST 跨应用遮挡）：
-/// 包含「提交日志」（未读崩溃提醒、范围勾选、自动隐私脱敏、实时脱敏预览、离线 .zip 导出与 GitHub 预填提交）
-/// 与「意见反馈」（分类芯片、草稿保活、脱敏环境开关、Markdown 复制与 GitHub 预填提交）双页签。
+/// 包含「提交日志」（未读崩溃提醒、范围勾选、自动隐私脱敏、实时脱敏预览、免登录一键直传与离线 .zip 导出兜底）、
+/// 「意见反馈」（分类芯片、草稿保活、脱敏环境开关、免登录直接提交与 Markdown 离线复制）双页签，
+/// 以及顶栏可折叠提交服务器地址配置抽屉。
 /// </summary>
 public partial class SupportFlyout : UserControl
 {
@@ -51,9 +52,16 @@ public partial class SupportFlyout : UserControl
     private FeedbackCategory _selectedCategory = FeedbackCategory.FeatureSuggestion;
     private bool _isOpen;
     private bool _isPreviewExpanded;
+    private bool _isServerConfigExpanded;
+    private bool _endpointInputDirty;
+    private bool _isTestingEndpoint;
     private bool _isExporting;
     private bool _isSubmittingLog;
+    private bool _isSubmittingFeedback;
     private bool _syncingUi = true;
+    private CancellationTokenSource? _submitLogCts;
+    private CancellationTokenSource? _submitFeedbackCts;
+    private CancellationTokenSource? _testEndpointCts;
     private int _scanVersion;
     private int _ackVersion;
     private int _previewVersion;
@@ -76,7 +84,7 @@ public partial class SupportFlyout : UserControl
 
             SupportTabSeg.ItemsSource = new[]
             {
-                new SegmentItem("提交日志", TryFindResource("IcoLog") as Geometry, "收集并脱敏运行/崩溃日志，导出诊断包或前往 GitHub 提交", "log"),
+                new SegmentItem("提交日志", TryFindResource("IcoLog") as Geometry, "收集并脱敏运行/崩溃日志，免登录一键直传或离线导出诊断包", "log"),
                 new SegmentItem("意见反馈", TryFindResource("IcoPaperPlane") as Geometry, "提交功能建议、缺陷反馈或体验优化意见", "feedback"),
             };
             ApplyTabAutomationIds();
@@ -97,6 +105,7 @@ public partial class SupportFlyout : UserControl
                 RedactPrivacySwitch,
                 DiagnosticSupportService.Default.GetPreferredRedactPrivacy());
             ToggleSwitchBehavior.SetCheckedImmediate(FeedbackIncludeEnvSwitch, true);
+            RefreshServerConfigUi(syncInputBox: true);
         }
         finally
         {
@@ -106,7 +115,11 @@ public partial class SupportFlyout : UserControl
         UpdateResetButtonVisibility();
 
         Loaded += (_, _) => ApplyTabAutomationIds();
-        Unloaded += (_, _) => _previewDebounceTimer.Stop();
+        Unloaded += (_, _) =>
+        {
+            _previewDebounceTimer.Stop();
+            CancelPendingOperations();
+        };
     }
 
     /// <summary>注入当前视图名与连接摘要提供器，供生成环境信息时读取实时状态。</summary>
@@ -139,6 +152,7 @@ public partial class SupportFlyout : UserControl
         if (_isOpen)
         {
             ApplyTabVisibility(SupportTabSeg.SelectedIndex);
+            RefreshServerConfigUi(syncInputBox: !_endpointInputDirty);
             UpdateCardBoundsAndAnchor(_lastAnchor);
             return;
         }
@@ -147,6 +161,7 @@ public partial class SupportFlyout : UserControl
         ApplyTabVisibility(SupportTabSeg.SelectedIndex);
         SyncSwitchesImmediate();
         RefreshUnreadCrashBanner();
+        RefreshServerConfigUi(syncInputBox: !_endpointInputDirty);
         UpdateResetButtonVisibility();
         UpdateCardBoundsAndAnchor(_lastAnchor);
 
@@ -604,6 +619,201 @@ public partial class SupportFlyout : UserControl
         StatusBannerActionBtn.Visibility = Visibility.Collapsed;
     }
 
+    private void CancelPendingOperations()
+    {
+        SafeCancel(_submitLogCts);
+        SafeCancel(_submitFeedbackCts);
+        SafeCancel(_testEndpointCts);
+    }
+
+    private static void SafeCancel(CancellationTokenSource? cts)
+    {
+        if (cts is null)
+            return;
+        try
+        {
+            cts.Cancel();
+        }
+        catch (ObjectDisposedException)
+        {
+            // 已释放时忽略
+        }
+    }
+
+    private void SetServerConfigExpanded(bool expanded)
+    {
+        _isServerConfigExpanded = expanded;
+        ServerConfigPanel.Visibility = expanded ? Visibility.Visible : Visibility.Collapsed;
+
+        if (expanded)
+        {
+            ServerConfigBtn.SetResourceReference(BackgroundProperty, "TintBgBrush");
+            ServerConfigBtn.SetResourceReference(ForegroundProperty, "TintTextBrush");
+        }
+        else
+        {
+            ServerConfigBtn.ClearValue(BackgroundProperty);
+            ServerConfigBtn.ClearValue(ForegroundProperty);
+        }
+    }
+
+    private void RefreshServerConfigUi(bool syncInputBox)
+    {
+        var svc = DiagnosticSupportService.Default;
+        var customUrl = svc.GetCustomEndpointUrl();
+        var effectiveUrl = svc.GetEffectiveEndpointUrl();
+        var hasCustom = !string.IsNullOrWhiteSpace(customUrl);
+        var hasConfigured = svc.HasConfiguredEndpoint();
+
+        if (hasCustom)
+        {
+            EndpointStatusText.Text = "自定义服务器";
+            EndpointStatusDot.SetResourceReference(System.Windows.Shapes.Shape.FillProperty, "AccentBrush");
+            EndpointStatusPill.SetResourceReference(Border.BackgroundProperty, "TintBgBrush");
+            EndpointStatusText.SetResourceReference(TextBlock.ForegroundProperty, "TintTextBrush");
+        }
+        else if (hasConfigured)
+        {
+            EndpointStatusText.Text = "默认服务器已就绪";
+            EndpointStatusDot.SetResourceReference(System.Windows.Shapes.Shape.FillProperty, "OkBrush");
+            EndpointStatusPill.SetResourceReference(Border.BackgroundProperty, "OkBgBrush");
+            EndpointStatusText.SetResourceReference(TextBlock.ForegroundProperty, "OkTextBrush");
+        }
+        else
+        {
+            EndpointStatusText.Text = "未配置提交服务器";
+            EndpointStatusDot.SetResourceReference(System.Windows.Shapes.Shape.FillProperty, "WarnBrush");
+            EndpointStatusPill.SetResourceReference(Border.BackgroundProperty, "WarnBgBrush");
+            EndpointStatusText.SetResourceReference(TextBlock.ForegroundProperty, "WarnTextBrush");
+        }
+
+        ResetEndpointBtn.IsEnabled = hasCustom;
+
+        if (syncInputBox)
+        {
+            var prevSync = _syncingUi;
+            _syncingUi = true;
+            try
+            {
+                EndpointUrlBox.Text = customUrl ?? effectiveUrl ?? string.Empty;
+            }
+            finally
+            {
+                _syncingUi = prevSync;
+            }
+        }
+    }
+
+    private void ShowServerConfigFeedback(BannerTone tone, string message)
+    {
+        ServerConfigFeedbackText.Text = message;
+        switch (tone)
+        {
+            case BannerTone.Success:
+                ServerConfigFeedbackBorder.SetResourceReference(Border.BackgroundProperty, "OkBgBrush");
+                ServerConfigFeedbackIcon.Data = TryFindResource("IcoCheckCircle") as Geometry;
+                ServerConfigFeedbackIcon.SetResourceReference(ForegroundProperty, "OkBrush");
+                ServerConfigFeedbackText.SetResourceReference(TextBlock.ForegroundProperty, "OkTextBrush");
+                break;
+
+            case BannerTone.Warning:
+                ServerConfigFeedbackBorder.SetResourceReference(Border.BackgroundProperty, "WarnBgBrush");
+                ServerConfigFeedbackIcon.Data = TryFindResource("IcoInfo") as Geometry;
+                ServerConfigFeedbackIcon.SetResourceReference(ForegroundProperty, "WarnBrush");
+                ServerConfigFeedbackText.SetResourceReference(TextBlock.ForegroundProperty, "WarnTextBrush");
+                break;
+
+            default:
+                ServerConfigFeedbackBorder.SetResourceReference(Border.BackgroundProperty, "DangerBgBrush");
+                ServerConfigFeedbackIcon.Data = TryFindResource("IcoWarn") as Geometry;
+                ServerConfigFeedbackIcon.SetResourceReference(ForegroundProperty, "DangerBrush");
+                ServerConfigFeedbackText.SetResourceReference(TextBlock.ForegroundProperty, "DangerBrush");
+                break;
+        }
+
+        ServerConfigFeedbackBorder.Visibility = Visibility.Visible;
+    }
+
+    private void HideServerConfigFeedback()
+    {
+        ServerConfigFeedbackBorder.Visibility = Visibility.Collapsed;
+    }
+
+    private void ExpandServerConfigForMissingEndpoint(string bannerMessage)
+    {
+        SetServerConfigExpanded(true);
+        RefreshServerConfigUi(syncInputBox: !_endpointInputDirty);
+        ShowServerConfigFeedback(BannerTone.Warning, "请先填写并保存提交服务器地址后再一键直传");
+        ShowStatusBanner(BannerTone.Warning, bannerMessage);
+        EndpointUrlBox.Focus();
+        EndpointUrlBox.CaretIndex = EndpointUrlBox.Text.Length;
+    }
+
+    private static string FormatSubmissionSuccessMessage(DirectSubmissionResult result, string defaultFallback)
+    {
+        var baseMsg = string.IsNullOrWhiteSpace(result.Message) ? defaultFallback : result.Message.Trim();
+        var metaParts = new List<string>(3);
+
+        if (!string.IsNullOrWhiteSpace(result.SubmissionId)
+            && !baseMsg.Contains(result.SubmissionId, StringComparison.OrdinalIgnoreCase))
+        {
+            metaParts.Add($"编号 {result.SubmissionId}");
+        }
+
+        if (result.IssueNumber is int issueNum && issueNum > 0
+            && !baseMsg.Contains($"#{issueNum}", StringComparison.Ordinal))
+        {
+            metaParts.Add($"Issue #{issueNum}");
+        }
+
+        if (result.BundleUploaded
+            && !baseMsg.Contains("诊断包", StringComparison.Ordinal))
+        {
+            metaParts.Add("已上传诊断包");
+        }
+
+        return metaParts.Count > 0
+            ? $"{baseMsg}（{string.Join(" · ", metaParts)}）"
+            : baseMsg;
+    }
+
+    private static string FormatSubmissionErrorMessage(DirectSubmissionResult result, string defaultFallback)
+    {
+        var msg = string.IsNullOrWhiteSpace(result.Message) ? defaultFallback : result.Message.Trim();
+        if (!string.IsNullOrWhiteSpace(result.ErrorDetail)
+            && !msg.Contains(result.ErrorDetail, StringComparison.Ordinal))
+        {
+            return $"{msg}（{result.ErrorDetail.Trim()}）";
+        }
+        return msg;
+    }
+
+    private static string FormatHealthSuccessMessage(EndpointHealthResult health)
+    {
+        var baseMsg = string.IsNullOrWhiteSpace(health.Message) ? "服务器连接正常" : health.Message.Trim();
+        var details = new List<string>(2);
+
+        if (!string.IsNullOrWhiteSpace(health.ServiceVersion)
+            && !baseMsg.Contains(health.ServiceVersion, StringComparison.OrdinalIgnoreCase))
+        {
+            details.Add($"v{health.ServiceVersion.TrimStart('v', 'V')}");
+        }
+
+        var maxBytes = health.MaxUploadBytes is > 0
+            ? health.MaxUploadBytes.Value
+            : SubmissionUploadLimits.DefaultMaxUploadBytes;
+        var limitText = DiagnosticReportBuilder.FormatFileSize(maxBytes);
+        if (!baseMsg.Contains("MB", StringComparison.OrdinalIgnoreCase)
+            && !baseMsg.Contains(limitText, StringComparison.OrdinalIgnoreCase))
+        {
+            details.Add($"上传上限 {limitText}");
+        }
+
+        return details.Count > 0
+            ? $"{baseMsg}（{string.Join(" · ", details)}）"
+            : baseMsg;
+    }
+
     private static bool TryCopyTextToClipboard(string text)
     {
         for (var attempt = 0; attempt < 3; attempt++)
@@ -643,6 +853,156 @@ public partial class SupportFlyout : UserControl
     }
 
     private void Close_Click(object sender, RoutedEventArgs e) => Close();
+
+    private void ServerConfigToggle_Click(object sender, RoutedEventArgs e)
+    {
+        var nextExpanded = !_isServerConfigExpanded;
+        SetServerConfigExpanded(nextExpanded);
+        if (nextExpanded)
+        {
+            RefreshServerConfigUi(syncInputBox: !_endpointInputDirty);
+            EndpointUrlBox.Focus();
+            EndpointUrlBox.CaretIndex = EndpointUrlBox.Text.Length;
+        }
+    }
+
+    private void EndpointUrlBox_TextChanged(object sender, TextChangedEventArgs e)
+    {
+        if (_syncingUi) return;
+        _endpointInputDirty = true;
+        HideServerConfigFeedback();
+    }
+
+    private void EndpointUrlBox_KeyDown(object sender, KeyEventArgs e)
+    {
+        if (e.Key == Key.Enter)
+        {
+            e.Handled = true;
+            SaveEndpoint_Click(sender, e);
+        }
+    }
+
+    private void SaveEndpoint_Click(object sender, RoutedEventArgs e)
+    {
+        var svc = DiagnosticSupportService.Default;
+        var raw = EndpointUrlBox.Text?.Trim();
+
+        if (!svc.TrySetCustomEndpointUrl(raw, out var err))
+        {
+            ShowServerConfigFeedback(BannerTone.Error, err ?? "服务器地址格式无效，请检查后重试");
+            EndpointUrlBox.Focus();
+            return;
+        }
+
+        _endpointInputDirty = false;
+        RefreshServerConfigUi(syncInputBox: true);
+        HideStatusBanner();
+
+        if (string.IsNullOrWhiteSpace(raw))
+        {
+            if (svc.HasConfiguredEndpoint())
+                ShowServerConfigFeedback(BannerTone.Success, "已清除自定义覆盖，当前使用默认提交服务器");
+            else
+                ShowServerConfigFeedback(BannerTone.Warning, "已清空自定义服务器地址");
+        }
+        else
+        {
+            var effective = svc.GetEffectiveEndpointUrl() ?? raw;
+            ShowServerConfigFeedback(BannerTone.Success, $"已保存提交服务器：{effective}");
+        }
+    }
+
+    private async void TestEndpoint_Click(object sender, RoutedEventArgs e)
+    {
+        if (_isTestingEndpoint)
+            return;
+
+        var svc = DiagnosticSupportService.Default;
+        var rawInput = EndpointUrlBox.Text?.Trim();
+        string? candidate = null;
+
+        if (string.IsNullOrWhiteSpace(rawInput))
+        {
+            if (!svc.HasConfiguredEndpoint())
+            {
+                ShowServerConfigFeedback(BannerTone.Warning, "请先输入提交服务器地址后再测试连接");
+                EndpointUrlBox.Focus();
+                return;
+            }
+        }
+        else
+        {
+            if (!DiagnosticEndpointValidator.TryNormalize(rawInput, out var normalized, out var valErr))
+            {
+                ShowServerConfigFeedback(BannerTone.Error, valErr ?? "服务器地址格式无效，请检查后重试");
+                EndpointUrlBox.Focus();
+                return;
+            }
+            candidate = normalized;
+        }
+
+        _isTestingEndpoint = true;
+        TestEndpointBtn.IsEnabled = false;
+        TestEndpointLabel.Text = "测试中...";
+        HideServerConfigFeedback();
+
+        var cts = new CancellationTokenSource();
+        _testEndpointCts = cts;
+
+        var wasCancelled = false;
+        EndpointHealthResult health;
+        try
+        {
+            health = await svc.TestEndpointAsync(candidate, cts.Token);
+        }
+        catch (OperationCanceledException)
+        {
+            wasCancelled = true;
+            return;
+        }
+        catch (Exception ex)
+        {
+            AppLog.Warn("测试提交服务器连通性异常", ex);
+            health = new EndpointHealthResult(false, null, null, null, $"连接测试异常：{ex.Message}");
+        }
+        finally
+        {
+            wasCancelled |= cts.IsCancellationRequested;
+            if (ReferenceEquals(_testEndpointCts, cts))
+                _testEndpointCts = null;
+            cts.Dispose();
+            _isTestingEndpoint = false;
+            TestEndpointBtn.IsEnabled = true;
+            TestEndpointLabel.Text = "测试连接";
+        }
+
+        if (!IsLoaded || wasCancelled)
+            return;
+
+        if (health.IsReachable)
+            ShowServerConfigFeedback(BannerTone.Success, FormatHealthSuccessMessage(health));
+        else
+            ShowServerConfigFeedback(BannerTone.Error, string.IsNullOrWhiteSpace(health.Message) ? "无法连接到提交服务器，请检查地址或网络" : health.Message.Trim());
+    }
+
+    private void ResetEndpoint_Click(object sender, RoutedEventArgs e)
+    {
+        var svc = DiagnosticSupportService.Default;
+        if (!svc.TrySetCustomEndpointUrl(null, out var err))
+        {
+            ShowServerConfigFeedback(BannerTone.Error, err ?? "恢复默认提交服务器失败");
+            return;
+        }
+
+        _endpointInputDirty = false;
+        RefreshServerConfigUi(syncInputBox: true);
+        HideStatusBanner();
+
+        if (svc.HasConfiguredEndpoint())
+            ShowServerConfigFeedback(BannerTone.Success, "已恢复内置默认提交服务器");
+        else
+            ShowServerConfigFeedback(BannerTone.Warning, "已清除自定义地址（当前未配置默认服务器）");
+    }
 
     private void ResetDraft_Click(object sender, RoutedEventArgs e)
     {
@@ -838,7 +1198,7 @@ public partial class SupportFlyout : UserControl
             _exportedZipPath = result.ZipPath;
             _exportedZipFileName = Path.GetFileName(result.ZipPath);
             ExportedZipBadgeText.Text = "已导出 .zip";
-            ExportedZipBadge.ToolTip = $"已导出：{_exportedZipFileName}（前往 GitHub 提交时将自动引用此文件名）";
+            ExportedZipBadge.ToolTip = $"已导出离线诊断包：{_exportedZipFileName}";
             ExportedZipBadge.Visibility = Visibility.Visible;
             UpdateResetButtonVisibility();
 
@@ -857,60 +1217,70 @@ public partial class SupportFlyout : UserControl
         }
     }
 
-    private async void SubmitLogGitHub_Click(object sender, RoutedEventArgs e)
+    private async void SubmitLogDirect_Click(object sender, RoutedEventArgs e)
     {
         if (_isSubmittingLog)
             return;
 
-        _isSubmittingLog = true;
-        SubmitLogGitHubBtn.IsEnabled = false;
+        var svc = DiagnosticSupportService.Default;
+        if (!svc.HasConfiguredEndpoint())
+        {
+            ExpandServerConfigForMissingEndpoint("尚未配置提交服务器地址，请先在上方填写并保存服务器地址，或使用「导出诊断包 (.zip)」离线提交");
+            return;
+        }
 
+        _isSubmittingLog = true;
+        SubmitLogDirectBtn.IsEnabled = false;
+        SubmitLogDirectLabel.Text = "正在打包并提交...";
+        HideStatusBanner();
+
+        var draft = BuildLogDraft();
+        var env = CollectCurrentEnvironment();
+
+        var cts = new CancellationTokenSource();
+        _submitLogCts = cts;
+
+        var wasCancelled = false;
+        DirectSubmissionResult result;
         try
         {
-            var svc = DiagnosticSupportService.Default;
-            var draft = BuildLogDraft();
-            var env = CollectCurrentEnvironment();
-            var zipName = _exportedZipFileName;
-
-            GitHubIssueUrlResult urlResult;
-            DiagnosticPreviewResult? fullPreview = null;
-            try
-            {
-                (urlResult, fullPreview) = await Task.Run(() =>
-                {
-                    var u = svc.BuildLogSubmissionIssueUrl(draft, env, zipName);
-                    DiagnosticPreviewResult? p = u.WasBodyTruncated
-                        ? svc.BuildLogPreview(draft, env, zipName)
-                        : null;
-                    return (u, p);
-                });
-            }
-            catch (Exception ex)
-            {
-                AppLog.Warn("构建 GitHub 日志提交链接失败", ex);
-                ShowStatusBanner(BannerTone.Error, $"生成 GitHub 链接失败：{ex.Message}");
-                return;
-            }
-
-            var copiedFull = false;
-            if (urlResult.WasBodyTruncated && fullPreview is not null)
-                copiedFull = TryCopyTextToClipboard(fullPreview.Markdown);
-
-            if (!svc.TryOpenGitHubIssue(urlResult.Url, out var openErr))
-            {
-                ShowStatusBanner(BannerTone.Error, openErr ?? "无法打开浏览器，请先点击「复制摘要」后手动前往 GitHub 提交");
-                return;
-            }
-
-            var guidance = urlResult.WasBodyTruncated && copiedFull
-                ? "已打开 GitHub 页面（正文超长已自动复制完整摘要，可直接粘贴）；如已导出诊断包，可直接拖入正文附件"
-                : "已打开 GitHub 页面；如已导出诊断包，可直接拖入正文附件";
-            ShowStatusBanner(BannerTone.Success, guidance, showRevealExportButton: !string.IsNullOrEmpty(_exportedZipPath));
+            result = await svc.SubmitLogsDirectAsync(draft, env, cts.Token);
+        }
+        catch (OperationCanceledException)
+        {
+            wasCancelled = true;
+            return;
+        }
+        catch (Exception ex)
+        {
+            AppLog.Warn("免登录直传诊断日志异常", ex);
+            result = new DirectSubmissionResult(false, null, null, false, 0, $"提交诊断日志失败：{ex.Message}");
         }
         finally
         {
+            wasCancelled |= cts.IsCancellationRequested;
+            if (ReferenceEquals(_submitLogCts, cts))
+                _submitLogCts = null;
+            cts.Dispose();
             _isSubmittingLog = false;
-            SubmitLogGitHubBtn.IsEnabled = true;
+            SubmitLogDirectBtn.IsEnabled = true;
+            SubmitLogDirectLabel.Text = "一键提交日志";
+        }
+
+        if (!IsLoaded || wasCancelled)
+            return;
+
+        if (result.Success)
+        {
+            ShowStatusBanner(BannerTone.Success, FormatSubmissionSuccessMessage(result, "诊断日志已提交成功，开发者将尽快排查！"));
+        }
+        else if (result.HttpStatusCode == 0 && !svc.HasConfiguredEndpoint())
+        {
+            ExpandServerConfigForMissingEndpoint(FormatSubmissionErrorMessage(result, "尚未配置提交服务器地址，请先配置后再提交"));
+        }
+        else
+        {
+            ShowStatusBanner(BannerTone.Error, FormatSubmissionErrorMessage(result, "提交日志失败，请稍后重试或改用「导出诊断包 (.zip)」离线保存"));
         }
     }
 
@@ -970,8 +1340,11 @@ public partial class SupportFlyout : UserControl
             CopyFeedbackLabel.Text = "复制 Markdown";
     }
 
-    private void SubmitFeedback_Click(object sender, RoutedEventArgs e)
+    private async void SubmitFeedbackDirect_Click(object sender, RoutedEventArgs e)
     {
+        if (_isSubmittingFeedback)
+            return;
+
         var draft = BuildFeedbackDraft();
         if (string.IsNullOrWhiteSpace(draft.Title) && string.IsNullOrWhiteSpace(draft.Description))
         {
@@ -981,25 +1354,62 @@ public partial class SupportFlyout : UserControl
         }
 
         var svc = DiagnosticSupportService.Default;
-        var env = CollectCurrentEnvironment();
-        var urlResult = svc.BuildFeedbackIssueUrl(draft, env);
-
-        var copiedFull = false;
-        if (urlResult.WasBodyTruncated)
+        if (!svc.HasConfiguredEndpoint())
         {
-            var (fullMd, _) = svc.BuildFeedbackReport(draft, env);
-            copiedFull = TryCopyTextToClipboard(fullMd);
-        }
-
-        if (!svc.TryOpenGitHubIssue(urlResult.Url, out var openErr))
-        {
-            ShowStatusBanner(BannerTone.Error, openErr ?? "无法打开浏览器，请先点击「复制 Markdown」后手动提交");
+            ExpandServerConfigForMissingEndpoint("尚未配置提交服务器地址，请先在上方填写并保存服务器地址，或点击「复制 Markdown」离线保存");
             return;
         }
 
-        var msg = urlResult.WasBodyTruncated && copiedFull
-            ? "已打开 GitHub 页面（正文超长已自动复制完整 Markdown，可直接粘贴）"
-            : "已打开 GitHub 页面，确认后即可提交您的反馈";
-        ShowStatusBanner(BannerTone.Success, msg);
+        _isSubmittingFeedback = true;
+        SubmitFeedbackDirectBtn.IsEnabled = false;
+        SubmitFeedbackDirectLabel.Text = "正在提交...";
+        HideStatusBanner();
+
+        var env = CollectCurrentEnvironment();
+        var cts = new CancellationTokenSource();
+        _submitFeedbackCts = cts;
+
+        var wasCancelled = false;
+        DirectSubmissionResult result;
+        try
+        {
+            result = await svc.SubmitFeedbackDirectAsync(draft, env, cts.Token);
+        }
+        catch (OperationCanceledException)
+        {
+            wasCancelled = true;
+            return;
+        }
+        catch (Exception ex)
+        {
+            AppLog.Warn("免登录直传意见反馈异常", ex);
+            result = new DirectSubmissionResult(false, null, null, false, 0, $"提交反馈失败：{ex.Message}");
+        }
+        finally
+        {
+            wasCancelled |= cts.IsCancellationRequested;
+            if (ReferenceEquals(_submitFeedbackCts, cts))
+                _submitFeedbackCts = null;
+            cts.Dispose();
+            _isSubmittingFeedback = false;
+            SubmitFeedbackDirectBtn.IsEnabled = true;
+            SubmitFeedbackDirectLabel.Text = "提交反馈";
+        }
+
+        if (!IsLoaded || wasCancelled)
+            return;
+
+        if (result.Success)
+        {
+            ShowStatusBanner(BannerTone.Success, FormatSubmissionSuccessMessage(result, "意见反馈已提交成功，感谢您的建议！"));
+        }
+        else if (result.HttpStatusCode == 0 && !svc.HasConfiguredEndpoint())
+        {
+            ExpandServerConfigForMissingEndpoint(FormatSubmissionErrorMessage(result, "尚未配置提交服务器地址，请先配置后再提交"));
+        }
+        else
+        {
+            ShowStatusBanner(BannerTone.Error, FormatSubmissionErrorMessage(result, "提交反馈失败，请稍后重试或点击「复制 Markdown」离线保存"));
+        }
     }
 }

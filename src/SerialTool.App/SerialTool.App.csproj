@@ -1,4 +1,4 @@
-﻿<Project Sdk="Microsoft.NET.Sdk">
+<Project Sdk="Microsoft.NET.Sdk">
 
   <ItemGroup>
     <ProjectReference Include="..\SerialTool.Core\SerialTool.Core.csproj" />
@@ -14,7 +14,7 @@
   <PropertyGroup>
     <OutputType>WinExe</OutputType>
     <TargetFramework>net10.0-windows</TargetFramework>
-    <Version>1.8.1</Version>
+    <Version>1.8.2</Version>
     <Product>Serial Tool</Product>
     <AssemblyTitle>Serial Tool</AssemblyTitle>
     <Nullable>enable</Nullable>
@@ -25,8 +25,16 @@
     <SatelliteResourceLanguages>en;zh-Hans</SatelliteResourceLanguages>
   </PropertyGroup>
 
+  <PropertyGroup>
+    <!-- 可选内置日志/反馈免登录直传中转地址与客户端密钥（由 publish.ps1 参数或环境变量注入） -->
+    <FeedbackEndpointUrl Condition="'$(FeedbackEndpointUrl)' == ''"></FeedbackEndpointUrl>
+    <FeedbackAppKey Condition="'$(FeedbackAppKey)' == ''"></FeedbackAppKey>
+  </PropertyGroup>
+
   <ItemGroup>
     <RuntimeHostConfigurationOption Include="System.GC.ConserveMemory" Value="5" />
+    <AssemblyMetadata Include="FeedbackEndpointUrl" Value="$(FeedbackEndpointUrl)" Condition="'$(FeedbackEndpointUrl)' != ''" />
+    <AssemblyMetadata Include="FeedbackAppKey" Value="$(FeedbackAppKey)" Condition="'$(FeedbackAppKey)' != ''" />
   </ItemGroup>
 
 </Project>

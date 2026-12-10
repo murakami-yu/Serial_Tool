@@ -2,6 +2,10 @@
 
 本项目为 Windows 专用通用串口调试工具（C# / .NET 10 / WPF，自包含单文件 exe 分发）。所有后续迭代均须严格遵守以下规则。
 
+## 改动前工作区核对（强制）
+
+- 每次启动新改动或重新规划前，必须先读取 Git 状态（`git status -sb`、`git log -n 5 --oneline`、`git tag --sort=-v:refname`）并核对 `src/SerialTool.App/SerialTool.App.csproj` 当前 `<Version>`，确认工作区分支、最新提交与版本号后再规划执行，严禁基于过时上下文误判版本或覆盖外部新提交。
+
 ## 每版改动交付闭环（强制）
 
 每次完成一版改动，并通过构建（`Debug` + `Release` 零错误、零新增代码警告）、单元测试（`dotnet test tests/SerialTool.Core.Tests` 全绿）与实机验证后，**必须完整执行以下发布闭环**：

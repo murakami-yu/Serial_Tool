@@ -193,6 +193,15 @@
                                         Visibility="Collapsed"
                                         ToolTip="清空当前页签已填写的草稿内容"
                                         Click="ResetDraft_Click"/>
+                                <Button x:Name="ServerConfigBtn"
+                                        AutomationProperties.AutomationId="SupportServerConfigBtn"
+                                        Style="{StaticResource BorderlessIconButton}"
+                                        Width="24" Height="24"
+                                        Margin="0,0,3,0"
+                                        ctl:UiProps.IconData="{StaticResource IcoServer}"
+                                        ctl:UiProps.IconSize="13.5"
+                                        ToolTip="配置提交服务器地址"
+                                        Click="ServerConfigToggle_Click"/>
                                 <Button x:Name="CloseFlyoutBtn"
                                         AutomationProperties.AutomationId="SupportCloseBtn"
                                         Style="{StaticResource BorderlessIconButton}"
@@ -203,6 +212,141 @@
                                         Click="Close_Click"/>
                             </StackPanel>
                         </Grid>
+
+                        <!-- 可折叠提交服务器地址配置抽屉（默认收起；未配置服务器时点击提交自动展开） -->
+                        <Border x:Name="ServerConfigPanel"
+                                AutomationProperties.AutomationId="SupportServerConfigPanel"
+                                Style="{StaticResource SubCardBorder}"
+                                Padding="10,8"
+                                Margin="0,0,0,9"
+                                Visibility="Collapsed">
+                            <StackPanel>
+                                <Grid Margin="0,0,0,6">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="*"/>
+                                        <ColumnDefinition Width="Auto"/>
+                                    </Grid.ColumnDefinitions>
+                                    <StackPanel Grid.Column="0" Orientation="Horizontal" VerticalAlignment="Center">
+                                        <ctl:LineIcon Data="{StaticResource IcoServer}"
+                                                      Size="12.5"
+                                                      Foreground="{DynamicResource MutedBrush}"
+                                                      Margin="0,0,5,0"/>
+                                        <TextBlock Text="提交服务器地址"
+                                                   FontSize="11.5"
+                                                   FontWeight="SemiBold"
+                                                   Foreground="{DynamicResource TextBrush}"
+                                                   VerticalAlignment="Center"/>
+                                    </StackPanel>
+                                    <Border x:Name="EndpointStatusPill"
+                                            Grid.Column="1"
+                                            Background="{DynamicResource WarnBgBrush}"
+                                            CornerRadius="8"
+                                            Padding="7,1.5"
+                                            VerticalAlignment="Center">
+                                        <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                            <Ellipse x:Name="EndpointStatusDot"
+                                                     Width="6" Height="6"
+                                                     Fill="{DynamicResource WarnBrush}"
+                                                     VerticalAlignment="Center"
+                                                     Margin="0,0,5,0"/>
+                                            <TextBlock x:Name="EndpointStatusText"
+                                                       AutomationProperties.AutomationId="SupportEndpointStatusText"
+                                                       Text="未配置提交服务器"
+                                                       FontSize="10.5"
+                                                       FontWeight="SemiBold"
+                                                       Foreground="{DynamicResource WarnTextBrush}"/>
+                                        </StackPanel>
+                                    </Border>
+                                </Grid>
+
+                                <TextBox x:Name="EndpointUrlBox"
+                                         AutomationProperties.AutomationId="SupportEndpointUrlBox"
+                                         Style="{StaticResource LeftTextBox}"
+                                         MinHeight="28"
+                                         Padding="9,0"
+                                         FontSize="12"
+                                         ctl:UiProps.CornerRadius="8"
+                                         Margin="0,0,0,6"
+                                         ctl:UiProps.Placeholder="https://serialtool-intake.xxx.workers.dev"
+                                         TextChanged="EndpointUrlBox_TextChanged"
+                                         KeyDown="EndpointUrlBox_KeyDown"/>
+
+                                <Grid>
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="Auto"/>
+                                        <ColumnDefinition Width="Auto"/>
+                                        <ColumnDefinition Width="*"/>
+                                        <ColumnDefinition Width="Auto"/>
+                                    </Grid.ColumnDefinitions>
+
+                                    <Button x:Name="SaveEndpointBtn"
+                                            AutomationProperties.AutomationId="SupportSaveEndpointBtn"
+                                            Grid.Column="0"
+                                            Content="保存"
+                                            Style="{StaticResource TintedButton}"
+                                            Height="25" MinHeight="25" MinWidth="54" Padding="11,0" FontSize="11.5"
+                                            ctl:UiProps.CornerRadius="8"
+                                            ToolTip="保存自定义提交服务器地址（留空保存将清除自定义覆盖）"
+                                            Click="SaveEndpoint_Click"/>
+
+                                    <Button x:Name="TestEndpointBtn"
+                                            AutomationProperties.AutomationId="SupportTestEndpointBtn"
+                                            Grid.Column="1"
+                                            Style="{StaticResource SubtleRoundedButton}"
+                                            Height="25" MinHeight="25" Padding="10,0" FontSize="11.5"
+                                            Margin="6,0,0,0"
+                                            ctl:UiProps.CornerRadius="8"
+                                            ToolTip="测试服务器健康接口 (/api/v1/health) 连通性"
+                                            Click="TestEndpoint_Click">
+                                        <TextBlock x:Name="TestEndpointLabel" Text="测试连接" VerticalAlignment="Center"/>
+                                    </Button>
+
+                                    <Button x:Name="ResetEndpointBtn"
+                                            AutomationProperties.AutomationId="SupportResetEndpointBtn"
+                                            Grid.Column="3"
+                                            Content="恢复默认"
+                                            Style="{StaticResource GhostButton}"
+                                            Height="25" MinHeight="25" Padding="8,0" FontSize="11.5"
+                                            IsEnabled="False"
+                                            ToolTip="清除自定义地址并恢复内置默认提交服务器"
+                                            Click="ResetEndpoint_Click"/>
+                                </Grid>
+
+                                <Border x:Name="ServerConfigFeedbackBorder"
+                                        Background="{DynamicResource WarnBgBrush}"
+                                        CornerRadius="7"
+                                        Padding="8,5"
+                                        Margin="0,6,0,0"
+                                        Visibility="Collapsed"
+                                        SnapsToDevicePixels="True">
+                                    <Grid>
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="Auto"/>
+                                            <ColumnDefinition Width="*"/>
+                                        </Grid.ColumnDefinitions>
+                                        <ctl:LineIcon x:Name="ServerConfigFeedbackIcon"
+                                                      Grid.Column="0"
+                                                      Data="{StaticResource IcoInfo}"
+                                                      Size="12.5"
+                                                      Foreground="{DynamicResource WarnBrush}"
+                                                      VerticalAlignment="Top"
+                                                      Margin="0,1.5,6,0"/>
+                                        <TextBlock x:Name="ServerConfigFeedbackText"
+                                                   AutomationProperties.AutomationId="SupportServerFeedbackText"
+                                                   Grid.Column="1"
+                                                   FontSize="11"
+                                                   Foreground="{DynamicResource WarnTextBrush}"
+                                                   TextWrapping="Wrap"/>
+                                    </Grid>
+                                </Border>
+
+                                <TextBlock Text="配置 Cloudflare Workers 中转地址后即可免登录一键直传；断网时仍可使用下方离线导出。"
+                                           FontSize="10.8"
+                                           Foreground="{DynamicResource MutedBrush}"
+                                           Margin="0,6,0,0"
+                                           TextWrapping="Wrap"/>
+                            </StackPanel>
+                        </Border>
 
                         <ctl:SegmentedControl x:Name="SupportTabSeg"
                                               AutomationProperties.AutomationId="SupportTabSeg"
@@ -253,7 +397,7 @@
                                                        Foreground="{DynamicResource WarnTextBrush}"
                                                        TextWrapping="Wrap"/>
                                             <TextBlock x:Name="UnreadCrashDetailText"
-                                                       Text="已默认勾选崩溃日志，可直接导出诊断包或前往 GitHub 提交排查"
+                                                       Text="已默认勾选崩溃日志，可一键直接提交或离线导出诊断包排查"
                                                        FontSize="11"
                                                        Foreground="{DynamicResource MutedBrush}"
                                                        Margin="0,2,0,0"
@@ -396,7 +540,7 @@
 
                                         <!-- 3. 内存转储 (.dmp) -->
                                         <Grid Margin="0,1,0,2"
-                                              ToolTip="二进制内存转储体积较大且无法进行文本脱敏，仅在需要深度排查崩溃时勾选">
+                                              ToolTip="二进制内存转储体积较大且无法进行文本脱敏；若超过 12 MB 在线上传上限，请取消勾选或改用离线导出诊断包">
                                             <Grid.ColumnDefinitions>
                                                 <ColumnDefinition Width="*"/>
                                                 <ColumnDefinition Width="Auto"/>
@@ -849,7 +993,7 @@
                                         Padding="7,2"
                                         VerticalAlignment="Center"
                                         Visibility="Collapsed"
-                                        ToolTip="前往 GitHub 提交时将自动在正文中引用该诊断包文件名">
+                                        ToolTip="已导出离线诊断包，可点击「在文件夹中定位」查看">
                                     <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
                                         <ctl:LineIcon Data="{StaticResource IcoCheckCircle}"
                                                       Size="11"
@@ -864,7 +1008,7 @@
                                 </Border>
                             </Grid>
 
-                            <!-- 主操作按钮行 -->
+                            <!-- 主操作按钮行：离线导出兜底 + 免登录一键直传 -->
                             <Grid>
                                 <Grid.ColumnDefinitions>
                                     <ColumnDefinition Width="*"/>
@@ -875,9 +1019,9 @@
                                 <Button x:Name="ExportZipBtn"
                                         AutomationProperties.AutomationId="SupportExportZipBtn"
                                         Grid.Column="0"
-                                        Style="{StaticResource TintedButton}"
+                                        Style="{StaticResource SubtleRoundedButton}"
                                         Height="31" MinHeight="31" Padding="12,0" FontSize="12"
-                                        ToolTip="打包所选日志与环境摘要为本地 .zip 文件（离线可用）"
+                                        ToolTip="打包所选日志与环境摘要为本地 .zip 文件（断网或包含大型 .dmp 时离线可用）"
                                         Click="ExportZip_Click">
                                     <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
                                         <ctl:LineIcon Data="{StaticResource IcoExport}"
@@ -888,18 +1032,20 @@
                                     </StackPanel>
                                 </Button>
 
-                                <Button x:Name="SubmitLogGitHubBtn"
-                                        AutomationProperties.AutomationId="SupportSubmitLogBtn"
+                                <Button x:Name="SubmitLogDirectBtn"
+                                        AutomationProperties.AutomationId="SupportSubmitLogDirectBtn"
                                         Grid.Column="2"
                                         Style="{StaticResource PrimaryButton}"
                                         Height="31" MinHeight="31" Padding="12,0" FontSize="12"
-                                        ToolTip="在浏览器中打开预填脱敏摘要的 GitHub Issue 提交页"
-                                        Click="SubmitLogGitHub_Click">
+                                        ToolTip="自动脱敏打包并免登录一键直传至提交服务器"
+                                        Click="SubmitLogDirect_Click">
                                     <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
-                                        <TextBlock Text="前往 GitHub 提交" VerticalAlignment="Center" Margin="0,0,5,0"/>
-                                        <ctl:LineIcon Data="{StaticResource IcoExternal}"
-                                                      Size="12.5"
-                                                      Foreground="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}"/>
+                                        <ctl:LineIcon x:Name="SubmitLogDirectIcon"
+                                                      Data="{StaticResource IcoPaperPlane}"
+                                                      Size="13"
+                                                      Foreground="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}"
+                                                      Margin="0,0,5,0"/>
+                                        <TextBlock x:Name="SubmitLogDirectLabel" Text="一键提交日志" VerticalAlignment="Center"/>
                                     </StackPanel>
                                 </Button>
                             </Grid>
@@ -929,18 +1075,20 @@
                                 </StackPanel>
                             </Button>
 
-                            <Button x:Name="SubmitFeedbackBtn"
-                                    AutomationProperties.AutomationId="SupportSubmitFeedbackBtn"
+                            <Button x:Name="SubmitFeedbackDirectBtn"
+                                    AutomationProperties.AutomationId="SupportSubmitFeedbackDirectBtn"
                                     Grid.Column="2"
                                     Style="{StaticResource PrimaryButton}"
                                     Height="31" MinHeight="31" Padding="15,0" FontSize="12"
-                                    ToolTip="在浏览器中打开预填反馈内容的 GitHub Issue 页面"
-                                    Click="SubmitFeedback_Click">
+                                    ToolTip="免登录直接提交意见反馈至服务器"
+                                    Click="SubmitFeedbackDirect_Click">
                                 <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
-                                    <TextBlock Text="前往 GitHub 提交" VerticalAlignment="Center" Margin="0,0,5,0"/>
-                                    <ctl:LineIcon Data="{StaticResource IcoExternal}"
-                                                  Size="12.5"
-                                                  Foreground="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}"/>
+                                    <ctl:LineIcon x:Name="SubmitFeedbackDirectIcon"
+                                                  Data="{StaticResource IcoPaperPlane}"
+                                                  Size="13"
+                                                  Foreground="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}"
+                                                  Margin="0,0,5,0"/>
+                                    <TextBlock x:Name="SubmitFeedbackDirectLabel" Text="提交反馈" VerticalAlignment="Center"/>
                                 </StackPanel>
                             </Button>
                         </Grid>

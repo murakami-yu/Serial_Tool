@@ -3,10 +3,13 @@
 # 版本目录制（2026-09-19 用户要求）：每次发布新建版本目录，不覆盖历史版本；
 # 同版本号重复发布自动加 _yyyyMMdd_HHmmss 后缀。发新版本 = 先升 csproj <Version>。
 # 可选 -ReleaseLabel（如 "1.7.0-preview.1"）：覆盖输出目录名与程序集 InformationalVersion（支持自更新精确比对预发布与正式版）。
+# 可选 -FeedbackEndpointUrl / -FeedbackAppKey（亦支持环境变量 SERIALTOOL_FEEDBACK_ENDPOINT / SERIALTOOL_FEEDBACK_APP_KEY）：注入内置免登录直传服务器地址与可选校验密钥。
 # dist 根部的 SerialTool.App.exe/Config/Logs/RELEASE_NOTES.md 为版本目录制之前的遗留，本脚本不再触碰。
 # 注意: WPF 不支持 PublishTrimmed（会启动失败），勿开启裁剪
 param(
-    [string]$ReleaseLabel = ""
+    [string]$ReleaseLabel = "",
+    [string]$FeedbackEndpointUrl = "",
+    [string]$FeedbackAppKey = ""
 )
 
 $ErrorActionPreference = "Stop"
@@ -40,15 +43,44 @@ if ($pkgLabel -ne $version) {
     Write-Host "程序集内部版本: $version | 发布包标签: v$pkgLabel" -ForegroundColor Cyan
 }
 
-& $dotnet publish src/SerialTool.App `
-  -c Release -r win-x64 --self-contained `
-  -p:PublishSingleFile=true `
-  -p:PublishReadyToRun=true `
-  -p:EnableCompressionInSingleFile=true `
-  -p:IncludeNativeLibrariesForSelfExtract=true `
-  -p:InformationalVersion=$pkgLabel `
-  -p:IncludeSourceRevisionInInformationalVersion=false `
-  -o $dest
+$resolvedEndpoint = if (-not [string]::IsNullOrWhiteSpace($FeedbackEndpointUrl)) {
+    $FeedbackEndpointUrl.Trim()
+} elseif (-not [string]::IsNullOrWhiteSpace($env:SERIALTOOL_FEEDBACK_ENDPOINT)) {
+    $env:SERIALTOOL_FEEDBACK_ENDPOINT.Trim()
+} else {
+    ""
+}
+
+$resolvedAppKey = if (-not [string]::IsNullOrWhiteSpace($FeedbackAppKey)) {
+    $FeedbackAppKey.Trim()
+} elseif (-not [string]::IsNullOrWhiteSpace($env:SERIALTOOL_FEEDBACK_APP_KEY)) {
+    $env:SERIALTOOL_FEEDBACK_APP_KEY.Trim()
+} else {
+    ""
+}
+
+$publishArgs = @(
+    "publish", "src/SerialTool.App",
+    "-c", "Release", "-r", "win-x64", "--self-contained",
+    "-p:PublishSingleFile=true",
+    "-p:PublishReadyToRun=true",
+    "-p:EnableCompressionInSingleFile=true",
+    "-p:IncludeNativeLibrariesForSelfExtract=true",
+    "-p:InformationalVersion=$pkgLabel",
+    "-p:IncludeSourceRevisionInInformationalVersion=false",
+    "-o", $dest
+)
+
+if (-not [string]::IsNullOrWhiteSpace($resolvedEndpoint)) {
+    $publishArgs += "-p:FeedbackEndpointUrl=$resolvedEndpoint"
+    Write-Host "内置反馈/日志直传地址: $resolvedEndpoint" -ForegroundColor Cyan
+}
+if (-not [string]::IsNullOrWhiteSpace($resolvedAppKey)) {
+    $publishArgs += "-p:FeedbackAppKey=$resolvedAppKey"
+    Write-Host "内置反馈/日志客户端校验密钥: 已配置" -ForegroundColor Cyan
+}
+
+& $dotnet @publishArgs
 if ($LASTEXITCODE -ne 0) { throw "dotnet publish 失败（exit $LASTEXITCODE）" }
 
 # 固定单文件名（v1.7.1 起统一使用 SerialTool.exe，避免版本号后缀且兼容 GitHub Releases 资产命名；版本以目录 dist/v<版本号>/ 与程序集版本区分）

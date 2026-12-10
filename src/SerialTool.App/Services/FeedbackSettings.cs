@@ -4,13 +4,15 @@ using System.Text.Json;
 namespace SerialTool.App.Services;
 
 /// <summary>
-/// 日志提交与意见反馈偏好配置（已确认的崩溃日志时间戳、默认隐私脱敏开关）。
+/// 日志提交与意见反馈偏好配置（已确认的崩溃日志时间戳、默认隐私脱敏开关、自定义直传服务器地址与可选密钥）。
 /// 经 <see cref="ConfigStorage"/> 原子持久化至 <c>Config/feedback_settings.json</c>。
 /// </summary>
 public sealed class FeedbackSettingsData
 {
     public DateTime? LastAcknowledgedCrashUtc { get; set; }
     public bool PreferRedactPrivacy { get; set; } = true;
+    public string? SubmissionEndpointUrl { get; set; }
+    public string? SubmissionAppKey { get; set; }
 }
 
 public sealed class FeedbackSettingsStore
@@ -88,6 +90,12 @@ public sealed class FeedbackSettingsStore
         {
             LastAcknowledgedCrashUtc = ackUtc,
             PreferRedactPrivacy = data.PreferRedactPrivacy,
+            SubmissionEndpointUrl = string.IsNullOrWhiteSpace(data.SubmissionEndpointUrl)
+                ? null
+                : data.SubmissionEndpointUrl.Trim(),
+            SubmissionAppKey = string.IsNullOrWhiteSpace(data.SubmissionAppKey)
+                ? null
+                : data.SubmissionAppKey.Trim(),
         };
     }
 
@@ -95,5 +103,7 @@ public sealed class FeedbackSettingsStore
     {
         LastAcknowledgedCrashUtc = data.LastAcknowledgedCrashUtc,
         PreferRedactPrivacy = data.PreferRedactPrivacy,
+        SubmissionEndpointUrl = data.SubmissionEndpointUrl,
+        SubmissionAppKey = data.SubmissionAppKey,
     };
 }

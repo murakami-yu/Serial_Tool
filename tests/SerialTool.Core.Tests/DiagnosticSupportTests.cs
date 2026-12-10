@@ -1,6 +1,12 @@
 using System.IO;
 using System.IO.Compression;
+using System.Net;
+using System.Net.Http;
+using System.Net.Http.Headers;
+using System.Net.Sockets;
+using System.Security.Authentication;
 using System.Text;
+using System.Text.Json;
 using SerialTool.App.Services;
 using SerialTool.Core.Diagnostics;
 using SerialTool.Core.Updating;
@@ -661,5 +667,860 @@ public sealed class DiagnosticSupportTests
         using var stream = entry!.Open();
         using var reader = new StreamReader(stream, Encoding.UTF8);
         return reader.ReadToEnd();
+    }
+
+    // ==================== DirectSubmission: Endpoint Validation ====================
+
+    [Theory]
+    [InlineData("https://serialtool-intake.example.workers.dev", "https://serialtool-intake.example.workers.dev")]
+    [InlineData("https://serialtool-intake.example.workers.dev/", "https://serialtool-intake.example.workers.dev")]
+    [InlineData("  https://SerialTool-Intake.Example.Workers.Dev///  ", "https://serialtool-intake.example.workers.dev")]
+    [InlineData("https://example.com:443/intake/", "https://example.com/intake")]
+    [InlineData("https://example.com:8443/api/", "https://example.com:8443/api")]
+    [InlineData("http://localhost:8787/", "http://localhost:8787")]
+    [InlineData("http://127.0.0.1:8787", "http://127.0.0.1:8787")]
+    [InlineData("http://[::1]:8787/", "http://[::1]:8787")]
+    public void EndpointValidator_ValidUrls_NormalizesCorrectly(string rawUrl, string expected)
+    {
+        var ok = DiagnosticEndpointValidator.TryNormalize(rawUrl, out var normalized, out var error);
+        Assert.True(ok, error);
+        Assert.Equal(expected, normalized);
+        Assert.Null(error);
+    }
+
+    [Theory]
+    [InlineData("http://example.com")]
+    [InlineData("http://serialtool-intake.workers.dev/")]
+    [InlineData("http://192.168.1.50:8787")]
+    [InlineData("http://127.0.0.2:8787")]
+    public void EndpointValidator_RemoteHttp_RejectedWithExactChineseMessage(string rawUrl)
+    {
+        var ok = DiagnosticEndpointValidator.TryNormalize(rawUrl, out var normalized, out var error);
+        Assert.False(ok);
+        Assert.Null(normalized);
+        Assert.Equal("远程服务器地址必须使用 HTTPS 协议", error);
+    }
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData("")]
+    [InlineData("   ")]
+    [InlineData("not-a-url")]
+    [InlineData("ftp://example.com")]
+    [InlineData("javascript:alert(1)")]
+    [InlineData("https://")]
+    [InlineData("https://user:pass@example.com")]
+    [InlineData("https://user@example.com")]
+    [InlineData("https://@example.com")]
+    [InlineData("https://example.com?foo=bar")]
+    [InlineData("https://example.com?")]
+    [InlineData("https://example.com#section")]
+    [InlineData("https://example.com#")]
+    [InlineData("https://example.com/has space")]
+    public void EndpointValidator_InvalidOrUnsafeUrls_Rejected(string? rawUrl)
+    {
+        var ok = DiagnosticEndpointValidator.TryNormalize(rawUrl, out var normalized, out var error);
+        Assert.False(ok);
+        Assert.Null(normalized);
+        Assert.False(string.IsNullOrWhiteSpace(error));
+    }
+
+    // ==================== DirectSubmission: Wire Contract & Protocol ====================
+
+    [Fact]
+    public void DirectSubmissionProtocol_GenerateSubmissionId_FormatAndUniqueness()
+    {
+        var fixedUtc = new DateTime(2026, 12, 10, 15, 30, 0, DateTimeKind.Utc);
+        var logId1 = DirectSubmissionProtocol.GenerateSubmissionId("log", fixedUtc);
+        var logId2 = DirectSubmissionProtocol.GenerateSubmissionId("LOG", fixedUtc);
+        var fbId = DirectSubmissionProtocol.GenerateSubmissionId("fb!", fixedUtc);
+
+        Assert.Matches(@"^LOG-20261210-[0-9A-F]{6}$", logId1);
+        Assert.Matches(@"^LOG-20261210-[0-9A-F]{6}$", logId2);
+        Assert.Matches(@"^FB-20261210-[0-9A-F]{6}$", fbId);
+        Assert.NotEqual(logId1, logId2);
+    }
+
+    [Fact]
+    public void DirectSubmissionProtocol_PayloadJsonKeys_MatchWorkerWireContractExactly()
+    {
+        var feedback = new DirectFeedbackPayload(
+            SubmissionId: "FB-20261210-A1B2C3",
+            Category: "FeatureSuggestion",
+            CategoryLabel: "功能建议",
+            Labels: ["enhancement", "feedback"],
+            Title: "支持快捷键",
+            Description: "详细建议",
+            ExpectedOutcome: "效率翻倍",
+            IncludeEnvironmentInfo: true,
+            AppVersion: "1.8.1",
+            OsVersion: "Microsoft Windows NT 10.0.22631.0",
+            Markdown: "## 详细说明\n详细建议");
+
+        var fbJson = JsonSerializer.Serialize(feedback, DirectSubmissionProtocol.JsonOptions);
+        using (var doc = JsonDocument.Parse(fbJson))
+        {
+            var root = doc.RootElement;
+            string[] expectedFbKeys =
+            [
+                "submissionId", "category", "categoryLabel", "labels", "title",
+                "description", "expectedOutcome", "includeEnvironmentInfo",
+                "appVersion", "osVersion", "markdown"
+            ];
+            foreach (var key in expectedFbKeys)
+                Assert.True(root.TryGetProperty(key, out _), $"Missing feedback JSON key: {key}");
+            Assert.Equal("功能建议", root.GetProperty("categoryLabel").GetString());
+        }
+
+        var logMeta = new DirectLogMetadataPayload(
+            SubmissionId: "LOG-20261210-D4E5F6",
+            Title: "崩溃报告",
+            ProblemDescription: "打开串口后异常",
+            ReproductionSteps: "步骤1",
+            AppVersion: "1.8.1",
+            OsVersion: "Microsoft Windows NT 10.0.22631.0",
+            Redacted: true,
+            RedactionCount: 3,
+            PackagedFileCount: 5,
+            BundleFileName: "SerialTool_Diag_v1.8.1_20261210_180000.zip",
+            Markdown: "## 问题描述\n打开串口后异常");
+
+        var logJson = JsonSerializer.Serialize(logMeta, DirectSubmissionProtocol.JsonOptions);
+        using (var doc = JsonDocument.Parse(logJson))
+        {
+            var root = doc.RootElement;
+            string[] expectedLogKeys =
+            [
+                "submissionId", "title", "problemDescription", "reproductionSteps",
+                "appVersion", "osVersion", "redacted", "redactionCount",
+                "packagedFileCount", "bundleFileName", "markdown"
+            ];
+            foreach (var key in expectedLogKeys)
+                Assert.True(root.TryGetProperty(key, out _), $"Missing log metadata JSON key: {key}");
+            Assert.Equal(5, root.GetProperty("packagedFileCount").GetInt32());
+        }
+    }
+
+    [Fact]
+    public void DirectSubmissionProtocol_ParseSubmissionResponse_HandlesSuccessErrorsAndNonJson()
+    {
+        var ok = DirectSubmissionProtocol.ParseSubmissionResponse(
+            201,
+            """{"ok":true,"submissionId":"LOG-20261210-112233","issueNumber":42,"bundleUploaded":true,"message":"诊断日志已提交成功，开发者将尽快排查！"}""",
+            "LOG-FALLBACK");
+        Assert.True(ok.Success);
+        Assert.Equal("LOG-20261210-112233", ok.SubmissionId);
+        Assert.Equal(42, ok.IssueNumber);
+        Assert.True(ok.BundleUploaded);
+        Assert.Equal(201, ok.HttpStatusCode);
+        Assert.Equal("诊断日志已提交成功，开发者将尽快排查！", ok.Message);
+
+        // 200 OK 但返回 HTML（例如代理/认证页），不得误判为成功
+        var html200 = DirectSubmissionProtocol.ParseSubmissionResponse(200, "<html><body>Login</body></html>", "LOG-FALLBACK");
+        Assert.False(html200.Success);
+        Assert.Equal("LOG-FALLBACK", html200.SubmissionId);
+        Assert.Equal(200, html200.HttpStatusCode);
+
+        // 200 OK 但 ok=false
+        var softFail = DirectSubmissionProtocol.ParseSubmissionResponse(200, """{"ok":false,"error":"rejected","message":"已被拒绝"}""", "FB-1");
+        Assert.False(softFail.Success);
+        Assert.Equal("已被拒绝", softFail.Message);
+        Assert.Equal("rejected", softFail.ErrorDetail);
+
+        // 401 / 413 / 429 / 503
+        var r401 = DirectSubmissionProtocol.ParseSubmissionResponse(401, """{"ok":false,"error":"unauthorized","message":"客户端密钥校验失败"}""", "FB-1");
+        Assert.False(r401.Success);
+        Assert.Equal(401, r401.HttpStatusCode);
+        Assert.Equal("客户端密钥校验失败", r401.Message);
+        Assert.Equal("unauthorized", r401.ErrorDetail);
+
+        var r413 = DirectSubmissionProtocol.ParseSubmissionResponse(413, "", "LOG-1");
+        Assert.False(r413.Success);
+        Assert.Equal(413, r413.HttpStatusCode);
+        Assert.Contains("413", r413.Message);
+
+        var r429 = DirectSubmissionProtocol.ParseSubmissionResponse(429, """{"ok":false,"error":"rate_limited","message":"提交过于频繁，请稍后再试"}""", "LOG-1");
+        Assert.False(r429.Success);
+        Assert.Equal("提交过于频繁，请稍后再试", r429.Message);
+
+        var r503 = DirectSubmissionProtocol.ParseSubmissionResponse(503, """{"ok":false,"error":"not_configured","message":"服务端尚未配置 GitHub Token"}""", "LOG-1");
+        Assert.False(r503.Success);
+        Assert.Equal("服务端尚未配置 GitHub Token", r503.Message);
+    }
+
+    [Fact]
+    public void DirectSubmissionProtocol_ParseHealthResponse_HandlesReachableAndFailureStates()
+    {
+        var ok = DirectSubmissionProtocol.ParseHealthResponse(
+            200,
+            """{"ok":true,"service":"serial-tool-intake","version":"1.0.0","maxUploadBytes":12582912,"logArchiveEnabled":true,"issuesEnabled":true}""");
+        Assert.True(ok.IsReachable);
+        Assert.Equal("serial-tool-intake", ok.ServiceName);
+        Assert.Equal("1.0.0", ok.ServiceVersion);
+        Assert.Equal(SubmissionUploadLimits.DefaultMaxUploadBytes, ok.MaxUploadBytes);
+        Assert.Contains("连接成功", ok.Message);
+        Assert.Contains("12.00 MB", ok.Message);
+
+        var noToken = DirectSubmissionProtocol.ParseHealthResponse(
+            200,
+            """{"ok":true,"service":"serial-tool-intake","version":"1.0.0","maxUploadBytes":12582912,"issuesEnabled":false}""");
+        Assert.True(noToken.IsReachable);
+        Assert.Contains("GitHub Token", noToken.Message);
+
+        var html = DirectSubmissionProtocol.ParseHealthResponse(200, "<html>Not Worker</html>");
+        Assert.False(html.IsReachable);
+
+        var notFound = DirectSubmissionProtocol.ParseHealthResponse(404, "");
+        Assert.False(notFound.IsReachable);
+        Assert.Contains("404", notFound.Message);
+    }
+
+    // ==================== DirectSubmission: Endpoint Config & Precedence ====================
+
+    [Fact]
+    public void DiagnosticSupportService_EndpointPrecedence_CustomOverridesBuiltInOverridesEnv()
+    {
+        var settings = new FeedbackSettingsData();
+        var envVars = new Dictionary<string, string?>
+        {
+            ["SERIALTOOL_FEEDBACK_ENDPOINT"] = "https://env-relay.example.workers.dev/",
+        };
+
+        var service = CreateDirectService(
+            tempRoot: Path.GetTempPath(),
+            settings: settings,
+            handler: new StubHttpMessageHandler((_, _) => Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK))),
+            builtInEndpointUrl: "https://builtin-relay.example.workers.dev/",
+            envVars: envVars);
+
+        // 1. 无自定义配置时使用内置地址（优先级高于环境变量）
+        Assert.Equal("https://builtin-relay.example.workers.dev", service.GetBuiltInEndpointUrl());
+        Assert.Null(service.GetCustomEndpointUrl());
+        Assert.Equal("https://builtin-relay.example.workers.dev", service.GetEffectiveEndpointUrl());
+        Assert.True(service.HasConfiguredEndpoint());
+
+        // 2. 设置非法远程 HTTP 地址失败，不污染已保存配置
+        Assert.False(service.TrySetCustomEndpointUrl("http://insecure.example.com", out var err));
+        Assert.Equal("远程服务器地址必须使用 HTTPS 协议", err);
+        Assert.Null(service.GetCustomEndpointUrl());
+
+        // 3. 设置合法自定义地址后覆盖内置地址
+        Assert.True(service.TrySetCustomEndpointUrl("https://custom.example.com/relay/", out err));
+        Assert.Null(err);
+        Assert.Equal("https://custom.example.com/relay", service.GetCustomEndpointUrl());
+        Assert.Equal("https://custom.example.com/relay", service.GetEffectiveEndpointUrl());
+
+        // 4. 传 null / 空白清除自定义地址，恢复回内置地址
+        Assert.True(service.TrySetCustomEndpointUrl("   ", out err));
+        Assert.Null(err);
+        Assert.Null(service.GetCustomEndpointUrl());
+        Assert.Equal("https://builtin-relay.example.workers.dev", service.GetEffectiveEndpointUrl());
+
+        // 5. 无内置且无自定义时回退到环境变量
+        var envOnlyService = CreateDirectService(
+            tempRoot: Path.GetTempPath(),
+            settings: new FeedbackSettingsData(),
+            handler: new StubHttpMessageHandler((_, _) => Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK))),
+            builtInEndpointUrl: null,
+            envVars: envVars);
+        Assert.Null(envOnlyService.GetBuiltInEndpointUrl());
+        Assert.Equal("https://env-relay.example.workers.dev", envOnlyService.GetEffectiveEndpointUrl());
+        Assert.True(envOnlyService.HasConfiguredEndpoint());
+    }
+
+    [Fact]
+    public void FeedbackSettingsData_BackwardsCompatibleJsonDeserialization()
+    {
+        // 旧版 feedback_settings.json 不包含 SubmissionEndpointUrl / SubmissionAppKey 字段
+        const string legacyJson = """{"LastAcknowledgedCrashUtc":"2026-12-10T09:00:00Z","PreferRedactPrivacy":false}""";
+        var legacy = JsonSerializer.Deserialize<FeedbackSettingsData>(legacyJson);
+        Assert.NotNull(legacy);
+        Assert.False(legacy!.PreferRedactPrivacy);
+        Assert.Null(legacy.SubmissionEndpointUrl);
+        Assert.Null(legacy.SubmissionAppKey);
+
+        // 新版配置字段正常往返序列化
+        var modern = new FeedbackSettingsData
+        {
+            PreferRedactPrivacy = true,
+            SubmissionEndpointUrl = "https://intake.example.workers.dev",
+            SubmissionAppKey = "key-123",
+        };
+        var roundTrip = JsonSerializer.Deserialize<FeedbackSettingsData>(JsonSerializer.Serialize(modern));
+        Assert.NotNull(roundTrip);
+        Assert.Equal("https://intake.example.workers.dev", roundTrip!.SubmissionEndpointUrl);
+        Assert.Equal("key-123", roundTrip.SubmissionAppKey);
+    }
+
+    // ==================== DirectSubmission: Health Check ====================
+
+    [Fact]
+    public async Task DiagnosticSupportService_TestEndpointAsync_SuccessAndErrorMapping()
+    {
+        Uri? capturedUri = null;
+        string? capturedVersion = null;
+        var handler = new StubHttpMessageHandler((req, _) =>
+        {
+            capturedUri = req.RequestUri;
+            capturedVersion = req.Headers.TryGetValues(DirectSubmissionProtocol.AppVersionHeader, out var vals)
+                ? vals.FirstOrDefault()
+                : null;
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent(
+                    """{"ok":true,"service":"serial-tool-intake","version":"1.0.0","maxUploadBytes":12582912,"logArchiveEnabled":true,"issuesEnabled":true}""",
+                    Utf8NoBom,
+                    "application/json"),
+            });
+        });
+
+        var service = CreateDirectService(Path.GetTempPath(), new FeedbackSettingsData(), handler);
+
+        // 未配置时直接返回失败，不发 HTTP 请求
+        var unconfigured = await service.TestEndpointAsync();
+        Assert.False(unconfigured.IsReachable);
+        Assert.Null(capturedUri);
+
+        // 传入非法候选地址直接校验拒绝
+        var badCandidate = await service.TestEndpointAsync("http://remote.example.com");
+        Assert.False(badCandidate.IsReachable);
+        Assert.Equal("远程服务器地址必须使用 HTTPS 协议", badCandidate.Message);
+        Assert.Null(capturedUri);
+
+        // 传入合法本地地址探测成功
+        var ok = await service.TestEndpointAsync("http://127.0.0.1:8787/");
+        Assert.True(ok.IsReachable, ok.Message);
+        Assert.Equal("http://127.0.0.1:8787/api/v1/health", capturedUri?.ToString());
+        Assert.False(string.IsNullOrWhiteSpace(capturedVersion));
+        Assert.Equal("serial-tool-intake", ok.ServiceName);
+        Assert.Equal(SubmissionUploadLimits.DefaultMaxUploadBytes, ok.MaxUploadBytes);
+
+        // 超时映射
+        var timeoutHandler = new StubHttpMessageHandler(async (_, ct) =>
+        {
+            await Task.Delay(TimeSpan.FromSeconds(5), ct);
+            return new HttpResponseMessage(HttpStatusCode.OK);
+        });
+        var timeoutService = CreateDirectService(
+            Path.GetTempPath(),
+            new FeedbackSettingsData { SubmissionEndpointUrl = "https://slow.example.workers.dev" },
+            timeoutHandler,
+            healthTimeout: TimeSpan.FromMilliseconds(50));
+        var timedOut = await timeoutService.TestEndpointAsync();
+        Assert.False(timedOut.IsReachable);
+        Assert.Contains("超时", timedOut.Message);
+
+        // DNS 与 TLS 异常映射
+        var dnsService = CreateDirectService(
+            Path.GetTempPath(),
+            new FeedbackSettingsData { SubmissionEndpointUrl = "https://missing.example.workers.dev" },
+            new StubHttpMessageHandler((_, _) => throw new HttpRequestException(HttpRequestError.NameResolutionError, "No such host")));
+        var dnsRes = await dnsService.TestEndpointAsync();
+        Assert.False(dnsRes.IsReachable);
+        Assert.Contains("域名", dnsRes.Message);
+
+        var tlsService = CreateDirectService(
+            Path.GetTempPath(),
+            new FeedbackSettingsData { SubmissionEndpointUrl = "https://badtls.example.workers.dev" },
+            new StubHttpMessageHandler((_, _) => throw new HttpRequestException("TLS failed", new AuthenticationException("cert invalid"))));
+        var tlsRes = await tlsService.TestEndpointAsync();
+        Assert.False(tlsRes.IsReachable);
+        Assert.Contains("证书", tlsRes.Message);
+
+        var connService = CreateDirectService(
+            Path.GetTempPath(),
+            new FeedbackSettingsData { SubmissionEndpointUrl = "http://127.0.0.1:19999" },
+            new StubHttpMessageHandler((_, _) => throw new HttpRequestException("Refused", new SocketException((int)SocketError.ConnectionRefused))));
+        var connRes = await connService.TestEndpointAsync();
+        Assert.False(connRes.IsReachable);
+        Assert.Contains("无法连接", connRes.Message);
+    }
+
+    // ==================== DirectSubmission: Logs Multipart Upload ====================
+
+    [Fact]
+    public async Task DiagnosticSupportService_SubmitLogsDirectAsync_MultipartWireContractRedactionAndCleanup()
+    {
+        var tempRoot = Path.Combine(Path.GetTempPath(), $"SerialToolDirectLogTest_{Guid.NewGuid():N}");
+        var appDir = Path.Combine(tempRoot, "Logs", "app");
+        var crashDir = Path.Combine(tempRoot, "Logs", "crash");
+        Directory.CreateDirectory(appDir);
+        Directory.CreateDirectory(crashDir);
+
+        try
+        {
+            File.WriteAllText(
+                Path.Combine(appDir, "app_20261210.log"),
+                "[2026-12-10 10:00:00.000] [INFO] 机器 DEV-BOX-99 用户 C:\\Users\\Alice\\SerialTool\\ SSH alice@192.168.1.77:22\r\n",
+                Utf8NoBom);
+
+            var fixedNow = new DateTime(2026, 12, 10, 12, 0, 0, DateTimeKind.Utc);
+            var settings = new FeedbackSettingsData();
+
+            string? capturedUrl = null;
+            string? capturedVersionHeader = null;
+            string? capturedAppKeyHeader = null;
+            string? capturedMetadataJson = null;
+            string? capturedBundleFileName = null;
+            string? capturedBundleContentType = null;
+            byte[]? capturedBundleBytes = null;
+
+            var handler = new StubHttpMessageHandler(async (req, ct) =>
+            {
+                capturedUrl = req.RequestUri?.ToString();
+                capturedVersionHeader = req.Headers.TryGetValues(DirectSubmissionProtocol.AppVersionHeader, out var v) ? v.FirstOrDefault() : null;
+                capturedAppKeyHeader = req.Headers.TryGetValues(DirectSubmissionProtocol.AppKeyHeader, out var k) ? k.FirstOrDefault() : null;
+
+                var multipart = Assert.IsType<MultipartFormDataContent>(req.Content);
+                foreach (var part in multipart)
+                {
+                    var name = part.Headers.ContentDisposition?.Name?.Trim('"');
+                    if (name == "metadata")
+                    {
+                        capturedMetadataJson = await part.ReadAsStringAsync(ct);
+                    }
+                    else if (name == "bundle")
+                    {
+                        capturedBundleFileName = part.Headers.ContentDisposition?.FileName?.Trim('"');
+                        capturedBundleContentType = part.Headers.ContentType?.MediaType;
+                        capturedBundleBytes = await part.ReadAsByteArrayAsync(ct);
+                    }
+                }
+
+                return new HttpResponseMessage(HttpStatusCode.Created)
+                {
+                    Content = new StringContent(
+                        """{"ok":true,"submissionId":"LOG-20261210-ABCDEF","issueNumber":108,"bundleUploaded":true,"message":"诊断日志已提交成功，开发者将尽快排查！"}""",
+                        Utf8NoBom,
+                        "application/json"),
+                };
+            });
+
+            var service = CreateDirectService(
+                tempRoot: tempRoot,
+                settings: settings,
+                handler: handler,
+                builtInEndpointUrl: "https://intake.example.workers.dev/",
+                builtInAppKey: "app-secret-key-01",
+                utcNow: () => fixedNow,
+                redactionOptions: new PrivacyRedactionOptions("DEV-BOX-99", "Alice", @"C:\Users\Alice\SerialTool"));
+
+            var draft = new LogSubmissionDraft(
+                Title: "连接 192.168.1.77 异常",
+                ProblemDescription: "目录 C:\\Users\\Alice\\SerialTool 报错",
+                ReproductionSteps: "登录 ssh://alice@192.168.1.77:22",
+                RedactPrivacy: true,
+                IncludeAppLogs: true,
+                IncludeCrashLogs: true,
+                IncludeCrashDumps: false,
+                IncludeSessionLogs: false,
+                SelectedSessionLogPaths: Array.Empty<string>());
+
+            var beforeTempDirs = Directory.GetDirectories(Path.GetTempPath(), "SerialTool_Upload_*").Length;
+            var result = await service.SubmitLogsDirectAsync(draft, SampleEnv("SSH alice@192.168.1.77:22"));
+            var afterTempDirs = Directory.GetDirectories(Path.GetTempPath(), "SerialTool_Upload_*").Length;
+
+            Assert.True(result.Success, result.Message);
+            Assert.Equal("LOG-20261210-ABCDEF", result.SubmissionId);
+            Assert.Equal(108, result.IssueNumber);
+            Assert.True(result.BundleUploaded);
+            Assert.Equal(201, result.HttpStatusCode);
+
+            // 验证请求路由与头
+            Assert.Equal("https://intake.example.workers.dev/api/v1/logs", capturedUrl);
+            Assert.Equal("1.7.5", capturedVersionHeader);
+            Assert.Equal("app-secret-key-01", capturedAppKeyHeader);
+
+            // 验证 metadata JSON 协议与隐私脱敏
+            Assert.False(string.IsNullOrWhiteSpace(capturedMetadataJson));
+            using (var doc = JsonDocument.Parse(capturedMetadataJson!))
+            {
+                var root = doc.RootElement;
+                Assert.Matches(@"^LOG-20261210-[0-9A-F]{6}$", root.GetProperty("submissionId").GetString()!);
+                Assert.DoesNotContain("192.168.1.77", root.GetProperty("title").GetString()!);
+                Assert.DoesNotContain("Alice", root.GetProperty("problemDescription").GetString()!);
+                Assert.DoesNotContain("192.168.1.77", root.GetProperty("reproductionSteps").GetString()!);
+                Assert.True(root.GetProperty("redacted").GetBoolean());
+                Assert.True(root.GetProperty("redactionCount").GetInt32() > 0);
+                Assert.Equal(3, root.GetProperty("packagedFileCount").GetInt32()); // README_SUMMARY + environment + app_20261210.log
+                Assert.EndsWith(".zip", root.GetProperty("bundleFileName").GetString()!);
+                var metadataMarkdown = root.GetProperty("markdown").GetString()!;
+                Assert.DoesNotContain("DEV-BOX-99", metadataMarkdown);
+                Assert.DoesNotContain("拖拽上传", metadataMarkdown);
+                Assert.DoesNotContain("GitHub Issue 编辑框", metadataMarkdown);
+            }
+
+            // 验证 ZIP 诊断包魔数与内容
+            Assert.NotNull(capturedBundleBytes);
+            Assert.Equal("application/zip", capturedBundleContentType);
+            Assert.EndsWith(".zip", capturedBundleFileName);
+            Assert.True(capturedBundleBytes!.Length >= 4);
+            Assert.Equal((byte)'P', capturedBundleBytes[0]);
+            Assert.Equal((byte)'K', capturedBundleBytes[1]);
+            Assert.Equal((byte)0x03, capturedBundleBytes[2]);
+            Assert.Equal((byte)0x04, capturedBundleBytes[3]);
+
+            using (var ms = new MemoryStream(capturedBundleBytes))
+            using (var archive = new ZipArchive(ms, ZipArchiveMode.Read))
+            {
+                var summaryText = ReadZipEntryText(archive, "README_SUMMARY.md");
+                Assert.DoesNotContain("拖拽上传", summaryText);
+                Assert.DoesNotContain("GitHub Issue 编辑框", summaryText);
+                Assert.NotNull(archive.GetEntry("environment.txt"));
+                var appText = ReadZipEntryText(archive, "app_logs/app_20261210.log");
+                Assert.DoesNotContain("DEV-BOX-99", appText);
+                Assert.DoesNotContain("Alice", appText);
+                Assert.DoesNotContain("192.168.1.77", appText);
+            }
+
+            // 验证临时上传目录已被清理
+            Assert.Equal(beforeTempDirs, afterTempDirs);
+        }
+        finally
+        {
+            TryCleanupDirectory(tempRoot);
+        }
+    }
+
+    [Fact]
+    public async Task DiagnosticSupportService_SubmitLogsDirectAsync_UnconfiguredOversizedAndAppKeyIsolation()
+    {
+        var tempRoot = Path.Combine(Path.GetTempPath(), $"SerialToolDirectLogEdge_{Guid.NewGuid():N}");
+        var appDir = Path.Combine(tempRoot, "Logs", "app");
+        var crashDir = Path.Combine(tempRoot, "Logs", "crash");
+        Directory.CreateDirectory(appDir);
+        Directory.CreateDirectory(crashDir);
+
+        try
+        {
+            File.WriteAllText(Path.Combine(appDir, "app_20261210.log"), new string('A', 4096), Utf8NoBom);
+            var draft = new LogSubmissionDraft("测试", "内容", "", true, true, false, false, false, Array.Empty<string>());
+
+            // 1. 未配置地址 -> 返回指定提示且不发请求
+            var callCount = 0;
+            var noEndpointService = CreateDirectService(
+                tempRoot,
+                new FeedbackSettingsData(),
+                new StubHttpMessageHandler((_, _) => { callCount++; return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)); }));
+            var noEndpointRes = await noEndpointService.SubmitLogsDirectAsync(draft, SampleEnv());
+            Assert.False(noEndpointRes.Success);
+            Assert.Equal(0, noEndpointRes.HttpStatusCode);
+            Assert.Equal("尚未配置提交服务器地址，请先填写服务器地址或使用离线导出诊断包", noEndpointRes.Message);
+            Assert.Equal(0, callCount);
+
+            // 2. 超过大小上限 -> 客户端拦截提示取消 .dmp 或离线导出，不发请求
+            var oversizedService = CreateDirectService(
+                tempRoot,
+                new FeedbackSettingsData { SubmissionEndpointUrl = "https://intake.example.workers.dev" },
+                new StubHttpMessageHandler((_, _) => { callCount++; return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)); }),
+                maxUploadBytes: 64);
+            var oversizedRes = await oversizedService.SubmitLogsDirectAsync(draft, SampleEnv());
+            Assert.False(oversizedRes.Success);
+            Assert.Equal(0, oversizedRes.HttpStatusCode);
+            Assert.Contains(".dmp", oversizedRes.Message);
+            Assert.Contains("离线导出", oversizedRes.Message);
+            Assert.Equal(0, callCount);
+
+            // 3. 安全隔离：自定义第三方地址不得携带内置官方 AppKey
+            string? leakedAppKey = null;
+            var isolationService = CreateDirectService(
+                tempRoot,
+                new FeedbackSettingsData { SubmissionEndpointUrl = "https://thirdparty.example.com" },
+                new StubHttpMessageHandler((req, _) =>
+                {
+                    leakedAppKey = req.Headers.TryGetValues(DirectSubmissionProtocol.AppKeyHeader, out var vals)
+                        ? vals.FirstOrDefault()
+                        : null;
+                    return Task.FromResult(new HttpResponseMessage(HttpStatusCode.Created)
+                    {
+                        Content = new StringContent("""{"ok":true,"submissionId":"LOG-1","issueNumber":1,"bundleUploaded":true,"message":"ok"}""", Utf8NoBom, "application/json"),
+                    });
+                }),
+                builtInEndpointUrl: "https://official.example.workers.dev",
+                builtInAppKey: "official-only-secret");
+            var isoRes = await isolationService.SubmitLogsDirectAsync(draft, SampleEnv());
+            Assert.True(isoRes.Success);
+            Assert.Null(leakedAppKey);
+        }
+        finally
+        {
+            TryCleanupDirectory(tempRoot);
+        }
+    }
+
+    // ==================== DirectSubmission: Feedback JSON Upload ====================
+
+    [Fact]
+    public async Task DiagnosticSupportService_SubmitFeedbackDirectAsync_JsonContractValidationAndErrors()
+    {
+        var settings = new FeedbackSettingsData
+        {
+            SubmissionEndpointUrl = "https://intake.example.workers.dev",
+            SubmissionAppKey = "custom-client-key",
+        };
+
+        string? capturedUrl = null;
+        string? capturedMediaType = null;
+        string? capturedBody = null;
+        string? capturedAppKey = null;
+
+        var handler = new StubHttpMessageHandler(async (req, ct) =>
+        {
+            capturedUrl = req.RequestUri?.ToString();
+            capturedMediaType = req.Content?.Headers.ContentType?.MediaType;
+            capturedBody = req.Content is not null ? await req.Content.ReadAsStringAsync(ct) : null;
+            capturedAppKey = req.Headers.TryGetValues(DirectSubmissionProtocol.AppKeyHeader, out var vals) ? vals.FirstOrDefault() : null;
+            return new HttpResponseMessage(HttpStatusCode.Created)
+            {
+                Content = new StringContent(
+                    """{"ok":true,"submissionId":"FB-20261210-998877","issueNumber":55,"bundleUploaded":false,"message":"意见反馈已提交成功，感谢你的建议！"}""",
+                    Utf8NoBom,
+                    "application/json"),
+            };
+        });
+
+        var service = CreateDirectService(Path.GetTempPath(), settings, handler);
+
+        // 1. 标题与说明均为空 -> 客户端拦截
+        var emptyRes = await service.SubmitFeedbackDirectAsync(
+            new FeedbackDraft(FeedbackCategory.Other, "   ", "", "", true),
+            SampleEnv());
+        Assert.False(emptyRes.Success);
+        Assert.Equal(0, emptyRes.HttpStatusCode);
+        Assert.Null(capturedUrl);
+
+        // 2. 正常提交并校验 JSON 字段与隐私脱敏
+        var okRes = await service.SubmitFeedbackDirectAsync(
+            new FeedbackDraft(
+                Category: FeedbackCategory.UiUxImprovement,
+                Title: "优化连接 192.168.1.99 提示",
+                Description: "建议在状态栏显示密码 password=topsecret 脱敏状态",
+                ExpectedOutcome: "体验更顺畅",
+                IncludeEnvironmentInfo: true),
+            SampleEnv("TCP 192.168.1.99:9000"));
+
+        Assert.True(okRes.Success, okRes.Message);
+        Assert.Equal("FB-20261210-998877", okRes.SubmissionId);
+        Assert.Equal(55, okRes.IssueNumber);
+        Assert.False(okRes.BundleUploaded);
+        Assert.Equal(201, okRes.HttpStatusCode);
+        Assert.Equal("https://intake.example.workers.dev/api/v1/feedback", capturedUrl);
+        Assert.Equal("application/json", capturedMediaType);
+        Assert.Equal("custom-client-key", capturedAppKey);
+
+        Assert.False(string.IsNullOrWhiteSpace(capturedBody));
+        using (var doc = JsonDocument.Parse(capturedBody!))
+        {
+            var root = doc.RootElement;
+            Assert.Equal("UiUxImprovement", root.GetProperty("category").GetString());
+            Assert.Equal("界面与体验", root.GetProperty("categoryLabel").GetString());
+            Assert.Contains("ui/ux", root.GetProperty("labels").EnumerateArray().Select(e => e.GetString()));
+            Assert.DoesNotContain("192.168.1.99", root.GetProperty("title").GetString()!);
+            Assert.DoesNotContain("topsecret", root.GetProperty("description").GetString()!);
+            Assert.DoesNotContain("192.168.1.99", root.GetProperty("markdown").GetString()!);
+            Assert.True(root.GetProperty("includeEnvironmentInfo").GetBoolean());
+            Assert.Equal("1.7.5", root.GetProperty("appVersion").GetString());
+            Assert.Equal("Microsoft Windows NT 10.0.22631.0", root.GetProperty("osVersion").GetString());
+        }
+
+        // 2b. 关闭附带脱敏环境信息时，线协议 osVersion 必须为空且 markdown 不包含运行环境节
+        capturedBody = null;
+        var noEnvRes = await service.SubmitFeedbackDirectAsync(
+            new FeedbackDraft(
+                Category: FeedbackCategory.FeatureSuggestion,
+                Title: "纯文字建议",
+                Description: "不附带任何系统环境信息",
+                ExpectedOutcome: "",
+                IncludeEnvironmentInfo: false),
+            SampleEnv());
+        Assert.True(noEnvRes.Success, noEnvRes.Message);
+        Assert.False(string.IsNullOrWhiteSpace(capturedBody));
+        using (var doc = JsonDocument.Parse(capturedBody!))
+        {
+            var root = doc.RootElement;
+            Assert.False(root.GetProperty("includeEnvironmentInfo").GetBoolean());
+            Assert.Equal(string.Empty, root.GetProperty("osVersion").GetString());
+            Assert.DoesNotContain("## 运行环境", root.GetProperty("markdown").GetString()!);
+            Assert.DoesNotContain("Windows NT", root.GetProperty("markdown").GetString()!);
+        }
+
+        // 3. 超大反馈文本（>128KB）客户端拦截
+        var hugeRes = await service.SubmitFeedbackDirectAsync(
+            new FeedbackDraft(FeedbackCategory.BugReport, "超长", new string('x', 140_000), "", false),
+            SampleEnv());
+        Assert.False(hugeRes.Success);
+        Assert.Equal(0, hugeRes.HttpStatusCode);
+        Assert.Contains("128 KB", hugeRes.Message);
+
+        // 4. 服务端限流 429 与取消处理
+        var rateLimitedService = CreateDirectService(
+            Path.GetTempPath(),
+            settings,
+            new StubHttpMessageHandler((_, _) => Task.FromResult(new HttpResponseMessage((HttpStatusCode)429)
+            {
+                Content = new StringContent("""{"ok":false,"error":"rate_limited","message":"提交过于频繁，请稍后再试"}""", Utf8NoBom, "application/json"),
+            })));
+        var rlRes = await rateLimitedService.SubmitFeedbackDirectAsync(
+            new FeedbackDraft(FeedbackCategory.FeatureSuggestion, "建议", "内容", "", false),
+            SampleEnv());
+        Assert.False(rlRes.Success);
+        Assert.Equal(429, rlRes.HttpStatusCode);
+        Assert.Equal("提交过于频繁，请稍后再试", rlRes.Message);
+        Assert.Equal("rate_limited", rlRes.ErrorDetail);
+
+        using var cts = new CancellationTokenSource();
+        cts.Cancel();
+        var canceledRes = await service.SubmitFeedbackDirectAsync(
+            new FeedbackDraft(FeedbackCategory.FeatureSuggestion, "建议", "内容", "", false),
+            SampleEnv(),
+            cts.Token);
+        Assert.False(canceledRes.Success);
+        Assert.Contains("已取消", canceledRes.Message);
+
+        // 5. 未配置服务器地址 -> 返回未配置提示且不发请求
+        var unconfiguredFb = CreateDirectService(
+            Path.GetTempPath(),
+            new FeedbackSettingsData(),
+            new StubHttpMessageHandler((_, _) => throw new InvalidOperationException("Should not invoke HTTP")));
+        var unconfRes = await unconfiguredFb.SubmitFeedbackDirectAsync(
+            new FeedbackDraft(FeedbackCategory.BugReport, "标题", "描述", "", false),
+            SampleEnv());
+        Assert.False(unconfRes.Success);
+        Assert.Equal(0, unconfRes.HttpStatusCode);
+        Assert.Contains("尚未配置提交服务器地址", unconfRes.Message);
+    }
+
+    [Fact]
+    public async Task DiagnosticSupportService_SubmitLogsDirectAsync_ErrorTimeoutCancelStillCleansTempFiles()
+    {
+        var tempRoot = Path.Combine(Path.GetTempPath(), $"SerialToolDirectLogErr_{Guid.NewGuid():N}");
+        var appDir = Path.Combine(tempRoot, "Logs", "app");
+        var crashDir = Path.Combine(tempRoot, "Logs", "crash");
+        Directory.CreateDirectory(appDir);
+        Directory.CreateDirectory(crashDir);
+
+        try
+        {
+            File.WriteAllText(Path.Combine(appDir, "app_20261210.log"), "[INFO] sample log\r\n", Utf8NoBom);
+            var draft = new LogSubmissionDraft("异常", "描述", "", true, true, false, false, false, Array.Empty<string>());
+            var settings = new FeedbackSettingsData { SubmissionEndpointUrl = "https://intake.example.workers.dev" };
+            var beforeTempDirs = Directory.GetDirectories(Path.GetTempPath(), "SerialTool_Upload_*").Length;
+
+            // 1. 服务端返回 503
+            var s503 = CreateDirectService(
+                tempRoot,
+                settings,
+                new StubHttpMessageHandler((_, _) => Task.FromResult(new HttpResponseMessage(HttpStatusCode.ServiceUnavailable)
+                {
+                    Content = new StringContent("""{"ok":false,"error":"not_configured","message":"服务端尚未配置 GitHub Token"}""", Utf8NoBom, "application/json"),
+                })));
+            var r503 = await s503.SubmitLogsDirectAsync(draft, SampleEnv());
+            Assert.False(r503.Success);
+            Assert.Equal(503, r503.HttpStatusCode);
+            Assert.Equal("服务端尚未配置 GitHub Token", r503.Message);
+
+            // 2. 上传超时
+            var sTimeout = CreateDirectService(
+                tempRoot,
+                settings,
+                new StubHttpMessageHandler(async (_, ct) =>
+                {
+                    await Task.Delay(TimeSpan.FromSeconds(5), ct);
+                    return new HttpResponseMessage(HttpStatusCode.Created);
+                }),
+                logSubmitTimeout: TimeSpan.FromMilliseconds(50));
+            var rTimeout = await sTimeout.SubmitLogsDirectAsync(draft, SampleEnv());
+            Assert.False(rTimeout.Success);
+            Assert.Equal(0, rTimeout.HttpStatusCode);
+            Assert.Contains("超时", rTimeout.Message);
+            Assert.Equal("timeout", rTimeout.ErrorDetail);
+
+            // 3. 用户主动取消
+            using var cts = new CancellationTokenSource();
+            cts.Cancel();
+            var rCancel = await s503.SubmitLogsDirectAsync(draft, SampleEnv(), cts.Token);
+            Assert.False(rCancel.Success);
+            Assert.Contains("已取消", rCancel.Message);
+
+            // 4. 确认所有失败路径均已清理临时上传目录
+            var afterTempDirs = Directory.GetDirectories(Path.GetTempPath(), "SerialTool_Upload_*").Length;
+            Assert.Equal(beforeTempDirs, afterTempDirs);
+        }
+        finally
+        {
+            TryCleanupDirectory(tempRoot);
+        }
+    }
+
+    private static DiagnosticSupportService CreateDirectService(
+        string tempRoot,
+        FeedbackSettingsData settings,
+        HttpMessageHandler handler,
+        string? builtInEndpointUrl = null,
+        string? builtInAppKey = null,
+        IReadOnlyDictionary<string, string?>? envVars = null,
+        Func<DateTime>? utcNow = null,
+        PrivacyRedactionOptions? redactionOptions = null,
+        TimeSpan? healthTimeout = null,
+        TimeSpan? feedbackSubmitTimeout = null,
+        TimeSpan? logSubmitTimeout = null,
+        long? maxUploadBytes = null)
+    {
+        var appDir = Path.Combine(tempRoot, "Logs", "app");
+        var crashDir = Path.Combine(tempRoot, "Logs", "crash");
+        var exportDir = Path.Combine(tempRoot, "Logs", "diagnostics");
+
+        return new DiagnosticSupportService(
+            appLogDir: appDir,
+            crashLogDir: crashDir,
+            sessionLogDirs: Array.Empty<string>(),
+            loadSettings: () => new FeedbackSettingsData
+            {
+                LastAcknowledgedCrashUtc = settings.LastAcknowledgedCrashUtc,
+                PreferRedactPrivacy = settings.PreferRedactPrivacy,
+                SubmissionEndpointUrl = settings.SubmissionEndpointUrl,
+                SubmissionAppKey = settings.SubmissionAppKey,
+            },
+            saveSettings: updated =>
+            {
+                settings.LastAcknowledgedCrashUtc = updated.LastAcknowledgedCrashUtc;
+                settings.PreferRedactPrivacy = updated.PreferRedactPrivacy;
+                settings.SubmissionEndpointUrl = updated.SubmissionEndpointUrl;
+                settings.SubmissionAppKey = updated.SubmissionAppKey;
+            },
+            utcNow: utcNow,
+            flushAppLog: static () => { },
+            redactionOptions: redactionOptions,
+            defaultExportDir: exportDir,
+            httpMessageHandler: handler,
+            builtInEndpointUrl: builtInEndpointUrl,
+            builtInAppKey: builtInAppKey,
+            getEnvironmentVariable: envVars is null
+                ? (static _ => null)
+                : name => envVars.TryGetValue(name, out var val) ? val : null,
+            healthTimeout: healthTimeout,
+            feedbackSubmitTimeout: feedbackSubmitTimeout,
+            logSubmitTimeout: logSubmitTimeout,
+            maxUploadBytes: maxUploadBytes);
+    }
+
+    private static void TryCleanupDirectory(string path)
+    {
+        try
+        {
+            if (Directory.Exists(path))
+                Directory.Delete(path, recursive: true);
+        }
+        catch
+        {
+            // 临时目录清理忽略
+        }
+    }
+
+    private sealed class StubHttpMessageHandler(
+        Func<HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>> responder) : HttpMessageHandler
+    {
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+            => responder(request, cancellationToken);
     }
 }
