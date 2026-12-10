@@ -144,11 +144,26 @@ public partial class UpdateFlyout : UserControl
             ToggleSwitchBehavior.SetCheckedImmediate(AutoCheckSwitch, s.AutoCheckOnStartup);
             ToggleSwitchBehavior.SetCheckedImmediate(AutoDownloadSwitch, s.AutoDownloadInBackground);
             ToggleSwitchBehavior.SetCheckedImmediate(PreviewSwitch, s.IncludePrerelease);
+            SelectSourceModeInCombo(s.SourceMode);
         }
         finally
         {
             _syncingSwitches = false;
         }
+    }
+
+    private void SelectSourceModeInCombo(UpdateSourceMode mode)
+    {
+        var tag = mode.ToString();
+        foreach (var item in UpdateSourceCombo.Items)
+        {
+            if (item is ComboBoxItem cbi && string.Equals(cbi.Tag as string, tag, StringComparison.OrdinalIgnoreCase))
+            {
+                UpdateSourceCombo.SelectedItem = cbi;
+                return;
+            }
+        }
+        UpdateSourceCombo.SelectedIndex = 0;
     }
 
     private void OnUpdateServicePropertyChanged(object? sender, PropertyChangedEventArgs e)
@@ -187,27 +202,33 @@ public partial class UpdateFlyout : UserControl
             ErrorBanner.Visibility = Visibility.Collapsed;
         }
 
+        UpdateSourceCombo.IsEnabled = !svc.IsDownloading;
+
         switch (svc.Phase)
         {
             case UpdatePhase.Checking:
                 StateIcon.Data = TryFindResource("IcoRefresh") as Geometry;
                 StateIcon.SetResourceReference(ForegroundProperty, "AccentBrush");
                 HeadlineText.Text = "正在检查更新…";
-                SubStatusText.Text = "正在向 GitHub Releases 查询最新版本信息";
+                SubStatusText.Text = $"正在向 {UpdateSourceEndpoints.GetDisplayName(svc.Settings.SourceMode)} 查询最新版本信息";
                 break;
 
             case UpdatePhase.UpdateAvailable:
                 StateIcon.Data = TryFindResource("IcoUpdate") as Geometry;
                 StateIcon.SetResourceReference(ForegroundProperty, "AccentBrush");
                 HeadlineText.Text = $"发现新版本 {rel?.Version.ToTagString()}";
-                SubStatusText.Text = "可查看下方更新内容后一键下载并完成替换";
+                SubStatusText.Text = !string.IsNullOrWhiteSpace(rel?.SourceName)
+                    ? $"来源：{rel.SourceName} · 查看下方说明后可一键下载并替换"
+                    : "可查看下方更新内容后一键下载并完成替换";
                 break;
 
             case UpdatePhase.Downloading:
                 StateIcon.Data = TryFindResource("IcoDownload") as Geometry;
                 StateIcon.SetResourceReference(ForegroundProperty, "AccentBrush");
                 HeadlineText.Text = $"正在下载 {rel?.Version.ToTagString()}…";
-                SubStatusText.Text = "后台流式下载并进行单遍 SHA-256 完整性校验";
+                SubStatusText.Text = !string.IsNullOrWhiteSpace(rel?.SourceName)
+                    ? $"正从 {rel.SourceName} 流式下载并进行单遍 SHA-256 完整性校验"
+                    : "后台流式下载并进行单遍 SHA-256 完整性校验";
                 break;
 
             case UpdatePhase.ReadyToRestart:
@@ -246,9 +267,10 @@ public partial class UpdateFlyout : UserControl
                 ? $"{rel.PublishedAt.Value.ToLocalTime():yyyy-MM-dd}"
                 : null;
             var shaPart = !string.IsNullOrEmpty(rel.Sha256Hex) ? "SHA-256 校验" : "PE64 校验";
+            var sourcePart = !string.IsNullOrWhiteSpace(rel.SourceName) ? $" · {rel.SourceName}" : string.Empty;
             ReleaseMetaText.Text = datePart is not null
-                ? $"{datePart} · {sizePart} · {shaPart}"
-                : $"{sizePart} · {shaPart}";
+                ? $"{datePart} · {sizePart} · {shaPart}{sourcePart}"
+                : $"{sizePart} · {shaPart}{sourcePart}";
 
             ReleaseTitleText.Text = rel.Title;
             EnsureReleaseNotesRendered(rel);
@@ -362,9 +384,10 @@ public partial class UpdateFlyout : UserControl
 
     private static string FormatLastCheckedHint(UpdateService svc)
     {
-        var channel = svc.Settings.IncludePrerelease ? "正式版 + 预览版通道" : "正式版通道";
+        var source = UpdateSourceEndpoints.GetShortDisplayName(svc.Settings.SourceMode);
+        var channel = svc.Settings.IncludePrerelease ? "正式版 + 预览版" : "正式版";
         if (svc.Settings.LastCheckedUtc is not { } lastUtc)
-            return $"更新源：GitHub Releases（{channel}）";
+            return $"更新源：{source}（{channel}）";
 
         var elapsed = DateTimeOffset.UtcNow - lastUtc;
         string timeDesc;
@@ -377,7 +400,7 @@ public partial class UpdateFlyout : UserControl
         else
             timeDesc = lastUtc.ToLocalTime().ToString("MM-dd HH:mm", CultureInfo.InvariantCulture);
 
-        return $"上次检查：{timeDesc} · {channel}";
+        return $"上次检查：{timeDesc} · {source} · {channel}";
     }
 
     private void EnsureReleaseNotesRendered(ReleaseCandidate rel)
@@ -636,6 +659,21 @@ public partial class UpdateFlyout : UserControl
         UpdateService.Instance.Settings.IncludePrerelease = PreviewSwitch.IsChecked == true;
         RefreshUi();
         await UpdateService.Instance.OnChannelPreferenceChangedAsync();
+    }
+
+    private async void UpdateSourceCombo_SelectionChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (_syncingSwitches) return;
+        if (UpdateSourceCombo.SelectedItem is not ComboBoxItem cbi || cbi.Tag is not string rawTag)
+            return;
+        if (!Enum.TryParse<UpdateSourceMode>(rawTag, ignoreCase: true, out var mode))
+            return;
+        if (UpdateService.Instance.Settings.SourceMode == mode)
+            return;
+
+        UpdateService.Instance.Settings.SourceMode = mode;
+        RefreshUi();
+        await UpdateService.Instance.OnSourcePreferenceChangedAsync();
     }
 
     private void Close_Click(object sender, RoutedEventArgs e) => Close();

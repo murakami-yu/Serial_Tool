@@ -42,12 +42,14 @@ public sealed class UpdateService : INotifyPropertyChanged
 
     private readonly SemaphoreSlim _checkGate = new(1, 1);
     private readonly HttpClient _apiClient;
+    private readonly HttpClient _mirrorClient;
     private readonly HttpClient _noRedirectClient;
     private readonly HttpClient _downloadClient;
 
     private CancellationTokenSource? _downloadCts;
     private bool _startupScheduled;
     private string? _loopbackTestBaseUrl;
+    private string? _loopbackMirrorManifestUrl;
     private bool _allowDevUpdate;
     private (string VerifiedFilePath, ReleaseCandidate Candidate)? _pendingExitSwap;
 
@@ -198,6 +200,18 @@ public sealed class UpdateService : INotifyPropertyChanged
         _apiClient.DefaultRequestHeaders.Accept.Add(new MediaTypeWithQualityHeaderValue("application/vnd.github+json"));
         _apiClient.DefaultRequestHeaders.TryAddWithoutValidation("X-GitHub-Api-Version", "2022-11-28");
 
+        _mirrorClient = new HttpClient(new SocketsHttpHandler
+        {
+            AutomaticDecompression = DecompressionMethods.GZip | DecompressionMethods.Deflate,
+            PooledConnectionLifetime = TimeSpan.FromMinutes(5),
+            UseProxy = true,
+        })
+        {
+            Timeout = CheckTimeout,
+        };
+        _mirrorClient.DefaultRequestHeaders.UserAgent.Add(ua);
+        _mirrorClient.DefaultRequestHeaders.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
+
         _noRedirectClient = new HttpClient(new SocketsHttpHandler
         {
             AllowAutoRedirect = false,
@@ -241,6 +255,16 @@ public sealed class UpdateService : INotifyPropertyChanged
                     AppLog.Info($"[自更新] 已启用本地回环测试更新源: {_loopbackTestBaseUrl}");
                 }
             }
+            else if (string.Equals(args[i], "--test-mirror-url", StringComparison.OrdinalIgnoreCase) && i + 1 < args.Length)
+            {
+                var candidateUrl = args[++i].Trim();
+                if (Uri.TryCreate(candidateUrl, UriKind.Absolute, out var uri) && uri.IsLoopback)
+                {
+                    _loopbackMirrorManifestUrl = candidateUrl;
+                    _allowDevUpdate = true;
+                    AppLog.Info($"[自更新] 已启用本地回环镜像测试源: {_loopbackMirrorManifestUrl}");
+                }
+            }
         }
     }
 
@@ -256,17 +280,17 @@ public sealed class UpdateService : INotifyPropertyChanged
         {
             await RefreshFromCachedMetadataAsync(ignoreSkipped: false).ConfigureAwait(false);
 
-            if (!Settings.AutoCheckOnStartup && string.IsNullOrEmpty(_loopbackTestBaseUrl))
+            if (!Settings.AutoCheckOnStartup && !HasLoopbackTestSource)
                 return;
 
-            var delayMs = string.IsNullOrEmpty(_loopbackTestBaseUrl) ? 4000 : 600;
+            var delayMs = HasLoopbackTestSource ? 600 : 4000;
             await Task.Delay(delayMs).ConfigureAwait(false);
 
-            if (!Settings.AutoCheckOnStartup && string.IsNullOrEmpty(_loopbackTestBaseUrl))
+            if (!Settings.AutoCheckOnStartup && !HasLoopbackTestSource)
                 return;
 
             // 30 分钟冷却门控（回环测试源不受冷却限制）
-            if (string.IsNullOrEmpty(_loopbackTestBaseUrl)
+            if (!HasLoopbackTestSource
                 && Settings.LastCheckedUtc is { } lastUtc
                 && (DateTimeOffset.UtcNow - lastUtc) < AutoCheckCooldown)
             {
@@ -277,11 +301,30 @@ public sealed class UpdateService : INotifyPropertyChanged
         });
     }
 
+    private bool HasLoopbackTestSource =>
+        !string.IsNullOrEmpty(_loopbackTestBaseUrl) || !string.IsNullOrEmpty(_loopbackMirrorManifestUrl);
+
     /// <summary>当用户切换「包含预览版」开关时，立即重新评估缓存并在需要时联网刷新。</summary>
     public async Task OnChannelPreferenceChangedAsync()
     {
         if (IsDownloading)
             return;
+
+        await CheckForUpdatesAsync(isManual: true).ConfigureAwait(false);
+    }
+
+    /// <summary>当用户切换更新下载源时，清空旧源候选状态并立即按新源重新检查。</summary>
+    public async Task OnSourcePreferenceChangedAsync()
+    {
+        if (IsDownloading)
+            return;
+
+        RunOnUi(() =>
+        {
+            AvailableRelease = null;
+            VerifiedPackagePath = null;
+            ErrorDetail = null;
+        });
 
         await CheckForUpdatesAsync(isManual: true).ConfigureAwait(false);
     }
@@ -297,15 +340,16 @@ public sealed class UpdateService : INotifyPropertyChanged
 
         try
         {
+            var sourceMode = Settings.SourceMode;
             RunOnUi(() =>
             {
                 ErrorDetail = null;
                 Phase = UpdatePhase.Checking;
-                StatusMessage = "正在连接 GitHub 检查最新版本…";
+                StatusMessage = $"正在通过 {UpdateSourceEndpoints.GetDisplayName(sourceMode)} 检查最新版本…";
             });
 
             var includePreview = Settings.IncludePrerelease;
-            var candidates = await FetchCandidatesAsync(includePreview).ConfigureAwait(false);
+            var candidates = await FetchCandidatesAsync(includePreview, sourceMode).ConfigureAwait(false);
             var best = UpdatePlanResolver.SelectAvailableUpdate(
                 CurrentVersion,
                 candidates,
@@ -327,7 +371,7 @@ public sealed class UpdateService : INotifyPropertyChanged
                 return;
             }
 
-            AppLog.Info($"[自更新] 发现可用更新: v{CurrentVersionText} -> {best.Version.ToTagString()} ({best.AssetName})");
+            AppLog.Info($"[自更新] 发现可用更新: v{CurrentVersionText} -> {best.Version.ToTagString()} ({best.AssetName}, 来源={best.SourceName})");
 
             // 检查本地暂存区是否已有通过完整校验的同版本安装包（免重复跑 73MB 流量）
             var (stagingDir, _) = UpdateInstaller.ResolveStagingDirectory();
@@ -376,7 +420,7 @@ public sealed class UpdateService : INotifyPropertyChanged
                 RunOnUi(() =>
                 {
                     Phase = AvailableRelease is not null ? UpdatePhase.UpdateAvailable : UpdatePhase.Error;
-                    ErrorDetail = FriendlyNetworkError(ex);
+                    ErrorDetail = FriendlyNetworkError(ex, Settings.SourceMode);
                     StatusMessage = "检查更新失败，请检查网络连接或稍后重试";
                 });
             }
@@ -573,7 +617,7 @@ public sealed class UpdateService : INotifyPropertyChanged
             {
                 DownloadSpeedBps = 0;
                 Phase = UpdatePhase.Error;
-                ErrorDetail = FriendlyNetworkError(ex);
+                ErrorDetail = FriendlyNetworkError(ex, Settings.SourceMode);
                 StatusMessage = "下载或校验更新包失败";
             });
         }
@@ -643,7 +687,7 @@ public sealed class UpdateService : INotifyPropertyChanged
     public void OpenReleasePageInBrowser()
     {
         var url = AvailableRelease?.HtmlUrl ?? $"https://github.com/{RepoOwner}/{RepoName}/releases";
-        if (!GitHubReleaseParser.IsSafeHttpsGitHubUrl(url))
+        if (!MirrorManifestParser.IsSafeReleasePageUrl(url))
             url = $"https://github.com/{RepoOwner}/{RepoName}/releases";
 
         try
@@ -652,24 +696,129 @@ public sealed class UpdateService : INotifyPropertyChanged
         }
         catch (Exception ex)
         {
-            AppLog.Warn("打开 GitHub Releases 页面失败", ex);
+            AppLog.Warn("打开版本发布页面失败", ex);
         }
     }
 
-    private async Task<IReadOnlyList<ReleaseCandidate>> FetchCandidatesAsync(bool includePreview)
+    private async Task<IReadOnlyList<ReleaseCandidate>> FetchCandidatesAsync(bool includePreview, UpdateSourceMode sourceMode)
     {
         var arch = RuntimeInformation.OSArchitecture;
 
-        // 本地回环自动化测试通道（仅显式传入 --test-update-api http://127.0.0.1:... 时激活）
-        if (!string.IsNullOrEmpty(_loopbackTestBaseUrl))
+        // 仅显式传入旧测试参数 --test-update-api（且未同时传入 --test-mirror-url）时保持既有回环测试行为
+        if (!string.IsNullOrEmpty(_loopbackTestBaseUrl) && string.IsNullOrEmpty(_loopbackMirrorManifestUrl))
         {
-            var testEndpoint = includePreview
-                ? $"{_loopbackTestBaseUrl}/releases"
-                : $"{_loopbackTestBaseUrl}/releases/latest";
-            var rawTestJson = await _apiClient.GetStringAsync(testEndpoint).ConfigureAwait(false);
-            return ParseLoopbackCandidates(rawTestJson, includePreview, arch);
+            return await FetchLoopbackGitHubCandidatesAsync(includePreview, arch).ConfigureAwait(false);
         }
 
+        switch (sourceMode)
+        {
+            case UpdateSourceMode.OfficialMirror:
+                return await FetchMirrorCandidatesAsync(arch).ConfigureAwait(false);
+
+            case UpdateSourceMode.GitHub:
+                return !string.IsNullOrEmpty(_loopbackTestBaseUrl)
+                    ? await FetchLoopbackGitHubCandidatesAsync(includePreview, arch).ConfigureAwait(false)
+                    : await FetchGitHubCandidatesAsync(includePreview, arch).ConfigureAwait(false);
+
+            default: // Auto: 优先官方镜像，失败自动回退 GitHub；预览版通道下额外合并 GitHub 预览版
+            {
+                IReadOnlyList<ReleaseCandidate>? mirrorCandidates = null;
+                Exception? mirrorError = null;
+                try
+                {
+                    mirrorCandidates = await FetchMirrorCandidatesAsync(arch).ConfigureAwait(false);
+                }
+                catch (Exception ex)
+                {
+                    mirrorError = ex;
+                    AppLog.Warn($"[自更新] 官方镜像检查失败，自动回退 GitHub Releases: {ex.Message}");
+                }
+
+                if (mirrorCandidates is not null && mirrorCandidates.Count > 0 && !includePreview)
+                {
+                    return mirrorCandidates;
+                }
+
+                IReadOnlyList<ReleaseCandidate>? githubCandidates = null;
+                Exception? githubError = null;
+                try
+                {
+                    githubCandidates = !string.IsNullOrEmpty(_loopbackTestBaseUrl)
+                        ? await FetchLoopbackGitHubCandidatesAsync(includePreview, arch).ConfigureAwait(false)
+                        : await FetchGitHubCandidatesAsync(includePreview, arch).ConfigureAwait(false);
+                }
+                catch (Exception ex)
+                {
+                    githubError = ex;
+                    AppLog.Warn($"[自更新] GitHub Releases 检查失败: {ex.Message}");
+                }
+
+                var combined = new List<ReleaseCandidate>();
+                // 官方镜像排在前面：同一版本号时优先走官方镜像高速下载
+                if (mirrorCandidates is not null)
+                    combined.AddRange(mirrorCandidates);
+                if (githubCandidates is not null)
+                    combined.AddRange(githubCandidates);
+
+                if (combined.Count > 0 || (mirrorError is null && githubError is null))
+                    return combined;
+
+                if (mirrorError is null)
+                    return mirrorCandidates ?? Array.Empty<ReleaseCandidate>();
+
+                throw githubError ?? mirrorError;
+            }
+        }
+    }
+
+    private async Task<IReadOnlyList<ReleaseCandidate>> FetchMirrorCandidatesAsync(Architecture arch)
+    {
+        var allowLoopback = !string.IsNullOrEmpty(_loopbackMirrorManifestUrl);
+        var manifestUrl = allowLoopback
+            ? _loopbackMirrorManifestUrl!
+            : UpdateSourceEndpoints.DefaultMirrorManifestUrl;
+        var manifestUri = new Uri(manifestUrl, UriKind.Absolute);
+
+        var (cachedETag, cachedJson) = allowLoopback ? (string.Empty, string.Empty) : Settings.GetMirrorHttpCache();
+
+        using var req = new HttpRequestMessage(HttpMethod.Get, manifestUri);
+        if (!string.IsNullOrWhiteSpace(cachedETag) && !string.IsNullOrWhiteSpace(cachedJson))
+            req.Headers.TryAddWithoutValidation("If-None-Match", cachedETag);
+
+        using var resp = await _mirrorClient.SendAsync(req, HttpCompletionOption.ResponseContentRead).ConfigureAwait(false);
+
+        if (resp.StatusCode == HttpStatusCode.NotModified && !string.IsNullOrWhiteSpace(cachedJson))
+        {
+            Settings.UpdateMirrorCheckResult(DateTimeOffset.UtcNow);
+            return ParseMirrorCandidates(cachedJson, manifestUri, arch, allowLoopback);
+        }
+
+        resp.EnsureSuccessStatusCode();
+        var body = await resp.Content.ReadAsStringAsync().ConfigureAwait(false);
+        var candidates = ParseMirrorCandidates(body, manifestUri, arch, allowLoopback);
+        if (candidates.Count == 0)
+            throw new InvalidDataException("官方镜像站返回的 manifest.json 格式无效或缺少兼容的安装包。");
+
+        if (!allowLoopback)
+        {
+            var newETag = resp.Headers.ETag?.ToString();
+            Settings.UpdateMirrorCheckResult(DateTimeOffset.UtcNow, newETag, body);
+        }
+
+        return candidates;
+    }
+
+    private async Task<IReadOnlyList<ReleaseCandidate>> FetchLoopbackGitHubCandidatesAsync(bool includePreview, Architecture arch)
+    {
+        var testEndpoint = includePreview
+            ? $"{_loopbackTestBaseUrl}/releases"
+            : $"{_loopbackTestBaseUrl}/releases/latest";
+        var rawTestJson = await _apiClient.GetStringAsync(testEndpoint).ConfigureAwait(false);
+        return ParseLoopbackCandidates(rawTestJson, includePreview, arch);
+    }
+
+    private async Task<IReadOnlyList<ReleaseCandidate>> FetchGitHubCandidatesAsync(bool includePreview, Architecture arch)
+    {
         var apiUrl = includePreview
             ? $"https://api.github.com/repos/{RepoOwner}/{RepoName}/releases?per_page=8"
             : $"https://api.github.com/repos/{RepoOwner}/{RepoName}/releases/latest";
@@ -733,8 +882,33 @@ public sealed class UpdateService : INotifyPropertyChanged
         try
         {
             var includePreview = Settings.IncludePrerelease;
-            var (_, cachedJson) = Settings.GetHttpCache(includePreview);
-            if (string.IsNullOrWhiteSpace(cachedJson))
+            var sourceMode = Settings.SourceMode;
+            var arch = RuntimeInformation.OSArchitecture;
+            var candidates = new List<ReleaseCandidate>();
+
+            if (sourceMode is UpdateSourceMode.Auto or UpdateSourceMode.OfficialMirror)
+            {
+                var (_, cachedMirrorJson) = Settings.GetMirrorHttpCache();
+                if (!string.IsNullOrWhiteSpace(cachedMirrorJson))
+                {
+                    candidates.AddRange(ParseMirrorCandidates(
+                        cachedMirrorJson,
+                        new Uri(UpdateSourceEndpoints.DefaultMirrorManifestUrl, UriKind.Absolute),
+                        arch,
+                        allowLoopback: false));
+                }
+            }
+
+            if (sourceMode is UpdateSourceMode.Auto or UpdateSourceMode.GitHub)
+            {
+                var (_, cachedGhJson) = Settings.GetHttpCache(includePreview);
+                if (!string.IsNullOrWhiteSpace(cachedGhJson))
+                {
+                    candidates.AddRange(ParseGitHubCandidates(cachedGhJson, includePreview, arch));
+                }
+            }
+
+            if (candidates.Count == 0)
             {
                 RunOnUi(() =>
                 {
@@ -745,7 +919,6 @@ public sealed class UpdateService : INotifyPropertyChanged
                 return;
             }
 
-            var candidates = ParseGitHubCandidates(cachedJson, includePreview, RuntimeInformation.OSArchitecture);
             var best = UpdatePlanResolver.SelectAvailableUpdate(
                 CurrentVersion, candidates, includePreview, Settings.SkippedVersion, ignoreSkipped);
 
@@ -788,6 +961,17 @@ public sealed class UpdateService : INotifyPropertyChanged
             });
         }
         catch { }
+    }
+
+    private static IReadOnlyList<ReleaseCandidate> ParseMirrorCandidates(
+        string json,
+        Uri manifestUri,
+        Architecture arch,
+        bool allowLoopback)
+    {
+        return MirrorManifestParser.TryParseManifestJson(json, manifestUri, arch, out var single, allowLoopback) && single is not null
+            ? [single]
+            : Array.Empty<ReleaseCandidate>();
     }
 
     private static IReadOnlyList<ReleaseCandidate> ParseGitHubCandidates(
@@ -843,21 +1027,25 @@ public sealed class UpdateService : INotifyPropertyChanged
         return list;
     }
 
-    private static string FriendlyNetworkError(Exception ex)
+    private static string FriendlyNetworkError(Exception ex, UpdateSourceMode sourceMode)
     {
         if (ex is InvalidDataException ide)
             return ide.Message;
+
+        var sourceLabel = UpdateSourceEndpoints.GetDisplayName(sourceMode);
         if (ex is TaskCanceledException)
-            return "连接 GitHub 超时，请检查网络或系统代理设置后重试。";
+            return $"连接 {sourceLabel} 超时，请检查网络、代理设置或切换其他更新源后重试。";
         if (ex is HttpRequestException hre)
         {
             return hre.StatusCode switch
             {
                 HttpStatusCode.Forbidden or HttpStatusCode.TooManyRequests
-                    => "当前网络出口触发 GitHub 访问限流，请稍后再试。",
+                    => sourceMode == UpdateSourceMode.GitHub
+                        ? "当前网络出口触发 GitHub 访问限流，建议切换至「官方镜像 (app.cor2m4tes.com)」或稍后再试。"
+                        : $"访问 {sourceLabel} 被限流或拒绝 (HTTP {(int)hre.StatusCode})，请稍后重试。",
                 HttpStatusCode.NotFound
-                    => "未找到对应的 GitHub 发布版本资产。",
-                _ => $"网络请求异常：{hre.Message}",
+                    => $"未在 {sourceLabel} 找到对应的发布清单或更新包（HTTP 404）。",
+                _ => $"连接 {sourceLabel} 失败：{hre.Message}",
             };
         }
         return ex.Message;

@@ -1,10 +1,12 @@
 using System.IO;
 using System.Text.Json;
+using System.Text.Json.Serialization;
+using SerialTool.Core.Updating;
 
 namespace SerialTool.App.Services;
 
 /// <summary>
-/// 在线自更新偏好设置与 GitHub API 条件请求（ETag / 304）本地元数据缓存。
+/// 在线自更新偏好设置（含下载源选择）与 HTTP 条件请求（ETag / 304）本地元数据缓存。
 /// 经 <see cref="ConfigStorage"/> 原子持久化至 <c>Config/update_settings.json</c>。
 /// </summary>
 public sealed class UpdateSettingsData
@@ -12,12 +14,16 @@ public sealed class UpdateSettingsData
     public bool AutoCheckOnStartup { get; set; } = true;
     public bool AutoDownloadInBackground { get; set; } = false;
     public bool IncludePrerelease { get; set; } = false;
+    [JsonConverter(typeof(JsonStringEnumConverter))]
+    public UpdateSourceMode SourceMode { get; set; } = UpdateSourceMode.Auto;
     public string SkippedVersion { get; set; } = string.Empty;
     public DateTimeOffset? LastCheckedUtc { get; set; }
     public string StableETag { get; set; } = string.Empty;
     public string PreviewETag { get; set; } = string.Empty;
     public string CachedStableJson { get; set; } = string.Empty;
     public string CachedPreviewJson { get; set; } = string.Empty;
+    public string MirrorETag { get; set; } = string.Empty;
+    public string CachedMirrorJson { get; set; } = string.Empty;
 }
 
 public sealed class UpdateSettingsStore
@@ -76,6 +82,22 @@ public sealed class UpdateSettingsStore
         }
     }
 
+    public UpdateSourceMode SourceMode
+    {
+        get { lock (_gate) return _data.SourceMode; }
+        set
+        {
+            var normalized = Enum.IsDefined(value) ? value : UpdateSourceMode.Auto;
+            lock (_gate)
+            {
+                if (_data.SourceMode == normalized) return;
+                _data.SourceMode = normalized;
+            }
+            AppLog.Info($"[更新设置] 更新下载源 = {UpdateSourceEndpoints.GetDisplayName(normalized)} ({normalized})");
+            ScheduleSave();
+        }
+    }
+
     public string SkippedVersion
     {
         get { lock (_gate) return _data.SkippedVersion; }
@@ -128,6 +150,27 @@ public sealed class UpdateSettingsStore
         ScheduleSave();
     }
 
+    public (string ETag, string CachedJson) GetMirrorHttpCache()
+    {
+        lock (_gate)
+        {
+            return (_data.MirrorETag, _data.CachedMirrorJson);
+        }
+    }
+
+    public void UpdateMirrorCheckResult(DateTimeOffset checkedUtc, string? newETag = null, string? newRawJson = null)
+    {
+        lock (_gate)
+        {
+            _data.LastCheckedUtc = checkedUtc;
+            if (newETag is not null)
+                _data.MirrorETag = newETag;
+            if (newRawJson is not null)
+                _data.CachedMirrorJson = newRawJson.Length <= 262_144 ? newRawJson : string.Empty;
+        }
+        ScheduleSave();
+    }
+
     private void ScheduleSave()
     {
         var path = ConfigStorage.GetPath(FileName);
@@ -143,12 +186,15 @@ public sealed class UpdateSettingsStore
                 AutoCheckOnStartup = _data.AutoCheckOnStartup,
                 AutoDownloadInBackground = _data.AutoDownloadInBackground,
                 IncludePrerelease = _data.IncludePrerelease,
+                SourceMode = _data.SourceMode,
                 SkippedVersion = _data.SkippedVersion,
                 LastCheckedUtc = _data.LastCheckedUtc,
                 StableETag = _data.StableETag,
                 PreviewETag = _data.PreviewETag,
                 CachedStableJson = _data.CachedStableJson,
                 CachedPreviewJson = _data.CachedPreviewJson,
+                MirrorETag = _data.MirrorETag,
+                CachedMirrorJson = _data.CachedMirrorJson,
             };
         }
     }
@@ -166,11 +212,15 @@ public sealed class UpdateSettingsStore
             if (loaded is null)
                 return new UpdateSettingsData();
 
+            if (!Enum.IsDefined(loaded.SourceMode))
+                loaded.SourceMode = UpdateSourceMode.Auto;
             loaded.SkippedVersion ??= string.Empty;
             loaded.StableETag ??= string.Empty;
             loaded.PreviewETag ??= string.Empty;
             loaded.CachedStableJson ??= string.Empty;
             loaded.CachedPreviewJson ??= string.Empty;
+            loaded.MirrorETag ??= string.Empty;
+            loaded.CachedMirrorJson ??= string.Empty;
             return loaded;
         }
         catch (Exception ex)

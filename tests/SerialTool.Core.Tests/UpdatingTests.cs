@@ -321,6 +321,125 @@ public sealed class UpdatingTests
         Assert.False(UpdatePlanResolver.IsValidWindowsExecutableHeader(htmlPortal));
     }
 
+    [Fact]
+    public void MirrorManifestParser_ValidManifest_ResolvesRelativeUrlAndSha256()
+    {
+        const string json = """
+        {
+          "schemaVersion": 1,
+          "appName": "Serial Tool",
+          "version": "1.8.4",
+          "tagName": "v1.8.4",
+          "title": "Serial Tool v1.8.4 — 官方镜像自更新支持",
+          "channel": "stable",
+          "prerelease": false,
+          "publishedAt": "2026-12-10T16:00:00Z",
+          "releaseNotes": "## 新特性\n- 支持官方镜像与 GitHub 自由切换",
+          "htmlUrl": "https://github.com/murakami-yu/Serial_Tool/releases/tag/v1.8.4",
+          "packages": [
+            {
+              "rid": "win-x64",
+              "assetName": "SerialTool.exe",
+              "url": "./latest/SerialTool.exe",
+              "sha256": "d942d9b9c57b0eb2a3be3c0fbdf007751d1b8497a6df04e7a2bdaae113e67595",
+              "sizeBytes": 89351368,
+              "selfContained": true
+            }
+          ]
+        }
+        """;
+
+        var manifestUri = new Uri(UpdateSourceEndpoints.DefaultMirrorManifestUrl, UriKind.Absolute);
+        Assert.True(MirrorManifestParser.TryParseManifestJson(json, manifestUri, Architecture.X64, out var c));
+        Assert.NotNull(c);
+        Assert.Equal(AppSemVer.Parse("1.8.4"), c!.Version);
+        Assert.Equal("v1.8.4", c.TagName);
+        Assert.Equal("SerialTool.exe", c.AssetName);
+        Assert.Equal(89351368, c.AssetSize);
+        Assert.Equal("https://app.cor2m4tes.com/serial-tool/latest/SerialTool.exe", c.DownloadUrl);
+        Assert.Equal("d942d9b9c57b0eb2a3be3c0fbdf007751d1b8497a6df04e7a2bdaae113e67595", c.Sha256Hex);
+        Assert.Equal(UpdateSourceEndpoints.MirrorSourceName, c.SourceName);
+        Assert.False(c.IsPrerelease);
+
+        // ARM64 兼容回退到 win-x64 单文件包
+        Assert.True(MirrorManifestParser.TryParseManifestJson(json, manifestUri, Architecture.Arm64, out var arm));
+        Assert.NotNull(arm);
+        Assert.Equal("https://app.cor2m4tes.com/serial-tool/latest/SerialTool.exe", arm!.DownloadUrl);
+    }
+
+    [Theory]
+    [InlineData("https://evil.example.com/SerialTool.exe", false)]
+    [InlineData("http://app.cor2m4tes.com/serial-tool/latest/SerialTool.exe", false)]
+    [InlineData("https://app.cor2m4tes.com/serial-tool/latest/SerialTool.exe", true)]
+    public void MirrorManifestParser_EnforcesTrustedHttpsMirrorDomain(string pkgUrl, bool expectedOk)
+    {
+        var json = $$"""
+        {
+          "schemaVersion": 1,
+          "version": "1.8.4",
+          "packages": [
+            {
+              "rid": "win-x64",
+              "assetName": "SerialTool.exe",
+              "url": "{{pkgUrl}}",
+              "sha256": "d942d9b9c57b0eb2a3be3c0fbdf007751d1b8497a6df04e7a2bdaae113e67595",
+              "sizeBytes": 1024
+            }
+          ]
+        }
+        """;
+
+        var manifestUri = new Uri(UpdateSourceEndpoints.DefaultMirrorManifestUrl, UriKind.Absolute);
+        Assert.Equal(expectedOk, MirrorManifestParser.TryParseManifestJson(json, manifestUri, Architecture.X64, out _));
+    }
+
+    [Fact]
+    public void MirrorManifestParser_AllowsLoopbackOnlyWhenEnabled()
+    {
+        const string json = """
+        {
+          "schemaVersion": 1,
+          "version": "1.8.4",
+          "packages": [
+            {
+              "rid": "win-x64",
+              "assetName": "SerialTool.exe",
+              "url": "./latest/SerialTool.exe",
+              "sizeBytes": 4096
+            }
+          ]
+        }
+        """;
+
+        var loopbackUri = new Uri("http://127.0.0.1:18080/serial-tool/manifest.json", UriKind.Absolute);
+        Assert.False(MirrorManifestParser.TryParseManifestJson(json, loopbackUri, Architecture.X64, out _, allowLoopback: false));
+        Assert.True(MirrorManifestParser.TryParseManifestJson(json, loopbackUri, Architecture.X64, out var c, allowLoopback: true));
+        Assert.Equal("http://127.0.0.1:18080/serial-tool/latest/SerialTool.exe", c!.DownloadUrl);
+    }
+
+    [Fact]
+    public void UpdatePlanResolver_AutoModeTieBreaking_PrefersEarlierMirrorCandidate()
+    {
+        var mirror = MakeCandidate("v1.8.4", prerelease: false) with
+        {
+            DownloadUrl = "https://app.cor2m4tes.com/serial-tool/latest/SerialTool.exe",
+            SourceName = UpdateSourceEndpoints.MirrorSourceName,
+        };
+        var github = MakeCandidate("v1.8.4", prerelease: false) with
+        {
+            SourceName = UpdateSourceEndpoints.GitHubSourceName,
+        };
+
+        var chosen = UpdatePlanResolver.SelectAvailableUpdate(
+            AppSemVer.Parse("1.8.3"),
+            [mirror, github],
+            includePrerelease: false);
+
+        Assert.NotNull(chosen);
+        Assert.Equal(UpdateSourceEndpoints.MirrorSourceName, chosen!.SourceName);
+        Assert.StartsWith("https://app.cor2m4tes.com/", chosen.DownloadUrl, StringComparison.Ordinal);
+    }
+
     private static ReleaseCandidate MakeCandidate(string tag, bool prerelease)
     {
         var ver = AppSemVer.Parse(tag);

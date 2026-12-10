@@ -64,6 +64,7 @@ public sealed record ReleaseCandidate
     public required string DownloadUrl { get; init; }
     public string? Sha256Hex { get; init; }
     public bool IsFallbackRedirect { get; init; }
+    public string SourceName { get; init; } = string.Empty;
 }
 
 public static class GitHubReleaseParser
@@ -189,6 +190,7 @@ public static class GitHubReleaseParser
             DownloadUrl = asset.BrowserDownloadUrl.Trim(),
             Sha256Hex = sha256,
             IsFallbackRedirect = false,
+            SourceName = UpdateSourceEndpoints.GitHubSourceName,
         };
         return true;
     }
@@ -290,6 +292,7 @@ public static class GitHubReleaseParser
             DownloadUrl = $"https://github.com/{repoOwner}/{repoName}/releases/download/{escapedTag}/{Uri.EscapeDataString(assetName)}",
             Sha256Hex = null,
             IsFallbackRedirect = true,
+            SourceName = UpdateSourceEndpoints.GitHubSourceName,
         };
         return true;
     }
