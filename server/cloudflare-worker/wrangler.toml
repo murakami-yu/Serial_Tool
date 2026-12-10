@@ -15,8 +15,8 @@ ISSUES_REPO = "Serial_Tool"
 # 配置后，POST /api/v1/logs 会将 .zip 诊断包上传至该私有仓库的 logs/YYYY/MM/ 目录，
 # 且默认在同一私有仓库内创建诊断 Issue，确保日志与环境信息仅开发者可见。
 # 启用私有归档前请先创建仓库并初始化 main 分支，再取消以下两行注释：
-# LOG_REPO_OWNER = "murakami-yu"
-# LOG_REPO_NAME = "Serial_Tool_Logs"
+LOG_REPO_OWNER = "murakami-yu"
+LOG_REPO_NAME = "Serial_Tool_Logs"
 
 # 可选：指定私有归档仓库的目标分支（留空则使用仓库默认分支）
 # LOG_REPO_BRANCH = "main"

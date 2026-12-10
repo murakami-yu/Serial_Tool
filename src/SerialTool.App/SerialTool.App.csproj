@@ -14,7 +14,7 @@
   <PropertyGroup>
     <OutputType>WinExe</OutputType>
     <TargetFramework>net10.0-windows</TargetFramework>
-    <Version>1.8.2</Version>
+    <Version>1.8.3</Version>
     <Product>Serial Tool</Product>
     <AssemblyTitle>Serial Tool</AssemblyTitle>
     <Nullable>enable</Nullable>
@@ -25,9 +25,12 @@
     <SatelliteResourceLanguages>en;zh-Hans</SatelliteResourceLanguages>
   </PropertyGroup>
 
+  <!-- 本地私有构建配置（不入 Git，用于本地自动注入 FeedbackAppKey） -->
+  <Import Project="SerialTool.App.Local.props" Condition="Exists('SerialTool.App.Local.props')" />
+
   <PropertyGroup>
-    <!-- 可选内置日志/反馈免登录直传中转地址与客户端密钥（由 publish.ps1 参数或环境变量注入） -->
-    <FeedbackEndpointUrl Condition="'$(FeedbackEndpointUrl)' == ''"></FeedbackEndpointUrl>
+    <!-- 内置默认日志/反馈免登录直传中转地址与可选客户端密钥（由本地 SerialTool.App.Local.props、publish.ps1 参数或环境变量注入） -->
+    <FeedbackEndpointUrl Condition="'$(FeedbackEndpointUrl)' == ''">https://serialtool-intake.cor2m4tes.workers.dev</FeedbackEndpointUrl>
     <FeedbackAppKey Condition="'$(FeedbackAppKey)' == ''"></FeedbackAppKey>
   </PropertyGroup>
 

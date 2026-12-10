@@ -4,7 +4,7 @@ Windows 10/11 专用通用串口与多协议调试工具，采用单窗口四视
 
 发行版采用自包含单文件程序（`SerialTool.exe`），零外部运行时依赖，免安装双击即用。
 
-**当前公开版本：v1.8.2** · [下载 Windows x64 单文件程序](https://github.com/murakami-yu/Serial_Tool/releases/download/v1.8.2/SerialTool.exe) · [版本说明](https://github.com/murakami-yu/Serial_Tool/releases/tag/v1.8.2) · [构建说明](BUILDING.md)
+**当前公开版本：v1.8.3** · [下载 Windows x64 单文件程序](https://github.com/murakami-yu/Serial_Tool/releases/download/v1.8.3/SerialTool.exe) · [版本说明](https://github.com/murakami-yu/Serial_Tool/releases/tag/v1.8.3) · [构建说明](BUILDING.md)
 
 ## 功能
 
