@@ -1,0 +1,49 @@
+name: "意见反馈与功能建议"
+description: "提交新功能建议、界面交互体验改进、性能优化或其他使用反馈"
+title: "[反馈] "
+labels: ["enhancement", "feedback"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        欢迎提出任何改进想法与使用体验反馈，帮助 Serial Tool 做得更顺手！
+
+  - type: dropdown
+    id: category
+    attributes:
+      label: 反馈类别
+      options:
+        - 功能建议
+        - 缺陷反馈
+        - 界面与体验
+        - 性能优化
+        - 其他
+    validations:
+      required: true
+
+  - type: textarea
+    id: description
+    attributes:
+      label: 详细说明
+      description: 请描述你希望新增的功能、优化的细节或当前使用中的不便之处。
+      placeholder: 例如：希望在图表视图中支持导出 CSV 时附带毫秒时间戳……
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected
+    attributes:
+      label: 期望效果 / 使用场景
+      description: 简述你的典型使用场景，以及期望达成的交互或效果。
+      placeholder: 例如：在调试 STM32 传感器高频数据流时，方便导入 Excel 复盘……
+    validations:
+      required: false
+
+  - type: input
+    id: environment
+    attributes:
+      label: 运行环境（可选）
+      description: 软件版本与操作系统信息，便于评估兼容性。
+      placeholder: 例如：Serial Tool v1.7.x / Windows 11 x64
+    validations:
+      required: false

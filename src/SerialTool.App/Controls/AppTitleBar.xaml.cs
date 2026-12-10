@@ -83,10 +83,12 @@ public partial class AppTitleBar : UserControl
     private const double SubtitleCollapseClearance = 16.0;
     private const double SubtitleExpandClearance = 20.0;
     private const double PillCompactHysteresis = 4.0;
-    private const double FixedTrailingButtonsWidth = 167.0; // Update(34) + Palette(30) + Sep(15) + Min(28) + Max(32) + Close(28)
+    private const double FixedTrailingButtonsWidth = 201.0; // Feedback(34) + Update(34) + Palette(30) + Sep(15) + Min(28) + Max(32) + Close(28)
 
     private Window? _hostWindow;
     private UpdateFlyout? _updateFlyout;
+    private SupportFlyout? _supportFlyout;
+    private bool _hasUnreadCrash;
     private INotifyPropertyChanged? _subscribedVm;
     private bool _syncingSwitcher;
     private bool _updatingLayout;
@@ -136,6 +138,7 @@ public partial class AppTitleBar : UserControl
             if (isOpen)
             {
                 _updateFlyout?.Close();
+                _supportFlyout?.Close();
                 PaletteBtn.SetResourceReference(ForegroundProperty, "TintTextBrush");
                 PaletteBtn.SetResourceReference(BackgroundProperty, "TintBgBrush");
             }
@@ -326,7 +329,7 @@ public partial class AppTitleBar : UserControl
         RightCommandsStack?.InvalidateMeasure();
     }
 
-    /// <summary>绑定主窗口内嵌的 <see cref="UpdateFlyout"/> 实例，实现顶栏按钮与浮层的双向状态同步及调色盘互斥。</summary>
+    /// <summary>绑定主窗口内嵌的 <see cref="UpdateFlyout"/> 实例，实现顶栏按钮与浮层的双向状态同步及调色盘/反馈浮层互斥。</summary>
     public void BindUpdateFlyout(UpdateFlyout flyout)
     {
         if (ReferenceEquals(_updateFlyout, flyout))
@@ -339,7 +342,44 @@ public partial class AppTitleBar : UserControl
     }
 
     private void OnUpdateFlyoutOpenStateChanged(object? sender, bool isOpen)
-        => RefreshUpdateButtonVisual(isOpen);
+    {
+        if (isOpen)
+            _supportFlyout?.Close();
+        RefreshUpdateButtonVisual(isOpen);
+    }
+
+    /// <summary>绑定主窗口内嵌的 <see cref="SupportFlyout"/> 实例，实现顶栏「反馈与日志」按钮与浮层的双向同步及互斥。</summary>
+    public void BindSupportFlyout(SupportFlyout flyout)
+    {
+        if (ReferenceEquals(_supportFlyout, flyout))
+            return;
+        if (_supportFlyout is not null)
+            _supportFlyout.OpenStateChanged -= OnSupportFlyoutOpenStateChanged;
+        _supportFlyout = flyout;
+        _supportFlyout.OpenStateChanged += OnSupportFlyoutOpenStateChanged;
+        RefreshFeedbackButtonVisual(_supportFlyout.IsOpen);
+    }
+
+    private void OnSupportFlyoutOpenStateChanged(object? sender, bool isOpen)
+    {
+        if (isOpen)
+        {
+            PaletteStudio.Close();
+            _updateFlyout?.Close();
+        }
+        RefreshFeedbackButtonVisual(isOpen);
+    }
+
+    /// <summary>更新顶栏「反馈与日志」按钮上的未读异常/卡顿日志指示点及悬停说明。</summary>
+    public void SetUnreadCrashIndicator(bool hasCrash, string? tooltip = null)
+    {
+        _hasUnreadCrash = hasCrash;
+        FeedbackCrashDot.Visibility = hasCrash ? Visibility.Visible : Visibility.Collapsed;
+        FeedbackBtn.ToolTip = !string.IsNullOrWhiteSpace(tooltip)
+            ? tooltip
+            : (hasCrash ? "反馈与日志（检测到上次异常/卡顿日志）" : "反馈与日志");
+        RefreshFeedbackButtonVisual(_supportFlyout?.IsOpen == true);
+    }
 
     /// <summary>供宿主主窗在视图切换或字号变更后主动刷新标题栏自适应防碰撞布局。</summary>
     public void RefreshLayout() => UpdateTitleBarLayout();
@@ -728,6 +768,7 @@ public partial class AppTitleBar : UserControl
         var target = (AppWindowKind)Math.Clamp(index, 0, 3);
         PaletteStudio.Close();
         _updateFlyout?.Close();
+        _supportFlyout?.Close();
         _syncingSwitcher = true;
         try
         {
@@ -840,15 +881,24 @@ public partial class AppTitleBar : UserControl
             : WindowState.Maximized;
     }
 
+    private void FeedbackBtn_Click(object sender, RoutedEventArgs e)
+    {
+        PaletteStudio.Close();
+        _updateFlyout?.Close();
+        _supportFlyout?.Toggle(FeedbackBtn);
+    }
+
     private void UpdateBtn_Click(object sender, RoutedEventArgs e)
     {
         PaletteStudio.Close();
+        _supportFlyout?.Close();
         _updateFlyout?.Toggle(UpdateBtn);
     }
 
     private void PaletteBtn_Click(object sender, RoutedEventArgs e)
     {
         _updateFlyout?.Close();
+        _supportFlyout?.Close();
         PaletteStudio.Toggle(PaletteBtn);
     }
 
@@ -856,6 +906,7 @@ public partial class AppTitleBar : UserControl
     {
         PaletteStudio.Close();
         _updateFlyout?.Close();
+        _supportFlyout?.Close();
         WindowCoordinator.Instance.NavigateTo(AppWindowKind.Debug);
     }
 
@@ -904,6 +955,25 @@ public partial class AppTitleBar : UserControl
         }
 
         RefreshUpdateButtonVisual(_updateFlyout?.IsOpen == true);
+    }
+
+    private void RefreshFeedbackButtonVisual(bool isOpen)
+    {
+        if (isOpen)
+        {
+            FeedbackBtn.SetResourceReference(ForegroundProperty, "TintTextBrush");
+            FeedbackBtn.SetResourceReference(BackgroundProperty, "TintBgBrush");
+        }
+        else if (_hasUnreadCrash)
+        {
+            FeedbackBtn.SetResourceReference(ForegroundProperty, "TextBrush");
+            FeedbackBtn.ClearValue(BackgroundProperty);
+        }
+        else
+        {
+            FeedbackBtn.SetResourceReference(ForegroundProperty, "MutedBrush");
+            FeedbackBtn.ClearValue(BackgroundProperty);
+        }
     }
 
     private void RefreshUpdateButtonVisual(bool isOpen)

@@ -3528,6 +3528,13 @@
                               Grid.Row="0"
                               Grid.RowSpan="2"
                               Panel.ZIndex="120"/>
+
+            <!-- ==================== 主窗内嵌顶层反馈与诊断日志浮层（跨四视图共享，纯 WPF GPU 合成） ==================== -->
+            <ctl:SupportFlyout x:Name="SupportStudio"
+                               AutomationProperties.AutomationId="SupportFlyout"
+                               Grid.Row="0"
+                               Grid.RowSpan="2"
+                               Panel.ZIndex="120"/>
         </Grid>
     </Border>
 </Window>

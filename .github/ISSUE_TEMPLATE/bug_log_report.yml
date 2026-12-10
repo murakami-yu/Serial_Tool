@@ -1,0 +1,60 @@
+name: "缺陷与日志报告"
+description: "反馈程序崩溃、卡顿、连接异常或功能缺陷（支持上传从软件导出的诊断包 .zip）"
+title: "[缺陷] "
+labels: ["bug", "diagnostics"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        感谢提交问题与诊断日志！
+        你可以在 Serial Tool 标题栏右上角点击 **「反馈与日志」→「提交日志」**，一键导出已自动隐私脱敏的诊断压缩包（`.zip`），并直接拖拽到下方正文或评论区上传。
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: 问题描述
+      description: 请简要描述遇到的异常现象、出错提示或卡顿表现。
+      placeholder: 例如：连接某 USB 串口后切换波特率时界面卡顿约 10 秒……
+    validations:
+      required: true
+
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: 复现步骤
+      description: 如能稳定复现，请列出触发步骤。
+      placeholder: |
+        1. 打开 Serial Tool 并选择 ……
+        2. 执行 ……
+        3. 观察到 ……
+    validations:
+      required: false
+
+  - type: textarea
+    id: environment
+    attributes:
+      label: 运行环境
+      description: 软件版本号、Windows 版本及连接方式（串口 / TCP / SSH / RTT）。
+      placeholder: |
+        - 软件版本: v1.7.x
+        - 操作系统: Windows 11 x64
+        - 连接方式: 串口 / TCP / SSH / J-Link RTT
+    validations:
+      required: false
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: 诊断日志与附件
+      description: 请粘贴已脱敏的日志摘要，或直接将导出的 `SerialTool_Diag_*.zip` 拖拽到此处上传。
+      placeholder: 可直接拖拽 .zip 诊断包到此文本框……
+    validations:
+      required: false
+
+  - type: checkboxes
+    id: privacy
+    attributes:
+      label: 隐私确认
+      options:
+        - label: 我已确认提交的日志与附件中不包含密码、密钥或敏感设备业务数据。
+          required: true

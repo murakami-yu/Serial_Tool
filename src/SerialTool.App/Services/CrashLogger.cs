@@ -31,6 +31,9 @@ public static class CrashLogger
     private static bool _hangDumped;                  // 每次运行挂起只转储一次（恢复后记一行）
     private static bool _hangRecoveredLogged;         // 恢复响应只追记一次
 
+    /// <summary>崩溃与挂起诊断日志目录（供诊断汇总与打开目录功能使用）。</summary>
+    public static string Dir => CrashDir();
+
     /// <summary>读取程序集 InformationalVersion（含可选预发布后缀与源码提交号），缺失时回退程序集版本号。</summary>
     internal static string GetAppVersionString()
     {

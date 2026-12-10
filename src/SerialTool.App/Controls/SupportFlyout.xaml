@@ -1,0 +1,952 @@
+<UserControl x:Class="SerialTool.App.Controls.SupportFlyout"
+             xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:shell="clr-namespace:System.Windows.Shell;assembly=PresentationFramework"
+             xmlns:ctl="clr-namespace:SerialTool.App.Controls"
+             Visibility="Collapsed"
+             Focusable="True"
+             PreviewKeyDown="Flyout_PreviewKeyDown">
+    <UserControl.Resources>
+        <!-- 多行文本域圆角宿主边框（配合 ComposerTextBox 使用，对齐 Style A 悬停/聚焦态） -->
+        <Style x:Key="MultilineInputHostBorder" TargetType="Border">
+            <Setter Property="Background" Value="{DynamicResource InputBgBrush}"/>
+            <Setter Property="BorderBrush" Value="{DynamicResource ControlBorderBrush}"/>
+            <Setter Property="BorderThickness" Value="1"/>
+            <Setter Property="CornerRadius" Value="9"/>
+            <Setter Property="SnapsToDevicePixels" Value="True"/>
+            <Style.Triggers>
+                <Trigger Property="IsMouseOver" Value="True">
+                    <Setter Property="BorderBrush" Value="{DynamicResource AccentBrush}"/>
+                </Trigger>
+                <Trigger Property="IsKeyboardFocusWithin" Value="True">
+                    <Setter Property="BorderBrush" Value="{DynamicResource AccentBrush}"/>
+                    <Setter Property="BorderThickness" Value="1.5"/>
+                </Trigger>
+            </Style.Triggers>
+        </Style>
+
+        <!-- 反馈分类胶囊单选芯片 -->
+        <Style x:Key="FeedbackCategoryChipStyle" TargetType="RadioButton">
+            <Setter Property="Height" Value="26"/>
+            <Setter Property="Padding" Value="10,0"/>
+            <Setter Property="Margin" Value="0,0,6,6"/>
+            <Setter Property="Background" Value="{DynamicResource FillBrush}"/>
+            <Setter Property="Foreground" Value="{DynamicResource MutedBrush}"/>
+            <Setter Property="BorderBrush" Value="Transparent"/>
+            <Setter Property="BorderThickness" Value="1"/>
+            <Setter Property="FontSize" Value="12"/>
+            <Setter Property="FontWeight" Value="Medium"/>
+            <Setter Property="Cursor" Value="Hand"/>
+            <Setter Property="FocusVisualStyle" Value="{StaticResource PillFocusVisual}"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="RadioButton">
+                        <Border x:Name="Bd"
+                                CornerRadius="13"
+                                Background="{TemplateBinding Background}"
+                                BorderBrush="{TemplateBinding BorderBrush}"
+                                BorderThickness="{TemplateBinding BorderThickness}"
+                                Padding="{TemplateBinding Padding}"
+                                SnapsToDevicePixels="True">
+                            <ContentPresenter HorizontalAlignment="Center"
+                                              VerticalAlignment="Center"
+                                              TextElement.Foreground="{TemplateBinding Foreground}"/>
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter TargetName="Bd" Property="Background" Value="{DynamicResource Fill2Brush}"/>
+                                <Setter Property="Foreground" Value="{DynamicResource TextBrush}"/>
+                            </Trigger>
+                            <Trigger Property="IsChecked" Value="True">
+                                <Setter TargetName="Bd" Property="Background" Value="{DynamicResource TintBgBrush}"/>
+                                <Setter TargetName="Bd" Property="BorderBrush" Value="{DynamicResource AccentBrush}"/>
+                                <Setter Property="Foreground" Value="{DynamicResource TintTextBrush}"/>
+                                <Setter Property="FontWeight" Value="SemiBold"/>
+                            </Trigger>
+                            <Trigger Property="IsPressed" Value="True">
+                                <Setter TargetName="Bd" Property="Opacity" Value="0.82"/>
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+
+        <!-- 折叠预览标题条按钮 -->
+        <Style x:Key="CollapsibleHeaderButtonStyle" TargetType="Button">
+            <Setter Property="Background" Value="{DynamicResource SubCardBrush}"/>
+            <Setter Property="Foreground" Value="{DynamicResource TextBrush}"/>
+            <Setter Property="BorderBrush" Value="{DynamicResource SeparatorBrush}"/>
+            <Setter Property="BorderThickness" Value="1"/>
+            <Setter Property="Padding" Value="10,7"/>
+            <Setter Property="MinWidth" Value="0"/>
+            <Setter Property="MinHeight" Value="32"/>
+            <Setter Property="HorizontalContentAlignment" Value="Stretch"/>
+            <Setter Property="Cursor" Value="Hand"/>
+            <Setter Property="FocusVisualStyle" Value="{StaticResource SoftFocusVisual}"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="Button">
+                        <Border x:Name="Bd"
+                                CornerRadius="10"
+                                Background="{TemplateBinding Background}"
+                                BorderBrush="{TemplateBinding BorderBrush}"
+                                BorderThickness="{TemplateBinding BorderThickness}"
+                                Padding="{TemplateBinding Padding}"
+                                SnapsToDevicePixels="True">
+                            <ContentPresenter HorizontalAlignment="Stretch" VerticalAlignment="Center"/>
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter TargetName="Bd" Property="Background" Value="{DynamicResource FillBrush}"/>
+                            </Trigger>
+                            <Trigger Property="IsPressed" Value="True">
+                                <Setter TargetName="Bd" Property="Opacity" Value="0.86"/>
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+    </UserControl.Resources>
+
+    <!-- 主窗内嵌顶层反馈与诊断日志浮层（纯 WPF GPU 硬件合成：无独立 Popup HWND_TOPMOST 遮挡与空域冲突） -->
+    <Grid x:Name="OverlayRoot">
+        <!-- 全窗透明点击外部即关遮罩层（保留 IsHitTestVisibleInChrome 避免点击顶栏触发窗口拖拽） -->
+        <Border x:Name="DismissBackdrop"
+                Background="Transparent"
+                shell:WindowChrome.IsHitTestVisibleInChrome="True"
+                MouseLeftButtonDown="DismissBackdrop_MouseDown"
+                MouseRightButtonDown="DismissBackdrop_MouseDown"/>
+
+        <!-- 右上角对齐于顶栏「反馈与日志」按钮正下方的浮层卡片 -->
+        <Grid x:Name="CardWrap"
+              Width="456"
+              HorizontalAlignment="Right"
+              VerticalAlignment="Top"
+              Margin="12,42,66,12"
+              shell:WindowChrome.IsHitTestVisibleInChrome="True"
+              TextElement.FontSize="13"
+              SnapsToDevicePixels="True">
+            <Grid.RenderTransform>
+                <TranslateTransform x:Name="CardSlideTransform" Y="0"/>
+            </Grid.RenderTransform>
+
+            <!-- 独立无交互静态阴影壳（Decisions #54/#64：低配省电模式随 DynamicResource 置 null） -->
+            <Border CornerRadius="16"
+                    Background="{DynamicResource PopBgBrush}"
+                    Effect="{DynamicResource PopupShadow24}"
+                    IsHitTestVisible="False"
+                    SnapsToDevicePixels="True"/>
+
+            <!-- 主交互卡片表面 -->
+            <Border CornerRadius="16"
+                    Background="{DynamicResource PopBgBrush}"
+                    BorderBrush="{DynamicResource BorderBrush}"
+                    BorderThickness="1"
+                    Padding="14"
+                    SnapsToDevicePixels="True">
+                <Grid>
+                    <Grid.RowDefinitions>
+                        <RowDefinition Height="Auto"/>
+                        <RowDefinition Height="*"/>
+                        <RowDefinition Height="Auto"/>
+                    </Grid.RowDefinitions>
+
+                    <!-- ==================== 顶栏与双页签切换 ==================== -->
+                    <StackPanel Grid.Row="0">
+                        <Grid Margin="0,0,0,10">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="Auto"/>
+                                <ColumnDefinition Width="*"/>
+                                <ColumnDefinition Width="Auto"/>
+                            </Grid.ColumnDefinitions>
+
+                            <ctl:LineIcon Grid.Column="0"
+                                          Data="{StaticResource IcoFeedback}"
+                                          Size="16"
+                                          Foreground="{DynamicResource TintTextBrush}"
+                                          Margin="0,0,7,0"/>
+
+                            <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
+                                <TextBlock Text="反馈与诊断日志"
+                                           FontWeight="SemiBold"
+                                           FontSize="13.5"
+                                           Foreground="{DynamicResource TextBrush}"
+                                           VerticalAlignment="Center"/>
+                                <Border Style="{StaticResource PillBadge}" Margin="8,0,0,0" Padding="7,1">
+                                    <TextBlock x:Name="VersionBadgeText"
+                                               Text="v1.7.5"
+                                               FontFamily="{DynamicResource MonoFont}"
+                                               FontSize="11"
+                                               Foreground="{DynamicResource MutedBrush}"/>
+                                </Border>
+                            </StackPanel>
+
+                            <StackPanel Grid.Column="2" Orientation="Horizontal" VerticalAlignment="Center">
+                                <Button x:Name="ResetDraftBtn"
+                                        AutomationProperties.AutomationId="SupportResetBtn"
+                                        Content="重置"
+                                        Style="{StaticResource GhostButton}"
+                                        Height="24" MinHeight="24" Padding="8,0" FontSize="11.5"
+                                        Margin="0,0,4,0"
+                                        Visibility="Collapsed"
+                                        ToolTip="清空当前页签已填写的草稿内容"
+                                        Click="ResetDraft_Click"/>
+                                <Button x:Name="CloseFlyoutBtn"
+                                        AutomationProperties.AutomationId="SupportCloseBtn"
+                                        Style="{StaticResource BorderlessIconButton}"
+                                        Width="26" Height="26"
+                                        ctl:UiProps.IconData="{StaticResource IcoXmark}"
+                                        ctl:UiProps.IconSize="13"
+                                        ToolTip="关闭 (Esc)"
+                                        Click="Close_Click"/>
+                            </StackPanel>
+                        </Grid>
+
+                        <ctl:SegmentedControl x:Name="SupportTabSeg"
+                                              AutomationProperties.AutomationId="SupportTabSeg"
+                                              Compact="True"
+                                              UniformWidth="True"
+                                              CornerRadius="10"
+                                              Margin="0,0,0,10"/>
+                    </StackPanel>
+
+                    <!-- ==================== 中部可滚动表单主体 ==================== -->
+                    <ScrollViewer x:Name="BodyScroll"
+                                  Grid.Row="1"
+                                  VerticalScrollBarVisibility="Auto"
+                                  HorizontalScrollBarVisibility="Disabled"
+                                  Focusable="False"
+                                  Padding="0,0,2,0">
+                        <Grid>
+                            <!-- ==================== Tab 1: 提交日志 ==================== -->
+                            <StackPanel x:Name="LogTabPanel" Visibility="Visible">
+                                <!-- 条件未读崩溃/卡顿日志横幅 -->
+                                <Border x:Name="UnreadCrashBanner"
+                                        Background="{DynamicResource WarnBgBrush}"
+                                        BorderBrush="{DynamicResource WarnBrush}"
+                                        BorderThickness="0.8"
+                                        CornerRadius="10"
+                                        Padding="10,8"
+                                        Margin="0,0,0,10"
+                                        Visibility="Collapsed"
+                                        SnapsToDevicePixels="True">
+                                    <Grid>
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="Auto"/>
+                                            <ColumnDefinition Width="*"/>
+                                            <ColumnDefinition Width="Auto"/>
+                                        </Grid.ColumnDefinitions>
+                                        <ctl:LineIcon Grid.Column="0"
+                                                      Data="{StaticResource IcoWarn}"
+                                                      Size="15"
+                                                      Foreground="{DynamicResource WarnBrush}"
+                                                      VerticalAlignment="Top"
+                                                      Margin="0,2,8,0"/>
+                                        <StackPanel Grid.Column="1" VerticalAlignment="Center">
+                                            <TextBlock x:Name="UnreadCrashTitleText"
+                                                       AutomationProperties.AutomationId="SupportUnreadCrashText"
+                                                       Text="检测到上次异常/卡顿日志（1 份）"
+                                                       FontSize="12"
+                                                       FontWeight="SemiBold"
+                                                       Foreground="{DynamicResource WarnTextBrush}"
+                                                       TextWrapping="Wrap"/>
+                                            <TextBlock x:Name="UnreadCrashDetailText"
+                                                       Text="已默认勾选崩溃日志，可直接导出诊断包或前往 GitHub 提交排查"
+                                                       FontSize="11"
+                                                       Foreground="{DynamicResource MutedBrush}"
+                                                       Margin="0,2,0,0"
+                                                       TextWrapping="Wrap"/>
+                                        </StackPanel>
+                                        <Button x:Name="AckCrashBtn"
+                                                AutomationProperties.AutomationId="SupportAckCrashBtn"
+                                                Grid.Column="2"
+                                                Content="知道了"
+                                                Style="{StaticResource SubtleRoundedButton}"
+                                                Height="24" MinHeight="24" Padding="9,0" FontSize="11"
+                                                VerticalAlignment="Center"
+                                                Margin="8,0,0,0"
+                                                ToolTip="确认已知晓并清除标题栏提示点"
+                                                Click="AckCrash_Click"/>
+                                    </Grid>
+                                </Border>
+
+                                <!-- 问题标题 -->
+                                <Grid Margin="2,0,2,4">
+                                    <TextBlock Text="问题标题"
+                                               FontSize="11.5"
+                                               FontWeight="SemiBold"
+                                               Foreground="{DynamicResource MutedBrush}"
+                                               HorizontalAlignment="Left"/>
+                                    <TextBlock Text="选填，留空将自动生成摘要标题"
+                                               FontSize="10.5"
+                                               Foreground="{DynamicResource MutedBrush}"
+                                               Opacity="0.82"
+                                               HorizontalAlignment="Right"/>
+                                </Grid>
+                                <TextBox x:Name="LogTitleBox"
+                                         AutomationProperties.AutomationId="SupportLogTitleBox"
+                                         Style="{StaticResource LeftTextBox}"
+                                         MinHeight="30"
+                                         FontSize="12.5"
+                                         Margin="0,0,0,9"
+                                         ctl:UiProps.Placeholder="例如：高频接收时切换 HEX 模式偶发卡顿"
+                                         TextChanged="LogForm_Changed"/>
+
+                                <!-- 问题描述与复现步骤 -->
+                                <TextBlock Text="问题描述与复现步骤"
+                                           FontSize="11.5"
+                                           FontWeight="SemiBold"
+                                           Foreground="{DynamicResource MutedBrush}"
+                                           Margin="2,0,0,4"/>
+                                <Border Style="{StaticResource MultilineInputHostBorder}" Margin="0,0,0,10">
+                                    <TextBox x:Name="LogDescBox"
+                                             AutomationProperties.AutomationId="SupportLogDescBox"
+                                             Style="{StaticResource ComposerTextBox}"
+                                             FontFamily="{DynamicResource UiFontFamily}"
+                                             FontSize="12.5"
+                                             Padding="9,7"
+                                             MinHeight="68"
+                                             MaxHeight="132"
+                                             ctl:UiProps.Placeholder="描述遇到的现象、触发条件与复现步骤（例如：1. 打开 COM3 115200bps；2. 开启接收过滤后…）"
+                                             TextChanged="LogForm_Changed"/>
+                                </Border>
+
+                                <!-- 紧凑日志范围与隐私卡片 -->
+                                <Border Style="{StaticResource SubCardBorder}" Padding="11,9" Margin="0,0,0,10">
+                                    <StackPanel>
+                                        <Grid Margin="0,0,0,6">
+                                            <Grid.ColumnDefinitions>
+                                                <ColumnDefinition Width="*"/>
+                                                <ColumnDefinition Width="Auto"/>
+                                            </Grid.ColumnDefinitions>
+                                            <TextBlock Grid.Column="0"
+                                                       Text="诊断日志范围与隐私"
+                                                       FontSize="11.5"
+                                                       FontWeight="SemiBold"
+                                                       Foreground="{DynamicResource TextBrush}"
+                                                       VerticalAlignment="Center"/>
+                                            <Button x:Name="RescanLogsBtn"
+                                                    AutomationProperties.AutomationId="SupportRescanLogsBtn"
+                                                    Grid.Column="1"
+                                                    Style="{StaticResource GhostButton}"
+                                                    Height="22" MinHeight="22" Padding="6,0" FontSize="11"
+                                                    ToolTip="重新扫描本地日志目录"
+                                                    Click="RescanLogs_Click">
+                                                <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                                    <ctl:LineIcon Data="{StaticResource IcoRefresh}"
+                                                                  Size="11"
+                                                                  Foreground="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}"
+                                                                  Margin="0,0,4,0"/>
+                                                    <TextBlock Text="刷新" VerticalAlignment="Center"/>
+                                                </StackPanel>
+                                            </Button>
+                                        </Grid>
+
+                                        <!-- 1. 运行日志 (AppLog) -->
+                                        <Grid Margin="0,1,0,2">
+                                            <Grid.ColumnDefinitions>
+                                                <ColumnDefinition Width="*"/>
+                                                <ColumnDefinition Width="Auto"/>
+                                            </Grid.ColumnDefinitions>
+                                            <CheckBox x:Name="IncludeAppLogsCheck"
+                                                      AutomationProperties.AutomationId="SupportIncludeAppLogsCheck"
+                                                      Grid.Column="0"
+                                                      Style="{StaticResource RoundedCheckBoxStyle}"
+                                                      IsChecked="True"
+                                                      FontSize="12"
+                                                      Content="运行日志 (AppLog)"
+                                                      Checked="LogScopeCheck_Changed"
+                                                      Unchecked="LogScopeCheck_Changed"/>
+                                            <TextBlock x:Name="AppLogsMetaText"
+                                                       Grid.Column="1"
+                                                       Text="扫描中…"
+                                                       FontFamily="{DynamicResource MonoFont}"
+                                                       FontSize="10.8"
+                                                       Foreground="{DynamicResource MutedBrush}"
+                                                       VerticalAlignment="Center"
+                                                       Margin="8,0,0,0"/>
+                                        </Grid>
+
+                                        <!-- 2. 崩溃与卡顿日志 (CrashLogger) -->
+                                        <Grid Margin="0,1,0,2">
+                                            <Grid.ColumnDefinitions>
+                                                <ColumnDefinition Width="*"/>
+                                                <ColumnDefinition Width="Auto"/>
+                                            </Grid.ColumnDefinitions>
+                                            <CheckBox x:Name="IncludeCrashLogsCheck"
+                                                      AutomationProperties.AutomationId="SupportIncludeCrashLogsCheck"
+                                                      Grid.Column="0"
+                                                      Style="{StaticResource RoundedCheckBoxStyle}"
+                                                      IsChecked="True"
+                                                      FontSize="12"
+                                                      Content="崩溃与卡顿日志 (CrashLogger)"
+                                                      Checked="LogScopeCheck_Changed"
+                                                      Unchecked="LogScopeCheck_Changed"/>
+                                            <TextBlock x:Name="CrashLogsMetaText"
+                                                       Grid.Column="1"
+                                                       Text="暂无崩溃记录"
+                                                       FontFamily="{DynamicResource MonoFont}"
+                                                       FontSize="10.8"
+                                                       Foreground="{DynamicResource MutedBrush}"
+                                                       VerticalAlignment="Center"
+                                                       Margin="8,0,0,0"/>
+                                        </Grid>
+
+                                        <!-- 3. 内存转储 (.dmp) -->
+                                        <Grid Margin="0,1,0,2"
+                                              ToolTip="二进制内存转储体积较大且无法进行文本脱敏，仅在需要深度排查崩溃时勾选">
+                                            <Grid.ColumnDefinitions>
+                                                <ColumnDefinition Width="*"/>
+                                                <ColumnDefinition Width="Auto"/>
+                                            </Grid.ColumnDefinitions>
+                                            <CheckBox x:Name="IncludeCrashDumpsCheck"
+                                                      AutomationProperties.AutomationId="SupportIncludeCrashDumpsCheck"
+                                                      Grid.Column="0"
+                                                      Style="{StaticResource RoundedCheckBoxStyle}"
+                                                      IsChecked="False"
+                                                      IsEnabled="False"
+                                                      FontSize="12"
+                                                      Content="内存转储 (.dmp)"
+                                                      Checked="LogScopeCheck_Changed"
+                                                      Unchecked="LogScopeCheck_Changed"/>
+                                            <TextBlock x:Name="CrashDumpsMetaText"
+                                                       Grid.Column="1"
+                                                       Text="暂无转储"
+                                                       FontFamily="{DynamicResource MonoFont}"
+                                                       FontSize="10.8"
+                                                       Foreground="{DynamicResource MutedBrush}"
+                                                       VerticalAlignment="Center"
+                                                       Margin="8,0,0,0"/>
+                                        </Grid>
+
+                                        <!-- 4. 附带串口/终端收发日志 -->
+                                        <Grid Margin="0,1,0,0">
+                                            <Grid.ColumnDefinitions>
+                                                <ColumnDefinition Width="*"/>
+                                                <ColumnDefinition Width="Auto"/>
+                                            </Grid.ColumnDefinitions>
+                                            <CheckBox x:Name="IncludeSessionLogsCheck"
+                                                      AutomationProperties.AutomationId="SupportIncludeSessionLogsCheck"
+                                                      Grid.Column="0"
+                                                      Style="{StaticResource RoundedCheckBoxStyle}"
+                                                      IsChecked="False"
+                                                      FontSize="12"
+                                                      Content="附带串口/终端收发日志"
+                                                      Checked="IncludeSessionLogsCheck_Changed"
+                                                      Unchecked="IncludeSessionLogsCheck_Changed"/>
+                                            <TextBlock x:Name="SessionLogsMetaText"
+                                                       Grid.Column="1"
+                                                       Text="暂无收发日志"
+                                                       FontFamily="{DynamicResource MonoFont}"
+                                                       FontSize="10.8"
+                                                       Foreground="{DynamicResource MutedBrush}"
+                                                       VerticalAlignment="Center"
+                                                       Margin="8,0,0,0"/>
+                                        </Grid>
+
+                                        <!-- 串口/终端收发日志展开区 + 隐私警告 -->
+                                        <StackPanel x:Name="SessionLogsSection" Visibility="Collapsed" Margin="0,6,0,2">
+                                            <Border Background="{DynamicResource WarnBgBrush}"
+                                                    CornerRadius="7"
+                                                    Padding="8,5"
+                                                    Margin="0,0,0,5">
+                                                <Grid>
+                                                    <Grid.ColumnDefinitions>
+                                                        <ColumnDefinition Width="Auto"/>
+                                                        <ColumnDefinition Width="*"/>
+                                                    </Grid.ColumnDefinitions>
+                                                    <ctl:LineIcon Grid.Column="0"
+                                                                  Data="{StaticResource IcoWarn}"
+                                                                  Size="12.5"
+                                                                  Foreground="{DynamicResource WarnBrush}"
+                                                                  VerticalAlignment="Top"
+                                                                  Margin="0,1.5,6,0"/>
+                                                    <TextBlock x:Name="SessionLogsPrivacyWarnText"
+                                                               AutomationProperties.AutomationId="SupportSessionPrivacyWarn"
+                                                               Grid.Column="1"
+                                                               Text="串口/终端日志可能包含设备敏感数据，请确认后再附加"
+                                                               FontSize="11"
+                                                               Foreground="{DynamicResource WarnTextBrush}"
+                                                               TextWrapping="Wrap"/>
+                                                </Grid>
+                                            </Border>
+
+                                            <Border Background="{DynamicResource InputBgBrush}"
+                                                    BorderBrush="{DynamicResource SeparatorBrush}"
+                                                    BorderThickness="1"
+                                                    CornerRadius="8"
+                                                    Padding="7,5">
+                                                <Grid>
+                                                    <TextBlock x:Name="SessionLogsEmptyText"
+                                                               Text="日志目录中暂未检测到串口/终端收发日志文件"
+                                                               FontSize="11"
+                                                               Foreground="{DynamicResource MutedBrush}"
+                                                               HorizontalAlignment="Center"
+                                                               Padding="0,4"
+                                                               Visibility="Collapsed"/>
+                                                    <ScrollViewer x:Name="SessionLogsScroll"
+                                                                  MaxHeight="104"
+                                                                  VerticalScrollBarVisibility="Auto"
+                                                                  HorizontalScrollBarVisibility="Disabled">
+                                                        <StackPanel x:Name="SessionLogsListStack"/>
+                                                    </ScrollViewer>
+                                                </Grid>
+                                            </Border>
+                                        </StackPanel>
+
+                                        <!-- 自动隐私脱敏开关 -->
+                                        <Border Height="1" Background="{DynamicResource SeparatorBrush}" Margin="0,8,0,8"/>
+
+                                        <Grid>
+                                            <Grid.ColumnDefinitions>
+                                                <ColumnDefinition Width="*"/>
+                                                <ColumnDefinition Width="Auto"/>
+                                            </Grid.ColumnDefinitions>
+                                            <StackPanel Grid.Column="0" Margin="0,0,10,0">
+                                                <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                                    <ctl:LineIcon Data="{StaticResource IcoShield}"
+                                                                  Size="13.5"
+                                                                  Foreground="{DynamicResource TintTextBrush}"
+                                                                  Margin="0,0,5,0"/>
+                                                    <TextBlock Text="自动隐私脱敏"
+                                                               FontSize="12"
+                                                               FontWeight="SemiBold"
+                                                               Foreground="{DynamicResource TextBrush}"
+                                                               VerticalAlignment="Center"/>
+                                                </StackPanel>
+                                                <TextBlock Text="隐藏用户名路径、主机名、IP、SSH 账号与 J-Link 序列号"
+                                                           FontSize="10.8"
+                                                           Foreground="{DynamicResource MutedBrush}"
+                                                           Margin="0,2,0,0"
+                                                           TextWrapping="Wrap"/>
+                                            </StackPanel>
+                                            <CheckBox x:Name="RedactPrivacySwitch"
+                                                      AutomationProperties.AutomationId="SupportRedactPrivacySwitch"
+                                                      Grid.Column="1"
+                                                      Style="{StaticResource ToggleSwitchXsStyle}"
+                                                      VerticalAlignment="Center"
+                                                      Checked="RedactPrivacySwitch_Changed"
+                                                      Unchecked="RedactPrivacySwitch_Changed"/>
+                                        </Grid>
+                                    </StackPanel>
+                                </Border>
+
+                                <!-- 可折叠实时脱敏摘要预览 -->
+                                <StackPanel Margin="0,0,0,2">
+                                    <Button x:Name="PreviewToggleBtn"
+                                            AutomationProperties.AutomationId="SupportPreviewToggleBtn"
+                                            Style="{StaticResource CollapsibleHeaderButtonStyle}"
+                                            Click="PreviewToggle_Click">
+                                        <Grid>
+                                            <Grid.ColumnDefinitions>
+                                                <ColumnDefinition Width="Auto"/>
+                                                <ColumnDefinition Width="*"/>
+                                                <ColumnDefinition Width="Auto"/>
+                                            </Grid.ColumnDefinitions>
+                                            <ctl:LineIcon x:Name="PreviewChevronIcon"
+                                                          Grid.Column="0"
+                                                          Data="{StaticResource IcoChevronRight}"
+                                                          Size="12"
+                                                          Foreground="{DynamicResource MutedBrush}"
+                                                          Margin="0,0,6,0"/>
+                                            <TextBlock Grid.Column="1"
+                                                       Text="预览脱敏摘要"
+                                                       FontSize="12"
+                                                       FontWeight="Medium"
+                                                       Foreground="{DynamicResource TextBrush}"
+                                                       VerticalAlignment="Center"/>
+                                            <StackPanel Grid.Column="2" Orientation="Horizontal" VerticalAlignment="Center">
+                                                <Border x:Name="RedactionCountPill"
+                                                        Background="{DynamicResource TintBgBrush}"
+                                                        CornerRadius="8"
+                                                        Padding="7,1.5"
+                                                        VerticalAlignment="Center">
+                                                    <TextBlock x:Name="RedactionCountText"
+                                                               AutomationProperties.AutomationId="SupportRedactionCountText"
+                                                               Text="已脱敏 0 处"
+                                                               FontSize="10.5"
+                                                               FontWeight="SemiBold"
+                                                               Foreground="{DynamicResource TintTextBrush}"/>
+                                                </Border>
+                                                <TextBlock x:Name="PreviewStatsText"
+                                                           Text=""
+                                                           FontFamily="{DynamicResource MonoFont}"
+                                                           FontSize="10.5"
+                                                           Foreground="{DynamicResource MutedBrush}"
+                                                           VerticalAlignment="Center"
+                                                           Margin="6,0,0,0"/>
+                                            </StackPanel>
+                                        </Grid>
+                                    </Button>
+
+                                    <Border x:Name="PreviewPanel"
+                                            Visibility="Collapsed"
+                                            Background="{DynamicResource InputBgBrush}"
+                                            BorderBrush="{DynamicResource SeparatorBrush}"
+                                            BorderThickness="1"
+                                            CornerRadius="9"
+                                            Padding="9,7"
+                                            Margin="0,6,0,0"
+                                            SnapsToDevicePixels="True">
+                                        <TextBox x:Name="PreviewTextBox"
+                                                 AutomationProperties.AutomationId="SupportPreviewTextBox"
+                                                 Style="{StaticResource ComposerTextBox}"
+                                                 IsReadOnly="True"
+                                                 FontFamily="{DynamicResource MonoFont}"
+                                                 FontSize="11"
+                                                 Foreground="{DynamicResource TextBrush}"
+                                                 Padding="0"
+                                                 MinHeight="88"
+                                                 MaxHeight="172"
+                                                 VerticalScrollBarVisibility="Auto"
+                                                 HorizontalScrollBarVisibility="Disabled"
+                                                 TextWrapping="Wrap"/>
+                                    </Border>
+                                </StackPanel>
+                            </StackPanel>
+
+                            <!-- ==================== Tab 2: 意见反馈 ==================== -->
+                            <StackPanel x:Name="FeedbackTabPanel" Visibility="Collapsed">
+                                <!-- 反馈分类 -->
+                                <TextBlock Text="反馈类型"
+                                           FontSize="11.5"
+                                           FontWeight="SemiBold"
+                                           Foreground="{DynamicResource MutedBrush}"
+                                           Margin="2,0,0,6"/>
+                                <WrapPanel x:Name="FeedbackCategoryWrap" Orientation="Horizontal" Margin="0,0,0,4">
+                                    <RadioButton x:Name="FeedbackCatFeatureBtn"
+                                                 AutomationProperties.AutomationId="FeedbackCatFeature"
+                                                 GroupName="SupportFeedbackCategory"
+                                                 Style="{StaticResource FeedbackCategoryChipStyle}"
+                                                 Content="功能建议"
+                                                 Tag="FeatureSuggestion"
+                                                 IsChecked="True"
+                                                 Checked="FeedbackCategory_Checked"/>
+                                    <RadioButton x:Name="FeedbackCatBugBtn"
+                                                 AutomationProperties.AutomationId="FeedbackCatBug"
+                                                 GroupName="SupportFeedbackCategory"
+                                                 Style="{StaticResource FeedbackCategoryChipStyle}"
+                                                 Content="缺陷反馈"
+                                                 Tag="BugReport"
+                                                 Checked="FeedbackCategory_Checked"/>
+                                    <RadioButton x:Name="FeedbackCatUiUxBtn"
+                                                 AutomationProperties.AutomationId="FeedbackCatUiUx"
+                                                 GroupName="SupportFeedbackCategory"
+                                                 Style="{StaticResource FeedbackCategoryChipStyle}"
+                                                 Content="界面与体验"
+                                                 Tag="UiUxImprovement"
+                                                 Checked="FeedbackCategory_Checked"/>
+                                    <RadioButton x:Name="FeedbackCatPerfBtn"
+                                                 AutomationProperties.AutomationId="FeedbackCatPerf"
+                                                 GroupName="SupportFeedbackCategory"
+                                                 Style="{StaticResource FeedbackCategoryChipStyle}"
+                                                 Content="性能优化"
+                                                 Tag="PerformanceIssue"
+                                                 Checked="FeedbackCategory_Checked"/>
+                                    <RadioButton x:Name="FeedbackCatOtherBtn"
+                                                 AutomationProperties.AutomationId="FeedbackCatOther"
+                                                 GroupName="SupportFeedbackCategory"
+                                                 Style="{StaticResource FeedbackCategoryChipStyle}"
+                                                 Content="其他"
+                                                 Tag="Other"
+                                                 Checked="FeedbackCategory_Checked"/>
+                                </WrapPanel>
+
+                                <!-- 反馈标题 -->
+                                <TextBlock Text="反馈标题"
+                                           FontSize="11.5"
+                                           FontWeight="SemiBold"
+                                           Foreground="{DynamicResource MutedBrush}"
+                                           Margin="2,2,0,4"/>
+                                <TextBox x:Name="FeedbackTitleBox"
+                                         AutomationProperties.AutomationId="SupportFeedbackTitleBox"
+                                         Style="{StaticResource LeftTextBox}"
+                                         MinHeight="30"
+                                         FontSize="12.5"
+                                         Margin="0,0,0,9"
+                                         ctl:UiProps.Placeholder="简明概括您的建议或遇到的问题"
+                                         TextChanged="FeedbackForm_Changed"/>
+
+                                <!-- 详细描述 -->
+                                <TextBlock Text="详细描述"
+                                           FontSize="11.5"
+                                           FontWeight="SemiBold"
+                                           Foreground="{DynamicResource MutedBrush}"
+                                           Margin="2,0,0,4"/>
+                                <Border Style="{StaticResource MultilineInputHostBorder}" Margin="0,0,0,9">
+                                    <TextBox x:Name="FeedbackDescBox"
+                                             AutomationProperties.AutomationId="SupportFeedbackDescBox"
+                                             Style="{StaticResource ComposerTextBox}"
+                                             FontFamily="{DynamicResource UiFontFamily}"
+                                             FontSize="12.5"
+                                             Padding="9,7"
+                                             MinHeight="80"
+                                             MaxHeight="152"
+                                             ctl:UiProps.Placeholder="请描述具体场景、痛点或改进想法…"
+                                             TextChanged="FeedbackForm_Changed"/>
+                                </Border>
+
+                                <!-- 期望效果 / 使用场景（选填） -->
+                                <Grid Margin="2,0,2,4">
+                                    <TextBlock Text="期望效果 / 使用场景"
+                                               FontSize="11.5"
+                                               FontWeight="SemiBold"
+                                               Foreground="{DynamicResource MutedBrush}"
+                                               HorizontalAlignment="Left"/>
+                                    <TextBlock Text="选填"
+                                               FontSize="10.5"
+                                               Foreground="{DynamicResource MutedBrush}"
+                                               Opacity="0.82"
+                                               HorizontalAlignment="Right"/>
+                                </Grid>
+                                <Border Style="{StaticResource MultilineInputHostBorder}" Margin="0,0,0,10">
+                                    <TextBox x:Name="FeedbackExpectedBox"
+                                             AutomationProperties.AutomationId="SupportFeedbackExpectedBox"
+                                             Style="{StaticResource ComposerTextBox}"
+                                             FontFamily="{DynamicResource UiFontFamily}"
+                                             FontSize="12.5"
+                                             Padding="9,7"
+                                             MinHeight="56"
+                                             MaxHeight="112"
+                                             ctl:UiProps.Placeholder="例如：期望在图表导出时保留自定义通道配色与时间范围"
+                                             TextChanged="FeedbackForm_Changed"/>
+                                </Border>
+
+                                <!-- 附带脱敏环境信息开关 -->
+                                <Border Style="{StaticResource SubCardBorder}" Padding="11,9" Margin="0,0,0,2">
+                                    <Grid>
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="*"/>
+                                            <ColumnDefinition Width="Auto"/>
+                                        </Grid.ColumnDefinitions>
+                                        <StackPanel Grid.Column="0" Margin="0,0,10,0">
+                                            <TextBlock Text="附带脱敏环境信息"
+                                                       FontSize="12"
+                                                       FontWeight="SemiBold"
+                                                       Foreground="{DynamicResource TextBrush}"/>
+                                            <TextBlock Text="附加版本号、系统与 .NET 版本、性能档位及当前视图（自动脱敏）"
+                                                       FontSize="10.8"
+                                                       Foreground="{DynamicResource MutedBrush}"
+                                                       Margin="0,2,0,0"
+                                                       TextWrapping="Wrap"/>
+                                        </StackPanel>
+                                        <CheckBox x:Name="FeedbackIncludeEnvSwitch"
+                                                  AutomationProperties.AutomationId="SupportFeedbackIncludeEnvSwitch"
+                                                  Grid.Column="1"
+                                                  Style="{StaticResource ToggleSwitchXsStyle}"
+                                                  VerticalAlignment="Center"
+                                                  Checked="FeedbackIncludeEnvSwitch_Changed"
+                                                  Unchecked="FeedbackIncludeEnvSwitch_Changed"/>
+                                    </Grid>
+                                </Border>
+                            </StackPanel>
+                        </Grid>
+                    </ScrollViewer>
+
+                    <!-- ==================== 固定底部状态横幅与操作区 ==================== -->
+                    <StackPanel Grid.Row="2">
+                        <!-- 内联结果/提示/错误横幅 -->
+                        <Border x:Name="StatusBanner"
+                                AutomationProperties.AutomationId="SupportStatusBanner"
+                                Background="{DynamicResource OkBgBrush}"
+                                CornerRadius="9"
+                                Padding="10,7"
+                                Margin="0,9,0,0"
+                                Visibility="Collapsed"
+                                SnapsToDevicePixels="True">
+                            <Grid>
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="Auto"/>
+                                    <ColumnDefinition Width="*"/>
+                                    <ColumnDefinition Width="Auto"/>
+                                </Grid.ColumnDefinitions>
+                                <ctl:LineIcon x:Name="StatusBannerIcon"
+                                              Grid.Column="0"
+                                              Data="{StaticResource IcoCheckCircle}"
+                                              Size="14"
+                                              Foreground="{DynamicResource OkBrush}"
+                                              VerticalAlignment="Top"
+                                              Margin="0,1.5,7,0"/>
+                                <TextBlock x:Name="StatusBannerText"
+                                           AutomationProperties.AutomationId="SupportStatusBannerText"
+                                           Grid.Column="1"
+                                           FontSize="11.5"
+                                           Foreground="{DynamicResource OkTextBrush}"
+                                           TextWrapping="Wrap"
+                                           VerticalAlignment="Center"/>
+                                <Button x:Name="StatusBannerActionBtn"
+                                        AutomationProperties.AutomationId="SupportRevealExportBtn"
+                                        Grid.Column="2"
+                                        Style="{StaticResource SubtleRoundedButton}"
+                                        Height="24" MinHeight="24" Padding="8,0" FontSize="11"
+                                        Margin="8,0,0,0"
+                                        VerticalAlignment="Center"
+                                        Visibility="Collapsed"
+                                        Click="StatusBannerAction_Click">
+                                    <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                        <ctl:LineIcon Data="{StaticResource IcoFolder}"
+                                                      Size="11.5"
+                                                      Foreground="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}"
+                                                      Margin="0,0,4,0"/>
+                                        <TextBlock Text="在文件夹中定位" VerticalAlignment="Center"/>
+                                    </StackPanel>
+                                </Button>
+                            </Grid>
+                        </Border>
+
+                        <Border Height="1" Background="{DynamicResource SeparatorBrush}" Margin="0,10,0,9"/>
+
+                        <!-- Tab 1 底栏操作 -->
+                        <StackPanel x:Name="LogFooterPanel" Visibility="Visible">
+                            <!-- 次级快捷链接行 -->
+                            <Grid Margin="0,0,0,7">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="Auto"/>
+                                    <ColumnDefinition Width="*"/>
+                                    <ColumnDefinition Width="Auto"/>
+                                </Grid.ColumnDefinitions>
+
+                                <StackPanel Grid.Column="0" Orientation="Horizontal" VerticalAlignment="Center">
+                                    <Button x:Name="CopyLogSummaryBtn"
+                                            AutomationProperties.AutomationId="SupportCopyLogSummaryBtn"
+                                            Style="{StaticResource GhostButton}"
+                                            Height="26" MinHeight="26" Padding="8,0" FontSize="11.5"
+                                            ToolTip="复制脱敏后的完整 Markdown 诊断摘要到剪贴板"
+                                            Click="CopyLogSummary_Click">
+                                        <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                            <ctl:LineIcon Data="{StaticResource IcoCopy}"
+                                                          Size="12.5"
+                                                          Foreground="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}"
+                                                          Margin="0,0,4,0"/>
+                                            <TextBlock x:Name="CopyLogSummaryLabel" Text="复制摘要" VerticalAlignment="Center"/>
+                                        </StackPanel>
+                                    </Button>
+
+                                    <Button x:Name="OpenLogsDirBtn"
+                                            AutomationProperties.AutomationId="SupportOpenLogsDirBtn"
+                                            Style="{StaticResource GhostButton}"
+                                            Height="26" MinHeight="26" Padding="8,0" FontSize="11.5"
+                                            Margin="2,0,0,0"
+                                            ToolTip="在文件资源管理器中打开本地日志目录"
+                                            Click="OpenLogsDir_Click">
+                                        <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                            <ctl:LineIcon Data="{StaticResource IcoFolder}"
+                                                          Size="12.5"
+                                                          Foreground="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}"
+                                                          Margin="0,0,4,0"/>
+                                            <TextBlock Text="打开日志目录" VerticalAlignment="Center"/>
+                                        </StackPanel>
+                                    </Button>
+                                </StackPanel>
+
+                                <!-- 已导出诊断包标识胶囊 -->
+                                <Border x:Name="ExportedZipBadge"
+                                        Grid.Column="2"
+                                        Background="{DynamicResource OkBgBrush}"
+                                        CornerRadius="8"
+                                        Padding="7,2"
+                                        VerticalAlignment="Center"
+                                        Visibility="Collapsed"
+                                        ToolTip="前往 GitHub 提交时将自动在正文中引用该诊断包文件名">
+                                    <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                        <ctl:LineIcon Data="{StaticResource IcoCheckCircle}"
+                                                      Size="11"
+                                                      Foreground="{DynamicResource OkBrush}"
+                                                      Margin="0,0,4,0"/>
+                                        <TextBlock x:Name="ExportedZipBadgeText"
+                                                   Text="已导出 .zip"
+                                                   FontSize="10.5"
+                                                   FontWeight="Medium"
+                                                   Foreground="{DynamicResource OkTextBrush}"/>
+                                    </StackPanel>
+                                </Border>
+                            </Grid>
+
+                            <!-- 主操作按钮行 -->
+                            <Grid>
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="*"/>
+                                    <ColumnDefinition Width="8"/>
+                                    <ColumnDefinition Width="*"/>
+                                </Grid.ColumnDefinitions>
+
+                                <Button x:Name="ExportZipBtn"
+                                        AutomationProperties.AutomationId="SupportExportZipBtn"
+                                        Grid.Column="0"
+                                        Style="{StaticResource TintedButton}"
+                                        Height="31" MinHeight="31" Padding="12,0" FontSize="12"
+                                        ToolTip="打包所选日志与环境摘要为本地 .zip 文件（离线可用）"
+                                        Click="ExportZip_Click">
+                                    <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                        <ctl:LineIcon Data="{StaticResource IcoExport}"
+                                                      Size="13.5"
+                                                      Foreground="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}"
+                                                      Margin="0,0,5,0"/>
+                                        <TextBlock x:Name="ExportZipLabel" Text="导出诊断包 (.zip)" VerticalAlignment="Center"/>
+                                    </StackPanel>
+                                </Button>
+
+                                <Button x:Name="SubmitLogGitHubBtn"
+                                        AutomationProperties.AutomationId="SupportSubmitLogBtn"
+                                        Grid.Column="2"
+                                        Style="{StaticResource PrimaryButton}"
+                                        Height="31" MinHeight="31" Padding="12,0" FontSize="12"
+                                        ToolTip="在浏览器中打开预填脱敏摘要的 GitHub Issue 提交页"
+                                        Click="SubmitLogGitHub_Click">
+                                    <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                        <TextBlock Text="前往 GitHub 提交" VerticalAlignment="Center" Margin="0,0,5,0"/>
+                                        <ctl:LineIcon Data="{StaticResource IcoExternal}"
+                                                      Size="12.5"
+                                                      Foreground="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}"/>
+                                    </StackPanel>
+                                </Button>
+                            </Grid>
+                        </StackPanel>
+
+                        <!-- Tab 2 底栏操作 -->
+                        <Grid x:Name="FeedbackFooterPanel" Visibility="Collapsed">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="Auto"/>
+                                <ColumnDefinition Width="*"/>
+                                <ColumnDefinition Width="Auto"/>
+                            </Grid.ColumnDefinitions>
+
+                            <Button x:Name="CopyFeedbackBtn"
+                                    AutomationProperties.AutomationId="SupportCopyFeedbackBtn"
+                                    Grid.Column="0"
+                                    Style="{StaticResource GhostButton}"
+                                    Height="30" MinHeight="30" Padding="9,0" FontSize="12"
+                                    ToolTip="复制格式化后的反馈 Markdown 到剪贴板"
+                                    Click="CopyFeedback_Click">
+                                <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                    <ctl:LineIcon Data="{StaticResource IcoCopy}"
+                                                  Size="13"
+                                                  Foreground="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}"
+                                                  Margin="0,0,5,0"/>
+                                    <TextBlock x:Name="CopyFeedbackLabel" Text="复制 Markdown" VerticalAlignment="Center"/>
+                                </StackPanel>
+                            </Button>
+
+                            <Button x:Name="SubmitFeedbackBtn"
+                                    AutomationProperties.AutomationId="SupportSubmitFeedbackBtn"
+                                    Grid.Column="2"
+                                    Style="{StaticResource PrimaryButton}"
+                                    Height="31" MinHeight="31" Padding="15,0" FontSize="12"
+                                    ToolTip="在浏览器中打开预填反馈内容的 GitHub Issue 页面"
+                                    Click="SubmitFeedback_Click">
+                                <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                    <TextBlock Text="前往 GitHub 提交" VerticalAlignment="Center" Margin="0,0,5,0"/>
+                                    <ctl:LineIcon Data="{StaticResource IcoExternal}"
+                                                  Size="12.5"
+                                                  Foreground="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}"/>
+                                </StackPanel>
+                            </Button>
+                        </Grid>
+                    </StackPanel>
+                </Grid>
+            </Border>
+        </Grid>
+    </Grid>
+</UserControl>

@@ -627,6 +627,7 @@ public partial class MainWindow : Window
             Appearance.Instance.PropertyChanged -= OnAppearancePropertyChanged;
             Appearance.Instance.BatchCommitted -= OnAppearanceBatchCommitted;
             PerformanceProfile.Instance.Changed -= OnPerformanceProfileChanged;
+            SupportStudio.UnreadCrashAcknowledged -= OnSupportUnreadCrashAcknowledged;
 
             (_terminalPanel as IDisposable)?.Dispose();
             (_chartPanel as IDisposable)?.Dispose();
@@ -712,8 +713,88 @@ public partial class MainWindow : Window
             UpdateMultiFramesMaxHeight();
             UpdateSendHeaderHint();
             TitleBar.BindUpdateFlyout(UpdateStudio);
+            TitleBar.BindSupportFlyout(SupportStudio);
+            SupportStudio.SetContextProvider(GetSupportEnvironmentContext);
+            SupportStudio.UnreadCrashAcknowledged += OnSupportUnreadCrashAcknowledged;
             UpdateService.Instance.ScheduleStartupCheck();
+            ScheduleStartupUnreadCrashCheck();
         }, DispatcherPriority.Loaded);
+    }
+
+    private (string ActiveViewName, string ConnectionSummary) GetSupportEnvironmentContext()
+    {
+        var activeViewName = WindowCoordinator.Instance.ActiveView switch
+        {
+            AppWindowKind.Debug => "调试",
+            AppWindowKind.Terminal => "终端",
+            AppWindowKind.Chart => "图表",
+            AppWindowKind.Template => "模板",
+            _ => "调试",
+        };
+
+        var parts = new List<string>(3);
+        if (DataContext is MainViewModel vm)
+        {
+            if (vm.IsPortOpen)
+            {
+                var linkText = string.IsNullOrWhiteSpace(vm.MainLinkBadgeText) ? "已连接" : vm.MainLinkBadgeText.Trim();
+                parts.Add(linkText);
+            }
+            else
+            {
+                parts.Add("未连接");
+            }
+            if (vm.LogEnabled)
+                parts.Add("会话日志录制中");
+        }
+        else
+        {
+            parts.Add("未连接");
+        }
+
+        if (_terminalPanel is { ActiveStandaloneSessionCount: > 0 } tp)
+            parts.Add($"独立终端 {tp.ActiveStandaloneSessionCount} 个");
+
+        return (activeViewName, string.Join(" · ", parts));
+    }
+
+    private void ScheduleStartupUnreadCrashCheck()
+    {
+        _ = Task.Run(() =>
+        {
+            try
+            {
+                return DiagnosticSupportService.Default.DetectUnreadCrash();
+            }
+            catch (Exception ex)
+            {
+                AppLog.Warn("启动未读崩溃日志检测失败", ex);
+                return null;
+            }
+        }).ContinueWith(t =>
+        {
+            if (_isWindowClosed || !t.IsCompletedSuccessfully)
+                return;
+
+            var summary = t.Result;
+            Dispatcher.InvokeAsync(() =>
+            {
+                if (_isWindowClosed)
+                    return;
+
+                SupportStudio.SetUnreadCrashSummary(summary);
+                TitleBar.SetUnreadCrashIndicator(
+                    summary is { CrashCount: > 0 },
+                    summary is { CrashCount: > 0 }
+                        ? $"反馈与日志（检测到 {summary.CrashCount} 份未处理的异常/卡顿日志）"
+                        : null);
+            }, DispatcherPriority.Background);
+        }, TaskScheduler.Default);
+    }
+
+    private void OnSupportUnreadCrashAcknowledged(object? sender, EventArgs e)
+    {
+        TitleBar.SetUnreadCrashIndicator(false);
     }
 
     /// <summary>检查当前是否存在活跃连接、日志录制或独立终端会话，供在线自更新重启前弹出友好二次确认。</summary>
@@ -3696,6 +3777,8 @@ public partial class MainWindow : Window
 
     private void MainWindow_SizeChanged(object sender, SizeChangedEventArgs e)
     {
+        if (SupportStudio.IsOpen)
+            SupportStudio.RefreshLayoutForHostResize();
         if (!e.WidthChanged) return;
         if (IsLoaded && !_restoringGeometry && !_autoAdjustingPanels &&
             e.NewSize.Width > 1 && e.NewSize.Width < EffectiveNarrowLayoutThreshold() &&
@@ -5991,6 +6074,27 @@ public partial class MainWindow : Window
         base.OnPreviewKeyDown(e);
         var key = e.Key == Key.System ? e.SystemKey : e.Key;
         var mods = Keyboard.Modifiers;
+
+        // Esc 优先关闭主窗顶层内嵌浮层（反馈与日志 / 在线更新）
+        if (key == Key.Escape && mods == ModifierKeys.None)
+        {
+            if (SupportStudio.IsOpen)
+            {
+                e.Handled = true;
+                SupportStudio.Close();
+                return;
+            }
+            if (UpdateStudio.IsOpen)
+            {
+                e.Handled = true;
+                UpdateStudio.Close();
+                return;
+            }
+        }
+
+        // 反馈与日志浮层内输入文字时拦截主视图快捷键穿透（避免 Ctrl+L 清空接收区等误触）
+        if (SupportStudio.IsOpen && SupportStudio.IsKeyboardFocusWithin)
+            return;
 
         // Alt + 1~4：全应用快速切换四视图（调试 / 终端 / 图表 / 模板）
         if (mods == ModifierKeys.Alt)
