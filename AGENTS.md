@@ -7,7 +7,11 @@
 每次完成一版改动，并通过构建（`Debug` + `Release` 零错误、零新增代码警告）、单元测试（`dotnet test tests/SerialTool.Core.Tests` 全绿）与实机验证后，**必须完整执行以下发布闭环**：
 
 1. **升级版本号与文档**
-   - 递增 `src/SerialTool.App/SerialTool.App.csproj` 中的 `<Version>`（小修 / 体验迭代递增修订号 `1.5.x`，大功能递增次版本号）。标题栏副标题会从程序集版本自动读取显示。
+   - 按三级语义版本规范递增 `src/SerialTool.App/SerialTool.App.csproj` 中的 `<Version>`（`主.次.修订`，即 `M.x.y`）：
+     - **修复 BUG**：递增小版本号（修订号），`1.x.y` → `1.x.(y+1)`；
+     - **新增关键功能**：递增次版本号（大版本号），`1.x.y` → `1.(x+1).0`；
+     - **关键版本迭代**：递增主版本号，`1.x.y` → `2.0.0`。
+     标题栏副标题会从程序集版本自动读取显示。
    - 同步更新 `README.md` 中的当前公开版本号与下载链接（仅在功能、技术栈或构建/依赖变化时同步维护 `README.md` / `BUILDING.md` / `THIRD-PARTY.md`，不在 `README.md` 中堆叠版本提交记录，详细变更写入 GitHub Release 说明）；若涉及界面交互或视觉决策，同步记录至 `Docs/UI_Redesign/决策记录.md`。
 2. **Git 提交并推送主分支**
    - 使用 **UTF-8 中文提交信息** 将本版源码与文档 `git commit` 提交，并执行 `git push origin main` 推送至远端仓库。

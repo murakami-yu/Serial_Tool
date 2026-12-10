@@ -2091,7 +2091,7 @@ public partial class MainViewModel : ObservableObject, IDisposable
         if (!silent)
         {
             AppLog.Info(items.Count > 0
-                ? $"串口扫描：发现 {items.Count} 个（{string.Join(", ", items.Select(d => d.Id))}）"
+                ? $"串口扫描：发现 {items.Count} 个（{string.Join("；", items.Select(d => d.DisplayName))}）"
                 : "串口扫描：未发现串口");
             if (!(isStartup && !string.IsNullOrWhiteSpace(_startupConfigWarning)))
             {
@@ -2103,7 +2103,7 @@ public partial class MainViewModel : ObservableObject, IDisposable
         else if (listChanged)
         {
             AppLog.Info(items.Count > 0
-                ? $"热插拔刷新：当前 {items.Count} 个串口（{string.Join(", ", items.Select(d => d.Id))}）"
+                ? $"热插拔刷新：当前 {items.Count} 个串口（{string.Join("；", items.Select(d => d.DisplayName))}）"
                 : "热插拔刷新：当前无可用串口");
         }
 

@@ -1,6 +1,8 @@
 using System.Collections.Concurrent;
+using System.ComponentModel;
 using System.Globalization;
 using System.IO;
+using System.Net.Sockets;
 using System.Text;
 
 namespace SerialTool.App.Services;
@@ -55,6 +57,69 @@ public static class AppLog
     /// <summary>同步排空待写日志队列并刷盘（用于进程正常退出或崩溃转储前兜底）。</summary>
     public static void Flush() => DrainToDisk(timeoutMs: 1000);
 
+    /// <summary>
+    /// 格式化单行异常诊断信息：除异常类型与消息外，为 IOException / Win32Exception / SocketException
+    /// 补充十六进制 HResult 与 Win32 / Socket 错误码，便于从日志直接定位底层驱动故障（如 RJCP 传入裸 Win32 错误码）。
+    /// </summary>
+    public static string FormatExceptionForLog(Exception ex)
+    {
+        ArgumentNullException.ThrowIfNull(ex);
+        var sb = new StringBuilder(128);
+        AppendSingleException(sb, ex);
+
+        var inner = ex is AggregateException agg && agg.InnerExceptions.Count == 1
+            ? agg.InnerExceptions[0]
+            : ex.InnerException;
+        if (inner is not null)
+        {
+            sb.Append(" -> ");
+            AppendSingleException(sb, inner);
+        }
+
+        return sb.ToString();
+    }
+
+    private static void AppendSingleException(StringBuilder sb, Exception ex)
+    {
+        sb.Append(ex.GetType().Name).Append(": ").Append(ex.Message);
+
+        if (ex is SocketException se)
+        {
+            sb.Append(" [SocketError=").Append(se.SocketErrorCode)
+              .Append('(').Append((int)se.SocketErrorCode)
+              .Append("), HResult=0x").Append(unchecked((uint)se.HResult).ToString("X8", CultureInfo.InvariantCulture))
+              .Append(']');
+            return;
+        }
+
+        if (ex is Win32Exception w32)
+        {
+            sb.Append(" [Win32=0x").Append(w32.NativeErrorCode.ToString("X", CultureInfo.InvariantCulture))
+              .Append('/').Append(w32.NativeErrorCode)
+              .Append(", HResult=0x").Append(unchecked((uint)w32.HResult).ToString("X8", CultureInfo.InvariantCulture))
+              .Append(']');
+            return;
+        }
+
+        var hr = ex.HResult;
+        var uhr = unchecked((uint)hr);
+        var hasWin32Hr = (uhr & 0xFFFF0000u) == 0x80070000u;
+        var hasRawWin32 = hr is > 0 and <= 0xFFFF;
+
+        if (hasWin32Hr || hasRawWin32)
+        {
+            var win32 = hasWin32Hr ? (hr & 0xFFFF) : hr;
+            sb.Append(" [HResult=0x").Append(uhr.ToString("X8", CultureInfo.InvariantCulture))
+              .Append(", Win32=0x").Append(win32.ToString("X", CultureInfo.InvariantCulture))
+              .Append('/').Append(win32)
+              .Append(']');
+        }
+        else if (ex is IOException && hr != 0)
+        {
+            sb.Append(" [HResult=0x").Append(uhr.ToString("X8", CultureInfo.InvariantCulture)).Append(']');
+        }
+    }
+
     private static void Write(string level, string message, Exception? ex)
     {
         try
@@ -67,7 +132,7 @@ public static class AppLog
               .Append("] [T").Append(Environment.CurrentManagedThreadId).Append("] ")
               .Append(message);
             if (ex is not null)
-                sb.Append(" | ").Append(ex.GetType().Name).Append(": ").Append(ex.Message);
+                sb.Append(" | ").Append(FormatExceptionForLog(ex));
 
             Queue.Enqueue((day, sb.ToString()));
             if (Interlocked.Increment(ref _queuedCount) > MaxQueuedEntries)

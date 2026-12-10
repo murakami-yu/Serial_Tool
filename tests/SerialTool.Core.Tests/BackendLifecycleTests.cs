@@ -1,3 +1,4 @@
+using System.ComponentModel;
 using System.Diagnostics;
 using System.IO;
 using System.Net;
@@ -10,6 +11,7 @@ using SerialTool.Backends.Rtt;
 using SerialTool.Backends.Ssh;
 using SerialTool.Backends.Tcp;
 using SerialTool.Backends.Telnet;
+using SerialTool.Core.Diagnostics;
 
 namespace SerialTool.Core.Tests;
 
@@ -237,6 +239,98 @@ public class BackendLifecycleTests
         // 已有中文消息保留原文
         var cnTimeout = BackendErrors.Format(new TimeoutException("连接 1.2.3.4:8899 超时（3000ms）"), "TCP");
         Assert.Equal("TCP：连接 1.2.3.4:8899 超时（3000ms）", cnTimeout);
+    }
+
+    [Fact]
+    public void BackendErrors_MapsRjcpRawWin32CodesAndSerialStateErrors()
+    {
+        // RJCP WinNativeSerial.WinIOError() 将裸 Win32 错误码（0x1F = 31）直接传入 IOException.HResult
+        var genFail = BackendErrors.Format(new IOException("Unknown error 0x1F: COM16", 0x1F), "串口 COM16 @ 115200 8N1");
+        Assert.StartsWith("串口 COM16 @ 115200 8N1：", genFail);
+        Assert.Contains("0x1F", genFail);
+        Assert.Contains("重新插拔", genFail);
+        Assert.DoesNotContain("Unknown error", genFail);
+
+        // 标准 Windows HRESULT 0x8007001F 与 Win32Exception(31) 也应命中同一提示
+        var hrGenFail = BackendErrors.Format(new IOException("A device attached to the system is not functioning.", unchecked((int)0x8007001F)));
+        Assert.Contains("0x1F", hrGenFail);
+        var w32GenFail = BackendErrors.Format(new Win32Exception(31, "A device attached to the system is not functioning."));
+        Assert.Contains("0x1F", w32GenFail);
+
+        // RJCP CommState.SetCommState() 失败时附带裸 Win32 错误码（如 0x1F / 0x57 / 非常见码 / 无码）
+        var setStateGenFail = BackendErrors.Format(new IOException("Unable to set the serial port state", 31));
+        Assert.Contains("0x1F", setStateGenFail);
+        Assert.Contains("重新插拔", setStateGenFail);
+
+        var setStateBadParam = BackendErrors.Format(new IOException("Unable to set the serial port state", 87));
+        Assert.Contains("参数不被", setStateBadParam);
+
+        var setStateInvalidFunc = BackendErrors.Format(new IOException("Unable to set the serial port state", 1));
+        Assert.Contains("串口参数或控制状态设置失败", setStateInvalidFunc);
+        Assert.Contains("0x1", setStateInvalidFunc);
+
+        var setStateNoCode = BackendErrors.Format(new IOException("Unable to set the serial port state"));
+        Assert.Contains("串口参数或控制状态设置失败", setStateNoCode);
+
+        // RJCP Port not found (2/3)、Sharing violation (32)、Wrong file type、以及无 HResult 的文本兜底提取
+        var notFound = BackendErrors.Format(new IOException("Port not found: COM16", 2));
+        Assert.Contains("不存在", notFound);
+
+        var sharing = BackendErrors.Format(new IOException("Sharing violation: COM16", 32));
+        Assert.Contains("占用", sharing);
+
+        var wrongType = BackendErrors.Format(new IOException("Wrong file type: COM16"));
+        Assert.Contains("不是有效的串口设备", wrongType);
+
+        var regexFallback = BackendErrors.Format(new IOException("Unknown error 0x79: COM16"));
+        Assert.Contains("通信异常或已断开", regexFallback);
+
+        // 未列举的裸 Win32 错误码应保留十六进制码，且不重复拼接
+        var unmappedWithHex = BackendErrors.Format(new IOException("Unknown error 0x999: COM16", 0x999));
+        Assert.Equal("设备 I/O 通信错误：Unknown error 0x999: COM16", unmappedWithHex);
+
+        var unmappedNoHex = BackendErrors.Format(new IOException("Custom native failure", 0x999));
+        Assert.Equal("设备 I/O 通信错误（0x999）：Custom native failure", unmappedNoHex);
+    }
+
+    [Fact]
+    public void AppLog_FormatExceptionForLog_IncludesWin32AndSocketDiagnosticCodes()
+    {
+        var rjcpRaw = AppLog.FormatExceptionForLog(new IOException("Unable to set the serial port state", 0x1F));
+        Assert.Equal("IOException: Unable to set the serial port state [HResult=0x0000001F, Win32=0x1F/31]", rjcpRaw);
+
+        var win32Hr = AppLog.FormatExceptionForLog(new IOException("The parameter is incorrect.", unchecked((int)0x80070057)));
+        Assert.Equal("IOException: The parameter is incorrect. [HResult=0x80070057, Win32=0x57/87]", win32Hr);
+
+        var w32 = AppLog.FormatExceptionForLog(new Win32Exception(31, "Device failure"));
+        Assert.Contains("Win32=0x1F/31", w32);
+        Assert.Contains("HResult=0x", w32);
+
+        var sock = AppLog.FormatExceptionForLog(new SocketException((int)SocketError.ConnectionRefused));
+        Assert.Contains("SocketError=ConnectionRefused(", sock);
+
+        var wrapped = AppLog.FormatExceptionForLog(new AggregateException(new IOException("Unknown error 0x1F: COM16", 0x1F)));
+        Assert.Contains(" -> IOException: Unknown error 0x1F: COM16 [HResult=0x0000001F, Win32=0x1F/31]", wrapped);
+
+        // 普通托管异常保持简洁，不附带无关 Win32 标签
+        var managed = AppLog.FormatExceptionForLog(new InvalidOperationException("端口未打开"));
+        Assert.Equal("InvalidOperationException: 端口未打开", managed);
+    }
+
+    [Fact]
+    public void PrivacyRedactor_PreservesFormattedWin32CodesAndFriendlySerialScanLogs()
+    {
+        var errLine = "[2026-12-10 16:49:05.067] [WARN] [T2] 连接失败：串口 COM16 @ 115200 8N1 | " +
+                      AppLog.FormatExceptionForLog(new IOException("Unknown error 0x1F: COM16", 0x1F));
+        var scanLine = "[2026-12-10 16:48:57.763] [INFO] [T2] 热插拔刷新：当前 3 个串口（COM3 · Communications Port；COM11 · USB-SERIAL CH340；COM16 · JLink CDC UART Port）";
+
+        var r1 = PrivacyRedactor.RedactWithStats(errLine, new PrivacyRedactionOptions("WORK-PC", "Alice", @"C:\Users\Alice\App"));
+        var r2 = PrivacyRedactor.RedactWithStats(scanLine, new PrivacyRedactionOptions("WORK-PC", "Alice", @"C:\Users\Alice\App"));
+
+        Assert.Equal(0, r1.ReplacementCount);
+        Assert.Equal(errLine, r1.Text);
+        Assert.Equal(0, r2.ReplacementCount);
+        Assert.Equal(scanLine, r2.Text);
     }
 
     [Fact]
