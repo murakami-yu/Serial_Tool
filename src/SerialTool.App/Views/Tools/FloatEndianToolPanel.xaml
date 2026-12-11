@@ -1,0 +1,304 @@
+<UserControl x:Class="SerialTool.App.Views.Tools.FloatEndianToolPanel"
+             xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:ctl="clr-namespace:SerialTool.App.Controls"
+             FontFamily="{DynamicResource UiFontFamily}"
+             FontSize="{DynamicResource UiFontSize}"
+             UseLayoutRounding="True"
+             SnapsToDevicePixels="True"
+             SizeChanged="Panel_SizeChanged">
+
+    <UserControl.Resources>
+        <Style x:Key="CardTitleStyle" TargetType="TextBlock">
+            <Setter Property="FontWeight" Value="Bold"/>
+            <Setter Property="Foreground" Value="{DynamicResource TextBrush}"/>
+            <Setter Property="VerticalAlignment" Value="Center"/>
+        </Style>
+
+        <Style x:Key="FieldLabelStyle" TargetType="TextBlock">
+            <Setter Property="FontSize" Value="11.5"/>
+            <Setter Property="Foreground" Value="{DynamicResource MutedBrush}"/>
+            <Setter Property="Margin" Value="2,0,0,4"/>
+        </Style>
+    </UserControl.Resources>
+
+    <ScrollViewer VerticalScrollBarVisibility="Auto"
+                  HorizontalScrollBarVisibility="Disabled"
+                  Focusable="False"
+                  Padding="0,0,2,0">
+        <StackPanel>
+
+            <!-- 卡片 1：字节宽度与双向输入（HEX ↔ 数值） -->
+            <Border Style="{StaticResource CardBorder}" Padding="14,12,14,14" Margin="0,0,0,10">
+                <StackPanel>
+                    <Grid Margin="0,0,0,10">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="Auto"/>
+                            <ColumnDefinition Width="*"/>
+                        </Grid.ColumnDefinitions>
+
+                        <StackPanel Grid.Column="0" Orientation="Horizontal" VerticalAlignment="Center" Margin="0,0,10,0">
+                            <ctl:LineIcon Data="{DynamicResource IcoToolFloat}" Size="15" StrokeThickness="1.55"
+                                          Foreground="{DynamicResource TintTextBrush}" Margin="0,0,7,0"/>
+                            <TextBlock Text="浮点与多字节序互转" Style="{StaticResource CardTitleStyle}"/>
+                        </StackPanel>
+
+                        <WrapPanel Grid.Column="1" Orientation="Horizontal" HorizontalAlignment="Right" VerticalAlignment="Center">
+                            <ctl:SegmentedControl x:Name="ByteWidthSeg"
+                                                  Compact="True"
+                                                  UniformWidth="False"
+                                                  ItemPadding="10,0"
+                                                  Margin="0,2,8,2"
+                                                  SelectionChanged="ByteWidthSeg_SelectionChanged"/>
+                            <Button x:Name="SampleBtn1" Style="{StaticResource AgySubtleButton}" Height="27" Margin="0,2,6,2"
+                                    Click="OnSample1">
+                                <TextBlock x:Name="SampleBtn1Text" Text="25.0f" FontFamily="{DynamicResource MonoFont}" FontSize="11.5"/>
+                            </Button>
+                            <Button x:Name="SampleBtn2" Style="{StaticResource AgySubtleButton}" Height="27" Margin="0,2,6,2"
+                                    Click="OnSample2">
+                                <TextBlock x:Name="SampleBtn2Text" Text="-12.5f" FontFamily="{DynamicResource MonoFont}" FontSize="11.5"/>
+                            </Button>
+                            <Button Style="{StaticResource AgySubtleButton}" Height="27" Margin="0,2,0,2"
+                                    ToolTip="清空输入" Click="OnClear">
+                                <TextBlock Text="清空" FontSize="12"/>
+                            </Button>
+                        </WrapPanel>
+                    </Grid>
+
+                    <!-- 双向输入：左侧 HEX / 右侧 数值反算 -->
+                    <Grid x:Name="InputWideGrid">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*"/>
+                            <ColumnDefinition Width="10"/>
+                            <ColumnDefinition Width="1.25*"/>
+                        </Grid.ColumnDefinitions>
+
+                        <Border x:Name="HexPaneGroup" Grid.Column="0" Style="{StaticResource SubCardBorder}" Padding="10,9">
+                            <StackPanel>
+                                <Grid Margin="0,0,0,5">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="*"/>
+                                        <ColumnDefinition Width="Auto"/>
+                                    </Grid.ColumnDefinitions>
+                                    <TextBlock x:Name="HexInputLabel" Grid.Column="0" Text="原始 HEX 字节（4 字节）"
+                                               FontSize="11.5" Foreground="{DynamicResource MutedBrush}" VerticalAlignment="Center"/>
+                                    <Button Grid.Column="1" Style="{StaticResource BorderlessIconButton}"
+                                            Width="24" Height="24"
+                                            ctl:UiProps.IconData="{StaticResource IcoCopy}" ctl:UiProps.IconSize="12.5"
+                                            ToolTip="复制原始 HEX" Click="OnCopyRawHex"/>
+                                </Grid>
+                                <TextBox x:Name="HexBytesInput"
+                                         Style="{StaticResource LeftTextBox}"
+                                         FontFamily="{DynamicResource MonoFont}"
+                                         Height="32"
+                                         ctl:UiProps.Placeholder="如 41 C8 00 00 或 0x41, 0xC8, 0x00, 0x00"
+                                         TextChanged="HexBytesInput_TextChanged"/>
+                                <TextBlock x:Name="HexHintText"
+                                           Text="按实际总线字节顺序输入，右侧矩阵同步展示全部端序解码"
+                                           FontSize="11" Foreground="{DynamicResource MutedBrush}"
+                                           TextTrimming="CharacterEllipsis" Margin="2,6,0,0"/>
+                            </StackPanel>
+                        </Border>
+
+                        <Border x:Name="NumPaneGroup" Grid.Column="2" Style="{StaticResource SubCardBorder}" Padding="10,9">
+                            <StackPanel>
+                                <TextBlock Text="数值编码 → 生成指定字节序 HEX"
+                                           FontSize="11.5" Foreground="{DynamicResource MutedBrush}" Margin="0,0,0,5"/>
+                                <Grid>
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="96"/>
+                                        <ColumnDefinition Width="6"/>
+                                        <ColumnDefinition Width="126"/>
+                                        <ColumnDefinition Width="6"/>
+                                        <ColumnDefinition Width="*"/>
+                                    </Grid.ColumnDefinitions>
+                                    <ComboBox x:Name="NumericTypeCombo" Grid.Column="0" Height="32" MinWidth="0"
+                                              ctl:UiProps.AlignLeft="True"
+                                              SelectionChanged="NumericEncodeOption_Changed"/>
+                                    <ComboBox x:Name="TargetOrderCombo" Grid.Column="2" Height="32" MinWidth="0"
+                                              ctl:UiProps.AlignLeft="True"
+                                              SelectionChanged="NumericEncodeOption_Changed"/>
+                                    <TextBox x:Name="NumericInput" Grid.Column="4"
+                                             Style="{StaticResource LeftTextBox}"
+                                             FontFamily="{DynamicResource MonoFont}"
+                                             Height="32"
+                                             ctl:UiProps.Placeholder="输入数值（如 25.0 / NaN / -Inf）"
+                                             TextChanged="NumericInput_TextChanged"/>
+                                </Grid>
+                                <TextBlock Text="修改数值、类型或目标端序后，自动反向生成左侧原始字节"
+                                           FontSize="11" Foreground="{DynamicResource MutedBrush}"
+                                           TextTrimming="CharacterEllipsis" Margin="2,6,0,0"/>
+                            </StackPanel>
+                        </Border>
+                    </Grid>
+
+                    <!-- 窄窗上下堆叠宿主 -->
+                    <StackPanel x:Name="InputCompactHost" Visibility="Collapsed">
+                        <Border x:Name="InputCompactTop" Margin="0,0,0,8"/>
+                        <Border x:Name="InputCompactBottom"/>
+                    </StackPanel>
+
+                    <!-- 行内错误提示 -->
+                    <Border x:Name="InputErrorBanner"
+                            Visibility="Collapsed"
+                            CornerRadius="8"
+                            Background="{DynamicResource DangerBgBrush}"
+                            BorderBrush="{DynamicResource DangerBrush}"
+                            BorderThickness="0.75"
+                            Padding="10,6"
+                            Margin="0,9,0,0">
+                        <Grid>
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="Auto"/>
+                                <ColumnDefinition Width="*"/>
+                            </Grid.ColumnDefinitions>
+                            <ctl:LineIcon Grid.Column="0" Data="{StaticResource IcoWarn}" Size="14"
+                                          Foreground="{DynamicResource DangerBrush}" Margin="0,1,7,0" VerticalAlignment="Top"/>
+                            <TextBlock x:Name="InputErrorText" Grid.Column="1" FontSize="12" TextWrapping="Wrap"
+                                       Foreground="{DynamicResource DangerBrush}"/>
+                        </Grid>
+                    </Border>
+                </StackPanel>
+            </Border>
+
+            <!-- 卡片 2：多字节序同步解码矩阵 -->
+            <Border Style="{StaticResource CardBorder}" Padding="14,12,14,14" Margin="0,0,0,10">
+                <StackPanel>
+                    <Grid Margin="0,0,0,10">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="Auto"/>
+                            <ColumnDefinition Width="*"/>
+                        </Grid.ColumnDefinitions>
+                        <StackPanel Grid.Column="0" Orientation="Horizontal" VerticalAlignment="Center">
+                            <ctl:LineIcon Data="{StaticResource IcoLayers}" Size="14.5" StrokeThickness="1.55"
+                                          Foreground="{DynamicResource MutedBrush}" Margin="0,0,7,0"/>
+                            <TextBlock Text="字节序同步解码矩阵" Style="{StaticResource CardTitleStyle}"/>
+                        </StackPanel>
+                        <TextBlock Grid.Column="1"
+                                   Text="点击任意行末复制图标即可复制对应字节序或解码数值"
+                                   HorizontalAlignment="Right" VerticalAlignment="Center"
+                                   FontSize="11.5" Foreground="{DynamicResource MutedBrush}"
+                                   TextTrimming="CharacterEllipsis" Margin="10,0,0,0"/>
+                    </Grid>
+
+                    <!-- 动态渲染 2B(2张) / 4B(4张) / 8B(4张) 字节序卡片 -->
+                    <Grid x:Name="MatrixHost"/>
+                </StackPanel>
+            </Border>
+
+            <!-- 卡片 3：IEEE-754 位结构解剖（仅 4B Float32 / 8B Double64 有效） -->
+            <Border x:Name="IeeeCard" Style="{StaticResource CardBorder}" Padding="14,12,14,14" Margin="0,0,0,4">
+                <StackPanel>
+                    <Grid Margin="0,0,0,10">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*"/>
+                            <ColumnDefinition Width="Auto"/>
+                        </Grid.ColumnDefinitions>
+
+                        <WrapPanel Grid.Column="0" Orientation="Horizontal" VerticalAlignment="Center" Margin="0,0,8,0">
+                            <ctl:LineIcon Data="{StaticResource IcoCpu}" Size="14.5" StrokeThickness="1.55"
+                                          Foreground="{DynamicResource MutedBrush}" Margin="0,0,7,0"/>
+                            <TextBlock x:Name="IeeeTitleText" Text="IEEE-754 Float32 位结构解剖" Style="{StaticResource CardTitleStyle}"/>
+                            <Border x:Name="IeeeClassBadge" CornerRadius="9" Padding="8,2" Margin="8,0,0,0"
+                                    Background="{DynamicResource OkBgBrush}" VerticalAlignment="Center">
+                                <TextBlock x:Name="IeeeClassText" Text="规格化" FontSize="11" FontWeight="SemiBold"
+                                           Foreground="{DynamicResource OkTextBrush}"/>
+                            </Border>
+                        </WrapPanel>
+
+                        <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
+                            <ctl:SegmentedControl x:Name="IeeeOrderSeg"
+                                                  Compact="True"
+                                                  UniformWidth="False"
+                                                  ItemPadding="8,0"
+                                                  SelectionChanged="IeeeOrderSeg_SelectionChanged"/>
+                            <Button Style="{StaticResource BorderlessIconButton}"
+                                    Width="26" Height="26" Margin="6,0,0,0"
+                                    ctl:UiProps.IconData="{StaticResource IcoCopy}" ctl:UiProps.IconSize="13"
+                                    ToolTip="复制 IEEE-754 位分解摘要"
+                                    Click="OnCopyIeeeSummary"/>
+                        </StackPanel>
+                    </Grid>
+
+                    <!-- 三段语义色块（Sign / Exponent / Mantissa） -->
+                    <Grid x:Name="IeeeSegmentsGrid">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="Auto" MinWidth="104"/>
+                            <ColumnDefinition Width="8"/>
+                            <ColumnDefinition Width="1.15*" MinWidth="160"/>
+                            <ColumnDefinition Width="8"/>
+                            <ColumnDefinition Width="2.1*" MinWidth="200"/>
+                        </Grid.ColumnDefinitions>
+
+                        <!-- Sign 符号位 -->
+                        <Border Grid.Column="0" CornerRadius="10"
+                                Background="{DynamicResource DangerBgBrush}"
+                                BorderBrush="{DynamicResource DangerBrush}"
+                                BorderThickness="1"
+                                Padding="10,8">
+                            <StackPanel>
+                                <TextBlock Text="Sign 符号 (1b)" FontSize="11" FontWeight="SemiBold"
+                                           Foreground="{DynamicResource DangerBrush}"/>
+                                <TextBlock x:Name="IeeeSignBitsText" Text="0"
+                                           FontFamily="{DynamicResource MonoFont}" FontSize="16" FontWeight="Bold"
+                                           Foreground="{DynamicResource TextBrush}" Margin="0,4,0,2"/>
+                                <TextBlock x:Name="IeeeSignMetaText" Text="+ 正号"
+                                           FontSize="11" Foreground="{DynamicResource MutedBrush}"/>
+                            </StackPanel>
+                        </Border>
+
+                        <!-- Exponent 指数位 -->
+                        <Border Grid.Column="2" CornerRadius="10"
+                                Background="{DynamicResource TintBgBrush}"
+                                BorderBrush="{DynamicResource AccentBrush}"
+                                BorderThickness="1"
+                                Padding="10,8">
+                            <StackPanel>
+                                <TextBlock x:Name="IeeeExpTitleText" Text="Exponent 指数 (8b)" FontSize="11" FontWeight="SemiBold"
+                                           Foreground="{DynamicResource TintTextBrush}"/>
+                                <TextBlock x:Name="IeeeExpBitsText" Text="00000000"
+                                           FontFamily="{DynamicResource MonoFont}" FontSize="13.5" FontWeight="Bold"
+                                           Foreground="{DynamicResource TextBrush}" Margin="0,4,0,2"
+                                           TextWrapping="Wrap"/>
+                                <TextBlock x:Name="IeeeExpMetaText" Text="原始 0 · 实际 0"
+                                           FontSize="11" Foreground="{DynamicResource MutedBrush}"
+                                           TextTrimming="CharacterEllipsis"/>
+                            </StackPanel>
+                        </Border>
+
+                        <!-- Mantissa 尾数位 -->
+                        <Border Grid.Column="4" CornerRadius="10"
+                                Background="{DynamicResource OkBgBrush}"
+                                BorderBrush="{DynamicResource OkBrush}"
+                                BorderThickness="1"
+                                Padding="10,8">
+                            <StackPanel>
+                                <TextBlock x:Name="IeeeManTitleText" Text="Mantissa 尾数 (23b)" FontSize="11" FontWeight="SemiBold"
+                                           Foreground="{DynamicResource OkTextBrush}"/>
+                                <TextBlock x:Name="IeeeManBitsText" Text="0000000 00000000 00000000"
+                                           FontFamily="{DynamicResource MonoFont}" FontSize="12.5" FontWeight="SemiBold"
+                                           Foreground="{DynamicResource TextBrush}" Margin="0,4,0,2"
+                                           TextWrapping="Wrap"/>
+                                <TextBlock x:Name="IeeeManMetaText" Text="HEX: 0x000000"
+                                           FontFamily="{DynamicResource MonoFont}" FontSize="11"
+                                           Foreground="{DynamicResource MutedBrush}"
+                                           TextTrimming="CharacterEllipsis"/>
+                            </StackPanel>
+                        </Border>
+                    </Grid>
+
+                    <!-- 公式总结行 -->
+                    <Border Style="{StaticResource SubCardBorder}" Padding="10,7" Margin="0,9,0,0">
+                        <TextBlock x:Name="IeeeFormulaText"
+                                   Text="输入 4 字节或 8 字节 HEX 查看 IEEE-754 浮点位分解"
+                                   FontFamily="{DynamicResource MonoFont}"
+                                   FontSize="12"
+                                   Foreground="{DynamicResource TextBrush}"
+                                   TextWrapping="Wrap"/>
+                    </Border>
+                </StackPanel>
+            </Border>
+
+        </StackPanel>
+    </ScrollViewer>
+</UserControl>

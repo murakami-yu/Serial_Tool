@@ -12,7 +12,7 @@ using Xunit;
 namespace SerialTool.Core.Tests;
 
 /// <summary>
-/// v1.7.4 全量 51 项外观令牌、6 分类精细调色、Alpha 不透明度保留、向后兼容持久化与实时画刷刷新回归测试。
+/// 全量 52 项外观令牌、6 分类精细调色、Alpha 不透明度保留、向后兼容持久化与实时画刷刷新回归测试。
 /// </summary>
 [Collection("ProcessExclusive")]
 public class AppearanceFullCustomizationTests
@@ -40,7 +40,7 @@ public class AppearanceFullCustomizationTests
         => WpfStaTestHost.PumpDispatcher(ms);
 
     [Fact]
-    public void PaletteCategories_HasSixTabsAnd51UniqueTokens_WithFullRoundTripAcrossAllSixPresets()
+    public void PaletteCategories_HasSixTabsAnd52UniqueTokens_WithFullRoundTripAcrossAllSixPresets()
     {
         RunOnSta(host =>
         {
@@ -51,11 +51,12 @@ public class AppearanceFullCustomizationTests
             {
                 var cats = Appearance.PaletteCategories;
                 Assert.Equal(new[] { "视图", "控件", "文字", "高亮", "数据", "终端" }, cats.Select(c => c.Label).ToArray());
-                Assert.Equal(new[] { 6, 14, 8, 8, 10, 5 }, cats.Select(c => c.Items.Length).ToArray());
+                Assert.Equal(new[] { 7, 14, 8, 8, 10, 5 }, cats.Select(c => c.Items.Length).ToArray());
 
                 var allTokens = cats.SelectMany(c => c.Items).ToArray();
-                Assert.Equal(51, allTokens.Length);
-                Assert.Equal(51, allTokens.Select(t => t.PropertyName).Distinct(StringComparer.Ordinal).Count());
+                Assert.Equal(52, allTokens.Length);
+                Assert.Equal(52, allTokens.Select(t => t.PropertyName).Distinct(StringComparer.Ordinal).Count());
+                Assert.Contains(allTokens, t => t.PropertyName == nameof(Appearance.ToolsBgHex));
                 Assert.All(allTokens, t => Assert.False(string.IsNullOrWhiteSpace(t.Label)));
 
                 foreach (var preset in Appearance.Presets)
@@ -196,11 +197,19 @@ public class AppearanceFullCustomizationTests
                 Assert.Equal(ap.TermTextHex, ap.TermCursorHex, ignoreCase: true);
                 Assert.Equal(ap.TxHex, ap.WaveRxHex, ignoreCase: true);
                 Assert.Equal(ap.WarnHex, ap.WaveTxHex, ignoreCase: true);
+                Assert.Equal(ap.TemplateBgHex, ap.ToolsBgHex, ignoreCase: true);
 
-                // 场景 B：新版 ui_settings.json 显式传入全部 12 项自定义色，必须完整保留
+                // 场景 A2：旧版 ui_settings.json 自定义了 TemplateBg 但缺省 ToolsBg，ToolsBgHex 应安全回落到 TemplateBgHex
+                ap.RestoreBatch("深色夜间", a =>
+                {
+                    a.TemplateBgHex = "#2A2B30";
+                });
+                Assert.Equal("#2A2B30", ap.ToolsBgHex, ignoreCase: true);
+
+                // 场景 B：新版 ui_settings.json 显式传入全部 12 项新令牌 + ToolsBg 自定义色，必须完整保留
                 ap.RestoreBatch(
                     "深色夜间",
-                    _ => { },
+                    a => { a.TemplateBgHex = "#2A2B30"; },
                     filterMatchBgHex: "#5512AA34",
                     filterMatchRowBgHex: "#2212AA34",
                     findMatchBgHex: "#44FF00AA",
@@ -212,7 +221,10 @@ public class AppearanceFullCustomizationTests
                     termCursorHex: "#00FFCC",
                     termTabStripBgHex: "#1E2A38",
                     waveRxHex: "#2288FF",
-                    waveTxHex: "#FF6600");
+                    waveTxHex: "#FF6600",
+                    toolsBgHex: "#1E2228");
+
+                Assert.Equal("#1E2228", ap.ToolsBgHex, ignoreCase: true);
 
                 foreach (var (propName, brushKey, customHex) in TwelveNewTokens)
                 {
@@ -233,18 +245,23 @@ public class AppearanceFullCustomizationTests
                     Assert.NotNull(pi);
                     pi!.SetValue(dto, customHex);
                 }
+                var toolsBgProp = uiSettingsType!.GetProperty("ToolsBg", BindingFlags.Public | BindingFlags.Instance);
+                Assert.NotNull(toolsBgProp);
+                toolsBgProp!.SetValue(dto, "#1E2228");
                 var json = JsonSerializer.Serialize(dto, uiSettingsType!);
                 var roundTripped = JsonSerializer.Deserialize(json, uiSettingsType!);
                 Assert.NotNull(roundTripped);
+                Assert.Equal("#1E2228", (string?)toolsBgProp.GetValue(roundTripped));
                 foreach (var (propName, _, customHex) in TwelveNewTokens)
                 {
                     var pi = uiSettingsType!.GetProperty(propName, BindingFlags.Public | BindingFlags.Instance)!;
                     Assert.Equal(customHex, (string?)pi.GetValue(roundTripped));
                 }
 
-                // 缺省旧 JSON 反序列化后 12 项字段均为 null
+                // 缺省旧 JSON 反序列化后 12 项新字段与 ToolsBg 均为 null
                 var legacyDto = JsonSerializer.Deserialize("{\"ActivePresetName\":\"iOS 浅色\",\"Accent\":\"#007AFF\"}", uiSettingsType!);
                 Assert.NotNull(legacyDto);
+                Assert.Null(toolsBgProp.GetValue(legacyDto));
                 foreach (var (propName, _, _) in TwelveNewTokens)
                 {
                     var pi = uiSettingsType!.GetProperty(propName, BindingFlags.Public | BindingFlags.Instance)!;

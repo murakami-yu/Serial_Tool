@@ -5,9 +5,9 @@ using CommunityToolkit.Mvvm.ComponentModel;
 
 namespace SerialTool.App.Services;
 
-/// <summary>外观设置单例：6 套主题预设 + 51 项全量实时可调配色令牌（支持透明通道 #AARRGGBB）+ 全局字体/字号（默认 iOS 浅色，13px）。
+/// <summary>外观设置单例：6 套主题预设 + 52 项全量实时可调配色令牌（支持透明通道 #AARRGGBB）+ 全局字体/字号（默认 iOS 浅色，13px）。
 /// 各窗口 DataContext 类型不同，通过静态单例 + Application.Resources 动态画刷整实例替换，
-/// 实现四窗（调试 / 终端 / 图表 / 模板）及全部弹窗 100% 实时级联换肤。</summary>
+/// 实现五视图（调试 / 终端 / 图表 / 模板 / 工具）及全部弹窗 100% 实时级联换肤。</summary>
 public sealed partial class Appearance : ObservableObject
 {
     public static Appearance Instance { get; } = new();
@@ -21,6 +21,7 @@ public sealed partial class Appearance : ObservableObject
     public const string DefaultTerminalBg = "#F2F2F7";
     public const string DefaultChartBg = "#F2F2F7";
     public const string DefaultTemplateBg = "#F2F2F7";
+    public const string DefaultToolsBg = "#F2F2F7";
     public const string DefaultTermContentBg = "#16161A";
 
     public const string DefaultPanel = "#FFFFFF";
@@ -84,6 +85,7 @@ public sealed partial class Appearance : ObservableObject
     [ObservableProperty] private string _terminalBgHex = DefaultTerminalBg;
     [ObservableProperty] private string _chartBgHex = DefaultChartBg;
     [ObservableProperty] private string _templateBgHex = DefaultTemplateBg;
+    [ObservableProperty] private string _toolsBgHex = DefaultToolsBg;
     [ObservableProperty] private string _termContentBgHex = DefaultTermContentBg;
 
     // ---------- 控件表面与边框 ----------
@@ -253,7 +255,7 @@ public sealed partial class Appearance : ObservableObject
         new(
             Name: "iOS 浅色",
             Badge: "推荐",
-            MainBg: DefaultMainBg, TerminalBg: DefaultTerminalBg, ChartBg: DefaultChartBg, TemplateBg: DefaultTemplateBg,
+            MainBg: DefaultMainBg, TerminalBg: DefaultTerminalBg, ChartBg: DefaultChartBg, TemplateBg: DefaultTemplateBg, ToolsBg: DefaultToolsBg,
             TermContentBg: DefaultTermContentBg, TermText: DefaultTermText, TermMuted: DefaultTermMuted,
             Panel: DefaultPanel, InputBg: DefaultInputBg, SelBg: DefaultSelBg, SubCard: DefaultSubCard,
             ButtonBg: DefaultButtonBg, Border: DefaultBorder, ControlBorder: DefaultControlBorder, Separator: DefaultSeparator,
@@ -267,7 +269,7 @@ public sealed partial class Appearance : ObservableObject
         new(
             Name: "iOS 深色",
             Badge: "新",
-            MainBg: "#111114", TerminalBg: "#111114", ChartBg: "#111114", TemplateBg: "#111114",
+            MainBg: "#111114", TerminalBg: "#111114", ChartBg: "#111114", TemplateBg: "#111114", ToolsBg: "#111114",
             TermContentBg: "#0E0E11", TermText: "#E2E5EC", TermMuted: "#8E8E93",
             Panel: "#1C1C1F", InputBg: "#252529", SelBg: "#252529", SubCard: "#242428",
             ButtonBg: "#2C2C30", Border: "#1CFFFFFF", ControlBorder: "#2EFFFFFF", Separator: "#14FFFFFF",
@@ -281,7 +283,7 @@ public sealed partial class Appearance : ObservableObject
         new(
             Name: "经典浅色",
             Badge: "",
-            MainBg: "#F4F4F4", TerminalBg: "#F4F4F4", ChartBg: "#F4F4F4", TemplateBg: "#F4F4F4",
+            MainBg: "#F4F4F4", TerminalBg: "#F4F4F4", ChartBg: "#F4F4F4", TemplateBg: "#F4F4F4", ToolsBg: "#F4F4F4",
             TermContentBg: "#1E1E1E", TermText: "#D4D4D4", TermMuted: "#8A8A8A",
             Panel: "#FFFFFF", InputBg: "#FFFFFF", SelBg: "#FFFFFF", SubCard: "#F7F7F7",
             ButtonBg: "#F0F0F0", Border: "#D4D4D4", ControlBorder: "#BCBCBC", Separator: "#E5E5E5",
@@ -295,7 +297,7 @@ public sealed partial class Appearance : ObservableObject
         new(
             Name: "深色夜间",
             Badge: "",
-            MainBg: "#232326", TerminalBg: "#232326", ChartBg: "#232326", TemplateBg: "#232326",
+            MainBg: "#232326", TerminalBg: "#232326", ChartBg: "#232326", TemplateBg: "#232326", ToolsBg: "#232326",
             TermContentBg: "#1E1E1E", TermText: "#DCDCDC", TermMuted: "#909098",
             Panel: "#2D2D30", InputBg: "#252529", SelBg: "#252529", SubCard: "#26262A",
             ButtonBg: "#3E3E42", Border: "#424248", ControlBorder: "#56565E", Separator: "#38383E",
@@ -309,7 +311,7 @@ public sealed partial class Appearance : ObservableObject
         new(
             Name: "护眼绿",
             Badge: "",
-            MainBg: "#E6F2E6", TerminalBg: "#E6F2E6", ChartBg: "#E6F2E6", TemplateBg: "#E6F2E6",
+            MainBg: "#E6F2E6", TerminalBg: "#E6F2E6", ChartBg: "#E6F2E6", TemplateBg: "#E6F2E6", ToolsBg: "#E6F2E6",
             TermContentBg: "#1E1E1E", TermText: "#D8E2D8", TermMuted: "#8CA08E",
             Panel: "#F4FBF4", InputBg: "#F8FDF8", SelBg: "#F8FDF8", SubCard: "#EBF6EB",
             ButtonBg: "#DCECDC", Border: "#B2D4B5", ControlBorder: "#8EBC93", Separator: "#D0E6D2",
@@ -323,7 +325,7 @@ public sealed partial class Appearance : ObservableObject
         new(
             Name: "高对比",
             Badge: "",
-            MainBg: "#000000", TerminalBg: "#000000", ChartBg: "#000000", TemplateBg: "#000000",
+            MainBg: "#000000", TerminalBg: "#000000", ChartBg: "#000000", TemplateBg: "#000000", ToolsBg: "#000000",
             TermContentBg: "#000000", TermText: "#FFFFFF", TermMuted: "#C8C8C8",
             Panel: "#0A0A0A", InputBg: "#000000", SelBg: "#000000", SubCard: "#121212",
             ButtonBg: "#1A1A1A", Border: "#FFFFFF", ControlBorder: "#FFFFFF", Separator: "#666666",
@@ -349,7 +351,7 @@ public sealed partial class Appearance : ObservableObject
         ("琥珀橙", "#FF9500"), ("翡翠绿", "#34C759"), ("墨黑", "#1C1C1E"), ("纯白", "#FFFFFF"),
     };
 
-    /// <summary>精细调色 6 分类 × 51 项全量令牌定义（视图 / 控件 / 文字 / 高亮 / 数据 / 终端，覆盖全应用所有可见元素，全量实时可调）。</summary>
+    /// <summary>精细调色 6 分类 × 52 项全量令牌定义（视图 / 控件 / 文字 / 高亮 / 数据 / 终端，覆盖全应用所有可见元素，全量实时可调）。</summary>
     public static PaletteCategory[] PaletteCategories { get; } =
     {
         new("win", "视图", new[]
@@ -358,6 +360,7 @@ public sealed partial class Appearance : ObservableObject
             new PaletteTokenItem(nameof(TerminalBgHex), "终端视图背景"),
             new PaletteTokenItem(nameof(ChartBgHex), "图表视图背景"),
             new PaletteTokenItem(nameof(TemplateBgHex), "模板视图背景"),
+            new PaletteTokenItem(nameof(ToolsBgHex), "工具视图背景"),
             new PaletteTokenItem(nameof(BarBgHex), "顶部 / 状态栏"),
             new PaletteTokenItem(nameof(PopBgHex), "弹层 / 菜单底"),
         }),
@@ -459,7 +462,8 @@ public sealed partial class Appearance : ObservableObject
         string? termCursorHex = null,
         string? termTabStripBgHex = null,
         string? waveRxHex = null,
-        string? waveTxHex = null)
+        string? waveTxHex = null,
+        string? toolsBgHex = null)
     {
         _batchUpdating = true;
         try
@@ -474,6 +478,8 @@ public sealed partial class Appearance : ObservableObject
                 }
             }
 
+            var preTemplateBg = TemplateBgHex;
+            var preToolsBg = ToolsBgHex;
             var preFilterMatchBg = FilterMatchBgHex;
             var preFilterMatchRowBg = FilterMatchRowBgHex;
             var preFindMatchBg = FindMatchBgHex;
@@ -528,6 +534,13 @@ public sealed partial class Appearance : ObservableObject
             if (TryParseColor(termTabStripBgHex, out _)) TermTabStripBgHex = termTabStripBgHex!;
             if (TryParseColor(waveRxHex, out _)) WaveRxHex = waveRxHex!;
             if (TryParseColor(waveTxHex, out _)) WaveTxHex = waveTxHex!;
+
+            // 旧版配置缺省 ToolsBg 时：显式改过 TemplateBg 则自动继承 TemplateBg，否则沿用基准预设默认色
+            if (TryParseColor(toolsBgHex, out _))
+                ToolsBgHex = toolsBgHex!;
+            else if (string.Equals(ToolsBgHex, preToolsBg, StringComparison.OrdinalIgnoreCase)
+                && !string.Equals(TemplateBgHex, preTemplateBg, StringComparison.OrdinalIgnoreCase))
+                ToolsBgHex = TemplateBgHex;
         }
         finally
         {
@@ -544,6 +557,7 @@ public sealed partial class Appearance : ObservableObject
         TerminalBgHex = p.TerminalBg;
         ChartBgHex = p.ChartBg;
         TemplateBgHex = p.TemplateBg;
+        ToolsBgHex = p.ToolsBg;
         TermContentBgHex = p.TermContentBg;
         TermTextHex = p.TermText;
         TermMutedHex = p.TermMuted;
@@ -667,6 +681,7 @@ public sealed partial class Appearance : ObservableObject
         nameof(TerminalBgHex) => TerminalBgHex,
         nameof(ChartBgHex) => ChartBgHex,
         nameof(TemplateBgHex) => TemplateBgHex,
+        nameof(ToolsBgHex) => ToolsBgHex,
         nameof(TermContentBgHex) => TermContentBgHex,
         nameof(PanelHex) => PanelHex,
         nameof(InputBgHex) => InputBgHex,
@@ -727,6 +742,7 @@ public sealed partial class Appearance : ObservableObject
             case nameof(TerminalBgHex): TerminalBgHex = hex; break;
             case nameof(ChartBgHex): ChartBgHex = hex; break;
             case nameof(TemplateBgHex): TemplateBgHex = hex; break;
+            case nameof(ToolsBgHex): ToolsBgHex = hex; break;
             case nameof(TermContentBgHex): TermContentBgHex = hex; break;
             case nameof(PanelHex): PanelHex = hex; break;
             case nameof(InputBgHex): InputBgHex = hex; break;
@@ -785,6 +801,7 @@ public sealed partial class Appearance : ObservableObject
         nameof(TerminalBgHex) => p.TerminalBg,
         nameof(ChartBgHex) => p.ChartBg,
         nameof(TemplateBgHex) => p.TemplateBg,
+        nameof(ToolsBgHex) => p.ToolsBg,
         nameof(TermContentBgHex) => p.TermContentBg,
         nameof(PanelHex) => p.Panel,
         nameof(InputBgHex) => p.InputBg,
@@ -835,14 +852,14 @@ public sealed partial class Appearance : ObservableObject
         _ => null,
     };
 
-    /// <summary>当前色值与某预设全 51 项令牌全等则返回该预设，否则返回 null（自定义）。</summary>
+    /// <summary>当前色值与某预设全 52 项令牌全等则返回该预设，否则返回 null（自定义）。</summary>
     public AppearancePreset? MatchPreset()
     {
         foreach (var p in Presets)
         {
             var d = ComputePresetDerivedTokens(p);
             if (Eq(MainBgHex, p.MainBg) && Eq(TerminalBgHex, p.TerminalBg) && Eq(ChartBgHex, p.ChartBg) &&
-                Eq(TemplateBgHex, p.TemplateBg) && Eq(TermContentBgHex, p.TermContentBg) &&
+                Eq(TemplateBgHex, p.TemplateBg) && Eq(ToolsBgHex, p.ToolsBg) && Eq(TermContentBgHex, p.TermContentBg) &&
                 Eq(PanelHex, p.Panel) && Eq(InputBgHex, p.InputBg) && Eq(SelBgHex, p.SelBg) &&
                 Eq(SubCardHex, p.SubCard) && Eq(ButtonBgHex, p.ButtonBg) && Eq(BorderHex, p.Border) &&
                 Eq(ControlBorderHex, p.ControlBorder) && Eq(SeparatorHex, p.Separator) &&
@@ -868,7 +885,7 @@ public sealed partial class Appearance : ObservableObject
         static bool Eq(string a, string b) => string.Equals(a, b, StringComparison.OrdinalIgnoreCase);
     }
 
-    /// <summary>将全部 51 项调色令牌及辅助派生画刷、字体资源整实例写入 Application.Resources，实时级联全部 DynamicResource。</summary>
+    /// <summary>将全部 52 项调色令牌及辅助派生画刷、字体资源整实例写入 Application.Resources，实时级联全部 DynamicResource。</summary>
     public void ApplyAllToApplication(Application app)
     {
         var res = app.Resources;
@@ -1504,7 +1521,7 @@ public sealed partial class Appearance : ObservableObject
 public sealed record AppearancePreset(
     string Name,
     string Badge,
-    string MainBg, string TerminalBg, string ChartBg, string TemplateBg,
+    string MainBg, string TerminalBg, string ChartBg, string TemplateBg, string ToolsBg,
     string TermContentBg, string TermText, string TermMuted,
     string Panel, string InputBg, string SelBg, string SubCard,
     string ButtonBg, string Border, string ControlBorder, string Separator,

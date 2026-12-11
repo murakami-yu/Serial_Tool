@@ -316,6 +316,7 @@ public partial class MainWindow : Window
     private TerminalViewPanel? _terminalPanel;
     private ChartViewPanel? _chartPanel;
     private TemplateViewPanel? _templatePanel;
+    private ToolsViewPanel? _toolsPanel;
 
     // 侧栏卡片纵向拖拽状态（实时挤动让位 + 虚线圆角落位槽 + 抬起浮卡 + 归位回弹）
     private readonly record struct DragCardMetrics(Border Card, double BaseTop, double ActualH, double SlotH);
@@ -596,6 +597,8 @@ public partial class MainWindow : Window
             // Closing 时 Win32 HWND 尚存活，Window.RestoreBounds 可读取最大化/最小化前的精确正常矩形
             if (DataContext is MainViewModel vmClosing)
                 PersistWindowGeometry(vmClosing);
+            if (ToolsSettings.IsInitialized)
+                ToolsSettings.Instance.Flush();
             ConfigStorage.FlushAllPending();
         };
 
@@ -632,9 +635,11 @@ public partial class MainWindow : Window
             (_terminalPanel as IDisposable)?.Dispose();
             (_chartPanel as IDisposable)?.Dispose();
             (_templatePanel as IDisposable)?.Dispose();
+            (_toolsPanel as IDisposable)?.Dispose();
             _terminalPanel = null;
             _chartPanel = null;
             _templatePanel = null;
+            _toolsPanel = null;
 
             if (DataContext is MainViewModel vm)
             {
@@ -646,6 +651,8 @@ public partial class MainWindow : Window
                 vm.Dispose();
             }
 
+            if (ToolsSettings.IsInitialized)
+                ToolsSettings.Instance.Flush();
             ConfigStorage.FlushAllPending();
             AppLog.Flush();
         };
@@ -729,6 +736,7 @@ public partial class MainWindow : Window
             AppWindowKind.Terminal => "终端",
             AppWindowKind.Chart => "图表",
             AppWindowKind.Template => "模板",
+            AppWindowKind.Tools => "工具",
             _ => "调试",
         };
 
@@ -1080,7 +1088,16 @@ public partial class MainWindow : Window
             PersistWindowGeometry(vm);
     }
 
-    // ==================== 单窗四视图原地切换（零新窗口） ====================
+    // ==================== 单窗五视图原地切换（零新窗口） ====================
+
+    private static readonly AppWindowKind[] AllViewKinds =
+    {
+        AppWindowKind.Debug,
+        AppWindowKind.Terminal,
+        AppWindowKind.Chart,
+        AppWindowKind.Template,
+        AppWindowKind.Tools,
+    };
 
     private AppWindowKind? _displayedView;
     private int _viewAnimVersion;
@@ -1090,6 +1107,7 @@ public partial class MainWindow : Window
         AppWindowKind.Terminal => (TerminalViewWrap, TerminalViewTranslate),
         AppWindowKind.Chart => (ChartViewWrap, ChartViewTranslate),
         AppWindowKind.Template => (TemplateViewWrap, TemplateViewTranslate),
+        AppWindowKind.Tools => (ToolsViewWrap, ToolsViewTranslate),
         _ => (DebugViewHost, DebugViewTranslate),
     };
 
@@ -1099,6 +1117,7 @@ public partial class MainWindow : Window
         AppWindowKind.Terminal => 1,
         AppWindowKind.Chart => 2,
         AppWindowKind.Template => 3,
+        AppWindowKind.Tools => 4,
         _ => 0,
     };
 
@@ -1156,6 +1175,12 @@ public partial class MainWindow : Window
                 TemplateViewHost.Content = _templatePanel;
                 newlyCreated = true;
                 break;
+
+            case AppWindowKind.Tools when _toolsPanel is null:
+                _toolsPanel = new ToolsViewPanel();
+                ToolsViewHost.Content = _toolsPanel;
+                newlyCreated = true;
+                break;
         }
     }
 
@@ -1210,7 +1235,7 @@ public partial class MainWindow : Window
         if (!canAnimate)
         {
             _isAnimatingView = false;
-            foreach (var kind in new[] { AppWindowKind.Debug, AppWindowKind.Terminal, AppWindowKind.Chart, AppWindowKind.Template })
+            foreach (var kind in AllViewKinds)
             {
                 var (h, tr) = GetViewSlot(kind);
                 ClearViewAnimation(h, tr);
@@ -1230,7 +1255,7 @@ public partial class MainWindow : Window
             var outTravel = travel * 0.65;
 
             // 先收起既非旧视图也非新视图的残留层，防止连点多页签叠层
-            foreach (var kind in new[] { AppWindowKind.Debug, AppWindowKind.Terminal, AppWindowKind.Chart, AppWindowKind.Template })
+            foreach (var kind in AllViewKinds)
             {
                 if (kind == view || kind == prevKind) continue;
                 var (h, tr) = GetViewSlot(kind);
@@ -1334,7 +1359,8 @@ public partial class MainWindow : Window
         if (e.PropertyName is nameof(Appearance.MainBgHex)
             or nameof(Appearance.TerminalBgHex)
             or nameof(Appearance.ChartBgHex)
-            or nameof(Appearance.TemplateBgHex))
+            or nameof(Appearance.TemplateBgHex)
+            or nameof(Appearance.ToolsBgHex))
         {
             Dispatcher.InvokeAsync(() => ApplyActiveViewBackground(WindowCoordinator.Instance.ActiveView));
         }
@@ -1417,6 +1443,7 @@ public partial class MainWindow : Window
             AppWindowKind.Terminal => ap.TerminalBgHex,
             AppWindowKind.Chart => ap.ChartBgHex,
             AppWindowKind.Template => ap.TemplateBgHex,
+            AppWindowKind.Tools => ap.ToolsBgHex,
             _ => ap.MainBgHex,
         };
         var brush = new SolidColorBrush(Appearance.ParseColorOrDefault(hex, Colors.WhiteSmoke));
@@ -6096,7 +6123,7 @@ public partial class MainWindow : Window
         if (SupportStudio.IsOpen && SupportStudio.IsKeyboardFocusWithin)
             return;
 
-        // Alt + 1~4：全应用快速切换四视图（调试 / 终端 / 图表 / 模板）
+        // Alt + 1~5：全应用快速切换五视图（调试 / 终端 / 图表 / 模板 / 工具）
         if (mods == ModifierKeys.Alt)
         {
             AppWindowKind? navTarget = key switch
@@ -6105,6 +6132,7 @@ public partial class MainWindow : Window
                 Key.D2 or Key.NumPad2 => AppWindowKind.Terminal,
                 Key.D3 or Key.NumPad3 => AppWindowKind.Chart,
                 Key.D4 or Key.NumPad4 => AppWindowKind.Template,
+                Key.D5 or Key.NumPad5 => AppWindowKind.Tools,
                 _ => null,
             };
             if (navTarget is { } target)

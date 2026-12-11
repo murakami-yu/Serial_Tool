@@ -1,0 +1,429 @@
+<UserControl x:Class="SerialTool.App.Views.Tools.ChecksumToolPanel"
+             xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:ctl="clr-namespace:SerialTool.App.Controls"
+             FontFamily="{DynamicResource UiFontFamily}"
+             FontSize="{DynamicResource UiFontSize}"
+             UseLayoutRounding="True"
+             SnapsToDevicePixels="True">
+
+    <UserControl.Resources>
+        <Style x:Key="CardTitleStyle" TargetType="TextBlock">
+            <Setter Property="FontWeight" Value="Bold"/>
+            <Setter Property="Foreground" Value="{DynamicResource TextBrush}"/>
+            <Setter Property="VerticalAlignment" Value="Center"/>
+        </Style>
+
+        <Style x:Key="FieldLabelStyle" TargetType="TextBlock">
+            <Setter Property="FontSize" Value="11.5"/>
+            <Setter Property="Foreground" Value="{DynamicResource MutedBrush}"/>
+            <Setter Property="Margin" Value="2,0,0,4"/>
+        </Style>
+
+        <Style x:Key="TableHeaderLabel" TargetType="TextBlock">
+            <Setter Property="FontSize" Value="11.5"/>
+            <Setter Property="FontWeight" Value="SemiBold"/>
+            <Setter Property="Foreground" Value="{DynamicResource MutedBrush}"/>
+            <Setter Property="VerticalAlignment" Value="Center"/>
+        </Style>
+    </UserControl.Resources>
+
+    <ScrollViewer VerticalScrollBarVisibility="Auto"
+                  HorizontalScrollBarVisibility="Disabled"
+                  Focusable="False"
+                  Padding="0,0,2,0">
+        <StackPanel>
+
+            <!-- 卡片 1：待校验数据输入 -->
+            <Border Style="{StaticResource CardBorder}" Padding="14,12,14,14" Margin="0,0,0,10">
+                <StackPanel>
+                    <Grid Margin="0,0,0,8">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="Auto"/>
+                            <ColumnDefinition Width="*"/>
+                        </Grid.ColumnDefinitions>
+
+                        <StackPanel Grid.Column="0" Orientation="Horizontal" VerticalAlignment="Center" Margin="0,0,10,0">
+                            <ctl:LineIcon Data="{DynamicResource IcoToolChecksum}" Size="15" StrokeThickness="1.55"
+                                          Foreground="{DynamicResource TintTextBrush}" Margin="0,0,7,0"/>
+                            <TextBlock Text="待校验数据" Style="{StaticResource CardTitleStyle}"/>
+                            <Border Style="{StaticResource PillBadge}" Margin="8,0,0,0">
+                                <TextBlock x:Name="ByteCountText" Text="0 字节"
+                                           FontFamily="{DynamicResource MonoFont}" FontSize="11"
+                                           Foreground="{DynamicResource MutedBrush}"/>
+                            </Border>
+                        </StackPanel>
+
+                        <WrapPanel Grid.Column="1" Orientation="Horizontal" HorizontalAlignment="Right" VerticalAlignment="Center">
+                            <ctl:SegmentedControl x:Name="InputModeSeg"
+                                                  Compact="True"
+                                                  UniformWidth="False"
+                                                  ItemPadding="10,0"
+                                                  Margin="0,2,6,2"
+                                                  SelectionChanged="InputModeSeg_SelectionChanged"/>
+                            <ctl:SegmentedControl x:Name="CharsetSeg"
+                                                  Compact="True"
+                                                  UniformWidth="False"
+                                                  ItemPadding="9,0"
+                                                  Margin="0,2,6,2"
+                                                  Visibility="Collapsed"
+                                                  SelectionChanged="CharsetSeg_SelectionChanged"/>
+                            <Button Style="{StaticResource AgySubtleButton}"
+                                    Height="27" Margin="0,2,6,2"
+                                    ToolTip="填入标准 CRC 测试向量 123456789（文本模式）"
+                                    Click="OnFillVector123456789">
+                                <TextBlock Text="123456789" FontFamily="{DynamicResource MonoFont}" FontSize="11.5"/>
+                            </Button>
+                            <Button Style="{StaticResource AgySubtleButton}"
+                                    Height="27" Margin="0,2,6,2"
+                                    ToolTip="填入 Modbus RTU 读保持寄存器请求 01 03 00 00 00 0A（HEX 模式）"
+                                    Click="OnFillModbusSample">
+                                <TextBlock Text="Modbus 示例" FontSize="12"/>
+                            </Button>
+                            <Button Style="{StaticResource AgySubtleButton}"
+                                    Height="27" Margin="0,2,0,2"
+                                    ToolTip="清空输入内容"
+                                    Click="OnClearInput">
+                                <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                    <ctl:LineIcon Data="{StaticResource IcoEraser}" Size="12"
+                                                  Foreground="{DynamicResource MutedBrush}" Margin="0,0,4,0"/>
+                                    <TextBlock Text="清空" FontSize="12"/>
+                                </StackPanel>
+                            </Button>
+                        </WrapPanel>
+                    </Grid>
+
+                    <TextBox x:Name="DataInput"
+                             Style="{StaticResource LeftTextBox}"
+                             FontFamily="{DynamicResource MonoFont}"
+                             AcceptsReturn="True"
+                             TextWrapping="Wrap"
+                             VerticalContentAlignment="Top"
+                             VerticalScrollBarVisibility="Auto"
+                             Padding="10,8"
+                             MinHeight="76"
+                             MaxHeight="168"
+                             ctl:UiProps.Placeholder="粘贴 HEX 字节流（兼容 0x / 逗号 / C 数组），或切换至文本模式计算校验值..."
+                             TextChanged="DataInput_TextChanged"/>
+
+                    <Border x:Name="InputErrorBanner"
+                            Visibility="Collapsed"
+                            CornerRadius="8"
+                            Background="{DynamicResource DangerBgBrush}"
+                            BorderBrush="{DynamicResource DangerBrush}"
+                            BorderThickness="0.75"
+                            Padding="10,6"
+                            Margin="0,8,0,0">
+                        <Grid>
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="Auto"/>
+                                <ColumnDefinition Width="*"/>
+                            </Grid.ColumnDefinitions>
+                            <ctl:LineIcon Grid.Column="0" Data="{StaticResource IcoWarn}" Size="14"
+                                          Foreground="{DynamicResource DangerBrush}" Margin="0,1,7,0" VerticalAlignment="Top"/>
+                            <TextBlock x:Name="InputErrorText" Grid.Column="1"
+                                       FontSize="12" TextWrapping="Wrap"
+                                       Foreground="{DynamicResource DangerBrush}"/>
+                        </Grid>
+                    </Border>
+                </StackPanel>
+            </Border>
+
+            <!-- 卡片 2：全部常用校验与 CRC 预设实时结果表 -->
+            <Border Style="{StaticResource CardBorder}" Padding="14,12,14,14" Margin="0,0,0,10">
+                <StackPanel>
+                    <Grid Margin="0,0,0,9">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="Auto"/>
+                            <ColumnDefinition Width="*"/>
+                        </Grid.ColumnDefinitions>
+                        <StackPanel Grid.Column="0" Orientation="Horizontal" VerticalAlignment="Center">
+                            <ctl:LineIcon Data="{StaticResource IcoCheck}" Size="14.5" StrokeThickness="1.75"
+                                          Foreground="{DynamicResource MutedBrush}" Margin="0,0,7,0"/>
+                            <TextBlock Text="常用校验与 CRC 预设" Style="{StaticResource CardTitleStyle}"/>
+                        </StackPanel>
+                        <TextBlock Grid.Column="1"
+                                   Text="点击右侧图标一键复制大端 / 小端 / 默认序完整帧"
+                                   HorizontalAlignment="Right"
+                                   VerticalAlignment="Center"
+                                   FontSize="11.5"
+                                   Foreground="{DynamicResource MutedBrush}"
+                                   TextTrimming="CharacterEllipsis"
+                                   Margin="10,0,0,0"/>
+                    </Grid>
+
+                    <Border CornerRadius="10"
+                            Background="{DynamicResource SubCardBrush}"
+                            BorderBrush="{DynamicResource SeparatorBrush}"
+                            BorderThickness="1"
+                            ClipToBounds="True">
+                        <StackPanel>
+                            <!-- 表头 -->
+                            <Border Background="{DynamicResource FillBrush}"
+                                    BorderBrush="{DynamicResource SeparatorBrush}"
+                                    BorderThickness="0,0,0,1"
+                                    Padding="10,7">
+                                <Grid>
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="1.25*" MinWidth="136"/>
+                                        <ColumnDefinition Width="0.85*" MinWidth="88"/>
+                                        <ColumnDefinition Width="1.0*" MinWidth="98"/>
+                                        <ColumnDefinition Width="1.0*" MinWidth="98"/>
+                                        <ColumnDefinition Width="1.45*" MinWidth="128"/>
+                                    </Grid.ColumnDefinitions>
+                                    <TextBlock Grid.Column="0" Text="算法名称" Style="{StaticResource TableHeaderLabel}"/>
+                                    <TextBlock Grid.Column="1" Text="校验值" Style="{StaticResource TableHeaderLabel}" Margin="6,0,0,0"/>
+                                    <TextBlock Grid.Column="2" Text="大端 (BE)" Style="{StaticResource TableHeaderLabel}" Margin="6,0,0,0"/>
+                                    <TextBlock Grid.Column="3" Text="小端 (LE)" Style="{StaticResource TableHeaderLabel}" Margin="6,0,0,0"/>
+                                    <TextBlock Grid.Column="4" Text="完整帧 (默认序)" Style="{StaticResource TableHeaderLabel}" Margin="6,0,0,0"/>
+                                </Grid>
+                            </Border>
+
+                            <!-- 动态结果行宿主 -->
+                            <StackPanel x:Name="PresetRowsHost" Background="{DynamicResource PanelBrush}"/>
+                        </StackPanel>
+                    </Border>
+                </StackPanel>
+            </Border>
+
+            <!-- 卡片 3：可折叠自定义 CRC（Rocksoft 参数模型） -->
+            <Border Style="{StaticResource CardBorder}" Padding="14,12,14,14" Margin="0,0,0,4">
+                <StackPanel>
+                    <Grid>
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*"/>
+                            <ColumnDefinition Width="Auto"/>
+                        </Grid.ColumnDefinitions>
+                        <StackPanel Grid.Column="0" Orientation="Horizontal" VerticalAlignment="Center" Margin="0,0,8,0">
+                            <ctl:LineIcon Data="{StaticResource IcoSliders}" Size="14.5" StrokeThickness="1.55"
+                                          Foreground="{DynamicResource MutedBrush}" Margin="0,0,7,0"/>
+                            <TextBlock Text="自定义 CRC（Rocksoft 参数模型）" Style="{StaticResource CardTitleStyle}"
+                                       TextTrimming="CharacterEllipsis"/>
+                        </StackPanel>
+                        <CheckBox x:Name="CustomExpandSwitch"
+                                  Grid.Column="1"
+                                  Style="{StaticResource ToggleSwitchStyle}"
+                                  Content="展开配置"
+                                  Checked="CustomExpandSwitch_Changed"
+                                  Unchecked="CustomExpandSwitch_Changed"/>
+                    </Grid>
+
+                    <StackPanel x:Name="CustomCrcBody" Visibility="Collapsed" Margin="0,12,0,0">
+                        <!-- 第 1 行：快速填充预设 + 位宽 -->
+                        <Grid Margin="0,0,0,10">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*"/>
+                                <ColumnDefinition Width="10"/>
+                                <ColumnDefinition Width="Auto"/>
+                            </Grid.ColumnDefinitions>
+
+                            <StackPanel Grid.Column="0">
+                                <TextBlock Text="从 CRC 预设快速填充参数" Style="{StaticResource FieldLabelStyle}"/>
+                                <ComboBox x:Name="CustomPresetCombo"
+                                          Height="30"
+                                          ctl:UiProps.AlignLeft="True"
+                                          SelectionChanged="CustomPresetCombo_SelectionChanged"/>
+                            </StackPanel>
+
+                            <StackPanel Grid.Column="2">
+                                <TextBlock Text="CRC 位宽" Style="{StaticResource FieldLabelStyle}"/>
+                                <ctl:SegmentedControl x:Name="CustomWidthSeg"
+                                                      Compact="True"
+                                                      UniformWidth="True"
+                                                      ItemMinWidth="54"
+                                                      ItemPadding="8,0"
+                                                      SelectionChanged="CustomWidthSeg_SelectionChanged"/>
+                            </StackPanel>
+                        </Grid>
+
+                        <!-- 第 2 行：Poly / Init / XorOut -->
+                        <Grid Margin="0,0,0,10">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*"/>
+                                <ColumnDefinition Width="10"/>
+                                <ColumnDefinition Width="*"/>
+                                <ColumnDefinition Width="10"/>
+                                <ColumnDefinition Width="*"/>
+                            </Grid.ColumnDefinitions>
+
+                            <StackPanel Grid.Column="0">
+                                <TextBlock Text="多项式 Poly (HEX)" Style="{StaticResource FieldLabelStyle}"/>
+                                <TextBox x:Name="PolyInput" Style="{StaticResource Mono}" Height="30"
+                                         ctl:UiProps.Placeholder="如 8005"
+                                         TextChanged="CustomParam_Changed"/>
+                            </StackPanel>
+
+                            <StackPanel Grid.Column="2">
+                                <TextBlock Text="初始值 Init (HEX)" Style="{StaticResource FieldLabelStyle}"/>
+                                <TextBox x:Name="InitInput" Style="{StaticResource Mono}" Height="30"
+                                         ctl:UiProps.Placeholder="如 FFFF"
+                                         TextChanged="CustomParam_Changed"/>
+                            </StackPanel>
+
+                            <StackPanel Grid.Column="4">
+                                <TextBlock Text="结果异或 XorOut (HEX)" Style="{StaticResource FieldLabelStyle}"/>
+                                <TextBox x:Name="XorOutInput" Style="{StaticResource Mono}" Height="30"
+                                         ctl:UiProps.Placeholder="如 0000"
+                                         TextChanged="CustomParam_Changed"/>
+                            </StackPanel>
+                        </Grid>
+
+                        <!-- 第 3 行：RefIn / RefOut 开关 -->
+                        <WrapPanel Orientation="Horizontal" Margin="0,0,0,10">
+                            <CheckBox x:Name="RefInSwitch"
+                                      Style="{StaticResource ToggleSwitchXsStyle}"
+                                      Content="输入反转 (RefIn)"
+                                      Margin="0,0,18,0"
+                                      Checked="CustomRefSwitch_Changed"
+                                      Unchecked="CustomRefSwitch_Changed"/>
+                            <CheckBox x:Name="RefOutSwitch"
+                                      Style="{StaticResource ToggleSwitchXsStyle}"
+                                      Content="输出反转 (RefOut)"
+                                      Checked="CustomRefSwitch_Changed"
+                                      Unchecked="CustomRefSwitch_Changed"/>
+                        </WrapPanel>
+
+                        <!-- 参数错误横幅 -->
+                        <Border x:Name="CustomErrorBanner"
+                                Visibility="Collapsed"
+                                CornerRadius="8"
+                                Background="{DynamicResource DangerBgBrush}"
+                                BorderBrush="{DynamicResource DangerBrush}"
+                                BorderThickness="0.75"
+                                Padding="10,6"
+                                Margin="0,0,0,10">
+                            <TextBlock x:Name="CustomErrorText" FontSize="12" TextWrapping="Wrap"
+                                       Foreground="{DynamicResource DangerBrush}"/>
+                        </Border>
+
+                        <!-- 自定义 CRC 实时输出结果 -->
+                        <Border Style="{StaticResource SubCardBorder}" Padding="12,10">
+                            <Grid>
+                                <Grid.RowDefinitions>
+                                    <RowDefinition Height="Auto"/>
+                                    <RowDefinition Height="8"/>
+                                    <RowDefinition Height="Auto"/>
+                                    <RowDefinition Height="8"/>
+                                    <RowDefinition Height="Auto"/>
+                                </Grid.RowDefinitions>
+
+                                <!-- Row 0: Value + BE + LE -->
+                                <Grid Grid.Row="0">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="*"/>
+                                        <ColumnDefinition Width="10"/>
+                                        <ColumnDefinition Width="*"/>
+                                        <ColumnDefinition Width="10"/>
+                                        <ColumnDefinition Width="*"/>
+                                    </Grid.ColumnDefinitions>
+
+                                    <Border Grid.Column="0" CornerRadius="8" Background="{DynamicResource PanelBrush}"
+                                            BorderBrush="{DynamicResource SeparatorBrush}" BorderThickness="1" Padding="9,6">
+                                        <Grid>
+                                            <Grid.ColumnDefinitions>
+                                                <ColumnDefinition Width="*"/>
+                                                <ColumnDefinition Width="Auto"/>
+                                            </Grid.ColumnDefinitions>
+                                            <StackPanel Grid.Column="0">
+                                                <TextBlock Text="校验值" FontSize="11" Foreground="{DynamicResource MutedBrush}"/>
+                                                <TextBlock x:Name="CustomValText" Text="—" FontFamily="{DynamicResource MonoFont}"
+                                                           FontWeight="SemiBold" Foreground="{DynamicResource TintTextBrush}" Margin="0,2,0,0"/>
+                                            </StackPanel>
+                                            <Button Grid.Column="1" Style="{StaticResource BorderlessIconButton}"
+                                                    Width="24" Height="24"
+                                                    ctl:UiProps.IconData="{StaticResource IcoCopy}" ctl:UiProps.IconSize="12.5"
+                                                    ToolTip="复制校验值" Tag="val" Click="OnCopyCustomResult"/>
+                                        </Grid>
+                                    </Border>
+
+                                    <Border Grid.Column="2" CornerRadius="8" Background="{DynamicResource PanelBrush}"
+                                            BorderBrush="{DynamicResource SeparatorBrush}" BorderThickness="1" Padding="9,6">
+                                        <Grid>
+                                            <Grid.ColumnDefinitions>
+                                                <ColumnDefinition Width="*"/>
+                                                <ColumnDefinition Width="Auto"/>
+                                            </Grid.ColumnDefinitions>
+                                            <StackPanel Grid.Column="0">
+                                                <TextBlock Text="大端字节序 (BE)" FontSize="11" Foreground="{DynamicResource MutedBrush}"/>
+                                                <TextBlock x:Name="CustomBeText" Text="—" FontFamily="{DynamicResource MonoFont}"
+                                                           Foreground="{DynamicResource TextBrush}" Margin="0,2,0,0"/>
+                                            </StackPanel>
+                                            <Button Grid.Column="1" Style="{StaticResource BorderlessIconButton}"
+                                                    Width="24" Height="24"
+                                                    ctl:UiProps.IconData="{StaticResource IcoCopy}" ctl:UiProps.IconSize="12.5"
+                                                    ToolTip="复制大端字节序" Tag="be" Click="OnCopyCustomResult"/>
+                                        </Grid>
+                                    </Border>
+
+                                    <Border Grid.Column="4" CornerRadius="8" Background="{DynamicResource PanelBrush}"
+                                            BorderBrush="{DynamicResource SeparatorBrush}" BorderThickness="1" Padding="9,6">
+                                        <Grid>
+                                            <Grid.ColumnDefinitions>
+                                                <ColumnDefinition Width="*"/>
+                                                <ColumnDefinition Width="Auto"/>
+                                            </Grid.ColumnDefinitions>
+                                            <StackPanel Grid.Column="0">
+                                                <TextBlock Text="小端字节序 (LE)" FontSize="11" Foreground="{DynamicResource MutedBrush}"/>
+                                                <TextBlock x:Name="CustomLeText" Text="—" FontFamily="{DynamicResource MonoFont}"
+                                                           Foreground="{DynamicResource TextBrush}" Margin="0,2,0,0"/>
+                                            </StackPanel>
+                                            <Button Grid.Column="1" Style="{StaticResource BorderlessIconButton}"
+                                                    Width="24" Height="24"
+                                                    ctl:UiProps.IconData="{StaticResource IcoCopy}" ctl:UiProps.IconSize="12.5"
+                                                    ToolTip="复制小端字节序" Tag="le" Click="OnCopyCustomResult"/>
+                                        </Grid>
+                                    </Border>
+                                </Grid>
+
+                                <!-- Row 2: 完整帧 BE -->
+                                <Border Grid.Row="2" CornerRadius="8" Background="{DynamicResource PanelBrush}"
+                                        BorderBrush="{DynamicResource SeparatorBrush}" BorderThickness="1" Padding="9,6">
+                                    <Grid>
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="96"/>
+                                            <ColumnDefinition Width="*"/>
+                                            <ColumnDefinition Width="Auto"/>
+                                        </Grid.ColumnDefinitions>
+                                        <TextBlock Grid.Column="0" Text="完整帧 (BE)" FontSize="11.5"
+                                                   Foreground="{DynamicResource MutedBrush}" VerticalAlignment="Center"/>
+                                        <TextBlock x:Name="CustomFrameBeText" Grid.Column="1" Text="—"
+                                                   FontFamily="{DynamicResource MonoFont}" FontSize="12"
+                                                   Foreground="{DynamicResource TextBrush}"
+                                                   TextTrimming="CharacterEllipsis" VerticalAlignment="Center"/>
+                                        <Button Grid.Column="2" Style="{StaticResource BorderlessIconButton}"
+                                                Width="24" Height="24" Margin="6,0,0,0"
+                                                ctl:UiProps.IconData="{StaticResource IcoCopy}" ctl:UiProps.IconSize="12.5"
+                                                ToolTip="复制大端拼接完整帧" Tag="frameBe" Click="OnCopyCustomResult"/>
+                                    </Grid>
+                                </Border>
+
+                                <!-- Row 4: 完整帧 LE -->
+                                <Border Grid.Row="4" CornerRadius="8" Background="{DynamicResource PanelBrush}"
+                                        BorderBrush="{DynamicResource SeparatorBrush}" BorderThickness="1" Padding="9,6">
+                                    <Grid>
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="96"/>
+                                            <ColumnDefinition Width="*"/>
+                                            <ColumnDefinition Width="Auto"/>
+                                        </Grid.ColumnDefinitions>
+                                        <TextBlock Grid.Column="0" Text="完整帧 (LE)" FontSize="11.5"
+                                                   Foreground="{DynamicResource MutedBrush}" VerticalAlignment="Center"/>
+                                        <TextBlock x:Name="CustomFrameLeText" Grid.Column="1" Text="—"
+                                                   FontFamily="{DynamicResource MonoFont}" FontSize="12"
+                                                   Foreground="{DynamicResource TextBrush}"
+                                                   TextTrimming="CharacterEllipsis" VerticalAlignment="Center"/>
+                                        <Button Grid.Column="2" Style="{StaticResource BorderlessIconButton}"
+                                                Width="24" Height="24" Margin="6,0,0,0"
+                                                ctl:UiProps.IconData="{StaticResource IcoCopy}" ctl:UiProps.IconSize="12.5"
+                                                ToolTip="复制小端拼接完整帧" Tag="frameLe" Click="OnCopyCustomResult"/>
+                                    </Grid>
+                                </Border>
+                            </Grid>
+                        </Border>
+                    </StackPanel>
+                </StackPanel>
+            </Border>
+
+        </StackPanel>
+    </ScrollViewer>
+</UserControl>

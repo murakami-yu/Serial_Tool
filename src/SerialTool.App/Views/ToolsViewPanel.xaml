@@ -1,0 +1,120 @@
+<UserControl x:Class="SerialTool.App.Views.ToolsViewPanel"
+             xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:ctl="clr-namespace:SerialTool.App.Controls"
+             xmlns:s="clr-namespace:SerialTool.App.Services"
+             FontFamily="{DynamicResource UiFontFamily}"
+             FontSize="{DynamicResource UiFontSize}"
+             UseLayoutRounding="True"
+             SnapsToDevicePixels="True"
+             SizeChanged="ToolsPanel_SizeChanged">
+
+    <Grid Background="{Binding Source={x:Static s:Appearance.Instance}, Path=ToolsBgHex, Converter={StaticResource HexToBrush}}">
+        <!-- 主体：左 224px（窄窗 <960px 自适应 184px）工具导航卡片 + 右侧当前工具工作区 -->
+        <Grid Margin="8">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition x:Name="NavColDef" Width="224"/>
+                <ColumnDefinition Width="8"/>
+                <ColumnDefinition Width="*"/>
+            </Grid.ColumnDefinitions>
+
+            <!-- 左侧：嵌入式工具箱导航卡片 -->
+            <Border Grid.Column="0" Style="{StaticResource CardBorder}" Padding="0">
+                <Grid>
+                    <Grid.RowDefinitions>
+                        <RowDefinition Height="Auto"/>
+                        <RowDefinition Height="*"/>
+                    </Grid.RowDefinitions>
+
+                    <!-- 卡片标题头 -->
+                    <Border Grid.Row="0" Padding="12,10,10,10"
+                            BorderBrush="{DynamicResource SeparatorBrush}"
+                            BorderThickness="0,0,0,1">
+                        <Grid>
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*"/>
+                                <ColumnDefinition Width="Auto"/>
+                            </Grid.ColumnDefinitions>
+                            <StackPanel Grid.Column="0" Orientation="Horizontal" VerticalAlignment="Center">
+                                <ctl:LineIcon x:Name="NavHeaderIcon"
+                                              Data="{DynamicResource IcoTools}"
+                                              Size="15.5"
+                                              StrokeThickness="1.55"
+                                              Foreground="{DynamicResource TintTextBrush}"
+                                              Margin="0,0,7,0"/>
+                                <TextBlock Text="工具箱"
+                                           FontWeight="Bold"
+                                           VerticalAlignment="Center"
+                                           Foreground="{DynamicResource TextBrush}"
+                                           TextTrimming="CharacterEllipsis"/>
+                            </StackPanel>
+                            <Border Grid.Column="1" Style="{StaticResource PillBadge}" Margin="6,0,0,0">
+                                <TextBlock Text="离线"
+                                           FontSize="10.5"
+                                           Foreground="{DynamicResource MutedBrush}"/>
+                            </Border>
+                        </Grid>
+                    </Border>
+
+                    <!-- 7 项工具导航卡 -->
+                    <ScrollViewer Grid.Row="1"
+                                  VerticalScrollBarVisibility="Auto"
+                                  HorizontalScrollBarVisibility="Disabled"
+                                  Focusable="False"
+                                  Padding="7,7,7,8">
+                        <StackPanel x:Name="NavListHost"/>
+                    </ScrollViewer>
+                </Grid>
+            </Border>
+
+            <!-- 右侧：当前选中工具工作区（由各子面板自行管理滚动与固定子标签顶栏） -->
+            <Grid Grid.Column="2">
+                <ContentControl x:Name="ActiveToolHost"
+                                Focusable="False"
+                                IsTabStop="False"
+                                HorizontalContentAlignment="Stretch"
+                                VerticalContentAlignment="Stretch"/>
+
+                <!-- 右下角统一浮层「已复制」轻提示胶囊 -->
+                <Grid x:Name="ToastHost"
+                      Panel.ZIndex="100"
+                      HorizontalAlignment="Right"
+                      VerticalAlignment="Bottom"
+                      Margin="0,0,14,14"
+                      IsHitTestVisible="False"
+                      Opacity="0"
+                      Visibility="Collapsed">
+                    <Grid.RenderTransform>
+                        <TranslateTransform x:Name="ToastTranslate" Y="8"/>
+                    </Grid.RenderTransform>
+                    <Border CornerRadius="16"
+                            Background="{DynamicResource PopBgBrush}"
+                            Effect="{DynamicResource PopupShadow14}"
+                            IsHitTestVisible="False"/>
+                    <Border CornerRadius="16"
+                            Background="{DynamicResource PopBgBrush}"
+                            BorderBrush="{DynamicResource BorderBrush}"
+                            BorderThickness="1"
+                            Padding="12,7"
+                            SnapsToDevicePixels="True">
+                        <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                            <ctl:LineIcon Data="{StaticResource IcoCheckCircle}"
+                                          Size="14.5"
+                                          StrokeThickness="1.75"
+                                          Foreground="{DynamicResource OkBrush}"
+                                          Margin="0,0,7,0"/>
+                            <TextBlock x:Name="ToastText"
+                                       Text="已复制"
+                                       FontSize="12"
+                                       FontWeight="Medium"
+                                       Foreground="{DynamicResource TextBrush}"
+                                       MaxWidth="320"
+                                       TextTrimming="CharacterEllipsis"
+                                       VerticalAlignment="Center"/>
+                        </StackPanel>
+                    </Border>
+                </Grid>
+            </Grid>
+        </Grid>
+    </Grid>
+</UserControl>

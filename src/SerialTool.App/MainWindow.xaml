@@ -3521,15 +3521,27 @@
                         <ContentControl x:Name="TemplateViewHost"/>
                     </AdornerDecorator>
                 </Border>
+
+                <!-- View 4: 工具视图（首次访问懒加载并常驻保活） -->
+                <Border x:Name="ToolsViewWrap"
+                        Visibility="Collapsed"
+                        Background="{Binding Source={x:Static s:Appearance.Instance}, Path=ToolsBgHex, Converter={StaticResource HexToBrush}}">
+                    <Border.RenderTransform>
+                        <TranslateTransform x:Name="ToolsViewTranslate"/>
+                    </Border.RenderTransform>
+                    <AdornerDecorator>
+                        <ContentControl x:Name="ToolsViewHost"/>
+                    </AdornerDecorator>
+                </Border>
             </Grid>
 
-            <!-- ==================== 主窗内嵌顶层在线自更新浮层（跨四视图共享，无 HWND_TOPMOST 跨应用遮挡） ==================== -->
+            <!-- ==================== 主窗内嵌顶层在线自更新浮层（跨五视图共享，无 HWND_TOPMOST 跨应用遮挡） ==================== -->
             <ctl:UpdateFlyout x:Name="UpdateStudio"
                               Grid.Row="0"
                               Grid.RowSpan="2"
                               Panel.ZIndex="120"/>
 
-            <!-- ==================== 主窗内嵌顶层反馈与诊断日志浮层（跨四视图共享，纯 WPF GPU 合成） ==================== -->
+            <!-- ==================== 主窗内嵌顶层反馈与诊断日志浮层（跨五视图共享，纯 WPF GPU 合成） ==================== -->
             <ctl:SupportFlyout x:Name="SupportStudio"
                                AutomationProperties.AutomationId="SupportFlyout"
                                Grid.Row="0"

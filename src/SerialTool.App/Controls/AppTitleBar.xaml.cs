@@ -12,7 +12,7 @@ using SerialTool.App.ViewModels;
 namespace SerialTool.App.Controls;
 
 /// <summary>单窗统一自定义标题栏（44px）：
-/// 左侧 S1 单线条图标 + 恒定「Serial Tool」品牌名；正中 50% 固定四视图对称两字滑块切换器（调试/终端/图表/模板）；
+/// 左侧 S1 单线条图标 + 恒定「Serial Tool」品牌名；正中 50% 固定五视图对称两字滑块切换器（调试/终端/图表/模板/工具）；
 /// 右侧可选扩展内容（仅调试视图显示「发送工具」）+ 常驻调色盘（打开 PaletteFlyout）+ 极简窗口控制按钮。</summary>
 public partial class AppTitleBar : UserControl
 {
@@ -83,6 +83,7 @@ public partial class AppTitleBar : UserControl
     private const double SubtitleCollapseClearance = 16.0;
     private const double SubtitleExpandClearance = 20.0;
     private const double PillCompactHysteresis = 4.0;
+    private const double DefaultSwitcherFallbackWidth = 347.0; // 五视图对称分段：5 × 68px + 6.5px 外框内边距
     private const double FixedTrailingButtonsWidth = 201.0; // Feedback(34) + Update(34) + Palette(30) + Sep(15) + Min(28) + Max(32) + Close(28)
 
     private Window? _hostWindow;
@@ -128,6 +129,7 @@ public partial class AppTitleBar : UserControl
             new SegmentItem("终端", TryFindResource("IcoTerminal") as Geometry, "终端 · SSH / Telnet / 本地 / RTT (Alt+2)", "term"),
             new SegmentItem("图表", TryFindResource("IcoWaveform") as Geometry, "图表 · 时序图与字段曲线 (Alt+3)", "chart"),
             new SegmentItem("模板", TryFindResource("IcoTemplate") as Geometry, "模板 · 协议帧模板编辑器 (Alt+4)", "tpl"),
+            new SegmentItem("工具", TryFindResource("IcoTools") as Geometry, "工具 · 嵌入式开发小工具箱 (Alt+5)", "tools"),
         };
         WinSwitcher.OpenedMask = 0; // 单窗多视图模式：无多窗口蓝色圆点
         WinSwitcher.SelectedIndex = (int)WindowCoordinator.Instance.ActiveView;
@@ -389,7 +391,7 @@ public partial class AppTitleBar : UserControl
     public double GetMinimumRequiredWidth()
     {
         var baseBrandW = MeasureBaseBrandWidth();
-        var switcherW = MeasureControlWidth(WinSwitcher, 280.0);
+        var switcherW = MeasureControlWidth(WinSwitcher, DefaultSwitcherFallbackWidth);
         var minRightW = MeasureMinimumRightCommandsWidth();
         return Math.Ceiling(
             TitleBarHorizontalMargins
@@ -427,7 +429,7 @@ public partial class AppTitleBar : UserControl
                 ? TitleBarRootGrid.ActualWidth
                 : Math.Max(0.0, barW - TitleBarHorizontalMargins);
 
-            var switcherW = MeasureControlWidth(WinSwitcher, 280.0);
+            var switcherW = MeasureControlWidth(WinSwitcher, DefaultSwitcherFallbackWidth);
             var baseBrandW = MeasureBaseBrandWidth();
             var subtitleW = MeasureSubtitleWidth();
             if (SubtitleText.Visibility == Visibility.Visible && BrandStack.ActualWidth > 1.0)
@@ -765,7 +767,7 @@ public partial class AppTitleBar : UserControl
     private void OnSwitcherSelectionChanged(object? sender, int index)
     {
         if (_syncingSwitcher) return;
-        var target = (AppWindowKind)Math.Clamp(index, 0, 3);
+        var target = (AppWindowKind)Math.Clamp(index, 0, 4);
         PaletteStudio.Close();
         _updateFlyout?.Close();
         _supportFlyout?.Close();

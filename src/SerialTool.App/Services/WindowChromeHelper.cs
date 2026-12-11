@@ -62,6 +62,7 @@ public static class WindowChromeHelper
                 or nameof(Appearance.TerminalBgHex)
                 or nameof(Appearance.ChartBgHex)
                 or nameof(Appearance.TemplateBgHex)
+                or nameof(Appearance.ToolsBgHex)
                 or nameof(Appearance.PanelHex))
             {
                 ScheduleUpdate();
@@ -122,6 +123,7 @@ public static class WindowChromeHelper
                     AppWindowKind.Terminal => ap.TerminalBgHex,
                     AppWindowKind.Chart => ap.ChartBgHex,
                     AppWindowKind.Template => ap.TemplateBgHex,
+                    AppWindowKind.Tools => ap.ToolsBgHex,
                     _ => ap.MainBgHex,
                 }
                 : ap.MainBgHex;

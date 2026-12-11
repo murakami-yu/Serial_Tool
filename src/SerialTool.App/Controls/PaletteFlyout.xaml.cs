@@ -9,9 +9,9 @@ using SerialTool.App.Services;
 
 namespace SerialTool.App.Controls;
 
-/// <summary>现代毛玻璃外观工作室浮层（附着于四窗标题栏右上角常驻调色盘按钮）：
+/// <summary>现代毛玻璃外观工作室浮层（附着于五视图标题栏右上角常驻调色盘按钮）：
 /// Tab 1「外观预设」（6 张迷你窗口主题卡 + 8 色强调圆环 + 一体化 5 段字号条含 9~24 px 列表）；
-/// Tab 2「精细调色」（6 分类 × 51 项全量实时可调令牌 + 无裁切 2D HSV 色板 + 不透明度滑条 + HEX/ARGB/RGB）。</summary>
+/// Tab 2「精细调色」（6 分类 × 52 项全量实时可调令牌 + 无裁切 2D HSV 色板 + 不透明度滑条 + HEX/ARGB/RGB）。</summary>
 public partial class PaletteFlyout : UserControl
 {
     private static readonly int[] QuickFontPresets = { 12, 13, 14, 16 };

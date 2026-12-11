@@ -1,0 +1,906 @@
+<UserControl x:Class="SerialTool.App.Views.Tools.ProtocolUartToolPanel"
+             xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:ctl="clr-namespace:SerialTool.App.Controls"
+             FontFamily="{DynamicResource UiFontFamily}"
+             FontSize="{DynamicResource UiFontSize}"
+             Foreground="{DynamicResource TextBrush}"
+             UseLayoutRounding="True"
+             SnapsToDevicePixels="True">
+
+    <UserControl.Resources>
+        <Style x:Key="FieldLabelStyle" TargetType="TextBlock">
+            <Setter Property="FontSize" Value="11.5"/>
+            <Setter Property="Foreground" Value="{DynamicResource MutedBrush}"/>
+            <Setter Property="Margin" Value="2,0,0,4"/>
+        </Style>
+
+        <Style x:Key="CardTitleStyle" TargetType="TextBlock">
+            <Setter Property="FontWeight" Value="Bold"/>
+            <Setter Property="FontSize" Value="13.5"/>
+            <Setter Property="Foreground" Value="{DynamicResource TextBrush}"/>
+            <Setter Property="VerticalAlignment" Value="Center"/>
+        </Style>
+
+        <Style x:Key="ChipBtnStyle" TargetType="Button" BasedOn="{StaticResource AgySubtleButton}">
+            <Setter Property="Height" Value="24"/>
+            <Setter Property="Padding" Value="9,0"/>
+            <Setter Property="FontSize" Value="11.5"/>
+            <Setter Property="FontFamily" Value="{DynamicResource MonoFont}"/>
+            <Setter Property="Margin" Value="0,0,5,5"/>
+        </Style>
+
+        <Style x:Key="KpiLabelStyle" TargetType="TextBlock">
+            <Setter Property="FontSize" Value="11"/>
+            <Setter Property="Foreground" Value="{DynamicResource MutedBrush}"/>
+            <Setter Property="TextTrimming" Value="CharacterEllipsis"/>
+        </Style>
+
+        <Style x:Key="KpiValueStyle" TargetType="TextBlock">
+            <Setter Property="FontFamily" Value="{DynamicResource MonoFont}"/>
+            <Setter Property="FontSize" Value="16"/>
+            <Setter Property="FontWeight" Value="Bold"/>
+            <Setter Property="Foreground" Value="{DynamicResource TextBrush}"/>
+            <Setter Property="Margin" Value="0,3,0,0"/>
+            <Setter Property="TextTrimming" Value="CharacterEllipsis"/>
+        </Style>
+
+        <Style x:Key="KpiSubStyle" TargetType="TextBlock">
+            <Setter Property="FontSize" Value="11"/>
+            <Setter Property="Foreground" Value="{DynamicResource MutedBrush}"/>
+            <Setter Property="Margin" Value="0,2,0,0"/>
+            <Setter Property="TextTrimming" Value="CharacterEllipsis"/>
+        </Style>
+    </UserControl.Resources>
+
+    <Grid>
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="*"/>
+        </Grid.RowDefinitions>
+
+        <!-- 顶部子页签栏 -->
+        <Border Grid.Row="0" Style="{StaticResource CardBorder}" Padding="14,9" Margin="0,0,0,10">
+            <Grid>
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="Auto"/>
+                    <ColumnDefinition Width="*"/>
+                </Grid.ColumnDefinitions>
+
+                <StackPanel Grid.Column="0" Orientation="Horizontal" VerticalAlignment="Center">
+                    <ctl:LineIcon Data="{StaticResource IcoToolProtocol}" Size="16"
+                                  Foreground="{DynamicResource TintTextBrush}" Margin="0,0,8,0"/>
+                    <TextBlock Text="串口与协议" Style="{StaticResource CardTitleStyle}" Margin="0,0,14,0"/>
+                    <ctl:SegmentedControl x:Name="SubTabSeg"
+                                          Compact="False"
+                                          UniformWidth="False"
+                                          ItemPadding="14,0"
+                                          CornerRadius="10"/>
+                </StackPanel>
+
+                <TextBlock x:Name="SubTabHintText"
+                           Grid.Column="1"
+                           Text="Modbus RTU / TCP 帧构造、CRC-16 / MBAP 校验与字段反解"
+                           FontSize="11.5"
+                           Foreground="{DynamicResource MutedBrush}"
+                           HorizontalAlignment="Right"
+                           VerticalAlignment="Center"
+                           TextTrimming="CharacterEllipsis"
+                           Margin="12,0,0,0"/>
+            </Grid>
+        </Border>
+
+        <!-- 子页签内容宿主 -->
+        <Grid x:Name="SubPaneHost" Grid.Row="1" ClipToBounds="True">
+
+            <!-- ==================== 子页签 0：Modbus 助手 ==================== -->
+            <ScrollViewer x:Name="ModbusPane"
+                          VerticalScrollBarVisibility="Auto"
+                          HorizontalScrollBarVisibility="Disabled"
+                          Focusable="False"
+                          Padding="0,0,2,0">
+                <ScrollViewer.RenderTransform>
+                    <TranslateTransform x:Name="ModbusPaneTranslate"/>
+                </ScrollViewer.RenderTransform>
+
+                <StackPanel>
+                    <!-- 卡片 1：Modbus 帧构造器 -->
+                    <Border Style="{StaticResource CardBorder}" Padding="14,12,14,14" Margin="0,0,0,10">
+                        <StackPanel>
+                            <Grid Margin="0,0,0,10">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="*"/>
+                                    <ColumnDefinition Width="Auto"/>
+                                </Grid.ColumnDefinitions>
+                                <StackPanel Grid.Column="0" Orientation="Horizontal" VerticalAlignment="Center">
+                                    <ctl:LineIcon Data="{StaticResource IcoLayers}" Size="15"
+                                                  Foreground="{DynamicResource MutedBrush}" Margin="0,0,7,0"/>
+                                    <TextBlock Text="Modbus 帧构造器" Style="{StaticResource CardTitleStyle}"/>
+                                </StackPanel>
+                                <ctl:SegmentedControl x:Name="MbBuildTransportSeg"
+                                                      Grid.Column="1"
+                                                      Compact="True"
+                                                      UniformWidth="True"
+                                                      ItemMinWidth="54"
+                                                      ItemPadding="10,0"
+                                                      CornerRadius="8"/>
+                            </Grid>
+
+                            <!-- 第 1 行参数：Slave ID + 功能码 + (TCP) Transaction ID -->
+                            <Grid Margin="0,0,0,10">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="120"/>
+                                    <ColumnDefinition Width="10"/>
+                                    <ColumnDefinition Width="*"/>
+                                    <ColumnDefinition x:Name="MbTidSpacerCol" Width="0"/>
+                                    <ColumnDefinition x:Name="MbTidCol" Width="0"/>
+                                </Grid.ColumnDefinitions>
+
+                                <StackPanel Grid.Column="0">
+                                    <TextBlock x:Name="MbSlaveLabel" Text="从站地址 (1–247)" Style="{StaticResource FieldLabelStyle}"/>
+                                    <TextBox x:Name="MbSlaveInput" Height="31"
+                                             Style="{StaticResource Mono}"
+                                             Text="1"
+                                             ctl:UiProps.Placeholder="1"
+                                             TextChanged="MbBuilderInput_Changed"/>
+                                </StackPanel>
+
+                                <StackPanel Grid.Column="2">
+                                    <TextBlock Text="功能码 (Function Code)" Style="{StaticResource FieldLabelStyle}"/>
+                                    <ComboBox x:Name="MbFuncCombo" Height="31" MinWidth="0"
+                                              ctl:UiProps.AlignLeft="True"
+                                              SelectionChanged="MbFuncCombo_SelectionChanged"/>
+                                </StackPanel>
+
+                                <StackPanel x:Name="MbTidGroup" Grid.Column="4" Visibility="Collapsed">
+                                    <TextBlock Text="事务标识 (TID)" Style="{StaticResource FieldLabelStyle}"/>
+                                    <TextBox x:Name="MbTidInput" Height="31"
+                                             Style="{StaticResource Mono}"
+                                             Text="1"
+                                             ctl:UiProps.Placeholder="1 或 0x0001"
+                                             TextChanged="MbBuilderInput_Changed"/>
+                                </StackPanel>
+                            </Grid>
+
+                            <!-- 第 2 行参数：起始地址 + 动态数据参数 -->
+                            <Grid Margin="0,0,0,10">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="180"/>
+                                    <ColumnDefinition Width="10"/>
+                                    <ColumnDefinition Width="*"/>
+                                </Grid.ColumnDefinitions>
+
+                                <StackPanel Grid.Column="0">
+                                    <TextBlock x:Name="MbAddrLabel" Text="起始地址 (DEC / 0xHEX)" Style="{StaticResource FieldLabelStyle}"/>
+                                    <TextBox x:Name="MbAddrInput" Height="31"
+                                             Style="{StaticResource LeftTextBox}"
+                                             FontFamily="{DynamicResource MonoFont}"
+                                             Text="0x0000"
+                                             ctl:UiProps.Placeholder="0 或 0x0000"
+                                             TextChanged="MbBuilderInput_Changed"/>
+                                </StackPanel>
+
+                                <!-- 动态右侧参数容器 -->
+                                <Grid Grid.Column="2">
+                                    <!-- 01/02/03/04 读取数量 -->
+                                    <StackPanel x:Name="MbQtyGroup">
+                                        <TextBlock x:Name="MbQtyLabel" Text="读取数量 (1–125)" Style="{StaticResource FieldLabelStyle}"/>
+                                        <TextBox x:Name="MbQtyInput" Height="31"
+                                                 Style="{StaticResource LeftTextBox}"
+                                                 FontFamily="{DynamicResource MonoFont}"
+                                                 Text="10"
+                                                 ctl:UiProps.Placeholder="例如 10"
+                                                 TextChanged="MbBuilderInput_Changed"/>
+                                    </StackPanel>
+
+                                    <!-- 05 写单线圈 -->
+                                    <StackPanel x:Name="MbSingleCoilGroup" Visibility="Collapsed">
+                                        <TextBlock Text="线圈目标状态" Style="{StaticResource FieldLabelStyle}"/>
+                                        <ctl:SegmentedControl x:Name="MbSingleCoilSeg"
+                                                              Compact="False"
+                                                              UniformWidth="True"
+                                                              CornerRadius="9"/>
+                                    </StackPanel>
+
+                                    <!-- 06 写单寄存器 -->
+                                    <StackPanel x:Name="MbSingleValGroup" Visibility="Collapsed">
+                                        <TextBlock Text="写入值 (DEC 或 0xHEX)" Style="{StaticResource FieldLabelStyle}"/>
+                                        <TextBox x:Name="MbSingleValInput" Height="31"
+                                                 Style="{StaticResource LeftTextBox}"
+                                                 FontFamily="{DynamicResource MonoFont}"
+                                                 Text="0x0001"
+                                                 ctl:UiProps.Placeholder="0..65535 或 0x0001"
+                                                 TextChanged="MbBuilderInput_Changed"/>
+                                    </StackPanel>
+
+                                    <!-- 0F 写多线圈 -->
+                                    <StackPanel x:Name="MbMultiCoilsGroup" Visibility="Collapsed">
+                                        <TextBlock Text="线圈状态序列 (1/0、ON/OFF 或连续位串)" Style="{StaticResource FieldLabelStyle}"/>
+                                        <TextBox x:Name="MbMultiCoilsInput" Height="31"
+                                                 Style="{StaticResource LeftTextBox}"
+                                                 FontFamily="{DynamicResource MonoFont}"
+                                                 Text="1 0 1 1 0 0 1 0"
+                                                 ctl:UiProps.Placeholder="如 1 0 1 1 或 10110010"
+                                                 TextChanged="MbBuilderInput_Changed"/>
+                                    </StackPanel>
+
+                                    <!-- 10 写多寄存器 -->
+                                    <StackPanel x:Name="MbMultiRegsGroup" Visibility="Collapsed">
+                                        <TextBlock Text="寄存器写入值列表 (逗号或空格分隔，支持 0xHEX)" Style="{StaticResource FieldLabelStyle}"/>
+                                        <TextBox x:Name="MbMultiRegsInput" Height="31"
+                                                 Style="{StaticResource LeftTextBox}"
+                                                 FontFamily="{DynamicResource MonoFont}"
+                                                 Text="0x000A, 0x0102"
+                                                 ctl:UiProps.Placeholder="如 10, 258 或 0x000A 0x0102"
+                                                 TextChanged="MbBuilderInput_Changed"/>
+                                    </StackPanel>
+                                </Grid>
+                            </Grid>
+
+                            <!-- 构造错误提示 -->
+                            <Border x:Name="MbBuildErrorBanner"
+                                    Visibility="Collapsed"
+                                    Background="{DynamicResource DangerBgBrush}"
+                                    BorderBrush="{DynamicResource DangerBrush}"
+                                    BorderThickness="1"
+                                    CornerRadius="9"
+                                    Padding="10,7"
+                                    Margin="0,0,0,10">
+                                <Grid>
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="Auto"/>
+                                        <ColumnDefinition Width="*"/>
+                                    </Grid.ColumnDefinitions>
+                                    <ctl:LineIcon Grid.Column="0" Data="{StaticResource IcoWarn}" Size="14"
+                                                  Foreground="{DynamicResource DangerBrush}" Margin="0,1,7,0" VerticalAlignment="Top"/>
+                                    <TextBlock x:Name="MbBuildErrorText" Grid.Column="1"
+                                               Foreground="{DynamicResource DangerBrush}"
+                                               FontSize="12" TextWrapping="Wrap"/>
+                                </Grid>
+                            </Border>
+
+                            <!-- 生成帧实时输出区 -->
+                            <Border x:Name="MbBuildOutputCard" Style="{StaticResource SubCardBorder}" Padding="12,10">
+                                <StackPanel>
+                                    <Grid Margin="0,0,0,8">
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="*"/>
+                                            <ColumnDefinition Width="Auto"/>
+                                        </Grid.ColumnDefinitions>
+
+                                        <WrapPanel Grid.Column="0" Orientation="Horizontal" VerticalAlignment="Center">
+                                            <TextBlock Text="生成帧 HEX" FontSize="12" FontWeight="SemiBold"
+                                                       Foreground="{DynamicResource TextBrush}" VerticalAlignment="Center"/>
+                                            <Border Style="{StaticResource PillBadge}" Margin="8,0,0,0">
+                                                <TextBlock x:Name="MbBuildLenText" Text="8 字节"
+                                                           FontFamily="{DynamicResource MonoFont}" FontSize="11"
+                                                           Foreground="{DynamicResource MutedBrush}"/>
+                                            </Border>
+                                            <Border Style="{StaticResource PillBadge}" Background="{DynamicResource TintBgBrush}" Margin="6,0,0,0">
+                                                <TextBlock x:Name="MbBuildExtraText" Text="CRC-16: C5 CD"
+                                                           FontFamily="{DynamicResource MonoFont}" FontSize="11"
+                                                           FontWeight="SemiBold"
+                                                           Foreground="{DynamicResource TintTextBrush}"/>
+                                            </Border>
+                                        </WrapPanel>
+
+                                        <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
+                                            <Button Style="{StaticResource AgySubtleButton}"
+                                                    Height="26" Padding="9,0" Margin="0,0,6,0"
+                                                    Click="MbSendToDecoder_Click"
+                                                    ToolTip="将当前生成的帧填入下方反解器验证">
+                                                <TextBlock Text="填入下方反解" FontSize="11.5"/>
+                                            </Button>
+                                            <Button x:Name="MbCopyExtraBtn"
+                                                    Style="{StaticResource AgySubtleButton}"
+                                                    Height="26" Padding="9,0" Margin="0,0,6,0"
+                                                    Click="MbCopyExtra_Click"
+                                                    ToolTip="复制 CRC-16 或 MBAP 头部字节">
+                                                <TextBlock x:Name="MbCopyExtraBtnText" Text="复制 CRC" FontSize="11.5"/>
+                                            </Button>
+                                            <Button Style="{StaticResource TintedButton}"
+                                                    Height="26" Padding="10,0"
+                                                    Click="MbCopyBuiltFrame_Click"
+                                                    ToolTip="复制完整 Modbus 帧 HEX">
+                                                <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                                    <ctl:LineIcon Data="{StaticResource IcoCopy}" Size="12.5"
+                                                                  Foreground="{DynamicResource TintTextBrush}" Margin="0,0,5,0"/>
+                                                    <TextBlock Text="复制帧" FontSize="11.5"/>
+                                                </StackPanel>
+                                            </Button>
+                                        </StackPanel>
+                                    </Grid>
+
+                                    <TextBox x:Name="MbBuildFrameText"
+                                             Style="{StaticResource LeftTextBox}"
+                                             FontFamily="{DynamicResource MonoFont}"
+                                             FontSize="13.5"
+                                             FontWeight="SemiBold"
+                                             MinHeight="34"
+                                             Padding="10,6"
+                                             TextWrapping="Wrap"
+                                             IsReadOnly="True"
+                                             Background="{DynamicResource PanelBrush}"/>
+
+                                    <!-- 帧字节拆解胶囊条 -->
+                                    <ItemsControl x:Name="MbBuildFieldsList" Margin="0,8,0,0">
+                                        <ItemsControl.ItemsPanel>
+                                            <ItemsPanelTemplate>
+                                                <WrapPanel Orientation="Horizontal"/>
+                                            </ItemsPanelTemplate>
+                                        </ItemsControl.ItemsPanel>
+                                        <ItemsControl.ItemTemplate>
+                                            <DataTemplate>
+                                                <Border Background="{DynamicResource PanelBrush}"
+                                                        BorderBrush="{DynamicResource SeparatorBrush}"
+                                                        BorderThickness="1"
+                                                        CornerRadius="7"
+                                                        Padding="8,4"
+                                                        Margin="0,0,6,5"
+                                                        ToolTip="{Binding ValueDescription}">
+                                                    <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                                        <TextBlock Text="{Binding Name}" FontSize="11"
+                                                                   Foreground="{DynamicResource MutedBrush}"
+                                                                   VerticalAlignment="Center"/>
+                                                        <TextBlock Text="：" FontSize="11"
+                                                                   Foreground="{DynamicResource MutedBrush}"
+                                                                   VerticalAlignment="Center"/>
+                                                        <TextBlock Text="{Binding RawHex}"
+                                                                   FontFamily="{DynamicResource MonoFont}"
+                                                                   FontSize="11.5" FontWeight="SemiBold"
+                                                                   Foreground="{DynamicResource TintTextBrush}"
+                                                                   VerticalAlignment="Center"/>
+                                                    </StackPanel>
+                                                </Border>
+                                            </DataTemplate>
+                                        </ItemsControl.ItemTemplate>
+                                    </ItemsControl>
+                                </StackPanel>
+                            </Border>
+                        </StackPanel>
+                    </Border>
+
+                    <!-- 卡片 2：Modbus 帧反解与校验 -->
+                    <Border Style="{StaticResource CardBorder}" Padding="14,12,14,14" Margin="0,0,0,4">
+                        <StackPanel>
+                            <Grid Margin="0,0,0,10">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="*"/>
+                                    <ColumnDefinition Width="Auto"/>
+                                </Grid.ColumnDefinitions>
+
+                                <StackPanel Grid.Column="0" Orientation="Horizontal" VerticalAlignment="Center">
+                                    <ctl:LineIcon Data="{StaticResource IcoSearch}" Size="15"
+                                                  Foreground="{DynamicResource MutedBrush}" Margin="0,0,7,0"/>
+                                    <TextBlock Text="Modbus 帧反解与校验" Style="{StaticResource CardTitleStyle}"/>
+                                </StackPanel>
+
+                                <WrapPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
+                                    <Button Style="{StaticResource AgySubtleButton}"
+                                            Height="26" Padding="9,0" Margin="0,0,5,0"
+                                            Click="MbLoadSampleReq_Click"
+                                            ToolTip="载入标准 Modbus 读保持寄存器示例帧">
+                                        <TextBlock Text="示例请求" FontSize="11.5"/>
+                                    </Button>
+                                    <Button Style="{StaticResource AgySubtleButton}"
+                                            Height="26" Padding="9,0" Margin="0,0,5,0"
+                                            Click="MbLoadSampleEx_Click"
+                                            ToolTip="载入 Modbus 异常响应示例帧 (0x83 0x02)">
+                                        <TextBlock Text="异常帧示例" FontSize="11.5"/>
+                                    </Button>
+                                    <Button Style="{StaticResource AgySubtleButton}"
+                                            Height="26" Padding="9,0" Margin="0,0,8,0"
+                                            Click="MbClearDecode_Click"
+                                            ToolTip="清空反解输入">
+                                        <TextBlock Text="清空" FontSize="11.5"/>
+                                    </Button>
+                                    <ctl:SegmentedControl x:Name="MbDecodeTransportSeg"
+                                                          Compact="True"
+                                                          UniformWidth="True"
+                                                          ItemMinWidth="54"
+                                                          ItemPadding="10,0"
+                                                          CornerRadius="8"/>
+                                </WrapPanel>
+                            </Grid>
+
+                            <TextBox x:Name="MbDecodeInput"
+                                     Style="{StaticResource LeftTextBox}"
+                                     FontFamily="{DynamicResource MonoFont}"
+                                     FontSize="13"
+                                     MinHeight="46"
+                                     Padding="10,8"
+                                     AcceptsReturn="True"
+                                     TextWrapping="Wrap"
+                                     VerticalContentAlignment="Top"
+                                     ctl:UiProps.Placeholder="粘贴 Modbus 帧 HEX（如 01 03 00 00 00 0A C5 CD），支持空格、0x 前缀与逗号分隔..."
+                                     TextChanged="MbDecodeInput_TextChanged"/>
+
+                            <!-- 反解状态横幅 -->
+                            <Border x:Name="MbDecodeStatusBanner"
+                                    Visibility="Collapsed"
+                                    CornerRadius="10"
+                                    BorderThickness="1"
+                                    Padding="12,9"
+                                    Margin="0,10,0,0">
+                                <StackPanel>
+                                    <WrapPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                        <ctl:LineIcon x:Name="MbDecodeStatusIcon"
+                                                      Data="{StaticResource IcoCheckCircle}"
+                                                      Size="15" Margin="0,0,6,0" VerticalAlignment="Center"/>
+                                        <TextBlock x:Name="MbDecodeStatusTitle"
+                                                   FontWeight="Bold" FontSize="12.5"
+                                                   VerticalAlignment="Center"/>
+
+                                        <Border x:Name="MbDecodeDirBadge" Style="{StaticResource PillBadge}" Margin="8,0,0,0">
+                                            <TextBlock x:Name="MbDecodeDirText" FontSize="11" FontWeight="SemiBold"/>
+                                        </Border>
+
+                                        <Border x:Name="MbDecodeCrcBadge" Style="{StaticResource PillBadge}" Margin="6,0,0,0" Visibility="Collapsed">
+                                            <TextBlock x:Name="MbDecodeCrcText"
+                                                       FontFamily="{DynamicResource MonoFont}"
+                                                       FontSize="11" FontWeight="SemiBold"/>
+                                        </Border>
+                                    </WrapPanel>
+
+                                    <TextBlock x:Name="MbDecodeDetailText"
+                                               FontSize="12"
+                                               Margin="0,5,0,0"
+                                               TextWrapping="Wrap"/>
+                                </StackPanel>
+                            </Border>
+
+                            <!-- 字段逐项解析表 -->
+                            <Border x:Name="MbDecodeTableCard"
+                                    Visibility="Collapsed"
+                                    Style="{StaticResource SubCardBorder}"
+                                    ClipToBounds="True"
+                                    Margin="0,10,0,0">
+                                <StackPanel>
+                                    <Border Background="{DynamicResource FillBrush}"
+                                            BorderBrush="{DynamicResource SeparatorBrush}"
+                                            BorderThickness="0,0,0,1"
+                                            Padding="10,7">
+                                        <Grid>
+                                            <Grid.ColumnDefinitions>
+                                                <ColumnDefinition Width="180"/>
+                                                <ColumnDefinition Width="136"/>
+                                                <ColumnDefinition Width="*"/>
+                                            </Grid.ColumnDefinitions>
+                                            <TextBlock Grid.Column="0" Text="字段" FontSize="11.5" FontWeight="SemiBold" Foreground="{DynamicResource MutedBrush}"/>
+                                            <TextBlock Grid.Column="1" Text="原始字节 (HEX)" FontSize="11.5" FontWeight="SemiBold" Foreground="{DynamicResource MutedBrush}"/>
+                                            <TextBlock Grid.Column="2" Text="解析值" FontSize="11.5" FontWeight="SemiBold" Foreground="{DynamicResource MutedBrush}"/>
+                                        </Grid>
+                                    </Border>
+
+                                    <ItemsControl x:Name="MbDecodeFieldsList" Background="{DynamicResource PanelBrush}">
+                                        <ItemsControl.ItemTemplate>
+                                            <DataTemplate>
+                                                <Border BorderBrush="{DynamicResource SeparatorBrush}"
+                                                        BorderThickness="0,0,0,0.75"
+                                                        Padding="10,7">
+                                                    <Grid>
+                                                        <Grid.ColumnDefinitions>
+                                                            <ColumnDefinition Width="180"/>
+                                                            <ColumnDefinition Width="136"/>
+                                                            <ColumnDefinition Width="*"/>
+                                                        </Grid.ColumnDefinitions>
+                                                        <TextBlock Grid.Column="0" Text="{Binding Name}"
+                                                                   FontSize="12" FontWeight="Medium"
+                                                                   Foreground="{DynamicResource TextBrush}"
+                                                                   TextTrimming="CharacterEllipsis"
+                                                                   ToolTip="{Binding Name}"
+                                                                   Margin="0,0,8,0"/>
+                                                        <TextBlock Grid.Column="1" Text="{Binding RawHex}"
+                                                                   FontFamily="{DynamicResource MonoFont}"
+                                                                   FontSize="12" FontWeight="SemiBold"
+                                                                   Foreground="{DynamicResource TintTextBrush}"
+                                                                   TextTrimming="CharacterEllipsis"
+                                                                   ToolTip="{Binding RawHex}"
+                                                                   Margin="0,0,8,0"/>
+                                                        <TextBlock Grid.Column="2" Text="{Binding ValueDescription}"
+                                                                   FontSize="12"
+                                                                   Foreground="{DynamicResource TextBrush}"
+                                                                   TextWrapping="Wrap"/>
+                                                    </Grid>
+                                                </Border>
+                                            </DataTemplate>
+                                        </ItemsControl.ItemTemplate>
+                                    </ItemsControl>
+                                </StackPanel>
+                            </Border>
+                        </StackPanel>
+                    </Border>
+                </StackPanel>
+            </ScrollViewer>
+
+            <!-- ==================== 子页签 1：UART 时序 ==================== -->
+            <ScrollViewer x:Name="UartPane"
+                          Visibility="Collapsed"
+                          VerticalScrollBarVisibility="Auto"
+                          HorizontalScrollBarVisibility="Disabled"
+                          Focusable="False"
+                          Padding="0,0,2,0">
+                <ScrollViewer.RenderTransform>
+                    <TranslateTransform x:Name="UartPaneTranslate"/>
+                </ScrollViewer.RenderTransform>
+
+                <StackPanel>
+                    <!-- 卡片 1：传输耗时与 Modbus T3.5 超时建议 -->
+                    <Border Style="{StaticResource CardBorder}" Padding="14,12,14,14" Margin="0,0,0,10">
+                        <StackPanel>
+                            <Grid Margin="0,0,0,10">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="*"/>
+                                    <ColumnDefinition Width="Auto"/>
+                                </Grid.ColumnDefinitions>
+                                <StackPanel Grid.Column="0" Orientation="Horizontal" VerticalAlignment="Center">
+                                    <ctl:LineIcon Data="{StaticResource IcoWaveform}" Size="15"
+                                                  Foreground="{DynamicResource MutedBrush}" Margin="0,0,7,0"/>
+                                    <TextBlock Text="传输耗时与 Modbus T3.5 超时建议" Style="{StaticResource CardTitleStyle}"/>
+                                </StackPanel>
+                                <Button Grid.Column="1" Style="{StaticResource TintedButton}"
+                                        Height="27" Padding="10,0"
+                                        Click="CopyUartSummary_Click"
+                                        ToolTip="复制当前 UART 时序与超时建议摘要">
+                                    <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                        <ctl:LineIcon Data="{StaticResource IcoCopy}" Size="12.5"
+                                                      Foreground="{DynamicResource TintTextBrush}" Margin="0,0,5,0"/>
+                                        <TextBlock Text="复制摘要" FontSize="12"/>
+                                    </StackPanel>
+                                </Button>
+                            </Grid>
+
+                            <!-- 波特率与快捷预设 -->
+                            <Grid Margin="0,0,0,6">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="168"/>
+                                    <ColumnDefinition Width="10"/>
+                                    <ColumnDefinition Width="*"/>
+                                </Grid.ColumnDefinitions>
+
+                                <StackPanel Grid.Column="0">
+                                    <TextBlock Text="波特率 (bps)" Style="{StaticResource FieldLabelStyle}"/>
+                                    <TextBox x:Name="UartBaudInput" Height="31"
+                                             Style="{StaticResource LeftTextBox}"
+                                             FontFamily="{DynamicResource MonoFont}"
+                                             ctl:UiProps.Placeholder="115200"
+                                             TextChanged="UartParamInput_Changed"/>
+                                </StackPanel>
+
+                                <StackPanel Grid.Column="2">
+                                    <TextBlock Text="常用波特率快捷填入" Style="{StaticResource FieldLabelStyle}"/>
+                                    <WrapPanel x:Name="BaudPresetHost" Orientation="Horizontal"/>
+                                </StackPanel>
+                            </Grid>
+
+                            <!-- 串口帧格式：数据位 / 校验位 / 停止位 / 整帧字节数 -->
+                            <Grid Margin="0,4,0,12">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="*"/>
+                                    <ColumnDefinition Width="10"/>
+                                    <ColumnDefinition Width="1.25*"/>
+                                    <ColumnDefinition Width="10"/>
+                                    <ColumnDefinition Width="*"/>
+                                    <ColumnDefinition Width="10"/>
+                                    <ColumnDefinition Width="1.1*"/>
+                                </Grid.ColumnDefinitions>
+
+                                <StackPanel Grid.Column="0">
+                                    <TextBlock Text="数据位" Style="{StaticResource FieldLabelStyle}"/>
+                                    <ComboBox x:Name="UartDataBitsCombo" Height="31" MinWidth="0"
+                                              SelectionChanged="UartCombo_SelectionChanged"/>
+                                </StackPanel>
+
+                                <StackPanel Grid.Column="2">
+                                    <TextBlock Text="校验位" Style="{StaticResource FieldLabelStyle}"/>
+                                    <ComboBox x:Name="UartParityCombo" Height="31" MinWidth="0"
+                                              SelectionChanged="UartCombo_SelectionChanged"/>
+                                </StackPanel>
+
+                                <StackPanel Grid.Column="4">
+                                    <TextBlock Text="停止位" Style="{StaticResource FieldLabelStyle}"/>
+                                    <ComboBox x:Name="UartStopBitsCombo" Height="31" MinWidth="0"
+                                              SelectionChanged="UartCombo_SelectionChanged"/>
+                                </StackPanel>
+
+                                <StackPanel Grid.Column="6">
+                                    <TextBlock Text="整帧长度 (字节)" Style="{StaticResource FieldLabelStyle}"/>
+                                    <TextBox x:Name="UartFrameBytesInput" Height="31"
+                                             Style="{StaticResource Mono}"
+                                             ctl:UiProps.Placeholder="16"
+                                             TextChanged="UartParamInput_Changed"/>
+                                </StackPanel>
+                            </Grid>
+
+                            <!-- 时序错误提示 -->
+                            <Border x:Name="UartTimingErrorBanner"
+                                    Visibility="Collapsed"
+                                    Background="{DynamicResource DangerBgBrush}"
+                                    BorderBrush="{DynamicResource DangerBrush}"
+                                    BorderThickness="1"
+                                    CornerRadius="9"
+                                    Padding="10,7"
+                                    Margin="0,0,0,10">
+                                <TextBlock x:Name="UartTimingErrorText"
+                                           Foreground="{DynamicResource DangerBrush}"
+                                           FontSize="12" TextWrapping="Wrap"/>
+                            </Border>
+
+                            <!-- 6 项核心 KPI 卡片 -->
+                            <UniformGrid Columns="3" Margin="0,0,0,10">
+                                <Border Style="{StaticResource SubCardBorder}" Padding="11,9" Margin="0,0,8,8">
+                                    <StackPanel>
+                                        <TextBlock Text="每字节总位数" Style="{StaticResource KpiLabelStyle}"/>
+                                        <TextBlock x:Name="KpiBitsPerByte" Text="10 bit" Style="{StaticResource KpiValueStyle}"/>
+                                        <TextBlock x:Name="KpiBitsDetail" Text="1 起始 + 8 数据 + 0 校验 + 1 停止" Style="{StaticResource KpiSubStyle}"/>
+                                    </StackPanel>
+                                </Border>
+
+                                <Border Style="{StaticResource SubCardBorder}" Padding="11,9" Margin="0,0,8,8">
+                                    <StackPanel>
+                                        <TextBlock Text="单比特耗时" Style="{StaticResource KpiLabelStyle}"/>
+                                        <TextBlock x:Name="KpiBitUs" Text="8.68 µs" Style="{StaticResource KpiValueStyle}"/>
+                                        <TextBlock x:Name="KpiBitSub" Text="1 / 115200 s" Style="{StaticResource KpiSubStyle}"/>
+                                    </StackPanel>
+                                </Border>
+
+                                <Border Style="{StaticResource SubCardBorder}" Padding="11,9" Margin="0,0,0,8">
+                                    <StackPanel>
+                                        <TextBlock Text="单字节耗时" Style="{StaticResource KpiLabelStyle}"/>
+                                        <TextBlock x:Name="KpiByteUs" Text="86.81 µs" Style="{StaticResource KpiValueStyle}"/>
+                                        <TextBlock x:Name="KpiByteMs" Text="0.0868 ms / B" Style="{StaticResource KpiSubStyle}"/>
+                                    </StackPanel>
+                                </Border>
+
+                                <Border Style="{StaticResource SubCardBorder}" Padding="11,9" Margin="0,0,8,0">
+                                    <StackPanel>
+                                        <TextBlock Text="整帧传输耗时" Style="{StaticResource KpiLabelStyle}"/>
+                                        <TextBlock x:Name="KpiFrameMs" Text="1.389 ms" Style="{StaticResource KpiValueStyle}"/>
+                                        <TextBlock x:Name="KpiFrameSub" Text="共 16 字节连续发送" Style="{StaticResource KpiSubStyle}"/>
+                                    </StackPanel>
+                                </Border>
+
+                                <Border Style="{StaticResource SubCardBorder}" Padding="11,9" Margin="0,0,8,0">
+                                    <StackPanel>
+                                        <TextBlock Text="理论最大吞吐" Style="{StaticResource KpiLabelStyle}"/>
+                                        <TextBlock x:Name="KpiMaxBps" Text="11,520 B/s" Style="{StaticResource KpiValueStyle}"/>
+                                        <TextBlock x:Name="KpiEffectiveBps" Text="有效载荷 92.16 kbps" Style="{StaticResource KpiSubStyle}"/>
+                                    </StackPanel>
+                                </Border>
+
+                                <Border Background="{DynamicResource TintBgBrush}"
+                                        BorderBrush="{DynamicResource AccentBrush}"
+                                        BorderThickness="1"
+                                        CornerRadius="10"
+                                        Padding="11,9">
+                                    <StackPanel>
+                                        <TextBlock Text="SerialTool 建议超时分帧" FontSize="11"
+                                                   Foreground="{DynamicResource TintTextBrush}" FontWeight="SemiBold"/>
+                                        <TextBlock x:Name="KpiRxTimeout" Text="5 ms"
+                                                   FontFamily="{DynamicResource MonoFont}" FontSize="16" FontWeight="Bold"
+                                                   Foreground="{DynamicResource TintTextBrush}" Margin="0,3,0,0"/>
+                                        <TextBlock Text="含 Windows / USB-UART 调度裕量"
+                                                   FontSize="11" Foreground="{DynamicResource MutedBrush}" Margin="0,2,0,0"
+                                                   TextTrimming="CharacterEllipsis"/>
+                                    </StackPanel>
+                                </Border>
+                            </UniformGrid>
+
+                            <!-- Modbus RTU T1.5 / T3.5 规范对比区 -->
+                            <Border Style="{StaticResource SubCardBorder}" Padding="12,10">
+                                <Grid>
+                                    <Grid.RowDefinitions>
+                                        <RowDefinition Height="Auto"/>
+                                        <RowDefinition Height="Auto"/>
+                                    </Grid.RowDefinitions>
+
+                                    <Grid Grid.Row="0" Margin="0,0,0,8">
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="*"/>
+                                            <ColumnDefinition Width="Auto"/>
+                                        </Grid.ColumnDefinitions>
+                                        <TextBlock Grid.Column="0" Text="Modbus RTU 帧间隔（T1.5 字符间 / T3.5 帧间）"
+                                                   FontSize="12" FontWeight="SemiBold" Foreground="{DynamicResource TextBrush}"
+                                                   VerticalAlignment="Center"/>
+                                        <Border x:Name="ModbusRuleBadge" Grid.Column="1" Style="{StaticResource PillBadge}">
+                                            <TextBlock x:Name="ModbusRuleBadgeText" Text=">19200 bps 规范固定值"
+                                                       FontSize="11" FontWeight="SemiBold"/>
+                                        </Border>
+                                    </Grid>
+
+                                    <Grid Grid.Row="1">
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="*"/>
+                                            <ColumnDefinition Width="12"/>
+                                            <ColumnDefinition Width="*"/>
+                                        </Grid.ColumnDefinitions>
+
+                                        <Border Grid.Column="0" Background="{DynamicResource PanelBrush}"
+                                                BorderBrush="{DynamicResource SeparatorBrush}" BorderThickness="1"
+                                                CornerRadius="8" Padding="10,8">
+                                            <StackPanel>
+                                                <TextBlock Text="Modbus 规范推荐值 (T1.5 / T3.5)" FontSize="11" Foreground="{DynamicResource MutedBrush}"/>
+                                                <TextBlock x:Name="ModbusRecText" Text="750 µs / 1750 µs"
+                                                           FontFamily="{DynamicResource MonoFont}" FontSize="14" FontWeight="Bold"
+                                                           Foreground="{DynamicResource TintTextBrush}" Margin="0,3,0,0"/>
+                                                <TextBlock x:Name="ModbusRecSubText" Text="0.750 ms / 1.750 ms（规范规定 >19200 bps 固定）"
+                                                           FontSize="11" Foreground="{DynamicResource MutedBrush}" Margin="0,2,0,0"
+                                                           TextWrapping="Wrap"/>
+                                            </StackPanel>
+                                        </Border>
+
+                                        <Border Grid.Column="2" Background="{DynamicResource PanelBrush}"
+                                                BorderBrush="{DynamicResource SeparatorBrush}" BorderThickness="1"
+                                                CornerRadius="8" Padding="10,8">
+                                            <StackPanel>
+                                                <TextBlock Text="理论字符时间 (1.5T / 3.5T)" FontSize="11" Foreground="{DynamicResource MutedBrush}"/>
+                                                <TextBlock x:Name="ModbusTheoText" Text="130.2 µs / 303.8 µs"
+                                                           FontFamily="{DynamicResource MonoFont}" FontSize="14" FontWeight="Bold"
+                                                           Foreground="{DynamicResource TextBrush}" Margin="0,3,0,0"/>
+                                                <TextBlock x:Name="ModbusTheoSubText" Text="0.130 ms / 0.304 ms（严格按 1.5 / 3.5 倍单字节时间）"
+                                                           FontSize="11" Foreground="{DynamicResource MutedBrush}" Margin="0,2,0,0"
+                                                           TextWrapping="Wrap"/>
+                                            </StackPanel>
+                                        </Border>
+                                    </Grid>
+                                </Grid>
+                            </Border>
+                        </StackPanel>
+                    </Border>
+
+                    <!-- 卡片 2：MCU 波特率误差计算 -->
+                    <Border Style="{StaticResource CardBorder}" Padding="14,12,14,14" Margin="0,0,0,4">
+                        <StackPanel>
+                            <Grid Margin="0,0,0,10">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="*"/>
+                                    <ColumnDefinition Width="Auto"/>
+                                </Grid.ColumnDefinitions>
+                                <StackPanel Grid.Column="0" Orientation="Horizontal" VerticalAlignment="Center">
+                                    <ctl:LineIcon Data="{StaticResource IcoCpu}" Size="15"
+                                                  Foreground="{DynamicResource MutedBrush}" Margin="0,0,7,0"/>
+                                    <TextBlock Text="MCU 外设时钟波特率误差计算" Style="{StaticResource CardTitleStyle}"/>
+                                </StackPanel>
+                                <Border x:Name="McuSafetyBadge" Grid.Column="1"
+                                        CornerRadius="10" Padding="9,3"
+                                        Background="{DynamicResource OkBgBrush}">
+                                    <TextBlock x:Name="McuSafetyBadgeText" Text="≤2% 安全"
+                                               FontSize="11.5" FontWeight="SemiBold"
+                                               Foreground="{DynamicResource OkTextBrush}"/>
+                                </Border>
+                            </Grid>
+
+                            <!-- 外设时钟与预设 -->
+                            <Grid Margin="0,0,0,8">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="168"/>
+                                    <ColumnDefinition Width="10"/>
+                                    <ColumnDefinition Width="*"/>
+                                </Grid.ColumnDefinitions>
+
+                                <StackPanel Grid.Column="0">
+                                    <TextBlock Text="外设时钟频率 (MHz)" Style="{StaticResource FieldLabelStyle}"/>
+                                    <TextBox x:Name="McuClockInput" Height="31"
+                                             Style="{StaticResource LeftTextBox}"
+                                             FontFamily="{DynamicResource MonoFont}"
+                                             ctl:UiProps.Placeholder="72"
+                                             TextChanged="McuParamInput_Changed"/>
+                                </StackPanel>
+
+                                <StackPanel Grid.Column="2">
+                                    <TextBlock Text="常见 MCU 外设时钟快捷填入 (MHz)" Style="{StaticResource FieldLabelStyle}"/>
+                                    <WrapPanel x:Name="ClockPresetHost" Orientation="Horizontal"/>
+                                </StackPanel>
+                            </Grid>
+
+                            <!-- 过采样 + 目标波特率 -->
+                            <Grid Margin="0,0,0,12">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="210"/>
+                                    <ColumnDefinition Width="12"/>
+                                    <ColumnDefinition Width="*"/>
+                                </Grid.ColumnDefinitions>
+
+                                <StackPanel Grid.Column="0">
+                                    <TextBlock Text="过采样倍率 (Oversampling)" Style="{StaticResource FieldLabelStyle}"/>
+                                    <ctl:SegmentedControl x:Name="McuOversamplingSeg"
+                                                          Compact="False"
+                                                          UniformWidth="True"
+                                                          CornerRadius="9"/>
+                                </StackPanel>
+
+                                <StackPanel Grid.Column="2">
+                                    <TextBlock Text="目标波特率 (bps，自动联动上方波特率)" Style="{StaticResource FieldLabelStyle}"/>
+                                    <TextBox x:Name="McuTargetBaudInput" Height="31"
+                                             Style="{StaticResource LeftTextBox}"
+                                             FontFamily="{DynamicResource MonoFont}"
+                                             ctl:UiProps.Placeholder="115200"
+                                             TextChanged="McuTargetBaudInput_TextChanged"/>
+                                </StackPanel>
+                            </Grid>
+
+                            <!-- MCU 错误提示 -->
+                            <Border x:Name="McuErrorBanner"
+                                    Visibility="Collapsed"
+                                    Background="{DynamicResource DangerBgBrush}"
+                                    BorderBrush="{DynamicResource DangerBrush}"
+                                    BorderThickness="1"
+                                    CornerRadius="9"
+                                    Padding="10,7"
+                                    Margin="0,0,0,10">
+                                <TextBlock x:Name="McuErrorText"
+                                           Foreground="{DynamicResource DangerBrush}"
+                                           FontSize="12" TextWrapping="Wrap"/>
+                            </Border>
+
+                            <!-- MCU 结果 6 格 KPI -->
+                            <UniformGrid Columns="3">
+                                <Border Style="{StaticResource SubCardBorder}" Padding="11,9" Margin="0,0,8,8">
+                                    <StackPanel>
+                                        <TextBlock Text="理想分频系数 (USARTDIV)" Style="{StaticResource KpiLabelStyle}"/>
+                                        <TextBlock x:Name="McuIdealDivText" Text="39.0625" Style="{StaticResource KpiValueStyle}"/>
+                                        <TextBlock Text="f_PCLK / (Oversampling × Baud)" Style="{StaticResource KpiSubStyle}"/>
+                                    </StackPanel>
+                                </Border>
+
+                                <Border Style="{StaticResource SubCardBorder}" Padding="11,9" Margin="0,0,8,8">
+                                    <StackPanel>
+                                        <TextBlock Text="最接近整分频" Style="{StaticResource KpiLabelStyle}"/>
+                                        <TextBlock x:Name="McuIntDivText" Text="39" Style="{StaticResource KpiValueStyle}"/>
+                                        <TextBlock Text="纯整数分频器（如常规 UART）" Style="{StaticResource KpiSubStyle}"/>
+                                    </StackPanel>
+                                </Border>
+
+                                <Border Style="{StaticResource SubCardBorder}" Padding="11,9" Margin="0,0,0,8">
+                                    <StackPanel>
+                                        <TextBlock Text="整分频实际波特率" Style="{StaticResource KpiLabelStyle}"/>
+                                        <TextBlock x:Name="McuActualBaudText" Text="115,384.6 bps" Style="{StaticResource KpiValueStyle}"/>
+                                        <TextBlock x:Name="McuActualBaudSub" Text="目标 115,200 bps" Style="{StaticResource KpiSubStyle}"/>
+                                    </StackPanel>
+                                </Border>
+
+                                <Border Style="{StaticResource SubCardBorder}" Padding="11,9" Margin="0,0,8,0">
+                                    <StackPanel>
+                                        <TextBlock Text="整分频波特率误差" Style="{StaticResource KpiLabelStyle}"/>
+                                        <TextBlock x:Name="McuErrorPctText" Text="+0.160%" Style="{StaticResource KpiValueStyle}"/>
+                                        <TextBlock Text="一般 UART 推荐控制在 ±2.0% 以内" Style="{StaticResource KpiSubStyle}"/>
+                                    </StackPanel>
+                                </Border>
+
+                                <Border Style="{StaticResource SubCardBorder}" Padding="11,9" Margin="0,0,8,0">
+                                    <StackPanel>
+                                        <TextBlock Text="通信可靠度评估" Style="{StaticResource KpiLabelStyle}"/>
+                                        <TextBlock x:Name="McuRatingText" Text="极佳 (≤0.5%)"
+                                                   FontSize="13.5" FontWeight="SemiBold"
+                                                   Foreground="{DynamicResource OkTextBrush}"
+                                                   Margin="0,5,0,0" TextWrapping="Wrap"/>
+                                    </StackPanel>
+                                </Border>
+
+                                <Border Style="{StaticResource SubCardBorder}" Padding="11,9">
+                                    <Grid>
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="*"/>
+                                            <ColumnDefinition Width="Auto"/>
+                                        </Grid.ColumnDefinitions>
+                                        <StackPanel Grid.Column="0">
+                                            <TextBlock Text="分数 BRR 参考 (STM32)" Style="{StaticResource KpiLabelStyle}"/>
+                                            <TextBlock x:Name="McuBrrHexText" Text="0x0271" Style="{StaticResource KpiValueStyle}"/>
+                                            <TextBlock x:Name="McuBrrDetailText" Text="Mantissa=39 · Frac=1" Style="{StaticResource KpiSubStyle}"/>
+                                        </StackPanel>
+                                        <Button Grid.Column="1" Style="{StaticResource BorderlessIconButton}"
+                                                Width="26" Height="26" VerticalAlignment="Top"
+                                                ctl:UiProps.IconData="{StaticResource IcoCopy}"
+                                                ctl:UiProps.IconSize="13"
+                                                ToolTip="复制分数 BRR 寄存器值"
+                                                Click="CopyMcuBrr_Click"/>
+                                    </Grid>
+                                </Border>
+                            </UniformGrid>
+                        </StackPanel>
+                    </Border>
+                </StackPanel>
+            </ScrollViewer>
+        </Grid>
+    </Grid>
+</UserControl>

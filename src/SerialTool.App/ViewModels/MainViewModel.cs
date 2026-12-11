@@ -3424,12 +3424,13 @@ public partial class MainViewModel : ObservableObject, IDisposable
         public int SshAuthIndex { get; set; }
         public string? SshKeyPath { get; set; }
 
-        // 51 全量配色令牌 + 预设名 + 字体
+        // 52 全量配色令牌 + 预设名 + 字体
         public string? ActivePresetName { get; set; }
         public string? MainBg { get; set; }
         public string? TerminalBg { get; set; }
         public string? ChartBg { get; set; }
         public string? TemplateBg { get; set; }
+        public string? ToolsBg { get; set; }
         public string? TermContentBg { get; set; }
         public string? TermText { get; set; }
         public string? TermMuted { get; set; }
@@ -3586,7 +3587,7 @@ public partial class MainViewModel : ObservableObject, IDisposable
                     if (s.SshAuthIndex is 0 or 1) SshAuthIndex = s.SshAuthIndex;
                     SshKeyPath = s.SshKeyPath ?? "";
 
-                    // 51 全量令牌外观加载：在批量静默保护下先按 ActivePresetName 设定基准预设，再叠加逐项自定义色（兼容旧版 ui_settings.json）
+                    // 52 全量令牌外观加载：在批量静默保护下先按 ActivePresetName 设定基准预设，再叠加逐项自定义色（兼容旧版 ui_settings.json）
                     var ap = Services.Appearance.Instance;
                     string txHex = ap.TxHex;
                     string rxHex = ap.RxHex;
@@ -3598,6 +3599,7 @@ public partial class MainViewModel : ObservableObject, IDisposable
                             if (IsValidHex(s.TerminalBg)) ap.TerminalBgHex = s.TerminalBg!;
                             if (IsValidHex(s.ChartBg)) ap.ChartBgHex = s.ChartBg!;
                             if (IsValidHex(s.TemplateBg)) ap.TemplateBgHex = s.TemplateBg!;
+                            if (IsValidHex(s.ToolsBg)) ap.ToolsBgHex = s.ToolsBg!;
                             if (IsValidHex(s.TermContentBg)) ap.TermContentBgHex = s.TermContentBg!;
                             if (IsValidHex(s.TermText)) ap.TermTextHex = s.TermText!;
                             if (IsValidHex(s.TermMuted)) ap.TermMutedHex = s.TermMuted!;
@@ -3664,7 +3666,8 @@ public partial class MainViewModel : ObservableObject, IDisposable
                         IsValidHex(s.TermCursorHex) ? s.TermCursorHex : null,
                         IsValidHex(s.TermTabStripBgHex) ? s.TermTabStripBgHex : null,
                         IsValidHex(s.WaveRxHex) ? s.WaveRxHex : null,
-                        IsValidHex(s.WaveTxHex) ? s.WaveTxHex : null);
+                        IsValidHex(s.WaveTxHex) ? s.WaveTxHex : null,
+                        toolsBgHex: IsValidHex(s.ToolsBg) ? s.ToolsBg : null);
 
                     _syncingColors = true;
                     try
@@ -3767,6 +3770,7 @@ public partial class MainViewModel : ObservableObject, IDisposable
                     TerminalBg = ap.TerminalBgHex,
                     ChartBg = ap.ChartBgHex,
                     TemplateBg = ap.TemplateBgHex,
+                    ToolsBg = ap.ToolsBgHex,
                     TermContentBg = ap.TermContentBgHex,
                     TermText = ap.TermTextHex,
                     TermMuted = ap.TermMutedHex,

@@ -1,0 +1,1367 @@
+<UserControl x:Class="SerialTool.App.Views.Tools.HardwareNetToolPanel"
+             xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:ctl="clr-namespace:SerialTool.App.Controls"
+             FontFamily="{DynamicResource UiFontFamily}"
+             FontSize="{DynamicResource UiFontSize}"
+             Foreground="{DynamicResource TextBrush}"
+             UseLayoutRounding="True"
+             SnapsToDevicePixels="True">
+
+    <UserControl.Resources>
+        <Style x:Key="FieldLabelStyle" TargetType="TextBlock">
+            <Setter Property="FontSize" Value="11.5"/>
+            <Setter Property="Foreground" Value="{DynamicResource MutedBrush}"/>
+            <Setter Property="Margin" Value="2,0,0,4"/>
+        </Style>
+
+        <Style x:Key="CardTitleStyle" TargetType="TextBlock">
+            <Setter Property="FontWeight" Value="Bold"/>
+            <Setter Property="FontSize" Value="13.5"/>
+            <Setter Property="Foreground" Value="{DynamicResource TextBrush}"/>
+            <Setter Property="VerticalAlignment" Value="Center"/>
+        </Style>
+
+        <Style x:Key="MiniCopyBtnStyle" TargetType="Button" BasedOn="{StaticResource AgySubtleButton}">
+            <Setter Property="Height" Value="28"/>
+            <Setter Property="Padding" Value="8,0"/>
+            <Setter Property="FontSize" Value="11.5"/>
+            <Setter Property="VerticalAlignment" Value="Center"/>
+        </Style>
+
+        <Style x:Key="ChipBtnStyle" TargetType="Button" BasedOn="{StaticResource AgySubtleButton}">
+            <Setter Property="Height" Value="24"/>
+            <Setter Property="Padding" Value="9,0"/>
+            <Setter Property="FontSize" Value="11.5"/>
+            <Setter Property="FontFamily" Value="{DynamicResource MonoFont}"/>
+            <Setter Property="Margin" Value="0,0,5,5"/>
+        </Style>
+
+        <Style x:Key="KpiLabelStyle" TargetType="TextBlock">
+            <Setter Property="FontSize" Value="11"/>
+            <Setter Property="Foreground" Value="{DynamicResource MutedBrush}"/>
+            <Setter Property="TextTrimming" Value="CharacterEllipsis"/>
+        </Style>
+
+        <Style x:Key="KpiValueStyle" TargetType="TextBlock">
+            <Setter Property="FontFamily" Value="{DynamicResource MonoFont}"/>
+            <Setter Property="FontSize" Value="15.5"/>
+            <Setter Property="FontWeight" Value="Bold"/>
+            <Setter Property="Foreground" Value="{DynamicResource TextBrush}"/>
+            <Setter Property="Margin" Value="0,3,0,0"/>
+            <Setter Property="TextTrimming" Value="CharacterEllipsis"/>
+        </Style>
+
+        <Style x:Key="KpiSubStyle" TargetType="TextBlock">
+            <Setter Property="FontSize" Value="11"/>
+            <Setter Property="Foreground" Value="{DynamicResource MutedBrush}"/>
+            <Setter Property="Margin" Value="0,2,0,0"/>
+            <Setter Property="TextTrimming" Value="CharacterEllipsis"/>
+        </Style>
+
+        <!-- 极简主题自适应水平滑块（全量 DynamicResource，无硬编码色值） -->
+        <Style x:Key="CleanSliderStyle" TargetType="Slider">
+            <Setter Property="Minimum" Value="0"/>
+            <Setter Property="Maximum" Value="255"/>
+            <Setter Property="IsSnapToTickEnabled" Value="True"/>
+            <Setter Property="TickFrequency" Value="1"/>
+            <Setter Property="IsMoveToPointEnabled" Value="True"/>
+            <Setter Property="VerticalAlignment" Value="Center"/>
+            <Setter Property="Cursor" Value="Hand"/>
+            <Setter Property="FocusVisualStyle" Value="{StaticResource SoftFocusVisual}"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="Slider">
+                        <Grid Height="24" VerticalAlignment="Center" Background="Transparent">
+                            <Border Height="5" CornerRadius="2.5"
+                                    Background="{DynamicResource Fill2Brush}"
+                                    VerticalAlignment="Center"/>
+                            <Track x:Name="PART_Track" VerticalAlignment="Center">
+                                <Track.DecreaseRepeatButton>
+                                    <RepeatButton Command="Slider.DecreaseLarge" Focusable="False">
+                                        <RepeatButton.Template>
+                                            <ControlTemplate TargetType="RepeatButton">
+                                                <Border Height="5" CornerRadius="2.5"
+                                                        Background="{DynamicResource AccentBrush}"
+                                                        VerticalAlignment="Center"/>
+                                            </ControlTemplate>
+                                        </RepeatButton.Template>
+                                    </RepeatButton>
+                                </Track.DecreaseRepeatButton>
+                                <Track.IncreaseRepeatButton>
+                                    <RepeatButton Command="Slider.IncreaseLarge" Focusable="False">
+                                        <RepeatButton.Template>
+                                            <ControlTemplate TargetType="RepeatButton">
+                                                <Border Height="5" Background="Transparent" VerticalAlignment="Center"/>
+                                            </ControlTemplate>
+                                        </RepeatButton.Template>
+                                    </RepeatButton>
+                                </Track.IncreaseRepeatButton>
+                                <Track.Thumb>
+                                    <Thumb Width="16" Height="16" Cursor="Hand">
+                                        <Thumb.Template>
+                                            <ControlTemplate TargetType="Thumb">
+                                                <Border x:Name="Knob" Width="16" Height="16" CornerRadius="8"
+                                                        Background="{DynamicResource PanelBrush}"
+                                                        BorderBrush="{DynamicResource AccentBrush}"
+                                                        BorderThickness="2"
+                                                        SnapsToDevicePixels="True"/>
+                                                <ControlTemplate.Triggers>
+                                                    <Trigger Property="IsMouseOver" Value="True">
+                                                        <Setter TargetName="Knob" Property="Background" Value="{DynamicResource TintBgBrush}"/>
+                                                    </Trigger>
+                                                    <Trigger Property="IsDragging" Value="True">
+                                                        <Setter TargetName="Knob" Property="Background" Value="{DynamicResource AccentBrush}"/>
+                                                    </Trigger>
+                                                </ControlTemplate.Triggers>
+                                            </ControlTemplate>
+                                        </Thumb.Template>
+                                    </Thumb>
+                                </Track.Thumb>
+                            </Track>
+                        </Grid>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+    </UserControl.Resources>
+
+    <Grid>
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="*"/>
+        </Grid.RowDefinitions>
+
+        <!-- 顶部子页签栏 -->
+        <Border Grid.Row="0" Style="{StaticResource CardBorder}" Padding="14,9" Margin="0,0,0,10">
+            <Grid>
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="Auto"/>
+                    <ColumnDefinition Width="*"/>
+                </Grid.ColumnDefinitions>
+
+                <StackPanel Grid.Column="0" Orientation="Horizontal" VerticalAlignment="Center">
+                    <ctl:LineIcon Data="{StaticResource IcoToolHardware}" Size="16"
+                                  Foreground="{DynamicResource TintTextBrush}" Margin="0,0,8,0"/>
+                    <TextBlock Text="硬件与网络" Style="{StaticResource CardTitleStyle}" Margin="0,0,14,0"/>
+                    <ctl:SegmentedControl x:Name="SubTabSeg"
+                                          Compact="False"
+                                          UniformWidth="False"
+                                          ItemPadding="14,0"
+                                          CornerRadius="10"/>
+                </StackPanel>
+
+                <TextBlock x:Name="SubTabHintText"
+                           Grid.Column="1"
+                           Text="RGB888 / RGB565 双向转换、高低字节与量化色差预览"
+                           FontSize="11.5"
+                           Foreground="{DynamicResource MutedBrush}"
+                           HorizontalAlignment="Right"
+                           VerticalAlignment="Center"
+                           TextTrimming="CharacterEllipsis"
+                           Margin="12,0,0,0"/>
+            </Grid>
+        </Border>
+
+        <!-- 子页签内容宿主 -->
+        <Grid x:Name="SubPaneHost" Grid.Row="1" ClipToBounds="True">
+
+            <!-- ==================== 子页签 0：RGB565 颜色 ==================== -->
+            <ScrollViewer x:Name="RgbPane"
+                          VerticalScrollBarVisibility="Auto"
+                          HorizontalScrollBarVisibility="Disabled"
+                          Focusable="False"
+                          Padding="0,0,2,0">
+                <ScrollViewer.RenderTransform>
+                    <TranslateTransform x:Name="RgbPaneTranslate"/>
+                </ScrollViewer.RenderTransform>
+
+                <StackPanel>
+                    <!-- 卡片 1：实时色块预览 + 双向输入 -->
+                    <Border Style="{StaticResource CardBorder}" Padding="14,12,14,14" Margin="0,0,0,10">
+                        <StackPanel>
+                            <Grid Margin="0,0,0,10">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="*"/>
+                                    <ColumnDefinition Width="Auto"/>
+                                </Grid.ColumnDefinitions>
+                                <StackPanel Grid.Column="0" Orientation="Horizontal" VerticalAlignment="Center">
+                                    <ctl:LineIcon Data="{StaticResource IcoPalette}" Size="15"
+                                                  Foreground="{DynamicResource MutedBrush}" Margin="0,0,7,0"/>
+                                    <TextBlock Text="RGB888 ↔ RGB565 实时双向调色" Style="{StaticResource CardTitleStyle}"/>
+                                </StackPanel>
+                                <Border x:Name="RgbQuantBadge" Grid.Column="1" Style="{StaticResource PillBadge}">
+                                    <TextBlock x:Name="RgbQuantBadgeText" Text="5-6-5 量化" FontSize="11" FontWeight="SemiBold"/>
+                                </Border>
+                            </Grid>
+
+                            <Grid>
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="156"/>
+                                    <ColumnDefinition Width="14"/>
+                                    <ColumnDefinition Width="*"/>
+                                </Grid.ColumnDefinitions>
+
+                                <!-- 左侧：实时色块预览 + 常用预设色芯片 -->
+                                <StackPanel Grid.Column="0">
+                                    <Border CornerRadius="14"
+                                            BorderBrush="{DynamicResource ControlBorderBrush}"
+                                            BorderThickness="1"
+                                            ClipToBounds="True"
+                                            Height="116"
+                                            SnapsToDevicePixels="True">
+                                        <Grid>
+                                            <Grid.RowDefinitions>
+                                                <RowDefinition Height="2*"/>
+                                                <RowDefinition Height="*"/>
+                                            </Grid.RowDefinitions>
+                                            <!-- 上半区：输入 RGB888 原色 -->
+                                            <Border x:Name="RgbInputSwatch" Grid.Row="0" ToolTip="输入 RGB888 原色">
+                                                <Border HorizontalAlignment="Left" VerticalAlignment="Top"
+                                                        Margin="7,6" Padding="6,2" CornerRadius="6"
+                                                        Background="{DynamicResource PopBgBrush}" Opacity="0.88">
+                                                    <TextBlock Text="RGB888" FontSize="10" FontWeight="SemiBold"
+                                                               Foreground="{DynamicResource TextBrush}"/>
+                                                </Border>
+                                            </Border>
+                                            <!-- 下半区：经 RGB565 量化还原后的屏幕实际色 -->
+                                            <Border x:Name="RgbExpandedSwatch" Grid.Row="1"
+                                                    BorderBrush="{DynamicResource SeparatorBrush}"
+                                                    BorderThickness="0,1,0,0"
+                                                    ToolTip="RGB565 还原后的实际显示色">
+                                                <Border HorizontalAlignment="Left" VerticalAlignment="Center"
+                                                        Margin="7,0" Padding="6,1" CornerRadius="5"
+                                                        Background="{DynamicResource PopBgBrush}" Opacity="0.88">
+                                                    <TextBlock Text="RGB565 还原" FontSize="10" FontWeight="SemiBold"
+                                                               Foreground="{DynamicResource TextBrush}"/>
+                                                </Border>
+                                            </Border>
+                                        </Grid>
+                                    </Border>
+
+                                    <TextBlock Text="常用预设色" Style="{StaticResource FieldLabelStyle}" Margin="2,10,0,5"/>
+                                    <WrapPanel x:Name="RgbPresetHost" Orientation="Horizontal"/>
+                                </StackPanel>
+
+                                <!-- 右侧：全部双向输入控件 -->
+                                <StackPanel Grid.Column="2">
+                                    <!-- #RRGGBB + RGB565 (0xXXXX) + 2 字节 HEX -->
+                                    <Grid Margin="0,0,0,10">
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="*"/>
+                                            <ColumnDefinition Width="10"/>
+                                            <ColumnDefinition Width="*"/>
+                                            <ColumnDefinition Width="10"/>
+                                            <ColumnDefinition Width="*"/>
+                                        </Grid.ColumnDefinitions>
+
+                                        <StackPanel Grid.Column="0">
+                                            <TextBlock Text="RGB888 (#RRGGBB)" Style="{StaticResource FieldLabelStyle}"/>
+                                            <TextBox x:Name="RgbHexInput" Height="31"
+                                                     Style="{StaticResource LeftTextBox}"
+                                                     FontFamily="{DynamicResource MonoFont}"
+                                                     ctl:UiProps.Placeholder="#007AFF"
+                                                     TextChanged="RgbHexInput_TextChanged"/>
+                                        </StackPanel>
+
+                                        <StackPanel Grid.Column="2">
+                                            <TextBlock Text="RGB565 (0xXXXX)" Style="{StaticResource FieldLabelStyle}"/>
+                                            <TextBox x:Name="Rgb565HexInput" Height="31"
+                                                     Style="{StaticResource LeftTextBox}"
+                                                     FontFamily="{DynamicResource MonoFont}"
+                                                     ctl:UiProps.Placeholder="0x03DF"
+                                                     TextChanged="Rgb565HexInput_TextChanged"/>
+                                        </StackPanel>
+
+                                        <StackPanel Grid.Column="4">
+                                            <TextBlock Text="2 字节 HEX (Hi Lo)" Style="{StaticResource FieldLabelStyle}"/>
+                                            <TextBox x:Name="Rgb565BytesInput" Height="31"
+                                                     Style="{StaticResource LeftTextBox}"
+                                                     FontFamily="{DynamicResource MonoFont}"
+                                                     ctl:UiProps.Placeholder="03 DF"
+                                                     TextChanged="Rgb565BytesInput_TextChanged"/>
+                                        </StackPanel>
+                                    </Grid>
+
+                                    <!-- R / G / B 滑块与数值框 -->
+                                    <Border Style="{StaticResource SubCardBorder}" Padding="12,10">
+                                        <StackPanel>
+                                            <Grid Margin="0,0,0,7">
+                                                <Grid.ColumnDefinitions>
+                                                    <ColumnDefinition Width="52"/>
+                                                    <ColumnDefinition Width="*"/>
+                                                    <ColumnDefinition Width="10"/>
+                                                    <ColumnDefinition Width="62"/>
+                                                </Grid.ColumnDefinitions>
+                                                <TextBlock Grid.Column="0" Text="R (5位)" FontSize="12" FontWeight="SemiBold"
+                                                           Foreground="{DynamicResource DangerBrush}" VerticalAlignment="Center"/>
+                                                <Slider x:Name="RgbSliderR" Grid.Column="1" Style="{StaticResource CleanSliderStyle}"
+                                                        ValueChanged="RgbSlider_ValueChanged"/>
+                                                <TextBox x:Name="RgbBoxR" Grid.Column="3" Style="{StaticResource CompactTextBox}"
+                                                         FontFamily="{DynamicResource MonoFont}" Height="28"
+                                                         TextChanged="RgbChannelBox_TextChanged"/>
+                                            </Grid>
+
+                                            <Grid Margin="0,0,0,7">
+                                                <Grid.ColumnDefinitions>
+                                                    <ColumnDefinition Width="52"/>
+                                                    <ColumnDefinition Width="*"/>
+                                                    <ColumnDefinition Width="10"/>
+                                                    <ColumnDefinition Width="62"/>
+                                                </Grid.ColumnDefinitions>
+                                                <TextBlock Grid.Column="0" Text="G (6位)" FontSize="12" FontWeight="SemiBold"
+                                                           Foreground="{DynamicResource OkBrush}" VerticalAlignment="Center"/>
+                                                <Slider x:Name="RgbSliderG" Grid.Column="1" Style="{StaticResource CleanSliderStyle}"
+                                                        ValueChanged="RgbSlider_ValueChanged"/>
+                                                <TextBox x:Name="RgbBoxG" Grid.Column="3" Style="{StaticResource CompactTextBox}"
+                                                         FontFamily="{DynamicResource MonoFont}" Height="28"
+                                                         TextChanged="RgbChannelBox_TextChanged"/>
+                                            </Grid>
+
+                                            <Grid>
+                                                <Grid.ColumnDefinitions>
+                                                    <ColumnDefinition Width="52"/>
+                                                    <ColumnDefinition Width="*"/>
+                                                    <ColumnDefinition Width="10"/>
+                                                    <ColumnDefinition Width="62"/>
+                                                </Grid.ColumnDefinitions>
+                                                <TextBlock Grid.Column="0" Text="B (5位)" FontSize="12" FontWeight="SemiBold"
+                                                           Foreground="{DynamicResource AccentBrush}" VerticalAlignment="Center"/>
+                                                <Slider x:Name="RgbSliderB" Grid.Column="1" Style="{StaticResource CleanSliderStyle}"
+                                                        ValueChanged="RgbSlider_ValueChanged"/>
+                                                <TextBox x:Name="RgbBoxB" Grid.Column="3" Style="{StaticResource CompactTextBox}"
+                                                         FontFamily="{DynamicResource MonoFont}" Height="28"
+                                                         TextChanged="RgbChannelBox_TextChanged"/>
+                                            </Grid>
+                                        </StackPanel>
+                                    </Border>
+
+                                    <!-- 行内错误提示 -->
+                                    <Border x:Name="RgbErrorBanner"
+                                            Visibility="Collapsed"
+                                            Background="{DynamicResource DangerBgBrush}"
+                                            BorderBrush="{DynamicResource DangerBrush}"
+                                            BorderThickness="1"
+                                            CornerRadius="9"
+                                            Padding="10,6"
+                                            Margin="0,8,0,0">
+                                        <TextBlock x:Name="RgbErrorText"
+                                                   Foreground="{DynamicResource DangerBrush}"
+                                                   FontSize="12" TextWrapping="Wrap"/>
+                                    </Border>
+                                </StackPanel>
+                            </Grid>
+                        </StackPanel>
+                    </Border>
+
+                    <!-- 卡片 2：一键复制编码结果与量化说明 -->
+                    <Border Style="{StaticResource CardBorder}" Padding="14,12,14,14" Margin="0,0,0,4">
+                        <StackPanel>
+                            <StackPanel Orientation="Horizontal" VerticalAlignment="Center" Margin="0,0,0,10">
+                                <ctl:LineIcon Data="{StaticResource IcoCopy}" Size="14.5"
+                                              Foreground="{DynamicResource MutedBrush}" Margin="0,0,7,0"/>
+                                <TextBlock Text="嵌入式 LCD / LVGL 编码输出" Style="{StaticResource CardTitleStyle}"/>
+                            </StackPanel>
+
+                            <Grid Margin="0,0,0,10">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="*"/>
+                                    <ColumnDefinition Width="12"/>
+                                    <ColumnDefinition Width="*"/>
+                                </Grid.ColumnDefinitions>
+
+                                <StackPanel Grid.Column="0">
+                                    <TextBlock Text="RGB565 (16-bit 十六进制)" Style="{StaticResource FieldLabelStyle}"/>
+                                    <Grid>
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="*"/>
+                                            <ColumnDefinition Width="6"/>
+                                            <ColumnDefinition Width="Auto"/>
+                                        </Grid.ColumnDefinitions>
+                                        <TextBox x:Name="OutRgb565Hex" Grid.Column="0" Style="{StaticResource LeftTextBox}"
+                                                 FontFamily="{DynamicResource MonoFont}" FontWeight="SemiBold" Height="31"
+                                                 Background="{DynamicResource SubCardBrush}" IsReadOnly="True"/>
+                                        <Button Grid.Column="2" Style="{StaticResource MiniCopyBtnStyle}"
+                                                Click="CopyRgb565Hex_Click" ToolTip="复制 RGB565 0xXXXX">
+                                            <ctl:LineIcon Data="{StaticResource IcoCopy}" Size="13"/>
+                                        </Button>
+                                    </Grid>
+                                </StackPanel>
+
+                                <StackPanel Grid.Column="2">
+                                    <TextBlock Text="C 语言宏" Style="{StaticResource FieldLabelStyle}"/>
+                                    <Grid>
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="*"/>
+                                            <ColumnDefinition Width="6"/>
+                                            <ColumnDefinition Width="Auto"/>
+                                        </Grid.ColumnDefinitions>
+                                        <TextBox x:Name="OutRgb565Macro" Grid.Column="0" Style="{StaticResource LeftTextBox}"
+                                                 FontFamily="{DynamicResource MonoFont}" Height="31"
+                                                 Background="{DynamicResource SubCardBrush}" IsReadOnly="True"/>
+                                        <Button Grid.Column="2" Style="{StaticResource MiniCopyBtnStyle}"
+                                                Click="CopyRgb565Macro_Click" ToolTip="复制 C 宏">
+                                            <ctl:LineIcon Data="{StaticResource IcoCopy}" Size="13"/>
+                                        </Button>
+                                    </Grid>
+                                </StackPanel>
+                            </Grid>
+
+                            <Grid Margin="0,0,0,10">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="*"/>
+                                    <ColumnDefinition Width="12"/>
+                                    <ColumnDefinition Width="*"/>
+                                </Grid.ColumnDefinitions>
+
+                                <StackPanel Grid.Column="0">
+                                    <TextBlock Text="大端字节序 (Hi Lo · SPI LCD 常用)" Style="{StaticResource FieldLabelStyle}"/>
+                                    <Grid>
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="*"/>
+                                            <ColumnDefinition Width="6"/>
+                                            <ColumnDefinition Width="Auto"/>
+                                        </Grid.ColumnDefinitions>
+                                        <TextBox x:Name="OutRgb565Be" Grid.Column="0" Style="{StaticResource LeftTextBox}"
+                                                 FontFamily="{DynamicResource MonoFont}" Height="31"
+                                                 Background="{DynamicResource SubCardBrush}" IsReadOnly="True"/>
+                                        <Button Grid.Column="2" Style="{StaticResource MiniCopyBtnStyle}"
+                                                Click="CopyRgb565Be_Click" ToolTip="复制大端字节">
+                                            <ctl:LineIcon Data="{StaticResource IcoCopy}" Size="13"/>
+                                        </Button>
+                                    </Grid>
+                                </StackPanel>
+
+                                <StackPanel Grid.Column="2">
+                                    <TextBlock Text="小端字节序 (Lo Hi · MCU 内存序)" Style="{StaticResource FieldLabelStyle}"/>
+                                    <Grid>
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="*"/>
+                                            <ColumnDefinition Width="6"/>
+                                            <ColumnDefinition Width="Auto"/>
+                                        </Grid.ColumnDefinitions>
+                                        <TextBox x:Name="OutRgb565Le" Grid.Column="0" Style="{StaticResource LeftTextBox}"
+                                                 FontFamily="{DynamicResource MonoFont}" Height="31"
+                                                 Background="{DynamicResource SubCardBrush}" IsReadOnly="True"/>
+                                        <Button Grid.Column="2" Style="{StaticResource MiniCopyBtnStyle}"
+                                                Click="CopyRgb565Le_Click" ToolTip="复制小端字节">
+                                            <ctl:LineIcon Data="{StaticResource IcoCopy}" Size="13"/>
+                                        </Button>
+                                    </Grid>
+                                </StackPanel>
+                            </Grid>
+
+                            <Grid>
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="210"/>
+                                    <ColumnDefinition Width="6"/>
+                                    <ColumnDefinition Width="Auto"/>
+                                    <ColumnDefinition Width="12"/>
+                                    <ColumnDefinition Width="*"/>
+                                </Grid.ColumnDefinitions>
+
+                                <StackPanel Grid.Column="0">
+                                    <TextBlock Text="还原后 RGB888" Style="{StaticResource FieldLabelStyle}"/>
+                                    <TextBox x:Name="OutRgbExpandedHex" Style="{StaticResource LeftTextBox}"
+                                             FontFamily="{DynamicResource MonoFont}" Height="31"
+                                             Background="{DynamicResource SubCardBrush}" IsReadOnly="True"/>
+                                </StackPanel>
+
+                                <Button Grid.Column="2" Style="{StaticResource MiniCopyBtnStyle}"
+                                        VerticalAlignment="Bottom" Margin="0,0,0,1.5"
+                                        Click="CopyRgbExpanded_Click" ToolTip="复制还原后 RGB888">
+                                    <ctl:LineIcon Data="{StaticResource IcoCopy}" Size="13"/>
+                                </Button>
+
+                                <Border Grid.Column="4" Style="{StaticResource SubCardBorder}" Padding="10,7" VerticalAlignment="Bottom">
+                                    <TextBlock x:Name="RgbQuantDetailText"
+                                               Text="RGB565 使用 5-6-5 量化，还原时按高位复制扩展至 8 位。"
+                                               FontSize="11.5" Foreground="{DynamicResource MutedBrush}"
+                                               TextWrapping="Wrap"/>
+                                </Border>
+                            </Grid>
+                        </StackPanel>
+                    </Border>
+                </StackPanel>
+            </ScrollViewer>
+
+            <!-- ==================== 子页签 1：ADC / 分压 ==================== -->
+            <ScrollViewer x:Name="AdcPane"
+                          Visibility="Collapsed"
+                          VerticalScrollBarVisibility="Auto"
+                          HorizontalScrollBarVisibility="Disabled"
+                          Focusable="False"
+                          Padding="0,0,2,0">
+                <ScrollViewer.RenderTransform>
+                    <TranslateTransform x:Name="AdcPaneTranslate"/>
+                </ScrollViewer.RenderTransform>
+
+                <StackPanel>
+                    <!-- 卡片 1：ADC 与分压网络参数 -->
+                    <Border Style="{StaticResource CardBorder}" Padding="14,12,14,14" Margin="0,0,0,10">
+                        <StackPanel>
+                            <StackPanel Orientation="Horizontal" VerticalAlignment="Center" Margin="0,0,0,10">
+                                <ctl:LineIcon Data="{StaticResource IcoSliders}" Size="15"
+                                              Foreground="{DynamicResource MutedBrush}" Margin="0,0,7,0"/>
+                                <TextBlock Text="ADC 分辨率、参考电压与电阻分压参数" Style="{StaticResource CardTitleStyle}"/>
+                            </StackPanel>
+
+                            <Grid Margin="0,0,0,10">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="Auto"/>
+                                    <ColumnDefinition Width="14"/>
+                                    <ColumnDefinition Width="120"/>
+                                    <ColumnDefinition Width="10"/>
+                                    <ColumnDefinition Width="*"/>
+                                </Grid.ColumnDefinitions>
+
+                                <StackPanel Grid.Column="0">
+                                    <TextBlock Text="ADC 分辨率 (Bit)" Style="{StaticResource FieldLabelStyle}"/>
+                                    <ctl:SegmentedControl x:Name="AdcResSeg"
+                                                          Compact="True"
+                                                          UniformWidth="False"
+                                                          ItemPadding="10,0"
+                                                          CornerRadius="8"/>
+                                </StackPanel>
+
+                                <StackPanel Grid.Column="2">
+                                    <TextBlock Text="参考电压 Vref (V)" Style="{StaticResource FieldLabelStyle}"/>
+                                    <TextBox x:Name="AdcVrefInput" Height="30"
+                                             Style="{StaticResource LeftTextBox}"
+                                             FontFamily="{DynamicResource MonoFont}"
+                                             ctl:UiProps.Placeholder="3.3"
+                                             TextChanged="AdcParamInput_Changed"/>
+                                </StackPanel>
+
+                                <StackPanel Grid.Column="4">
+                                    <TextBlock Text="常用 Vref 快捷填入" Style="{StaticResource FieldLabelStyle}"/>
+                                    <WrapPanel x:Name="VrefPresetHost" Orientation="Horizontal"/>
+                                </StackPanel>
+                            </Grid>
+
+                            <!-- 外部分压开关与 R1/R2 参数 -->
+                            <Border Style="{StaticResource SubCardBorder}" Padding="12,10">
+                                <StackPanel>
+                                    <Grid>
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="*"/>
+                                            <ColumnDefinition Width="Auto"/>
+                                        </Grid.ColumnDefinitions>
+                                        <CheckBox x:Name="AdcDividerSwitch"
+                                                  Grid.Column="0"
+                                                  Style="{StaticResource ToggleSwitchStyle}"
+                                                  Content="启用电阻分压网络（Vin → R1 上拉 → ADC 引脚 → R2 下拉 → GND）"
+                                                  Checked="AdcDividerSwitch_Changed"
+                                                  Unchecked="AdcDividerSwitch_Changed"/>
+                                        <Border x:Name="AdcDividerSummaryBadge" Grid.Column="1"
+                                                Style="{StaticResource PillBadge}"
+                                                Background="{DynamicResource TintBgBrush}"
+                                                Visibility="Collapsed">
+                                            <TextBlock x:Name="AdcDividerSummaryText"
+                                                       FontFamily="{DynamicResource MonoFont}"
+                                                       FontSize="11" FontWeight="SemiBold"
+                                                       Foreground="{DynamicResource TintTextBrush}"/>
+                                        </Border>
+                                    </Grid>
+
+                                    <Grid x:Name="AdcDividerInputsGrid" Visibility="Collapsed" Margin="0,10,0,0">
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="*"/>
+                                            <ColumnDefinition Width="12"/>
+                                            <ColumnDefinition Width="*"/>
+                                        </Grid.ColumnDefinitions>
+
+                                        <StackPanel Grid.Column="0">
+                                            <TextBlock Text="R1 上拉电阻 (kΩ，接 Vin 侧)" Style="{StaticResource FieldLabelStyle}"/>
+                                            <TextBox x:Name="AdcR1Input" Height="30"
+                                                     Style="{StaticResource LeftTextBox}"
+                                                     FontFamily="{DynamicResource MonoFont}"
+                                                     ctl:UiProps.Placeholder="10"
+                                                     TextChanged="AdcParamInput_Changed"/>
+                                        </StackPanel>
+
+                                        <StackPanel Grid.Column="2">
+                                            <TextBlock Text="R2 下拉电阻 (kΩ，接 GND 侧)" Style="{StaticResource FieldLabelStyle}"/>
+                                            <TextBox x:Name="AdcR2Input" Height="30"
+                                                     Style="{StaticResource LeftTextBox}"
+                                                     FontFamily="{DynamicResource MonoFont}"
+                                                     ctl:UiProps.Placeholder="10"
+                                                     TextChanged="AdcParamInput_Changed"/>
+                                        </StackPanel>
+                                    </Grid>
+                                </StackPanel>
+                            </Border>
+                        </StackPanel>
+                    </Border>
+
+                    <!-- 卡片 2：码值 ↔ 电压双向实时换算 -->
+                    <Border Style="{StaticResource CardBorder}" Padding="14,12,14,14" Margin="0,0,0,4">
+                        <StackPanel>
+                            <Grid Margin="0,0,0,10">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="*"/>
+                                    <ColumnDefinition Width="Auto"/>
+                                </Grid.ColumnDefinitions>
+                                <StackPanel Grid.Column="0" Orientation="Horizontal" VerticalAlignment="Center">
+                                    <ctl:LineIcon Data="{StaticResource IcoSwap}" Size="15"
+                                                  Foreground="{DynamicResource MutedBrush}" Margin="0,0,7,0"/>
+                                    <TextBlock Text="双向实时换算（原始码值 ↔ 引脚电压 ↔ 输入电压）" Style="{StaticResource CardTitleStyle}"/>
+                                </StackPanel>
+                                <StackPanel Grid.Column="1" Orientation="Horizontal">
+                                    <Button Style="{StaticResource AgySubtleButton}"
+                                            Height="26" Padding="9,0" Margin="0,0,6,0"
+                                            Click="AdcHalfScale_Click"
+                                            ToolTip="填入半量程参考值便于预览">
+                                        <TextBlock Text="半量程示例" FontSize="11.5"/>
+                                    </Button>
+                                    <Button Style="{StaticResource AgySubtleButton}"
+                                            Height="26" Padding="9,0" Margin="0,0,6,0"
+                                            Click="AdcClearValues_Click"
+                                            ToolTip="清空换算数值">
+                                        <TextBlock Text="清空" FontSize="11.5"/>
+                                    </Button>
+                                    <Button Style="{StaticResource TintedButton}"
+                                            Height="26" Padding="10,0"
+                                            Click="CopyAdcSummary_Click"
+                                            ToolTip="复制当前 ADC 换算摘要">
+                                        <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                            <ctl:LineIcon Data="{StaticResource IcoCopy}" Size="12.5"
+                                                          Foreground="{DynamicResource TintTextBrush}" Margin="0,0,5,0"/>
+                                            <TextBlock Text="复制摘要" FontSize="11.5"/>
+                                        </StackPanel>
+                                    </Button>
+                                </StackPanel>
+                            </Grid>
+
+                            <!-- 错误提示 -->
+                            <Border x:Name="AdcErrorBanner"
+                                    Visibility="Collapsed"
+                                    Background="{DynamicResource DangerBgBrush}"
+                                    BorderBrush="{DynamicResource DangerBrush}"
+                                    BorderThickness="1"
+                                    CornerRadius="9"
+                                    Padding="10,7"
+                                    Margin="0,0,0,10">
+                                <TextBlock x:Name="AdcErrorText"
+                                           Foreground="{DynamicResource DangerBrush}"
+                                           FontSize="12" TextWrapping="Wrap"/>
+                            </Border>
+
+                            <!-- 第 1 行：DEC 码值 & HEX 码值 -->
+                            <Grid Margin="0,0,0,10">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="*"/>
+                                    <ColumnDefinition Width="12"/>
+                                    <ColumnDefinition Width="*"/>
+                                </Grid.ColumnDefinitions>
+
+                                <StackPanel Grid.Column="0">
+                                    <TextBlock Text="ADC 原始码值 (DEC)" Style="{StaticResource FieldLabelStyle}"/>
+                                    <Grid>
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="*"/>
+                                            <ColumnDefinition Width="6"/>
+                                            <ColumnDefinition Width="Auto"/>
+                                        </Grid.ColumnDefinitions>
+                                        <TextBox x:Name="AdcRawDecInput" Grid.Column="0"
+                                                 Style="{StaticResource LeftTextBox}"
+                                                 FontFamily="{DynamicResource MonoFont}" Height="32"
+                                                 ctl:UiProps.Placeholder="0 ~ 4095"
+                                                 TextChanged="AdcRawDecInput_TextChanged"/>
+                                        <Button Grid.Column="2" Style="{StaticResource MiniCopyBtnStyle}"
+                                                Click="CopyAdcRawDec_Click" ToolTip="复制 DEC 码值">
+                                            <ctl:LineIcon Data="{StaticResource IcoCopy}" Size="13"/>
+                                        </Button>
+                                    </Grid>
+                                </StackPanel>
+
+                                <StackPanel Grid.Column="2">
+                                    <TextBlock Text="ADC 原始码值 (HEX)" Style="{StaticResource FieldLabelStyle}"/>
+                                    <Grid>
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="*"/>
+                                            <ColumnDefinition Width="6"/>
+                                            <ColumnDefinition Width="Auto"/>
+                                        </Grid.ColumnDefinitions>
+                                        <TextBox x:Name="AdcRawHexInput" Grid.Column="0"
+                                                 Style="{StaticResource LeftTextBox}"
+                                                 FontFamily="{DynamicResource MonoFont}" Height="32"
+                                                 ctl:UiProps.Placeholder="0x000 ~ 0xFFF"
+                                                 TextChanged="AdcRawHexInput_TextChanged"/>
+                                        <Button Grid.Column="2" Style="{StaticResource MiniCopyBtnStyle}"
+                                                Click="CopyAdcRawHex_Click" ToolTip="复制 HEX 码值">
+                                            <ctl:LineIcon Data="{StaticResource IcoCopy}" Size="13"/>
+                                        </Button>
+                                    </Grid>
+                                </StackPanel>
+                            </Grid>
+
+                            <!-- 第 2 行：引脚电压 (V) & 引脚电压 (mV) -->
+                            <Grid Margin="0,0,0,10">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="*"/>
+                                    <ColumnDefinition Width="12"/>
+                                    <ColumnDefinition Width="*"/>
+                                </Grid.ColumnDefinitions>
+
+                                <StackPanel Grid.Column="0">
+                                    <TextBlock Text="采样引脚电压 Vpin (V)" Style="{StaticResource FieldLabelStyle}"/>
+                                    <Grid>
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="*"/>
+                                            <ColumnDefinition Width="6"/>
+                                            <ColumnDefinition Width="Auto"/>
+                                        </Grid.ColumnDefinitions>
+                                        <TextBox x:Name="AdcPinVInput" Grid.Column="0"
+                                                 Style="{StaticResource LeftTextBox}"
+                                                 FontFamily="{DynamicResource MonoFont}" Height="32"
+                                                 ctl:UiProps.Placeholder="0 ~ 3.3000 V"
+                                                 TextChanged="AdcPinVInput_TextChanged"/>
+                                        <Button Grid.Column="2" Style="{StaticResource MiniCopyBtnStyle}"
+                                                Click="CopyAdcPinV_Click" ToolTip="复制引脚电压 (V)">
+                                            <ctl:LineIcon Data="{StaticResource IcoCopy}" Size="13"/>
+                                        </Button>
+                                    </Grid>
+                                </StackPanel>
+
+                                <StackPanel Grid.Column="2">
+                                    <TextBlock Text="采样引脚电压 Vpin (mV)" Style="{StaticResource FieldLabelStyle}"/>
+                                    <Grid>
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="*"/>
+                                            <ColumnDefinition Width="6"/>
+                                            <ColumnDefinition Width="Auto"/>
+                                        </Grid.ColumnDefinitions>
+                                        <TextBox x:Name="AdcPinMvInput" Grid.Column="0"
+                                                 Style="{StaticResource LeftTextBox}"
+                                                 FontFamily="{DynamicResource MonoFont}" Height="32"
+                                                 ctl:UiProps.Placeholder="0 ~ 3300.0 mV"
+                                                 TextChanged="AdcPinMvInput_TextChanged"/>
+                                        <Button Grid.Column="2" Style="{StaticResource MiniCopyBtnStyle}"
+                                                Click="CopyAdcPinMv_Click" ToolTip="复制引脚电压 (mV)">
+                                            <ctl:LineIcon Data="{StaticResource IcoCopy}" Size="13"/>
+                                        </Button>
+                                    </Grid>
+                                </StackPanel>
+                            </Grid>
+
+                            <!-- 第 3 行：启用分压后的实际输入电压 Vin -->
+                            <StackPanel x:Name="AdcVinPanel" Visibility="Collapsed" Margin="0,0,0,10">
+                                <TextBlock Text="分压前实际输入电压 Vin (V)" Style="{StaticResource FieldLabelStyle}"/>
+                                <Grid>
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="*"/>
+                                        <ColumnDefinition Width="6"/>
+                                        <ColumnDefinition Width="Auto"/>
+                                    </Grid.ColumnDefinitions>
+                                    <TextBox x:Name="AdcVinInput" Grid.Column="0"
+                                             Style="{StaticResource LeftTextBox}"
+                                             FontFamily="{DynamicResource MonoFont}"
+                                             FontWeight="SemiBold" Height="34"
+                                             ctl:UiProps.Placeholder="输入分压前实际电压 Vin (V)"
+                                             TextChanged="AdcVinInput_TextChanged"/>
+                                    <Button Grid.Column="2" Style="{StaticResource TintedButton}"
+                                            Height="34" Padding="11,0"
+                                            Click="CopyAdcVin_Click" ToolTip="复制实际输入电压 Vin">
+                                        <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                            <ctl:LineIcon Data="{StaticResource IcoCopy}" Size="13"
+                                                          Foreground="{DynamicResource TintTextBrush}" Margin="0,0,5,0"/>
+                                            <TextBlock Text="复制 Vin" FontSize="12"/>
+                                        </StackPanel>
+                                    </Button>
+                                </Grid>
+                            </StackPanel>
+
+                            <!-- ADC 核心指标卡片 -->
+                            <UniformGrid Columns="3" Margin="0,2,0,0">
+                                <Border Style="{StaticResource SubCardBorder}" Padding="11,9" Margin="0,0,8,0">
+                                    <StackPanel>
+                                        <TextBlock Text="满量程码值 (Max Code)" Style="{StaticResource KpiLabelStyle}"/>
+                                        <TextBlock x:Name="KpiAdcMaxCode" Text="4,095" Style="{StaticResource KpiValueStyle}"/>
+                                        <TextBlock x:Name="KpiAdcMaxHex" Text="0xFFF (12-bit)" Style="{StaticResource KpiSubStyle}"/>
+                                    </StackPanel>
+                                </Border>
+
+                                <Border Style="{StaticResource SubCardBorder}" Padding="11,9" Margin="0,0,8,0">
+                                    <StackPanel>
+                                        <TextBlock Text="单步分辨率 (1 LSB)" Style="{StaticResource KpiLabelStyle}"/>
+                                        <TextBlock x:Name="KpiAdcLsbMv" Text="0.8059 mV" Style="{StaticResource KpiValueStyle}"/>
+                                        <TextBlock x:Name="KpiAdcLsbUv" Text="805.9 µV / step" Style="{StaticResource KpiSubStyle}"/>
+                                    </StackPanel>
+                                </Border>
+
+                                <Border Style="{StaticResource SubCardBorder}" Padding="11,9">
+                                    <StackPanel>
+                                        <TextBlock Text="当前满量程占比" Style="{StaticResource KpiLabelStyle}"/>
+                                        <TextBlock x:Name="KpiAdcFullScale" Text="—" Style="{StaticResource KpiValueStyle}"/>
+                                        <TextBlock x:Name="KpiAdcFullScaleSub" Text="输入码值或电压自动计算" Style="{StaticResource KpiSubStyle}"/>
+                                    </StackPanel>
+                                </Border>
+                            </UniformGrid>
+
+                            <!-- 分压网络附加 KPI（启用分压时展示） -->
+                            <UniformGrid x:Name="AdcDividerKpiGrid" Columns="3" Visibility="Collapsed" Margin="0,8,0,0">
+                                <Border Style="{StaticResource SubCardBorder}" Padding="11,9" Margin="0,0,8,0">
+                                    <StackPanel>
+                                        <TextBlock Text="分压比 R2 / (R1 + R2)" Style="{StaticResource KpiLabelStyle}"/>
+                                        <TextBlock x:Name="KpiAdcRatio" Text="0.5000" Style="{StaticResource KpiValueStyle}"/>
+                                        <TextBlock x:Name="KpiAdcAtten" Text="衰减倍数 2.000×" Style="{StaticResource KpiSubStyle}"/>
+                                    </StackPanel>
+                                </Border>
+
+                                <Border Style="{StaticResource SubCardBorder}" Padding="11,9" Margin="0,0,8,0">
+                                    <StackPanel>
+                                        <TextBlock Text="最大允许输入 Vin" Style="{StaticResource KpiLabelStyle}"/>
+                                        <TextBlock x:Name="KpiAdcMaxVin" Text="6.600 V" Style="{StaticResource KpiValueStyle}"/>
+                                        <TextBlock Text="对应 ADC 引脚满量程 Vref" Style="{StaticResource KpiSubStyle}"/>
+                                    </StackPanel>
+                                </Border>
+
+                                <Border Style="{StaticResource SubCardBorder}" Padding="11,9">
+                                    <StackPanel>
+                                        <TextBlock Text="分压静态电流" Style="{StaticResource KpiLabelStyle}"/>
+                                        <TextBlock x:Name="KpiAdcCurrent" Text="—" Style="{StaticResource KpiValueStyle}"/>
+                                        <TextBlock x:Name="KpiAdcCurrentSub" Text="I = Vin / (R1 + R2)" Style="{StaticResource KpiSubStyle}"/>
+                                    </StackPanel>
+                                </Border>
+                            </UniformGrid>
+                        </StackPanel>
+                    </Border>
+                </StackPanel>
+            </ScrollViewer>
+
+            <!-- ==================== 子页签 2：IP / MAC 字节 ==================== -->
+            <ScrollViewer x:Name="NetPane"
+                          Visibility="Collapsed"
+                          VerticalScrollBarVisibility="Auto"
+                          HorizontalScrollBarVisibility="Disabled"
+                          Focusable="False"
+                          Padding="0,0,2,0">
+                <ScrollViewer.RenderTransform>
+                    <TranslateTransform x:Name="NetPaneTranslate"/>
+                </ScrollViewer.RenderTransform>
+
+                <StackPanel>
+                    <!-- 卡片 1：IPv4 / CIDR 与字节序互转 -->
+                    <Border Style="{StaticResource CardBorder}" Padding="14,12,14,14" Margin="0,0,0,10">
+                        <StackPanel>
+                            <Grid Margin="0,0,0,10">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="*"/>
+                                    <ColumnDefinition Width="Auto"/>
+                                </Grid.ColumnDefinitions>
+                                <StackPanel Grid.Column="0" Orientation="Horizontal" VerticalAlignment="Center">
+                                    <ctl:LineIcon Data="{StaticResource IcoGlobe}" Size="15"
+                                                  Foreground="{DynamicResource MutedBrush}" Margin="0,0,7,0"/>
+                                    <TextBlock Text="IPv4 / CIDR 子网分析与字节序互转" Style="{StaticResource CardTitleStyle}"/>
+                                </StackPanel>
+                                <StackPanel Grid.Column="1" Orientation="Horizontal">
+                                    <Button Style="{StaticResource AgySubtleButton}"
+                                            Height="26" Padding="9,0" Margin="0,0,6,0"
+                                            Click="IpSample_Click" ToolTip="填入示例 IPv4 地址">
+                                        <TextBlock Text="填入示例" FontSize="11.5"/>
+                                    </Button>
+                                    <Button Style="{StaticResource AgySubtleButton}"
+                                            Height="26" Padding="9,0"
+                                            Click="IpClear_Click" ToolTip="清空 IPv4 输入">
+                                        <TextBlock Text="清空" FontSize="11.5"/>
+                                    </Button>
+                                </StackPanel>
+                            </Grid>
+
+                            <!-- 第 1 行：IPv4 地址 + CIDR 前缀 -->
+                            <Grid Margin="0,0,0,10">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="*"/>
+                                    <ColumnDefinition Width="10"/>
+                                    <ColumnDefinition Width="118"/>
+                                </Grid.ColumnDefinitions>
+
+                                <StackPanel Grid.Column="0">
+                                    <TextBlock Text="IPv4 地址 (点分十进制)" Style="{StaticResource FieldLabelStyle}"/>
+                                    <Grid>
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="*"/>
+                                            <ColumnDefinition Width="6"/>
+                                            <ColumnDefinition Width="Auto"/>
+                                        </Grid.ColumnDefinitions>
+                                        <TextBox x:Name="IpAddrInput" Grid.Column="0"
+                                                 Style="{StaticResource LeftTextBox}"
+                                                 FontFamily="{DynamicResource MonoFont}" Height="32"
+                                                 ctl:UiProps.Placeholder="例如 192.168.1.100"
+                                                 TextChanged="IpAddrInput_TextChanged"/>
+                                        <Button Grid.Column="2" Style="{StaticResource MiniCopyBtnStyle}"
+                                                Click="CopyIpAddr_Click" ToolTip="复制 IPv4/CIDR">
+                                            <ctl:LineIcon Data="{StaticResource IcoCopy}" Size="13"/>
+                                        </Button>
+                                    </Grid>
+                                </StackPanel>
+
+                                <StackPanel Grid.Column="2">
+                                    <TextBlock Text="CIDR 前缀" Style="{StaticResource FieldLabelStyle}"/>
+                                    <ComboBox x:Name="IpCidrCombo" Height="32" MinWidth="0"
+                                              SelectionChanged="IpCidrCombo_SelectionChanged"/>
+                                </StackPanel>
+                            </Grid>
+
+                            <!-- 第 2 行：4 字节 HEX / UInt32 双向反推 -->
+                            <Grid Margin="0,0,0,10">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="*"/>
+                                    <ColumnDefinition Width="10"/>
+                                    <ColumnDefinition Width="Auto"/>
+                                </Grid.ColumnDefinitions>
+
+                                <StackPanel Grid.Column="0">
+                                    <TextBlock Text="4 字节 HEX 或 UInt32 双向输入（支持 C0 A8 01 64 / 0xC0A80164 / 3232235876）"
+                                               Style="{StaticResource FieldLabelStyle}"/>
+                                    <TextBox x:Name="IpReverseInput" Height="32"
+                                             Style="{StaticResource LeftTextBox}"
+                                             FontFamily="{DynamicResource MonoFont}"
+                                             ctl:UiProps.Placeholder="粘贴 4 字节 HEX 或 32 位整数反向解析为 IPv4..."
+                                             TextChanged="IpReverseInput_TextChanged"/>
+                                </StackPanel>
+
+                                <StackPanel Grid.Column="2">
+                                    <TextBlock Text="反推字节序" Style="{StaticResource FieldLabelStyle}"/>
+                                    <ctl:SegmentedControl x:Name="IpReverseEndianSeg"
+                                                          Compact="False"
+                                                          UniformWidth="False"
+                                                          ItemPadding="10,0"
+                                                          CornerRadius="9"/>
+                                </StackPanel>
+                            </Grid>
+
+                            <!-- IPv4 错误提示 -->
+                            <Border x:Name="IpErrorBanner"
+                                    Visibility="Collapsed"
+                                    Background="{DynamicResource DangerBgBrush}"
+                                    BorderBrush="{DynamicResource DangerBrush}"
+                                    BorderThickness="1"
+                                    CornerRadius="9"
+                                    Padding="10,7"
+                                    Margin="0,0,0,10">
+                                <TextBlock x:Name="IpErrorText"
+                                           Foreground="{DynamicResource DangerBrush}"
+                                           FontSize="12" TextWrapping="Wrap"/>
+                            </Border>
+
+                            <!-- IPv4 输出矩阵 -->
+                            <Grid Margin="0,2,0,8">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="*"/>
+                                    <ColumnDefinition Width="12"/>
+                                    <ColumnDefinition Width="*"/>
+                                </Grid.ColumnDefinitions>
+
+                                <StackPanel Grid.Column="0">
+                                    <TextBlock Text="网络序大端 HEX (BE)" Style="{StaticResource FieldLabelStyle}"/>
+                                    <Grid>
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="*"/>
+                                            <ColumnDefinition Width="6"/>
+                                            <ColumnDefinition Width="Auto"/>
+                                        </Grid.ColumnDefinitions>
+                                        <TextBox x:Name="OutIpBeHex" Grid.Column="0" Style="{StaticResource LeftTextBox}"
+                                                 FontFamily="{DynamicResource MonoFont}" Height="30"
+                                                 Background="{DynamicResource SubCardBrush}" IsReadOnly="True" ctl:UiProps.Placeholder="—"/>
+                                        <Button Grid.Column="2" Style="{StaticResource MiniCopyBtnStyle}"
+                                                Click="CopyIpBeHex_Click" ToolTip="复制网络序大端 HEX">
+                                            <ctl:LineIcon Data="{StaticResource IcoCopy}" Size="13"/>
+                                        </Button>
+                                    </Grid>
+                                </StackPanel>
+
+                                <StackPanel Grid.Column="2">
+                                    <TextBlock Text="主机序小端 HEX (LE)" Style="{StaticResource FieldLabelStyle}"/>
+                                    <Grid>
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="*"/>
+                                            <ColumnDefinition Width="6"/>
+                                            <ColumnDefinition Width="Auto"/>
+                                        </Grid.ColumnDefinitions>
+                                        <TextBox x:Name="OutIpLeHex" Grid.Column="0" Style="{StaticResource LeftTextBox}"
+                                                 FontFamily="{DynamicResource MonoFont}" Height="30"
+                                                 Background="{DynamicResource SubCardBrush}" IsReadOnly="True" ctl:UiProps.Placeholder="—"/>
+                                        <Button Grid.Column="2" Style="{StaticResource MiniCopyBtnStyle}"
+                                                Click="CopyIpLeHex_Click" ToolTip="复制主机序小端 HEX">
+                                            <ctl:LineIcon Data="{StaticResource IcoCopy}" Size="13"/>
+                                        </Button>
+                                    </Grid>
+                                </StackPanel>
+                            </Grid>
+
+                            <Grid Margin="0,0,0,8">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="*"/>
+                                    <ColumnDefinition Width="12"/>
+                                    <ColumnDefinition Width="*"/>
+                                </Grid.ColumnDefinitions>
+
+                                <StackPanel Grid.Column="0">
+                                    <TextBlock Text="UInt32 大端 (BE · 十进制 / HEX)" Style="{StaticResource FieldLabelStyle}"/>
+                                    <Grid>
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="*"/>
+                                            <ColumnDefinition Width="6"/>
+                                            <ColumnDefinition Width="Auto"/>
+                                        </Grid.ColumnDefinitions>
+                                        <TextBox x:Name="OutIpU32Be" Grid.Column="0" Style="{StaticResource LeftTextBox}"
+                                                 FontFamily="{DynamicResource MonoFont}" Height="30"
+                                                 Background="{DynamicResource SubCardBrush}" IsReadOnly="True" ctl:UiProps.Placeholder="—"/>
+                                        <Button Grid.Column="2" Style="{StaticResource MiniCopyBtnStyle}"
+                                                Click="CopyIpU32Be_Click" ToolTip="复制 UInt32 (BE)">
+                                            <ctl:LineIcon Data="{StaticResource IcoCopy}" Size="13"/>
+                                        </Button>
+                                    </Grid>
+                                </StackPanel>
+
+                                <StackPanel Grid.Column="2">
+                                    <TextBlock Text="UInt32 小端 (LE · 十进制 / HEX)" Style="{StaticResource FieldLabelStyle}"/>
+                                    <Grid>
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="*"/>
+                                            <ColumnDefinition Width="6"/>
+                                            <ColumnDefinition Width="Auto"/>
+                                        </Grid.ColumnDefinitions>
+                                        <TextBox x:Name="OutIpU32Le" Grid.Column="0" Style="{StaticResource LeftTextBox}"
+                                                 FontFamily="{DynamicResource MonoFont}" Height="30"
+                                                 Background="{DynamicResource SubCardBrush}" IsReadOnly="True" ctl:UiProps.Placeholder="—"/>
+                                        <Button Grid.Column="2" Style="{StaticResource MiniCopyBtnStyle}"
+                                                Click="CopyIpU32Le_Click" ToolTip="复制 UInt32 (LE)">
+                                            <ctl:LineIcon Data="{StaticResource IcoCopy}" Size="13"/>
+                                        </Button>
+                                    </Grid>
+                                </StackPanel>
+                            </Grid>
+
+                            <Grid Margin="0,0,0,8">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="*"/>
+                                    <ColumnDefinition Width="12"/>
+                                    <ColumnDefinition Width="*"/>
+                                </Grid.ColumnDefinitions>
+
+                                <StackPanel Grid.Column="0">
+                                    <TextBlock Text="子网掩码 (Subnet Mask)" Style="{StaticResource FieldLabelStyle}"/>
+                                    <Grid>
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="*"/>
+                                            <ColumnDefinition Width="6"/>
+                                            <ColumnDefinition Width="Auto"/>
+                                        </Grid.ColumnDefinitions>
+                                        <TextBox x:Name="OutIpMask" Grid.Column="0" Style="{StaticResource LeftTextBox}"
+                                                 FontFamily="{DynamicResource MonoFont}" Height="30"
+                                                 Background="{DynamicResource SubCardBrush}" IsReadOnly="True" ctl:UiProps.Placeholder="—"/>
+                                        <Button Grid.Column="2" Style="{StaticResource MiniCopyBtnStyle}"
+                                                Click="CopyIpMask_Click" ToolTip="复制子网掩码">
+                                            <ctl:LineIcon Data="{StaticResource IcoCopy}" Size="13"/>
+                                        </Button>
+                                    </Grid>
+                                </StackPanel>
+
+                                <StackPanel Grid.Column="2">
+                                    <TextBlock Text="反掩码 / 通配符 (Wildcard)" Style="{StaticResource FieldLabelStyle}"/>
+                                    <Grid>
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="*"/>
+                                            <ColumnDefinition Width="6"/>
+                                            <ColumnDefinition Width="Auto"/>
+                                        </Grid.ColumnDefinitions>
+                                        <TextBox x:Name="OutIpWildcard" Grid.Column="0" Style="{StaticResource LeftTextBox}"
+                                                 FontFamily="{DynamicResource MonoFont}" Height="30"
+                                                 Background="{DynamicResource SubCardBrush}" IsReadOnly="True" ctl:UiProps.Placeholder="—"/>
+                                        <Button Grid.Column="2" Style="{StaticResource MiniCopyBtnStyle}"
+                                                Click="CopyIpWildcard_Click" ToolTip="复制反掩码">
+                                            <ctl:LineIcon Data="{StaticResource IcoCopy}" Size="13"/>
+                                        </Button>
+                                    </Grid>
+                                </StackPanel>
+                            </Grid>
+
+                            <Grid Margin="0,0,0,8">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="*"/>
+                                    <ColumnDefinition Width="12"/>
+                                    <ColumnDefinition Width="*"/>
+                                </Grid.ColumnDefinitions>
+
+                                <StackPanel Grid.Column="0">
+                                    <TextBlock Text="网络地址 (Network)" Style="{StaticResource FieldLabelStyle}"/>
+                                    <Grid>
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="*"/>
+                                            <ColumnDefinition Width="6"/>
+                                            <ColumnDefinition Width="Auto"/>
+                                        </Grid.ColumnDefinitions>
+                                        <TextBox x:Name="OutIpNetwork" Grid.Column="0" Style="{StaticResource LeftTextBox}"
+                                                 FontFamily="{DynamicResource MonoFont}" Height="30"
+                                                 Background="{DynamicResource SubCardBrush}" IsReadOnly="True" ctl:UiProps.Placeholder="—"/>
+                                        <Button Grid.Column="2" Style="{StaticResource MiniCopyBtnStyle}"
+                                                Click="CopyIpNetwork_Click" ToolTip="复制网络地址">
+                                            <ctl:LineIcon Data="{StaticResource IcoCopy}" Size="13"/>
+                                        </Button>
+                                    </Grid>
+                                </StackPanel>
+
+                                <StackPanel Grid.Column="2">
+                                    <TextBlock Text="广播地址 (Broadcast)" Style="{StaticResource FieldLabelStyle}"/>
+                                    <Grid>
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="*"/>
+                                            <ColumnDefinition Width="6"/>
+                                            <ColumnDefinition Width="Auto"/>
+                                        </Grid.ColumnDefinitions>
+                                        <TextBox x:Name="OutIpBroadcast" Grid.Column="0" Style="{StaticResource LeftTextBox}"
+                                                 FontFamily="{DynamicResource MonoFont}" Height="30"
+                                                 Background="{DynamicResource SubCardBrush}" IsReadOnly="True" ctl:UiProps.Placeholder="—"/>
+                                        <Button Grid.Column="2" Style="{StaticResource MiniCopyBtnStyle}"
+                                                Click="CopyIpBroadcast_Click" ToolTip="复制广播地址">
+                                            <ctl:LineIcon Data="{StaticResource IcoCopy}" Size="13"/>
+                                        </Button>
+                                    </Grid>
+                                </StackPanel>
+                            </Grid>
+
+                            <Grid>
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="1.5*"/>
+                                    <ColumnDefinition Width="12"/>
+                                    <ColumnDefinition Width="*"/>
+                                </Grid.ColumnDefinitions>
+
+                                <StackPanel Grid.Column="0">
+                                    <TextBlock Text="可用主机范围 (First ~ Last)" Style="{StaticResource FieldLabelStyle}"/>
+                                    <Grid>
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="*"/>
+                                            <ColumnDefinition Width="6"/>
+                                            <ColumnDefinition Width="Auto"/>
+                                        </Grid.ColumnDefinitions>
+                                        <TextBox x:Name="OutIpHostRange" Grid.Column="0" Style="{StaticResource LeftTextBox}"
+                                                 FontFamily="{DynamicResource MonoFont}" Height="30"
+                                                 Background="{DynamicResource SubCardBrush}" IsReadOnly="True" ctl:UiProps.Placeholder="—"/>
+                                        <Button Grid.Column="2" Style="{StaticResource MiniCopyBtnStyle}"
+                                                Click="CopyIpHostRange_Click" ToolTip="复制可用主机范围">
+                                            <ctl:LineIcon Data="{StaticResource IcoCopy}" Size="13"/>
+                                        </Button>
+                                    </Grid>
+                                </StackPanel>
+
+                                <StackPanel Grid.Column="2">
+                                    <TextBlock Text="可用主机数量" Style="{StaticResource FieldLabelStyle}"/>
+                                    <Grid>
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="*"/>
+                                            <ColumnDefinition Width="6"/>
+                                            <ColumnDefinition Width="Auto"/>
+                                        </Grid.ColumnDefinitions>
+                                        <TextBox x:Name="OutIpHostCount" Grid.Column="0" Style="{StaticResource LeftTextBox}"
+                                                 FontFamily="{DynamicResource MonoFont}" FontWeight="SemiBold" Height="30"
+                                                 Background="{DynamicResource SubCardBrush}" IsReadOnly="True" ctl:UiProps.Placeholder="—"/>
+                                        <Button Grid.Column="2" Style="{StaticResource MiniCopyBtnStyle}"
+                                                Click="CopyIpHostCount_Click" ToolTip="复制可用主机数量">
+                                            <ctl:LineIcon Data="{StaticResource IcoCopy}" Size="13"/>
+                                        </Button>
+                                    </Grid>
+                                </StackPanel>
+                            </Grid>
+                        </StackPanel>
+                    </Border>
+
+                    <!-- 卡片 2：MAC 地址格式化与标志位解析 -->
+                    <Border Style="{StaticResource CardBorder}" Padding="14,12,14,14" Margin="0,0,0,4">
+                        <StackPanel>
+                            <Grid Margin="0,0,0,10">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="*"/>
+                                    <ColumnDefinition Width="Auto"/>
+                                </Grid.ColumnDefinitions>
+                                <StackPanel Grid.Column="0" Orientation="Horizontal" VerticalAlignment="Center">
+                                    <ctl:LineIcon Data="{StaticResource IcoServer}" Size="15"
+                                                  Foreground="{DynamicResource MutedBrush}" Margin="0,0,7,0"/>
+                                    <TextBlock Text="MAC 地址多格式输出与标志位解析" Style="{StaticResource CardTitleStyle}"/>
+                                </StackPanel>
+                                <StackPanel Grid.Column="1" Orientation="Horizontal">
+                                    <Button Style="{StaticResource AgySubtleButton}"
+                                            Height="26" Padding="9,0" Margin="0,0,6,0"
+                                            Click="MacSample_Click" ToolTip="填入示例 MAC 地址">
+                                        <TextBlock Text="填入示例" FontSize="11.5"/>
+                                    </Button>
+                                    <Button Style="{StaticResource AgySubtleButton}"
+                                            Height="26" Padding="9,0"
+                                            Click="MacClear_Click" ToolTip="清空 MAC 输入">
+                                        <TextBlock Text="清空" FontSize="11.5"/>
+                                    </Button>
+                                </StackPanel>
+                            </Grid>
+
+                            <TextBox x:Name="MacInput" Height="32"
+                                     Style="{StaticResource LeftTextBox}"
+                                     FontFamily="{DynamicResource MonoFont}"
+                                     ctl:UiProps.Placeholder="输入 MAC 地址（支持 AA:BB:CC:DD:EE:FF / AA-BB-... / AABB.CCDD.EEFF / HEX / C 数组）"
+                                     TextChanged="MacInput_TextChanged"/>
+
+                            <!-- MAC 错误提示 -->
+                            <Border x:Name="MacErrorBanner"
+                                    Visibility="Collapsed"
+                                    Background="{DynamicResource DangerBgBrush}"
+                                    BorderBrush="{DynamicResource DangerBrush}"
+                                    BorderThickness="1"
+                                    CornerRadius="9"
+                                    Padding="10,7"
+                                    Margin="0,8,0,0">
+                                <TextBlock x:Name="MacErrorText"
+                                           Foreground="{DynamicResource DangerBrush}"
+                                           FontSize="12" TextWrapping="Wrap"/>
+                            </Border>
+
+                            <!-- 传输类型与管理位徽章 -->
+                            <WrapPanel x:Name="MacFlagsPanel" Visibility="Collapsed" Orientation="Horizontal" Margin="0,10,0,2">
+                                <Border x:Name="MacTxBadge" Style="{StaticResource PillBadge}" Margin="0,0,8,0">
+                                    <TextBlock x:Name="MacTxBadgeText" FontSize="11.5" FontWeight="SemiBold"/>
+                                </Border>
+                                <Border x:Name="MacAdminBadge" Style="{StaticResource PillBadge}">
+                                    <TextBlock x:Name="MacAdminBadgeText" FontSize="11.5" FontWeight="SemiBold"/>
+                                </Border>
+                            </WrapPanel>
+
+                            <!-- MAC 多格式输出矩阵 -->
+                            <Grid Margin="0,10,0,8">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="*"/>
+                                    <ColumnDefinition Width="12"/>
+                                    <ColumnDefinition Width="*"/>
+                                </Grid.ColumnDefinitions>
+
+                                <StackPanel Grid.Column="0">
+                                    <TextBlock Text="冒号格式 (Linux / 标准)" Style="{StaticResource FieldLabelStyle}"/>
+                                    <Grid>
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="*"/>
+                                            <ColumnDefinition Width="6"/>
+                                            <ColumnDefinition Width="Auto"/>
+                                        </Grid.ColumnDefinitions>
+                                        <TextBox x:Name="OutMacColon" Grid.Column="0" Style="{StaticResource LeftTextBox}"
+                                                 FontFamily="{DynamicResource MonoFont}" Height="30"
+                                                 Background="{DynamicResource SubCardBrush}" IsReadOnly="True" ctl:UiProps.Placeholder="—"/>
+                                        <Button Grid.Column="2" Style="{StaticResource MiniCopyBtnStyle}"
+                                                Click="CopyMacColon_Click" ToolTip="复制冒号格式 MAC">
+                                            <ctl:LineIcon Data="{StaticResource IcoCopy}" Size="13"/>
+                                        </Button>
+                                    </Grid>
+                                </StackPanel>
+
+                                <StackPanel Grid.Column="2">
+                                    <TextBlock Text="短横线格式 (Windows)" Style="{StaticResource FieldLabelStyle}"/>
+                                    <Grid>
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="*"/>
+                                            <ColumnDefinition Width="6"/>
+                                            <ColumnDefinition Width="Auto"/>
+                                        </Grid.ColumnDefinitions>
+                                        <TextBox x:Name="OutMacDash" Grid.Column="0" Style="{StaticResource LeftTextBox}"
+                                                 FontFamily="{DynamicResource MonoFont}" Height="30"
+                                                 Background="{DynamicResource SubCardBrush}" IsReadOnly="True" ctl:UiProps.Placeholder="—"/>
+                                        <Button Grid.Column="2" Style="{StaticResource MiniCopyBtnStyle}"
+                                                Click="CopyMacDash_Click" ToolTip="复制短横线格式 MAC">
+                                            <ctl:LineIcon Data="{StaticResource IcoCopy}" Size="13"/>
+                                        </Button>
+                                    </Grid>
+                                </StackPanel>
+                            </Grid>
+
+                            <Grid Margin="0,0,0,8">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="*"/>
+                                    <ColumnDefinition Width="12"/>
+                                    <ColumnDefinition Width="*"/>
+                                </Grid.ColumnDefinitions>
+
+                                <StackPanel Grid.Column="0">
+                                    <TextBlock Text="空格 HEX" Style="{StaticResource FieldLabelStyle}"/>
+                                    <Grid>
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="*"/>
+                                            <ColumnDefinition Width="6"/>
+                                            <ColumnDefinition Width="Auto"/>
+                                        </Grid.ColumnDefinitions>
+                                        <TextBox x:Name="OutMacSpaced" Grid.Column="0" Style="{StaticResource LeftTextBox}"
+                                                 FontFamily="{DynamicResource MonoFont}" Height="30"
+                                                 Background="{DynamicResource SubCardBrush}" IsReadOnly="True" ctl:UiProps.Placeholder="—"/>
+                                        <Button Grid.Column="2" Style="{StaticResource MiniCopyBtnStyle}"
+                                                Click="CopyMacSpaced_Click" ToolTip="复制空格 HEX">
+                                            <ctl:LineIcon Data="{StaticResource IcoCopy}" Size="13"/>
+                                        </Button>
+                                    </Grid>
+                                </StackPanel>
+
+                                <StackPanel Grid.Column="2">
+                                    <TextBlock Text="紧凑 HEX" Style="{StaticResource FieldLabelStyle}"/>
+                                    <Grid>
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="*"/>
+                                            <ColumnDefinition Width="6"/>
+                                            <ColumnDefinition Width="Auto"/>
+                                        </Grid.ColumnDefinitions>
+                                        <TextBox x:Name="OutMacCompact" Grid.Column="0" Style="{StaticResource LeftTextBox}"
+                                                 FontFamily="{DynamicResource MonoFont}" Height="30"
+                                                 Background="{DynamicResource SubCardBrush}" IsReadOnly="True" ctl:UiProps.Placeholder="—"/>
+                                        <Button Grid.Column="2" Style="{StaticResource MiniCopyBtnStyle}"
+                                                Click="CopyMacCompact_Click" ToolTip="复制紧凑 HEX">
+                                            <ctl:LineIcon Data="{StaticResource IcoCopy}" Size="13"/>
+                                        </Button>
+                                    </Grid>
+                                </StackPanel>
+                            </Grid>
+
+                            <Grid>
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="0.85*"/>
+                                    <ColumnDefinition Width="12"/>
+                                    <ColumnDefinition Width="1.35*"/>
+                                </Grid.ColumnDefinitions>
+
+                                <StackPanel Grid.Column="0">
+                                    <TextBlock Text="点分格式 (Cisco)" Style="{StaticResource FieldLabelStyle}"/>
+                                    <Grid>
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="*"/>
+                                            <ColumnDefinition Width="6"/>
+                                            <ColumnDefinition Width="Auto"/>
+                                        </Grid.ColumnDefinitions>
+                                        <TextBox x:Name="OutMacDot" Grid.Column="0" Style="{StaticResource LeftTextBox}"
+                                                 FontFamily="{DynamicResource MonoFont}" Height="30"
+                                                 Background="{DynamicResource SubCardBrush}" IsReadOnly="True" ctl:UiProps.Placeholder="—"/>
+                                        <Button Grid.Column="2" Style="{StaticResource MiniCopyBtnStyle}"
+                                                Click="CopyMacDot_Click" ToolTip="复制点分格式 MAC">
+                                            <ctl:LineIcon Data="{StaticResource IcoCopy}" Size="13"/>
+                                        </Button>
+                                    </Grid>
+                                </StackPanel>
+
+                                <StackPanel Grid.Column="2">
+                                    <TextBlock Text="C 语言字节数组" Style="{StaticResource FieldLabelStyle}"/>
+                                    <Grid>
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="*"/>
+                                            <ColumnDefinition Width="6"/>
+                                            <ColumnDefinition Width="Auto"/>
+                                        </Grid.ColumnDefinitions>
+                                        <TextBox x:Name="OutMacCArray" Grid.Column="0" Style="{StaticResource LeftTextBox}"
+                                                 FontFamily="{DynamicResource MonoFont}" Height="30"
+                                                 Background="{DynamicResource SubCardBrush}" IsReadOnly="True" ctl:UiProps.Placeholder="—"/>
+                                        <Button Grid.Column="2" Style="{StaticResource MiniCopyBtnStyle}"
+                                                Click="CopyMacCArray_Click" ToolTip="复制 C 数组">
+                                            <ctl:LineIcon Data="{StaticResource IcoCopy}" Size="13"/>
+                                        </Button>
+                                    </Grid>
+                                </StackPanel>
+                            </Grid>
+                        </StackPanel>
+                    </Border>
+                </StackPanel>
+            </ScrollViewer>
+        </Grid>
+    </Grid>
+</UserControl>

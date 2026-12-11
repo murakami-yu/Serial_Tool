@@ -86,7 +86,7 @@
                         <ctl:SegmentedControl x:Name="PerfSeg" Compact="True" UniformWidth="True"/>
                     </StackPanel>
 
-                    <!-- ==================== Tab 2: 精细调色（6 分类 · 51 全量令牌 + 不透明度滑条） ==================== -->
+                    <!-- ==================== Tab 2: 精细调色（6 分类 · 52 全量令牌 + 不透明度滑条） ==================== -->
                     <StackPanel x:Name="CustomPanel" Visibility="Collapsed">
                         <ctl:SegmentedControl x:Name="CatSeg" Compact="True" UniformWidth="True"
                                               ItemPadding="6,0" Margin="0,0,0,9"/>
