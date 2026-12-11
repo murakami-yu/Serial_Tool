@@ -16,7 +16,7 @@
      - **新增关键功能**：递增次版本号（大版本号），`1.x.y` → `1.(x+1).0`；
      - **关键版本迭代**：递增主版本号，`1.x.y` → `2.0.0`。
      标题栏副标题会从程序集版本自动读取显示。
-   - 同步更新 `README.md` 中的当前公开版本号与下载链接（仅在功能、技术栈或构建/依赖变化时同步维护 `README.md` / `BUILDING.md` / `THIRD-PARTY.md`，不在 `README.md` 中堆叠版本提交记录，详细变更写入 GitHub Release 说明）；若涉及界面交互或视觉决策，同步记录至 `Docs/UI_Redesign/决策记录.md`。
+   - 同步更新 `README.md` 中的当前公开版本号与下载链接（仅在功能、技术栈或构建/依赖变化时同步维护 `README.md` / `BUILDING.md` / `THIRD-PARTY.md`，不在 `README.md` 中堆叠版本提交记录，面向用户的简要更新日志写入 GitHub Release 说明）；若涉及界面交互或视觉决策，同步记录至 `Docs/UI_Redesign/决策记录.md`。
 2. **Git 提交并推送主分支**
    - 使用 **UTF-8 中文提交信息** 将本版源码与文档 `git commit` 提交，并执行 `git push origin main` 推送至远端仓库。
 3. **构建自包含单文件 Release 产物**
@@ -25,6 +25,9 @@
 4. **创建并推送版本标签**
    - 执行 `git tag -a v<版本号> -m "<中文版本说明>"` 并 `git push origin v<版本号>`。
 5. **推送 GitHub Release 与单文件附件**
+   - **更新日志精简规范（强制）**：GitHub Release 正文会直接展示在应用内在线更新浮层及官方镜像 `manifest.json` 中，必须**面向最终用户、简要描述**：
+     - 仅用 **2～5 条简短要点**（每条一句话），概括新增功能、修复问题或体验优化；
+     - **不要写**内部类名/方法名/文件路径、单元测试数量与验证过程、SHA-256/文件大小及冗长下载说明（技术细节写入 Git 提交说明或知识库，不放进面向用户的更新日志）。
    - 将版本更新说明保存为 **UTF-8 无 BOM** 文件后，执行：
      ```powershell
      gh release create v<版本号> "dist/v<版本号>/SerialTool.exe" `
