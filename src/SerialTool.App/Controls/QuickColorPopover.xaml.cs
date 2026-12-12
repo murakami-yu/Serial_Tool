@@ -314,7 +314,16 @@ public partial class QuickColorPopover : UserControl
     {
         if (HueArea.ActualWidth <= 1) return;
         _h = Math.Clamp(pt.X / HueArea.ActualWidth, 0, 1) * 359.99;
+        EnsureChromaticForHuePick(ref _s, ref _v);
         SyncControlsFromHsv(emit: true);
+    }
+
+    /// <summary>在近灰白（低饱和度）或近纯黑（极低亮度）颜色上直接拖动彩虹色相条时，
+    /// 自动抬升至清晰可辨的彩色区间，避免拖色相条后色值仍停留在灰/黑区域造成“改色无反应”错觉。</summary>
+    internal static void EnsureChromaticForHuePick(ref double s, ref double v)
+    {
+        if (s < 0.16) s = 0.68;
+        if (v < 0.16) v = 0.55;
     }
 
     private void StartLivePreview()

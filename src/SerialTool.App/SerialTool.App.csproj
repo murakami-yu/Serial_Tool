@@ -14,7 +14,7 @@
   <PropertyGroup>
     <OutputType>WinExe</OutputType>
     <TargetFramework>net10.0-windows</TargetFramework>
-    <Version>1.8.4</Version>
+    <Version>1.8.5</Version>
     <Product>Serial Tool</Product>
     <AssemblyTitle>Serial Tool</AssemblyTitle>
     <Nullable>enable</Nullable>

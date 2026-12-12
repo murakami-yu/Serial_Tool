@@ -786,6 +786,16 @@ public partial class PaletteFlyout : UserControl
         }
     }
 
+    private static string? GetTokenToolTip(string propertyName) => propertyName switch
+    {
+        nameof(Appearance.TermContentBgHex) => "终端画布与激活标签底色（适用于主连接与所有独立终端）",
+        nameof(Appearance.TermTextHex) => "终端正文前景色（适用于主连接与所有独立终端文字、ANSI 默认/白色输出与标签标题）",
+        nameof(Appearance.TermMutedHex) => "终端弱化字颜色（ANSI 亮黑提示/注释、状态提示行与锁图标）",
+        nameof(Appearance.TermCursorHex) => "终端光标颜色（独立于正文色，支持透明度）",
+        nameof(Appearance.TermTabStripBgHex) => "终端顶部一体式标签栏背景色",
+        _ => null,
+    };
+
     private void BuildTokenChips()
     {
         var cat = Appearance.PaletteCategories[_catIndex];
@@ -797,11 +807,13 @@ public partial class PaletteFlyout : UserControl
                 var tk = cat.Items[i];
                 slot.Item = tk;
                 slot.Label.Text = tk.Label;
+                slot.Chip.ToolTip = GetTokenToolTip(tk.PropertyName);
                 slot.Chip.Visibility = Visibility.Visible;
             }
             else
             {
                 slot.Item = null;
+                slot.Chip.ToolTip = null;
                 slot.Chip.Visibility = Visibility.Collapsed;
             }
         }
@@ -845,6 +857,7 @@ public partial class PaletteFlyout : UserControl
             .SelectMany(c => c.Items)
             .FirstOrDefault(i => i.PropertyName == _activeTokenProp);
         EditTokenTitle.Text = tokenItem?.Label ?? _activeTokenProp;
+        EditTokenTitle.ToolTip = GetTokenToolTip(_activeTokenProp);
 
         var raw = Appearance.Instance.GetTokenHex(_activeTokenProp);
         if (!Appearance.TryParseColor(raw, out var parsed))
@@ -959,6 +972,7 @@ public partial class PaletteFlyout : UserControl
     {
         if (HueArea.ActualWidth <= 1) return;
         _h = Math.Clamp(pt.X / HueArea.ActualWidth, 0, 1) * 359.99;
+        QuickColorPopover.EnsureChromaticForHuePick(ref _s, ref _v);
         SyncPickerFromHsv(applyToAppearance: true);
     }
 

@@ -382,4 +382,214 @@ public class AppearanceFullCustomizationTests
             }
         });
     }
+
+    [Fact]
+    public void TerminalView_ForegroundColor_PreservesAlpha_HandlesPureBlack_HarmonizesAnsiWhite_AndKeepsSemanticAnsiColors()
+    {
+        RunOnSta(host =>
+        {
+            var ap = Appearance.Instance;
+            var prevPreset = ap.BasePreset;
+            try
+            {
+                ap.ApplyPreset(Appearance.Presets[0]); // iOS 浅色 (#16161A / #D6D9E0)
+
+                var view = new TerminalView(scrollback: 200) { Width = 480, Height = 200 };
+                host.Content = view;
+                host.Show();
+                PumpDispatcher(40);
+
+                // 写入混合内容：默认正文、ANSI 白(37)、ANSI 亮白(97)、ANSI 红(31)、ANSI 弱化(90)、真彩纯黑(0,0,0)、反显
+                view.Terminal.Write(
+                    "A" +
+                    "\x1b[37mW" +
+                    "\x1b[97mB" +
+                    "\x1b[31mR" +
+                    "\x1b[90mM" +
+                    "\x1b[38;2;0;0;0mK" +
+                    "\x1b[0;7mI\x1b[0m");
+                PumpDispatcher(30);
+
+                var resolveMethod = typeof(TerminalView).GetMethod("ResolveCellColors", BindingFlags.Instance | BindingFlags.NonPublic)!;
+                var line = view.Terminal.Buffer.Lines[0]!;
+
+                (uint fg, uint bg) ResolveAt(int col)
+                    => ((uint fg, uint bg))resolveMethod.Invoke(view, new object[] { line[col].Attributes })!;
+
+                // 1) 设置半透明鲜绿正文色：默认正文 / ANSI 白(37) / ANSI 亮白(97) 联动且保留 Alpha=0x80；
+                //    ANSI 红(31) 保持语义红不变；真彩纯黑保持 #FF000000 不被误回退
+                var translucentGreen = Color.FromArgb(0x80, 0x00, 0xE6, 0x55);
+                view.SetContentForeground(translucentGreen);
+                PumpDispatcher(20);
+
+                var expectedBright = TerminalView.DeriveAnsiBrightWhite(translucentGreen, Color.FromRgb(0x16, 0x16, 0x1A));
+                uint ToArgb(Color c) => ((uint)c.A << 24) | ((uint)c.R << 16) | ((uint)c.G << 8) | c.B;
+
+                Assert.Equal(ToArgb(translucentGreen), ResolveAt(0).fg); // 默认正文 'A'
+                Assert.Equal(ToArgb(translucentGreen), ResolveAt(1).fg); // ANSI 37 'W'
+                Assert.Equal(ToArgb(expectedBright), ResolveAt(2).fg);   // ANSI 97 'B'
+                Assert.Equal(0xFFC50F1Fu, ResolveAt(3).fg);              // ANSI 31 'R' 语义色不被覆写
+                Assert.Equal(0xFF000000u, ResolveAt(5).fg);              // 真彩纯黑 'K' 不误回退
+
+                // 验证实际渲染到 TextVisual 的 GlyphRunDrawing 画刷包含精确半透明绿与纯黑
+                var vh = typeof(TerminalView).GetField("_visualHost", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(view)!;
+                var textVisual = (DrawingVisual)vh.GetType().GetField("TextVisual")!.GetValue(vh)!;
+                var renderedFgColors = CollectGlyphColors(textVisual.Drawing);
+                Assert.Contains(translucentGreen, renderedFgColors);
+                Assert.Contains(expectedBright, renderedFgColors);
+                Assert.Contains(Colors.Black, renderedFgColors);
+
+                // 2) 设置半透明弱化字：ANSI 90 精确同步 ARGB
+                var translucentMuted = Color.FromArgb(0x90, 0xAA, 0xBB, 0xCC);
+                view.SetContentMuted(translucentMuted);
+                Assert.Equal(ToArgb(translucentMuted), ResolveAt(4).fg);
+
+                // 3) 浅色底 + 纯黑正文：默认正文 / ANSI 37 / ANSI 97 全部清晰可读（绝不出现浅底白字）
+                view.SetContentBackground(Colors.White);
+                view.SetContentForeground(Colors.Black);
+                Assert.Equal(0xFF000000u, ResolveAt(0).fg);
+                Assert.Equal(0xFF000000u, ResolveAt(1).fg);
+                Assert.Equal(0xFF000000u, ResolveAt(2).fg);
+
+                // 4) 纯黑底 + 白色正文下的反显单元格：反显后前景应为纯黑 #FF000000（修复旧版 rgb==0 误回退成白字糊底）
+                view.SetContentBackground(Colors.Black);
+                view.SetContentForeground(Colors.White);
+                var invColors = ResolveAt(6);
+                Assert.Equal(0xFF000000u, invColors.fg);
+                Assert.Equal(0xFFFFFFFFu, invColors.bg);
+
+                // 5) 改独立光标色（含 Alpha）：仅刷新光标层，_themeVersion 绝不递增（正文零重绘）
+                var themeVerField = typeof(TerminalView).GetField("_themeVersion", BindingFlags.Instance | BindingFlags.NonPublic)!;
+                var verBeforeCursor = (int)themeVerField.GetValue(view)!;
+                var translucentCursor = Color.FromArgb(0x88, 0xFF, 0x33, 0x66);
+                view.SetCursorColor(translucentCursor);
+                Assert.Equal(verBeforeCursor, (int)themeVerField.GetValue(view)!);
+
+                var cursorVisual = (DrawingVisual)vh.GetType().GetField("CursorVisual")!.GetValue(vh)!;
+                var cursorColors = CollectGeometryColors(cursorVisual.Drawing);
+                Assert.Contains(translucentCursor, cursorColors);
+
+                // 6) 远端 OSC 10 仍可运行时覆写默认前景色
+                view.Terminal.Write("\x1b]10;#112233\x07");
+                Assert.Equal(0xFF112233u, ResolveAt(0).fg);
+
+                view.Dispose();
+            }
+            finally
+            {
+                ap.ApplyPreset(prevPreset);
+            }
+        });
+    }
+
+    [Fact]
+    public void PaletteFlyout_HueDragOnLowSaturationTerminalText_BecomesVividChromatic_AndPreservesChromaticColors()
+    {
+        RunOnSta(host =>
+        {
+            var ap = Appearance.Instance;
+            var prevPreset = ap.BasePreset;
+            try
+            {
+                ap.ApplyPreset(Appearance.Presets[0]); // iOS 浅色，TermTextHex = #D6D9E0 (S≈4.5%)
+
+                var anchor = new Button { Content = "Palette", Width = 36, Height = 28, HorizontalAlignment = HorizontalAlignment.Right };
+                var flyout = new PaletteFlyout();
+                var grid = new Grid();
+                grid.Children.Add(anchor);
+                grid.Children.Add(flyout);
+                host.Content = grid;
+                host.Show();
+                PumpDispatcher(40);
+
+                flyout.Toggle(anchor);
+                PumpDispatcher(50);
+
+                var mainTabSeg = Assert.IsType<SegmentedControl>(flyout.FindName("MainTabSeg"));
+                var catSeg = Assert.IsType<SegmentedControl>(flyout.FindName("CatSeg"));
+                mainTabSeg.SelectedIndex = 1; // 精细调色
+                PumpDispatcher(30);
+                catSeg.SelectedIndex = 5; // 终端
+                PumpDispatcher(30);
+
+                // 点击「终端正文」（index=1），校验悬停提示明确包含「主连接」
+                var chipsGrid = Assert.IsType<System.Windows.Controls.Primitives.UniformGrid>(flyout.FindName("TokenChipsGrid"));
+                var termTextChip = Assert.IsType<Border>(chipsGrid.Children[1]);
+                Assert.Contains("主连接", termTextChip.ToolTip as string ?? string.Empty);
+
+                termTextChip.RaiseEvent(new MouseButtonEventArgs(Mouse.PrimaryDevice, Environment.TickCount, MouseButton.Left)
+                {
+                    RoutedEvent = UIElement.MouseLeftButtonDownEvent,
+                    Source = termTextChip
+                });
+                PumpDispatcher(30);
+
+                // 直接拖动彩虹色相条到绿色区（1/3 处）：原本 #D6D9E0 饱和度仅 4.5%，应自动抬升为鲜明绿色而非灰白 #D6E0D6
+                var hueArea = Assert.IsType<Grid>(flyout.FindName("HueArea"));
+                var updateHue = typeof(PaletteFlyout).GetMethod("UpdateHueFromPoint", BindingFlags.Instance | BindingFlags.NonPublic)!;
+                updateHue.Invoke(flyout, new object[] { new Point(hueArea.ActualWidth / 3.0, 4) });
+                PumpDispatcher(30);
+
+                Assert.True(Appearance.TryParseColor(ap.TermTextHex, out var afterHue));
+                var (_, sAfter, vAfter) = QuickColorPopover.RgbToHsv(afterHue);
+                Assert.True(sAfter >= 0.60, $"Expected vivid saturation after hue drag on #D6D9E0, got S={sAfter:F2} ({ap.TermTextHex})");
+                Assert.True(vAfter >= 0.80, $"Expected preserved brightness on #D6D9E0, got V={vAfter:F2} ({ap.TermTextHex})");
+                Assert.True(afterHue.G > afterHue.R + 100 && afterHue.G > afterHue.B + 100,
+                    $"Expected clear green hue, got {ap.TermTextHex}");
+
+                // 纯黑（S=0, V=0）拖动色相条应同时抬升 S 与 V；已有彩度的颜色拖动色相条应保持原 S/V 不变
+                double blackS = 0.0, blackV = 0.0;
+                QuickColorPopover.EnsureChromaticForHuePick(ref blackS, ref blackV);
+                Assert.True(blackS >= 0.60 && blackV >= 0.50);
+
+                double vividS = 0.45, vividV = 0.78;
+                QuickColorPopover.EnsureChromaticForHuePick(ref vividS, ref vividV);
+                Assert.Equal(0.45, vividS, 6);
+                Assert.Equal(0.78, vividV, 6);
+
+                flyout.Close();
+            }
+            finally
+            {
+                ap.ApplyPreset(prevPreset);
+            }
+        });
+    }
+
+    private static HashSet<Color> CollectGlyphColors(Drawing? drawing)
+    {
+        var set = new HashSet<Color>();
+        void Walk(Drawing? cur)
+        {
+            if (cur is DrawingGroup g)
+            {
+                foreach (var child in g.Children) Walk(child);
+            }
+            else if (cur is GlyphRunDrawing gr && gr.ForegroundBrush is SolidColorBrush sb)
+            {
+                set.Add(sb.Color);
+            }
+        }
+        Walk(drawing);
+        return set;
+    }
+
+    private static HashSet<Color> CollectGeometryColors(Drawing? drawing)
+    {
+        var set = new HashSet<Color>();
+        void Walk(Drawing? cur)
+        {
+            if (cur is DrawingGroup g)
+            {
+                foreach (var child in g.Children) Walk(child);
+            }
+            else if (cur is GeometryDrawing gd)
+            {
+                if (gd.Brush is SolidColorBrush fb) set.Add(fb.Color);
+                if (gd.Pen?.Brush is SolidColorBrush pb) set.Add(pb.Color);
+            }
+        }
+        Walk(drawing);
+        return set;
+    }
 }

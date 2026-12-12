@@ -126,8 +126,8 @@ public class TerminalView : Grid
     private double _cellW = 8.0, _cellH = 18.0;  // 实测格宽/行高（DIP）
     private bool _metricsReady;
 
-    private readonly Dictionary<int, SolidColorBrush> _brushCache = new();
-    private readonly Dictionary<int, Pen> _penCache = new();
+    private readonly Dictionary<uint, SolidColorBrush> _brushCache = new();
+    private readonly Dictionary<uint, Pen> _penCache = new();
     private HashSet<XTerm.Buffer.BufferLine> _renderedRowCacheSet = new(ReferenceEqualityComparer.Instance);
     private HashSet<XTerm.Buffer.BufferLine> _nextRowCacheSet = new(ReferenceEqualityComparer.Instance);
     private bool _perfProfileSubscribed;
@@ -141,8 +141,10 @@ public class TerminalView : Grid
     private SolidColorBrush? _cachedSearchCurBrush;
     private Color _cachedSearchBorderColor;
     private Pen? _cachedSearchCurPen;
-    private int _cachedHollowCursorRgb = -1;
+    private uint _cachedHollowCursorArgb;
+    private bool _hasCachedHollowCursor;
     private Pen? _cachedHollowCursorPen;
+    private bool _suppressColorChangedRedraw;
 
     /// <summary>键入/粘贴/引擎回话（DA/DSR 应答）字节，UI 线程抛出 → 宿主转发后端。</summary>
     public event Action<byte[]>? InputEmitted;
@@ -205,13 +207,25 @@ public class TerminalView : Grid
 
     public TerminalView(int? scrollback = null)
     {
+        var initBg = ThemeBackground;
+        var initFg = ThemeForeground;
+        var initMuted = ThemeMuted;
+        var initCursor = ThemeCursor;
+        var initBrightWhite = DeriveAnsiBrightWhite(initFg, initBg);
+        _themeBgArgb = ToArgb(initBg);
+        _themeFgArgb = ToArgb(initFg);
+        _themeWhiteArgb = _themeFgArgb;
+        _themeBrightWhiteArgb = ToArgb(initBrightWhite);
+        _themeMutedArgb = ToArgb(initMuted);
+        _themeCursorArgb = ToArgb(initCursor);
+
         _terminal = new Terminal(new TerminalOptions
         {
             Cols = 80,
             Rows = 24,
             Scrollback = Math.Max(0, scrollback ?? PerformanceProfile.Instance.TerminalScrollback),
             CursorBlink = true,
-            Theme = BuildTheme(),
+            Theme = BuildTheme(initBg, initFg, initMuted, initCursor, initBrightWhite),
         });
         _terminal.DataReceived += (_, e) => InputEmitted?.Invoke(ActiveTextEncoding.GetBytes(e.Data));
         _terminal.TitleChanged += (_, _) => TitleChanged?.Invoke();
@@ -224,9 +238,11 @@ public class TerminalView : Grid
         _terminal.Selection.SelectionChanged += () => RequestRedrawOverlay();
         _terminal.Colors.ColorChanged += (_, _) =>
         {
+            if (_suppressColorChangedRedraw) return;
             _brushCache.Clear();
             _penCache.Clear();
             _ftCache.Clear();
+            _hasCachedHollowCursor = false;
             _cachedHollowCursorPen = null;
             _themeVersion++;
             RequestRedrawAll();
@@ -380,6 +396,7 @@ public class TerminalView : Grid
         _cachedSearchOtherBrush = null;
         _cachedSearchCurBrush = null;
         _cachedSearchCurPen = null;
+        _hasCachedHollowCursor = false;
         _cachedHollowCursorPen = null;
         if (_visualHost is not null)
         {
@@ -735,7 +752,7 @@ public class TerminalView : Grid
             return;
         }
 
-        var bgDef = ResolveColor(_terminal.Colors.Background, _fallbackBg);
+        var bgDef = ResolveColor(EffectiveDefaultBgArgb());
         dc.DrawRectangle(bgDef, null, new Rect(0, 0, size.Width, size.Height));
 
         var buf = _terminal.Buffer;
@@ -811,6 +828,7 @@ public class TerminalView : Grid
     /// 未改动行跨滚动/闪烁/选区变化直接复用已冻结 DrawingGroup。</summary>
     private void RenderLine(DrawingContext dc, XTerm.Buffer.BufferLine line, double top, int width)
     {
+        var defaultBgArgb = EffectiveDefaultBgArgb();
         var length = Math.Min(line.Length, width);
         var col = 0;
         while (col < length)
@@ -831,8 +849,8 @@ public class TerminalView : Grid
                 if (b2 != bgVal) break;
                 bgEnd += Math.Max(1, c2.Width);
             }
-            if (cell.Attributes.IsInverse() || bgVal != _terminal.Colors.Background)
-                dc.DrawRectangle(ResolveColor(bgVal, _fallbackBg), null,
+            if (cell.Attributes.IsInverse() || bgVal != defaultBgArgb)
+                dc.DrawRectangle(ResolveColor(bgVal), null,
                     new Rect(PadH + col * _cellW, top, (bgEnd - col) * _cellW, _cellH));
 
             // 文字：段内逐格绘制（缓存 FormattedText；用 CodePoint/IsSpace 预筛避免空白格 CJK Content 分配）
@@ -861,20 +879,20 @@ public class TerminalView : Grid
         }
     }
 
-    /// <summary>单元格属性 → (前景, 背景) 0xRRGGBB（反显已折算）。</summary>
-    private (int fg, int bg) ResolveCellColors(XTerm.Buffer.AttributeData attr)
+    /// <summary>单元格属性 → (前景, 背景) 0xAARRGGBB（反显已折算，完整保留 Alpha 与纯黑 #FF000000）。</summary>
+    private (uint fg, uint bg) ResolveCellColors(XTerm.Buffer.AttributeData attr)
     {
-        var fg = ResolveAttrColor(attr.GetFgColorMode(), attr.GetFgColor(), _terminal.Colors.Foreground);
-        var bg = ResolveAttrColor(attr.GetBgColorMode(), attr.GetBgColor(), _terminal.Colors.Background);
+        var fg = ResolveAttrColor(attr.GetFgColorMode(), attr.GetFgColor(), EffectiveDefaultFgArgb());
+        var bg = ResolveAttrColor(attr.GetBgColorMode(), attr.GetBgColor(), EffectiveDefaultBgArgb());
         if (attr.IsInverse()) (fg, bg) = (bg, fg);
         return (fg, bg);
     }
 
-    // FormattedText 缓存：比例字体逐格绘制每帧构造量大，按 (文本,粗,斜,前景色) 缓存；
-    // DPI 变化（跨屏拖窗）时整体失效（OnRender 里清）
-    private readonly Dictionary<(string text, bool bold, bool italic, int fg), FormattedText> _ftCache = new();
+    // FormattedText 缓存：比例字体逐格绘制每帧构造量大，按 (文本,粗,斜,ARGB前景色) 缓存；
+    // DPI 变化（跨屏拖窗）或外观改色时整体失效
+    private readonly Dictionary<(string text, bool bold, bool italic, uint fg), FormattedText> _ftCache = new();
 
-    private FormattedText GetCellText(string text, bool bold, bool italic, int fg, Brush brush)
+    private FormattedText GetCellText(string text, bool bold, bool italic, uint fg, Brush brush)
     {
         var key = (text, bold, italic, fg);
         if (_ftCache.TryGetValue(key, out var cached)) return cached;
@@ -894,7 +912,7 @@ public class TerminalView : Grid
         var x = PadH + col * _cellW;
         var w = cells * _cellW;
         var (fgVal, _) = ResolveCellColors(attr);
-        var fgBrush = ResolveColor(fgVal, _fallbackFg);
+        var fgBrush = ResolveColor(fgVal);
         var bold = attr.IsBold();
         var italic = attr.IsItalic();
         var ft = GetCellText(text, bold, italic, fgVal, fgBrush);
@@ -919,7 +937,7 @@ public class TerminalView : Grid
         var hasOverline = attr.IsOverline();
         if (hasUnderline || hasStrike || hasOverline)
         {
-            var pen = ResolvePen(fgVal, _fallbackFg);
+            var pen = ResolvePen(fgVal);
             if (hasUnderline)
             {
                 var baseline = y + ft.Baseline;
@@ -1035,14 +1053,14 @@ public class TerminalView : Grid
             dc.DrawRoundedRectangle(GetSearchCurrentBrush(), GetSearchCurrentPen(), activeRect, 2.5, 2.5);
     }
 
-    private Pen GetHollowCursorPen(int cursorRgb, SolidColorBrush cursorBrush)
+    private Pen GetHollowCursorPen(uint cursorArgb, SolidColorBrush cursorBrush)
     {
-        var key = cursorRgb == 0 ? _fallbackCursor : cursorRgb;
-        if (_cachedHollowCursorPen is not null && _cachedHollowCursorRgb == key)
+        if (_cachedHollowCursorPen is not null && _hasCachedHollowCursor && _cachedHollowCursorArgb == cursorArgb)
             return _cachedHollowCursorPen;
         var p = new Pen(cursorBrush, 1.25);
         p.Freeze();
-        _cachedHollowCursorRgb = key;
+        _cachedHollowCursorArgb = cursorArgb;
+        _hasCachedHollowCursor = true;
         _cachedHollowCursorPen = p;
         return p;
     }
@@ -1078,13 +1096,13 @@ public class TerminalView : Grid
         var x = PadH + buf.X * _cellW;
         var y = PadV + row * _cellH;
         var w = cellWidth * _cellW;
-        var cursorRgb = _terminal.Colors.Cursor;
-        var cursorBrush = ResolveColor(cursorRgb, _fallbackCursor);
+        var cursorArgb = EffectiveCursorArgb();
+        var cursorBrush = ResolveColor(cursorArgb);
 
         // 失焦态：绘制现代终端标准空心线框光标（不闪烁、清晰区分焦点归属）
         if (!focused)
         {
-            var hollowPen = GetHollowCursorPen(cursorRgb, cursorBrush);
+            var hollowPen = GetHollowCursorPen(cursorArgb, cursorBrush);
             dc.DrawRectangle(null, hollowPen,
                 new Rect(x + 0.65, y + 0.65, Math.Max(2.0, w - 1.3), Math.Max(2.0, _cellH - 1.3)));
             return;
@@ -1107,11 +1125,11 @@ public class TerminalView : Grid
                         if (!char.IsWhiteSpace(cellText[k])) { hasNonSpace = true; break; }
                     if (hasNonSpace)
                     {
-                        var underRgb = cellAttr.IsInverse()
-                            ? ResolveAttrColor(cellAttr.GetFgColorMode(), cellAttr.GetFgColor(), _terminal.Colors.Foreground)
-                            : ResolveAttrColor(cellAttr.GetBgColorMode(), cellAttr.GetBgColor(), _terminal.Colors.Background);
-                        var fg = ResolveColor(underRgb, _fallbackBg);
-                        var ft = GetCellText(cellText, cellAttr.IsBold(), cellAttr.IsItalic(), underRgb, fg);
+                        var underArgb = cellAttr.IsInverse()
+                            ? ResolveAttrColor(cellAttr.GetFgColorMode(), cellAttr.GetFgColor(), EffectiveDefaultFgArgb())
+                            : ResolveAttrColor(cellAttr.GetBgColorMode(), cellAttr.GetBgColor(), EffectiveDefaultBgArgb());
+                        var fg = ResolveColor(underArgb);
+                        var ft = GetCellText(cellText, cellAttr.IsBold(), cellAttr.IsItalic(), underArgb, fg);
                         var ty = y + (_cellH - ft.Height) / 2;
                         if (ft.Width > w)
                         {
@@ -1165,24 +1183,44 @@ public class TerminalView : Grid
 
     private static int ToRgb(Color c) => (c.R << 16) | (c.G << 8) | c.B;
 
-    /// <summary>外观设置改终端底色时调用：引擎默认背景 + 动态兜底同步更新，画刷缓存整清 + 全量重绘。</summary>
-    public void SetContentBackground(Color c)
+    private static uint ToArgb(Color c) => ((uint)c.A << 24) | ((uint)c.R << 16) | ((uint)c.G << 8) | c.B;
+
+    private static uint OpaqueArgb(int rgb) => 0xFF000000u | ((uint)rgb & 0x00FFFFFFu);
+
+    private static Color FromArgb(uint argb) => Color.FromArgb(
+        (byte)(argb >> 24),
+        (byte)(argb >> 16),
+        (byte)(argb >> 8),
+        (byte)argb);
+
+    /// <summary>派生 ANSI BrightWhite（\x1b[97m，索引 15）：保留终端正文色相与 Alpha，
+    /// 深色底向纯白柔和提亮以保持层次，浅色底向纯黑微调加深避免浅底白字不可读。</summary>
+    internal static Color DeriveAnsiBrightWhite(Color fg, Color bg)
     {
-        var rgb = ToRgb(c);
-        _fallbackBg = rgb;
-        _terminal.Colors.SetBackground(rgb);
-        _brushCache.Clear();
-        _penCache.Clear();
-        _themeVersion++;
-        RequestRedrawAll();
+        var bgLuma = 0.299 * bg.R + 0.587 * bg.G + 0.114 * bg.B;
+        var adjusted = bgLuma < 128.0
+            ? Appearance.Lighten(fg, 0.22)
+            : Appearance.Darken(fg, 0.18);
+        return Color.FromArgb(fg.A, adjusted.R, adjusted.G, adjusted.B);
     }
 
-    /// <summary>外观设置改终端正文色时调用：同步更新引擎默认前景与动态兜底，清画刷与文字缓存并立即重绘（不覆盖独立光标色）。</summary>
-    public void SetContentForeground(Color fg)
+    /// <summary>外观设置改终端底色时调用：同步更新引擎默认背景、BrightWhite 浅/深底适配与 ARGB 缓存，单次全量重绘。</summary>
+    public void SetContentBackground(Color c)
     {
-        var rgb = ToRgb(fg);
-        _fallbackFg = rgb;
-        _terminal.Colors.SetForeground(rgb);
+        var fg = FromArgb(_themeFgArgb);
+        var brightWhite = DeriveAnsiBrightWhite(fg, c);
+        _themeBgArgb = ToArgb(c);
+        _themeBrightWhiteArgb = ToArgb(brightWhite);
+        _suppressColorChangedRedraw = true;
+        try
+        {
+            _terminal.Colors.SetBackground(ToRgb(c));
+            _terminal.Colors.SetColor(15, ToRgb(brightWhite));
+        }
+        finally
+        {
+            _suppressColorChangedRedraw = false;
+        }
         _brushCache.Clear();
         _penCache.Clear();
         _ftCache.Clear();
@@ -1190,21 +1228,65 @@ public class TerminalView : Grid
         RequestRedrawAll();
     }
 
-    /// <summary>外观设置改终端光标色时调用：仅刷新光标层，正文与覆盖层零重绘。</summary>
+    /// <summary>外观设置改终端正文色时调用：同步更新引擎默认前景、ANSI 白/亮白（索引 7/15）与 ARGB 透明度，清缓存并单次重绘（不覆盖独立光标色）。</summary>
+    public void SetContentForeground(Color fg)
+    {
+        var bg = FromArgb(_themeBgArgb);
+        var brightWhite = DeriveAnsiBrightWhite(fg, bg);
+        var fgRgb = ToRgb(fg);
+        _themeFgArgb = ToArgb(fg);
+        _themeWhiteArgb = _themeFgArgb;
+        _themeBrightWhiteArgb = ToArgb(brightWhite);
+        _suppressColorChangedRedraw = true;
+        try
+        {
+            _terminal.Colors.SetForeground(fgRgb);
+            _terminal.Colors.SetColor(7, fgRgb);
+            _terminal.Colors.SetColor(15, ToRgb(brightWhite));
+        }
+        finally
+        {
+            _suppressColorChangedRedraw = false;
+        }
+        _brushCache.Clear();
+        _penCache.Clear();
+        _ftCache.Clear();
+        _themeVersion++;
+        RequestRedrawAll();
+    }
+
+    /// <summary>外观设置改终端光标色时调用：完整保留 Alpha，仅刷新光标层，正文与覆盖层零重绘。</summary>
     public void SetCursorColor(Color cursor)
     {
-        var rgb = ToRgb(cursor);
-        _fallbackCursor = rgb;
-        _terminal.Colors.SetCursor(rgb);
+        _themeCursorArgb = ToArgb(cursor);
+        _suppressColorChangedRedraw = true;
+        try
+        {
+            _terminal.Colors.SetCursor(ToRgb(cursor));
+        }
+        finally
+        {
+            _suppressColorChangedRedraw = false;
+        }
         _brushCache.Clear();
+        _hasCachedHollowCursor = false;
         _cachedHollowCursorPen = null;
         RequestRedrawCursor();
     }
 
-    /// <summary>外观设置改终端弱化字颜色时调用：同步更新 ANSI BrightBlack（索引 8，常见于 shell 提示/注释）并立即重绘。</summary>
+    /// <summary>外观设置改终端弱化字颜色时调用：同步更新 ANSI BrightBlack（索引 8，常见于 shell 提示/注释）与 Alpha 并单次重绘。</summary>
     public void SetContentMuted(Color muted)
     {
-        _terminal.Colors.SetColor(8, ToRgb(muted));
+        _themeMutedArgb = ToArgb(muted);
+        _suppressColorChangedRedraw = true;
+        try
+        {
+            _terminal.Colors.SetColor(8, ToRgb(muted));
+        }
+        finally
+        {
+            _suppressColorChangedRedraw = false;
+        }
         _brushCache.Clear();
         _penCache.Clear();
         _ftCache.Clear();
@@ -1293,13 +1375,13 @@ public class TerminalView : Grid
         RequestRedrawAll();
     }
 
-    /// <summary>终端主题：Campbell 调色板（Windows Terminal 默认）+ 外观设置的实时底色/正文/光标/选区/弱化字色。
-    /// 每实例新建——仅引擎默认色，对端 OSC 10/11/104 仍可运行时改写。</summary>
-    private static ThemeOptions BuildTheme() => new()
+    /// <summary>终端主题：Campbell 调色板（Windows Terminal 默认）+ 外观设置的实时底色/正文/ANSI白与亮白/光标/选区/弱化字色。
+    /// 每实例新建——仅引擎默认色，对端 OSC 4/10/11/12/104 仍可运行时改写。</summary>
+    private static ThemeOptions BuildTheme(Color bg, Color fg, Color muted, Color cursor, Color brightWhite) => new()
     {
-        Background = Appearance.FormatRgb(ThemeBackground),
-        Foreground = Appearance.FormatRgb(ThemeForeground),
-        Cursor = Appearance.FormatRgb(ThemeCursor),
+        Background = Appearance.FormatRgb(bg),
+        Foreground = Appearance.FormatRgb(fg),
+        Cursor = Appearance.FormatRgb(cursor),
         Selection = Appearance.FormatRgb(ThemeSelection),
         Black = "#0C0C0C",
         Red = "#C50F1F",
@@ -1308,70 +1390,104 @@ public class TerminalView : Grid
         Blue = "#0037DA",
         Magenta = "#881798",
         Cyan = "#3A96DD",
-        White = "#CCCCCC",
-        BrightBlack = Appearance.FormatRgb(ThemeMuted),
+        White = Appearance.FormatRgb(fg),
+        BrightBlack = Appearance.FormatRgb(muted),
         BrightRed = "#E74856",
         BrightGreen = "#16C60C",
         BrightYellow = "#F9F1A5",
         BrightBlue = "#3B78FF",
         BrightMagenta = "#B4009E",
         BrightCyan = "#61D6D6",
-        BrightWhite = "#F2F2F2",
+        BrightWhite = Appearance.FormatRgb(brightWhite),
     };
 
-    private int _fallbackFg = ToRgb(ThemeForeground);
-    private int _fallbackBg = ToRgb(ThemeBackground);
-    private int _fallbackCursor = ToRgb(ThemeCursor);
+    private uint _themeBgArgb;
+    private uint _themeFgArgb;
+    private uint _themeWhiteArgb;
+    private uint _themeBrightWhiteArgb;
+    private uint _themeMutedArgb;
+    private uint _themeCursorArgb;
 
-    /// <summary>0xRRGGBB → 冻结画刷（缓存）。OSC 104/10/11 或外观调色时整缓存失效。</summary>
-    private SolidColorBrush ResolveColor(int rgb, int fallback)
+    private uint EffectiveDefaultBgArgb()
     {
-        var key = rgb == 0 ? fallback : rgb;
-        if (_brushCache.TryGetValue(key, out var cached)) return cached;
-        var b = new SolidColorBrush(Color.FromRgb((byte)(key >> 16), (byte)(key >> 8), (byte)key));
+        var rgb = _terminal.Colors.Background;
+        return rgb == (int)(_themeBgArgb & 0x00FFFFFFu) ? _themeBgArgb : OpaqueArgb(rgb);
+    }
+
+    private uint EffectiveDefaultFgArgb()
+    {
+        var rgb = _terminal.Colors.Foreground;
+        return rgb == (int)(_themeFgArgb & 0x00FFFFFFu) ? _themeFgArgb : OpaqueArgb(rgb);
+    }
+
+    private uint EffectiveCursorArgb()
+    {
+        var rgb = _terminal.Colors.Cursor;
+        return rgb == (int)(_themeCursorArgb & 0x00FFFFFFu) ? _themeCursorArgb : OpaqueArgb(rgb);
+    }
+
+    /// <summary>0xAARRGGBB → 冻结画刷（缓存；准确区分纯黑 #FF000000 与任意透明度）。OSC 104/10/11 或外观调色时整缓存失效。</summary>
+    private SolidColorBrush ResolveColor(uint argb)
+    {
+        if (_brushCache.TryGetValue(argb, out var cached)) return cached;
+        var b = new SolidColorBrush(FromArgb(argb));
         b.Freeze();
-        _brushCache[key] = b;
+        _brushCache[argb] = b;
         return b;
     }
 
-    /// <summary>0xRRGGBB → 冻结画笔（缓存，仅修饰线按需取用）。</summary>
-    private Pen ResolvePen(int rgb, int fallback)
+    /// <summary>0xAARRGGBB → 冻结画笔（缓存，仅修饰线按需取用）。</summary>
+    private Pen ResolvePen(uint argb)
     {
-        var key = rgb == 0 ? fallback : rgb;
-        if (_penCache.TryGetValue(key, out var cached)) return cached;
-        var p = new Pen(ResolveColor(rgb, fallback), 1.0);
+        if (_penCache.TryGetValue(argb, out var cached)) return cached;
+        var p = new Pen(ResolveColor(argb), 1.0);
         p.Freeze();
-        _penCache[key] = p;
+        _penCache[argb] = p;
         return p;
     }
 
-    /// <summary>单元格属性颜色 → 0xRRGGBB。mode 0 = 256 色调色板索引（256=默认前景 / 257=默认背景标记），
+    /// <summary>单元格属性颜色 → 0xAARRGGBB。mode 0 = 256 色调色板索引（256=默认前景 / 257=默认背景标记），
     /// mode 1 = 真彩直出（实证：AttributeData.GetFgColorMode 返回 XTerm.Common.ColorMode 原值）。</summary>
-    private int ResolveAttrColor(int mode, int val, int defaultRgb)
+    private uint ResolveAttrColor(int mode, int val, uint defaultArgb)
     {
-        if (mode == 1) return val;                    // RGB
-        if (val is 256 or 257) return defaultRgb;     // 默认色标记
-        return PaletteColor(val);                     // 0-255 调色板
+        if (mode == 1) return OpaqueArgb(val);         // 24-bit RGB（含纯黑 0x000000 → 0xFF000000）
+        if (val is 256 or 257) return defaultArgb;     // 默认色标记（完整保留 Alpha）
+        return PaletteColor(val);                      // 0-255 调色板
     }
 
-    /// <summary>256 色索引 → 0xRRGGBB：0-15 取主题调色板（可被 OSC 改写），
-    /// 16-255 按 xterm 标准 6×6×6 立方体 + 灰阶公式（标准值不受 OSC 影响，v1 取标称）。</summary>
-    private int PaletteColor(int index)
+    /// <summary>256 色索引 → 0xAARRGGBB：0-15 取主题调色板（可被 OSC 改写，其中 7/15 联动终端正文、8 联动弱化字并保留 Alpha），
+    /// 16-255 按 xterm 标准 6×6×6 立方体 + 灰阶公式。</summary>
+    private uint PaletteColor(int index)
     {
         var colors = _terminal.Colors;
-        if (index is >= 0 and <= 15) return colors[index];
+        if (index == 7)
+        {
+            var rgb = colors[7];
+            return rgb == (int)(_themeWhiteArgb & 0x00FFFFFFu) ? _themeWhiteArgb : OpaqueArgb(rgb);
+        }
+        if (index == 8)
+        {
+            var rgb = colors[8];
+            return rgb == (int)(_themeMutedArgb & 0x00FFFFFFu) ? _themeMutedArgb : OpaqueArgb(rgb);
+        }
+        if (index == 15)
+        {
+            var rgb = colors[15];
+            return rgb == (int)(_themeBrightWhiteArgb & 0x00FFFFFFu) ? _themeBrightWhiteArgb : OpaqueArgb(rgb);
+        }
+        if (index is >= 0 and <= 15) return OpaqueArgb(colors[index]);
         if (index is >= 16 and <= 231)
         {
             var i = index - 16;
             Span<int> lv = stackalloc int[] { 0, 95, 135, 175, 215, 255 };
-            return (lv[i / 36] << 16) | (lv[i / 6 % 6] << 8) | lv[i % 6];
+            return OpaqueArgb((lv[i / 36] << 16) | (lv[i / 6 % 6] << 8) | lv[i % 6]);
         }
         if (index is >= 232 and <= 255)
         {
             var g = 8 + (index - 232) * 10;
-            return (g << 16) | (g << 8) | g;
+            return OpaqueArgb((g << 16) | (g << 8) | g);
         }
-        return _fallbackFg;
+        return EffectiveDefaultFgArgb();
     }
 
     // ---------- 键盘输入 ----------
@@ -1617,7 +1733,7 @@ public class TerminalView : Grid
         var w = Math.Max(_cellW * 2, RenderSize.Width - x);
         if (Math.Abs(_imeBox.Width - w) > 0.5) _imeBox.Width = w;
         if (Math.Abs(_imeBox.Height - _cellH) > 0.5) _imeBox.Height = _cellH;
-        var fgBrush = ResolveColor(_terminal.Colors.Foreground, _fallbackFg);
+        var fgBrush = ResolveColor(EffectiveDefaultFgArgb());
         if (!ReferenceEquals(_imeBox.Foreground, fgBrush))
             _imeBox.Foreground = fgBrush;
         if (!ReferenceEquals(_imeBox.SelectionTextBrush, fgBrush))
