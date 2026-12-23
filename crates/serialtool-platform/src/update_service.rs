@@ -400,6 +400,17 @@ impl UpdateServiceClient {
         candidate: &ReleaseCandidate,
         dest_path: &Path,
     ) -> Result<DownloadOutcome, String> {
+        self.download_and_verify_with_progress(candidate, dest_path, None)
+            .await
+    }
+
+    /// Stream-download with optional `(downloaded_bytes, total_bytes)` progress callback.
+    pub async fn download_and_verify_with_progress(
+        &self,
+        candidate: &ReleaseCandidate,
+        dest_path: &Path,
+        progress_cb: Option<std::sync::Arc<dyn Fn(u64, u64) + Send + Sync>>,
+    ) -> Result<DownloadOutcome, String> {
         if candidate.is_fallback_redirect || candidate.sha256_hex.is_none() {
             return Err("该更新来源未提供可信 SHA-256 摘要，禁止自动下载替换（请通过官方高速镜像或手动下载）".into());
         }
@@ -430,6 +441,7 @@ impl UpdateServiceClient {
             return Err(format!("下载服务器返回 HTTP {}", resp.status().as_u16()));
         }
 
+        let expected_total = resp.content_length().unwrap_or(candidate.asset_size);
         let mut file = File::create(&part_path).map_err(|e| format!("创建临时下载文件失败: {e}"))?;
         let mut hasher = Sha256::new();
         let mut total = 0u64;
@@ -444,6 +456,9 @@ impl UpdateServiceClient {
                 .map_err(|e| format!("写入临时下载文件失败: {e}"))?;
             hasher.update(&chunk);
             total += chunk.len() as u64;
+            if let Some(ref cb) = progress_cb {
+                cb(total, expected_total);
+            }
         }
         file.flush()
             .map_err(|e| format!("刷盘临时下载文件失败: {e}"))?;

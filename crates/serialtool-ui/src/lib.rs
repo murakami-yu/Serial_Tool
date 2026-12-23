@@ -16,6 +16,7 @@ pub mod widgets;
 
 pub use fonts::{
     LoadedFontsReport, TERMINAL_FONT_FAMILY, load_system_fonts, load_system_fonts_with_custom,
+    load_system_fonts_with_terminal_cjk,
 };
 pub use palette::{
     ACCENT_SWATCHES, ARGBColor, Derived12Tokens, HighlightPalette, PALETTE_CATEGORIES, Palette52,

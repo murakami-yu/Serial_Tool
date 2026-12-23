@@ -419,7 +419,7 @@ fn run_update_helper_inner(args: &UpdateHelperArgs) -> HelperOutcome {
     let mut cmd = Command::new(&args.target_exe);
     cmd.current_dir(&exe_dir)
         .arg("--updated-from")
-        .arg("1.9.0-spike")
+        .arg(env!("CARGO_PKG_VERSION"))
         .arg("--confirm-file")
         .arg(&confirm_file);
     for fa in &args.forward_args {
@@ -549,6 +549,35 @@ fn rollback_swap(
     };
 
     (old_restored, cfg_restored)
+}
+
+/// Copy the currently running single-file exe to a temporary helper executable and spawn it
+/// in `--helper-mode` so the main app can exit cleanly while the helper swaps & monitors first frame.
+pub fn spawn_single_file_update_helper(
+    target_exe: &Path,
+    staged_new_exe: &Path,
+    expected_sha256: &str,
+    config_dir: &Path,
+) -> io::Result<()> {
+    let pid = std::process::id();
+    let helper_exe = std::env::temp_dir().join(format!("SerialTool_updater_{pid}.exe"));
+    fs::copy(target_exe, &helper_exe)?;
+    Command::new(&helper_exe)
+        .arg("--helper-mode")
+        .arg("--helper-old-pid")
+        .arg(pid.to_string())
+        .arg("--helper-target-exe")
+        .arg(target_exe)
+        .arg("--helper-staged-exe")
+        .arg(staged_new_exe)
+        .arg("--helper-sha256")
+        .arg(expected_sha256)
+        .arg("--helper-config-dir")
+        .arg(config_dir)
+        .arg("--helper-confirm-timeout-ms")
+        .arg("15000")
+        .spawn()?;
+    Ok(())
 }
 
 /// Snapshot all top-level `.json` files in `config_dir` into a private staging snapshot folder.

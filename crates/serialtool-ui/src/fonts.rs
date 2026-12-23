@@ -67,7 +67,9 @@ pub struct LoadedFontsReport {
     pub load_ms: f64,
 }
 
-/// Discover and register system monospace + UI CJK + terminal CJK fonts into `egui::Context`.
+/// Discover and register system monospace + UI CJK fonts into `egui::Context`.
+/// Defers loading the secondary `SimSun` terminal `.ttc` (~17.5 MiB) until TerminalView is opened
+/// so idle working set stays lean while preserving 100% CJK glyph coverage everywhere.
 pub fn load_system_fonts(ctx: &egui::Context) -> LoadedFontsReport {
     load_system_fonts_with_custom(ctx, "")
 }
@@ -77,11 +79,32 @@ pub fn load_system_fonts_with_custom(
     ctx: &egui::Context,
     custom_ui_family: &str,
 ) -> LoadedFontsReport {
+    load_system_fonts_inner(ctx, custom_ui_family, false)
+}
+
+/// Upgrade the `"terminal"` font family to include `SimSun` (v1.8.5 `Cascadia Mono` + `SimSun`
+/// fixed-width CJK pair) on demand when the user opens `TerminalView`.
+pub fn load_system_fonts_with_terminal_cjk(
+    ctx: &egui::Context,
+    custom_ui_family: &str,
+) -> LoadedFontsReport {
+    load_system_fonts_inner(ctx, custom_ui_family, true)
+}
+
+fn load_system_fonts_inner(
+    ctx: &egui::Context,
+    custom_ui_family: &str,
+    include_dedicated_terminal_cjk: bool,
+) -> LoadedFontsReport {
     let start = std::time::Instant::now();
     let mut db = fontdb::Database::new();
     db.load_system_fonts();
 
-    let (defs, mut report) = build_font_definitions_with_custom(&db, custom_ui_family);
+    let (defs, mut report) = build_font_definitions_inner(
+        &db,
+        custom_ui_family,
+        include_dedicated_terminal_cjk,
+    );
     if report.mono_family.is_some()
         || report.ui_cjk_family.is_some()
         || report.custom_ui_family.is_some()
@@ -96,13 +119,22 @@ pub fn load_system_fonts_with_custom(
 
 #[must_use]
 pub fn build_font_definitions(db: &fontdb::Database) -> (FontDefinitions, LoadedFontsReport) {
-    build_font_definitions_with_custom(db, "")
+    build_font_definitions_inner(db, "", true)
 }
 
 #[must_use]
 pub fn build_font_definitions_with_custom(
     db: &fontdb::Database,
     custom_ui_family: &str,
+) -> (FontDefinitions, LoadedFontsReport) {
+    build_font_definitions_inner(db, custom_ui_family, true)
+}
+
+#[must_use]
+fn build_font_definitions_inner(
+    db: &fontdb::Database,
+    custom_ui_family: &str,
+    include_dedicated_terminal_cjk: bool,
 ) -> (FontDefinitions, LoadedFontsReport) {
     let mut fonts = FontDefinitions::default();
     let mut report = LoadedFontsReport::default();
@@ -188,17 +220,21 @@ pub fn build_font_definitions_with_custom(
         }
     }
 
-    // Dedicated terminal family: Cascadia Mono (or Consolas) + SimSun (v1.8.5 validated pair)
+    // Dedicated terminal family: Cascadia Mono (or Consolas) + SimSun (loaded lazily on TerminalView)
     let mut term_cjk_key: Option<String> = None;
-    for &cand in TERMINAL_CJK_CANDIDATES {
-        if let Some((id, matched)) = find_face(db, cand)
-            && let Some(key) = load_and_insert(id, "st_term_cjk", &matched)
-        {
-            term_cjk_key = Some(key);
-            report.terminal_cjk_family = Some(matched.clone());
-            debug!(family = %matched, "loaded terminal CJK font");
-            break;
+    if include_dedicated_terminal_cjk {
+        for &cand in TERMINAL_CJK_CANDIDATES {
+            if let Some((id, matched)) = find_face(db, cand)
+                && let Some(key) = load_and_insert(id, "st_term_cjk", &matched)
+            {
+                term_cjk_key = Some(key);
+                report.terminal_cjk_family = Some(matched.clone());
+                debug!(family = %matched, "loaded terminal CJK font");
+                break;
+            }
         }
+    } else if let Some(ref ui_name) = report.ui_cjk_family {
+        report.terminal_cjk_family = Some(ui_name.clone());
     }
 
     let mut term_chain = Vec::new();

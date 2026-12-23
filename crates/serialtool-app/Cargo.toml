@@ -26,10 +26,12 @@ serialtool-backends.workspace = true
 serialtool-core.workspace = true
 serialtool-platform.workspace = true
 serialtool-ui.workspace = true
+tokio.workspace = true
 
 [dev-dependencies]
 encoding_rs.workspace = true
 tempfile.workspace = true
+zip.workspace = true
 
 [target.'cfg(windows)'.build-dependencies]
 winres.workspace = true

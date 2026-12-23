@@ -4302,7 +4302,9 @@ dependencies = [
  "serialtool-platform",
  "serialtool-ui",
  "tempfile",
+ "tokio",
  "winres",
+ "zip",
 ]
 
 [[package]]

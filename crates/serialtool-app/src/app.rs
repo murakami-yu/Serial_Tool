@@ -18,10 +18,7 @@ use std::time::{Duration, Instant};
 use bytes::Bytes;
 use chrono::Local;
 use crossbeam_channel::{Receiver, bounded};
-use egui::{
-    Align, Color32, Context, CornerRadius, Id, Key, Layout, Margin, Order, Pos2, RichText,
-    ScrollArea, Stroke, Ui, ViewportCommand, vec2,
-};
+use egui::{Color32, Context, Key, Margin, Ui, ViewportCommand};
 use serde::Serialize;
 use serialtool_backends::{
     BackgroundSession, BackendEvent, BusBackend, SerialBackend, SerialLineParams, SerialParity,
@@ -30,14 +27,21 @@ use serialtool_backends::{
     validate_serial_line_params,
 };
 use serialtool_core::config::{KNOWN_HOSTS_FILE_NAME, UiSettingsFile};
+use serialtool_core::diagnostics::{DiagnosticEnvironmentInfo, PrivacyRedactionOptions};
 use serialtool_core::framing::{AutoReplyRule, FrameTemplate, MultiFrameParser};
 use serialtool_core::text_decode::TextEncodingMode;
 use serialtool_core::{TxLineEnding, UartWaveDecoder, build_tx_payload};
 use serialtool_platform::app_log::AppLogger;
-use serialtool_platform::crash_logger::{UiHeartbeat, record_clean_exit};
+use serialtool_platform::crash_logger::{
+    UiHeartbeat, is_crash_test_enabled, record_clean_exit,
+};
+use serialtool_platform::diagnostic_client::DiagnosticServiceConfig;
 use serialtool_platform::paths::{ConfigStorage, StorageRoots};
 use serialtool_platform::process_metrics::current_process_memory;
-use serialtool_platform::self_update::{MigrationGuard, UpdateStartupArgs};
+use serialtool_platform::self_update::{
+    MigrationGuard, UpdateStartupArgs, spawn_single_file_update_helper,
+};
+use serialtool_platform::update_service::UpdateEndpoints;
 use serialtool_platform::{
     enumerate_serial_ports, open_directory_in_explorer, pick_open_file, pick_save_file,
 };
@@ -45,7 +49,7 @@ use serialtool_ui::{
     ActiveFlyout, AppView, ChartViewState, LoadedFontsReport, Palette52, PaletteFlyoutState,
     PerformanceProfile, TitleBarProps, WaveformViewState, draw_chart_view, draw_palette_flyout,
     draw_title_bar, draw_waveform_canvas, export_waveform_png, format_mode, idx,
-    load_system_fonts_with_custom, parse_mode, pill_badge, subtle_button,
+    load_system_fonts_with_custom, load_system_fonts_with_terminal_cjk, parse_mode,
 };
 
 #[cfg(windows)]
@@ -55,13 +59,21 @@ use serialtool_platform::windows::{
 };
 
 use crate::debug_view::{DebugViewState, RxLineKind, draw_debug_view};
+use crate::flyout_guard::FlyoutController;
+use crate::support_flyout::{SupportFlyoutState, draw_support_flyout};
+use crate::template_view::{TemplateStudioState, draw_template_studio_view};
 use crate::terminal_view::{TerminalWorkspaceState, draw_terminal_view};
+use crate::toolkit_view::{ToolkitViewState, draw_toolkit_view};
+use crate::update_flyout::{
+    ActiveSessionSummary, UpdateFlyoutState, draw_update_flyout,
+};
 
 pub struct AppLaunchOptions {
     pub roots: StorageRoots,
     pub startup_args: UpdateStartupArgs,
     pub migration_guard: Option<MigrationGuard>,
     pub qa_screenshots_dir: Option<PathBuf>,
+    pub qa_m3_mode: bool,
     pub app_log: Option<Arc<AppLogger>>,
     pub crash_dir: PathBuf,
     pub ui_heartbeat: UiHeartbeat,
@@ -127,9 +139,10 @@ impl MainTransport {
     }
 }
 
-/// Automated screenshot QA sequence (`--qa-screenshots <dir>`).
+/// Automated screenshot QA sequence (`--qa-screenshots <dir>` / `--qa-m3-screenshots <dir>`).
 struct QaScreenshotRunner {
     out_dir: PathBuf,
+    m3_mode: bool,
     step: usize,
     frames_in_step: usize,
     step_started: Instant,
@@ -145,6 +158,18 @@ const QA_STEPS: &[(&str, AppView, ActiveFlyout, usize, usize)] = &[
     ("04_chart_field_plot.png", AppView::Chart, ActiveFlyout::None, 1, 0),
     ("05_palette_presets.png", AppView::Debug, ActiveFlyout::Palette, 0, 0),
     ("06_palette_custom52.png", AppView::Debug, ActiveFlyout::Palette, 0, 1),
+];
+
+/// M3 visual QA sequence: Template Studio, 3 Toolkit panels, UpdateFlyout, SupportFlyout (Logs & Feedback).
+/// Tuple: `(file_name, view, flyout, sub_idx, extra_flag)`
+const QA_M3_STEPS: &[(&str, AppView, ActiveFlyout, usize, usize)] = &[
+    ("01_template_studio.png", AppView::Template, ActiveFlyout::None, 0, 0),
+    ("02_toolkit_checksum.png", AppView::Tools, ActiveFlyout::None, 1, 0),
+    ("03_toolkit_bit_register.png", AppView::Tools, ActiveFlyout::None, 2, 0),
+    ("04_toolkit_hardware_rgb565.png", AppView::Tools, ActiveFlyout::None, 6, 0),
+    ("05_update_flyout.png", AppView::Debug, ActiveFlyout::Update, 0, 0),
+    ("06_support_logs_flyout.png", AppView::Debug, ActiveFlyout::Support, 0, 0),
+    ("07_support_feedback_flyout.png", AppView::Debug, ActiveFlyout::Support, 1, 0),
 ];
 
 pub struct SerialToolApp {
@@ -177,18 +202,23 @@ pub struct SerialToolApp {
 
     // Shell state
     active_view: AppView,
-    active_flyout: ActiveFlyout,
+    flyout_ctrl: FlyoutController,
     is_maximized: bool,
+    terminal_cjk_loaded: bool,
     fonts_report: LoadedFontsReport,
     palette: Palette52,
     perf: PerformanceProfile,
     palette_flyout_state: PaletteFlyoutState,
+    update_flyout: UpdateFlyoutState,
+    support_flyout: SupportFlyoutState,
 
     // Domain states
     debug: DebugViewState,
     terminal: TerminalWorkspaceState,
     chart: ChartViewState,
     templates: Vec<FrameTemplate>,
+    template_studio: TemplateStudioState,
+    toolkit: ToolkitViewState,
     frame_parser: MultiFrameParser,
 
     // Live main connection & session logger
@@ -210,6 +240,10 @@ pub struct SerialToolApp {
     dirty_plots_since: Option<Instant>,
     dirty_sessions_since: Option<Instant>,
     dirty_rtt_since: Option<Instant>,
+    dirty_templates_since: Option<Instant>,
+    dirty_tools_since: Option<Instant>,
+    dirty_update_since: Option<Instant>,
+    dirty_feedback_since: Option<Instant>,
 
     // Automated QA screenshot & Spike bench runners
     qa_runner: Option<QaScreenshotRunner>,
@@ -239,6 +273,9 @@ impl SerialToolApp {
         let field_plots = storage.load_field_plots().value;
         let saved_sessions = storage.load_terminal_sessions().value;
         let rtt_last = storage.load_rtt_last().value;
+        let tools_settings = storage.load_tools_settings().value;
+        let update_settings = storage.load_update_settings().value;
+        let feedback_settings = storage.load_feedback_settings().value;
 
         let mut perf = PerformanceProfile::probe_current_host();
         perf.set_mode(parse_mode(ui_settings_raw.performance_mode.as_deref()));
@@ -372,6 +409,7 @@ impl SerialToolApp {
 
         let qa_runner = opts.qa_screenshots_dir.map(|out_dir| QaScreenshotRunner {
             out_dir,
+            m3_mode: opts.qa_m3_mode,
             step: 0,
             frames_in_step: 0,
             step_started: Instant::now(),
@@ -379,6 +417,52 @@ impl SerialToolApp {
             seeded: false,
             done_rx: None,
         });
+
+        let release_label = env!("SERIALTOOL_RELEASE_LABEL").to_owned();
+        let update_endpoints = if opts.startup_args.test_mirror_url.is_some()
+            || opts.startup_args.test_update_api.is_some()
+        {
+            UpdateEndpoints::loopback(
+                opts.startup_args.test_mirror_url.clone(),
+                opts.startup_args.test_update_api.clone(),
+            )
+        } else {
+            UpdateEndpoints::default()
+        };
+        let update_flyout = UpdateFlyoutState::new(
+            update_settings,
+            update_endpoints,
+            opts.roots.logs_dir.join("update_staging"),
+            release_label.clone(),
+            opts.startup_args.updated_from.as_deref(),
+        );
+
+        let built_in_ep = env!("SERIALTOOL_FEEDBACK_ENDPOINT").trim();
+        let built_in_key = env!("SERIALTOOL_FEEDBACK_APP_KEY").trim();
+        let diag_cfg = DiagnosticServiceConfig {
+            app_log_dir: opts.roots.logs_dir.join("app"),
+            crash_log_dir: opts.crash_dir.clone(),
+            session_log_dirs: vec![opts.roots.logs_dir.join("sessions"), opts.roots.logs_dir.clone()],
+            built_in_endpoint_url: if built_in_ep.is_empty() {
+                None
+            } else {
+                Some(built_in_ep.to_owned())
+            },
+            built_in_app_key: if built_in_key.is_empty() {
+                None
+            } else {
+                Some(built_in_key.to_owned())
+            },
+            redaction_options: PrivacyRedactionOptions {
+                machine_name: std::env::var("COMPUTERNAME").ok(),
+                user_name: std::env::var("USERNAME").ok(),
+                base_directory: Some(opts.roots.config_dir.display().to_string()),
+            },
+            max_upload_bytes: serialtool_core::diagnostics::SubmissionUploadLimits::DEFAULT_MAX_UPLOAD_BYTES,
+        };
+        let support_flyout = SupportFlyoutState::new(feedback_settings, diag_cfg, release_label);
+        let toolkit = ToolkitViewState::from_settings(tools_settings);
+        let template_studio = TemplateStudioState::default();
 
         let bench_phase = if opts.startup_args.bench_ui_output.is_some() {
             BenchPhase::Wave60k
@@ -423,16 +507,21 @@ impl SerialToolApp {
             dwm_border_ok,
             wndproc_installed,
             active_view: AppView::Debug,
-            active_flyout: ActiveFlyout::None,
+            flyout_ctrl: FlyoutController::new(),
             is_maximized: false,
+            terminal_cjk_loaded: false,
             fonts_report,
             palette,
             perf,
             palette_flyout_state,
+            update_flyout,
+            support_flyout,
             debug,
             terminal,
             chart,
             templates,
+            template_studio,
+            toolkit,
             frame_parser,
             main_transport: MainTransport::None,
             bg_session: None,
@@ -450,6 +539,10 @@ impl SerialToolApp {
             dirty_plots_since: None,
             dirty_sessions_since: None,
             dirty_rtt_since: None,
+            dirty_templates_since: None,
+            dirty_tools_since: None,
+            dirty_update_since: None,
+            dirty_feedback_since: None,
             qa_runner,
             bench_phase,
             bench_phase_start: Instant::now(),
@@ -586,6 +679,34 @@ impl SerialToolApp {
         {
             self.dirty_rtt_since = None;
             let _ = self.storage.save_rtt_last(&self.terminal.rtt_last);
+        }
+        if let Some(since) = self.dirty_templates_since
+            && (force || since.elapsed() >= debounce)
+        {
+            self.dirty_templates_since = None;
+            let _ = self.storage.save_frame_templates(&self.templates);
+        }
+        if let Some(since) = self.dirty_tools_since
+            && (force || since.elapsed() >= debounce)
+        {
+            self.dirty_tools_since = None;
+            let _ = self.storage.save_tools_settings(&self.toolkit.settings);
+        }
+        if let Some(since) = self.dirty_update_since
+            && (force || since.elapsed() >= debounce)
+        {
+            self.dirty_update_since = None;
+            let _ = self
+                .storage
+                .save_update_settings(&self.update_flyout.settings);
+        }
+        if let Some(since) = self.dirty_feedback_since
+            && (force || since.elapsed() >= debounce)
+        {
+            self.dirty_feedback_since = None;
+            let _ = self
+                .storage
+                .save_feedback_settings(&self.support_flyout.settings);
         }
     }
 
@@ -1165,19 +1286,69 @@ impl SerialToolApp {
             qa.step_started = Instant::now();
         }
 
-        if qa.step >= QA_STEPS.len() {
+        let steps = if qa.m3_mode { QA_M3_STEPS } else { QA_STEPS };
+        if qa.step >= steps.len() {
             ctx.send_viewport_cmd(ViewportCommand::Close);
             return;
         }
 
-        let (file_name, view, flyout, chart_tab, pal_tab) = QA_STEPS[qa.step];
+        let (file_name, view, flyout, sub_a, sub_b) = steps[qa.step];
+        let is_m3 = qa.m3_mode;
         self.active_view = view;
-        self.active_flyout = flyout;
-        if view == AppView::Chart {
-            self.chart.active_tab = chart_tab;
-        }
-        if flyout == ActiveFlyout::Palette {
-            self.palette_flyout_state.main_tab = pal_tab;
+        self.flyout_ctrl.set_active_flyout(flyout);
+        if is_m3 {
+            match (view, flyout) {
+                (AppView::Template, _) => {
+                    // Select AA55 Sensor Telemetry template so subfields & colored badges shine!
+                    if self.templates.len() > 2 {
+                        self.template_studio.selected_idx = 2;
+                        self.template_studio.sync_test_input_from_template(&self.templates);
+                    }
+                }
+                (AppView::Tools, _) => {
+                    self.toolkit.settings.selected_tool_index = Some(sub_a as i32);
+                }
+                (_, ActiveFlyout::Support) => {
+                    self.support_flyout.active_tab = sub_a;
+                }
+                (_, ActiveFlyout::Update) => {
+                    // Populate a realistic preview candidate in QA screenshot mode only
+                    if self.update_flyout.candidate.is_none() {
+                        self.update_flyout.phase = crate::update_flyout::UpdatePhase::Available;
+                        self.update_flyout.headline = "发现新版本 v1.9.1".into();
+                        self.update_flyout.sub_status =
+                            "来源：OfficialMirror · 已提供 SHA-256 校验".into();
+                        self.update_flyout.candidate =
+                            Some(serialtool_core::updating::ReleaseCandidate {
+                                version: serialtool_core::updating::AppSemVer::try_parse(Some("1.9.1"))
+                                    .expect("valid semver"),
+                                tag_name: "v1.9.1".into(),
+                                title: "Serial Tool v1.9.1 — 体验优化示例".into(),
+                                release_notes:
+                                    "• 优化高波特率串口接收区内存占用与渲染帧率\n• 增强协议模板工作室与嵌入式开发工具箱交互\n• 修复多屏 HiDPI 下浮层定位边缘问题"
+                                        .into(),
+                                is_prerelease: false,
+                                published_at: None,
+                                html_url: "https://github.com/murakami-yu/Serial_Tool/releases"
+                                    .into(),
+                                asset_name: "SerialTool.exe".into(),
+                                asset_size: 16_043_212,
+                                download_url: String::new(),
+                                sha256_hex: Some("a".repeat(64)),
+                                is_fallback_redirect: false,
+                                source_name: "OfficialMirror".into(),
+                            });
+                    }
+                }
+                _ => {}
+            }
+        } else {
+            if view == AppView::Chart {
+                self.chart.active_tab = sub_a;
+            }
+            if flyout == ActiveFlyout::Palette {
+                self.palette_flyout_state.main_tab = sub_b;
+            }
         }
 
         let Some(ref mut qa) = self.qa_runner else {
@@ -1304,193 +1475,100 @@ impl SerialToolApp {
         }
     }
 
-    fn draw_template_placeholder(&mut self, ui: &mut Ui) {
-        egui::Frame::new()
-            .fill(self.palette.color32(idx::PANEL))
-            .stroke(Stroke::new(1.0, self.palette.color32(idx::BORDER)))
-            .corner_radius(CornerRadius::same(14))
-            .inner_margin(Margin::same(16))
-            .outer_margin(Margin::same(12))
-            .show(ui, |ui| {
-                ui.set_min_size(ui.available_size());
-                ui.horizontal(|ui| {
-                    ui.heading("协议模板工作室 (Template Studio)");
-                    pill_badge(
-                        ui,
-                        "M3 完整可视化编辑器",
-                        self.palette.color32(idx::TINT_BG),
-                        self.palette.color32(idx::TINT_TEXT),
-                    );
-                });
-                ui.add_space(6.0);
-                ui.label(
-                    RichText::new(format!(
-                        "已加载 {} 套协议模板（Config/frame_templates.json），当前调试视图「帧解析」与图表视图「字段曲线」均已实时接入底层 MultiFrameParser 引擎。完整字段拖拽编辑器与报文着色测试台将在 M3 交付。",
-                        self.templates.len()
-                    ))
-                    .color(self.palette.color32(idx::MUTED)),
-                );
-                ui.add_space(10.0);
-                ScrollArea::vertical().show(ui, |ui| {
-                    let mut changed = false;
-                    for tpl in &mut self.templates {
-                        self.palette.subcard_frame().show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                if ui.checkbox(&mut tpl.enabled, "").changed() {
-                                    changed = true;
-                                }
-                                ui.label(RichText::new(&tpl.name).strong());
-                                pill_badge(
-                                    ui,
-                                    &tpl.framing_mode,
-                                    self.palette.color32(idx::FILL),
-                                    self.palette.color32(idx::MUTED),
-                                );
-                                pill_badge(
-                                    ui,
-                                    &tpl.checksum,
-                                    self.palette.color32(idx::FILL),
-                                    self.palette.color32(idx::MUTED),
-                                );
-                                ui.label(
-                                    RichText::new(format!("帧头: {}", tpl.header))
-                                        .monospace()
-                                        .size(11.5)
-                                        .color(self.palette.color32(idx::MUTED)),
-                                );
-                            });
-                        });
-                        ui.add_space(4.0);
-                    }
-                    if changed {
-                        self.frame_parser = MultiFrameParser::new(self.templates.clone())
-                            .unwrap_or_else(|_| {
-                                MultiFrameParser::new(Vec::new()).expect("empty parser")
-                            });
-                        if self.can_persist_config() {
-                            let _ = self.storage.save_frame_templates(&self.templates);
-                        }
-                    }
-                });
-            });
-    }
-
-    fn draw_tools_placeholder(&self, ui: &mut Ui) {
-        egui::Frame::new()
-            .fill(self.palette.color32(idx::PANEL))
-            .stroke(Stroke::new(1.0, self.palette.color32(idx::BORDER)))
-            .corner_radius(CornerRadius::same(14))
-            .inner_margin(Margin::same(16))
-            .outer_margin(Margin::same(12))
-            .show(ui, |ui| {
-                ui.set_min_size(ui.available_size());
-                ui.horizontal(|ui| {
-                    ui.heading("嵌入式开发工具箱 (Toolkit)");
-                    pill_badge(
-                        ui,
-                        "M3 七面板交互界面",
-                        self.palette.color32(idx::TINT_BG),
-                        self.palette.color32(idx::TINT_TEXT),
-                    );
-                });
-                ui.add_space(6.0);
-                ui.label(
-                    RichText::new(
-                        "底层 9 套核心工具引擎（编码 / 16种校验+Rocksoft自定义CRC / 位图寄存器 / IEEE-754字节序 / 时间与ASCII表 / Modbus+UART时序 / RGB565+ADC+CIDR）已在 M0 100% 移植并通过全部单测，交互面板将在 M3 交付。",
-                    )
-                    .color(self.palette.color32(idx::MUTED)),
-                );
-                ui.add_space(10.0);
-                let items = [
-                    ("1. 编码互转", "ASCII / UTF-8 / GBK ↔ HEX / C数组 / Base64 双向转换"),
-                    ("2. 校验与 CRC", "16 种常用校验实时全表 + Rocksoft 自定义参数 CRC"),
-                    ("3. 进制与位图", "8/16/32/64 位交互式位按钮网格、位段提取与移位"),
-                    ("4. 浮点与字节序", "IEEE-754 单/双精度与 ABCD/DCBA/BADC/CDAB 对比"),
-                    ("5. 时间与字符", "Unix 时间戳 / BCD RTC 互转 + 128 项 ASCII 速查表"),
-                    ("6. 串口与协议", "Modbus RTU/TCP 构造解析 + UART 波特率误差计算"),
-                    ("7. 硬件与网络", "RGB565 色块预览 + ADC 分压反推 + IPv4 CIDR/MAC"),
-                ];
-                for (title, desc) in items {
-                    self.palette.subcard_frame().show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.label(RichText::new(title).strong());
-                            ui.label(
-                                RichText::new(desc)
-                                    .size(12.0)
-                                    .color(self.palette.color32(idx::MUTED)),
-                            );
-                        });
-                    });
-                    ui.add_space(4.0);
-                }
-            });
-    }
-
-    fn draw_support_or_update_flyout(&mut self, ctx: &Context) {
-        if !matches!(self.active_flyout, ActiveFlyout::Support | ActiveFlyout::Update) {
-            return;
+    fn build_environment_info(&self) -> DiagnosticEnvironmentInfo {
+        let view_name = match self.active_view {
+            AppView::Debug => "调试",
+            AppView::Terminal => "终端",
+            AppView::Chart => "图表",
+            AppView::Template => "模板",
+            AppView::Tools => "工具",
+        };
+        let conn = if self.debug.is_connected {
+            self.debug.main_link_badge()
+        } else {
+            "未连接".into()
+        };
+        DiagnosticEnvironmentInfo {
+            app_version: env!("SERIALTOOL_RELEASE_LABEL").to_owned(),
+            os_version: format!("Windows {}", std::env::consts::ARCH),
+            dot_net_version: format!("Rust {} (egui 0.38)", env!("CARGO_PKG_VERSION")),
+            os_architecture: std::env::consts::ARCH.to_owned(),
+            process_architecture: std::env::consts::ARCH.to_owned(),
+            performance_mode: format_mode(self.perf.mode()).to_owned(),
+            is_low_power: self.perf.is_low_power(),
+            low_power_reason: self.perf.readout_text(),
+            active_view_name: view_name.to_owned(),
+            connection_summary: conn,
         }
-        let screen = ctx.content_rect();
-        let w = 360.0;
-        let x = (screen.right() - w - 16.0).max(12.0);
-        let is_support = self.active_flyout == ActiveFlyout::Support;
+    }
 
-        egui::Area::new(Id::NULL.with("m3_preview_flyout"))
-            .order(Order::Foreground)
-            .fade_in(false)
-            .fixed_pos(Pos2::new(x, 46.0))
-            .show(ctx, |ui| {
-                egui::Frame::new()
-                    .fill(self.palette.color32(idx::POP_BG))
-                    .stroke(Stroke::new(1.0, self.palette.color32(idx::BORDER)))
-                    .corner_radius(CornerRadius::same(14))
-                    .inner_margin(Margin::same(14))
-                    .shadow(ui.style().visuals.popup_shadow)
-                    .show(ui, |ui| {
-                        ui.set_width(w - 28.0);
-                        ui.horizontal(|ui| {
-                            ui.label(
-                                RichText::new(if is_support {
-                                    "反馈与诊断日志"
-                                } else {
-                                    "版本与在线更新"
-                                })
-                                .size(13.5)
-                                .strong(),
-                            );
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                if ui.small_button("×").clicked() {
-                                    self.active_flyout = ActiveFlyout::None;
-                                }
-                            });
-                        });
-                        ui.add_space(6.0);
-                        if is_support {
-                            ui.label(
-                                RichText::new(
-                                    "底层 9 阶段脱敏管线、ZIP 打包与 Cloudflare Worker 直传服务已在 M1 就绪，完整交互浮层将在 M3 接入。",
-                                )
-                                .size(12.0)
-                                .color(self.palette.color32(idx::MUTED)),
-                            );
-                            ui.add_space(8.0);
-                            if subtle_button(ui, &self.palette, "打开 Logs 日志目录", vec2(140.0, 28.0))
-                                .clicked()
-                            {
-                                let _ = open_directory_in_explorer(&self.storage.roots().logs_dir);
-                            }
-                        } else {
-                            ui.label(format!("当前版本：v{}", env!("CARGO_PKG_VERSION")));
-                            ui.label(
-                                RichText::new(
-                                    "双源更新检查（官方高速镜像 + GitHub fallback）、严格 SHA-256 + PE64 校验与单文件临时助手自动回滚已在 M1 就绪，完整更新浮层将在 M3 接入。",
-                                )
-                                .size(12.0)
-                                .color(self.palette.color32(idx::MUTED)),
-                            );
-                        }
-                    });
-            });
+    fn build_active_session_summary(&self) -> ActiveSessionSummary {
+        let active_terminal_count = self
+            .terminal
+            .tabs
+            .iter()
+            .skip(1)
+            .filter(|t| t.is_connected)
+            .count();
+        let active_terminal_log_count = self
+            .terminal
+            .tabs
+            .iter()
+            .filter(|t| t.live_logger.is_some())
+            .count();
+        ActiveSessionSummary {
+            main_connected: self.debug.is_connected,
+            main_link_label: self.debug.main_link_badge(),
+            main_logging: self.debug.log_active,
+            active_terminal_count,
+            active_terminal_log_count,
+        }
+    }
+
+    fn execute_restart_update(&mut self, ctx: &Context) {
+        let Some(outcome) = self.update_flyout.staged_outcome.clone() else {
+            return;
+        };
+        let Ok(exe_path) = std::env::current_exe() else {
+            self.update_flyout.error_message = Some("无法解析当前可执行文件路径".into());
+            return;
+        };
+        // Flush configs & logs, cleanly release all ports/sessions BEFORE spawning helper
+        self.flush_dirty_configs(true);
+        if let Some(logger) = self.session_logger.take() {
+            let _ = logger.close();
+            self.debug.log_active = false;
+        }
+        self.disconnect_main(true);
+        self.terminal.dispose_all_for_exit();
+
+        match spawn_single_file_update_helper(
+            &exe_path,
+            &outcome.staged_path,
+            &outcome.actual_sha256,
+            &self.storage.roots().config_dir,
+        ) {
+            Ok(()) => {
+                ctx.send_viewport_cmd(ViewportCommand::Close);
+            }
+            Err(err) => {
+                self.update_flyout.error_message =
+                    Some(format!("启动单文件更新助手失败：{err}"));
+            }
+        }
+    }
+
+    fn open_external_url(url: &str) {
+        #[cfg(windows)]
+        {
+            let _ = std::process::Command::new("cmd")
+                .args(["/C", "start", "", url])
+                .spawn();
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = url;
+        }
     }
 }
 
@@ -1499,10 +1577,60 @@ impl eframe::App for SerialToolApp {
         // 1. UI heartbeat for CrashLogger 5s hang watchdog
         self.ui_heartbeat.beat();
 
-        // 2. Drain live main connection & terminal tabs
+        // 1b. Controlled crash & UI hang test triggers (`--enable-crash-test`)
+        if is_crash_test_enabled() {
+            let ctrl_alt_f12 = ctx.input(|i| {
+                i.modifiers.ctrl && i.modifiers.alt && !i.modifiers.shift && i.key_pressed(Key::F12)
+            });
+            let ctrl_alt_shift_f12 = ctx.input(|i| {
+                i.modifiers.ctrl && i.modifiers.alt && i.modifiers.shift && i.key_pressed(Key::F12)
+            });
+            if ctrl_alt_f12 {
+                panic!("CONTROLLED_CRASH_TEST: Ctrl+Alt+F12 triggered under --enable-crash-test");
+            }
+            if ctrl_alt_shift_f12 {
+                // Intentionally stall UI thread >15s so the 5s CrashWatchdog writes hang .log + .dmp
+                std::thread::sleep(Duration::from_secs(18));
+            }
+        }
+
+        // 1c. Escape dismisses active flyout / nested menu deterministically
+        if ctx.input(|i| i.key_pressed(Key::Escape)) {
+            if self.flyout_ctrl.on_escape() {
+                self.palette_flyout_state.custom_font_size_open =
+                    self.flyout_ctrl.is_nested_font_menu_open();
+            }
+        }
+
+        // 2. Drain live main connection, terminal tabs, update & support workers
         let mut need_repaint = self.drain_main_notices();
         if self.terminal.pump_all() {
             need_repaint = true;
+        }
+        let (upd_any, upd_dirty) = self.update_flyout.pump(ctx);
+        if upd_any {
+            need_repaint = true;
+        }
+        if upd_dirty {
+            self.dirty_update_since.get_or_insert_with(Instant::now);
+        }
+        if self.support_flyout.pump() {
+            need_repaint = true;
+        }
+
+        // Optional startup auto-check (disabled during QA screenshot / bench runs)
+        if self.first_frame_recorded
+            && !self.update_flyout.startup_check_triggered
+            && self.qa_runner.is_none()
+            && self.bench_phase == BenchPhase::None
+            && !self.startup_args.auto_exit_after_first_frame
+        {
+            self.update_flyout.startup_check_triggered = true;
+            if self.update_flyout.settings.auto_check_on_startup
+                || self.update_flyout.endpoints.is_loopback_test
+            {
+                self.update_flyout.trigger_check(ctx, false);
+            }
         }
 
         // 3. Win32 WndProc: maximize click & 300ms debounced WM_DEVICECHANGE + AutoReconnect
@@ -1648,18 +1776,19 @@ impl eframe::App for SerialToolApp {
 
         // 1. Custom Frameless Title Bar
         let link_badge = self.debug.main_link_badge();
+        let active_flyout = self.flyout_ctrl.active_flyout();
         let tb_props = TitleBarProps {
-            version_str: env!("CARGO_PKG_VERSION"),
+            version_str: env!("SERIALTOOL_RELEASE_LABEL"),
             active_view: self.active_view,
-            active_flyout: self.active_flyout,
+            active_flyout,
             is_maximized: self.is_maximized,
             is_connected: self.debug.is_connected,
             is_logging: self.debug.log_active,
             main_link_badge: &link_badge,
             show_right_drawer: self.debug.show_right_drawer,
             has_bg_activity: self.debug.has_background_activity(),
-            has_unread_crash: false,
-            has_update_available: false,
+            has_unread_crash: self.support_flyout.has_unread_crash(),
+            has_update_available: self.update_flyout.has_update_badge(),
         };
         let tb_out = draw_title_bar(ui, &self.palette, &tb_props);
 
@@ -1680,11 +1809,10 @@ impl eframe::App for SerialToolApp {
             self.mark_ui_dirty();
         }
         if let Some(f) = tb_out.toggle_flyout {
-            self.active_flyout = if self.active_flyout == f {
-                ActiveFlyout::None
-            } else {
-                f
-            };
+            let next_f = self.flyout_ctrl.toggle_top_flyout(f);
+            if next_f == ActiveFlyout::Support {
+                self.support_flyout.refresh_inventory();
+            }
         }
         if tb_out.minimize {
             ctx.send_viewport_cmd(ViewportCommand::Minimized(true));
@@ -1695,6 +1823,14 @@ impl eframe::App for SerialToolApp {
         }
         if tb_out.close {
             ctx.send_viewport_cmd(ViewportCommand::Close);
+        }
+
+        // Lazy-load dedicated SimSun terminal CJK font on first TerminalView visit
+        // (keeps startup idle working set ~18 MiB leaner while preserving v1.8.5 Cascadia+SimSun!)
+        if self.active_view == AppView::Terminal && !self.terminal_cjk_loaded {
+            self.terminal_cjk_loaded = true;
+            self.fonts_report =
+                load_system_fonts_with_terminal_cjk(&ctx, &self.palette.ui_font_family);
         }
 
         // 2. Central 5-View Host (each view gets its exact dedicated background token!)
@@ -1753,40 +1889,124 @@ impl eframe::App for SerialToolApp {
                                 self.handle_chart_output(chart_out);
                             });
                     }
-                    AppView::Template => self.draw_template_placeholder(ui),
-                    AppView::Tools => self.draw_tools_placeholder(ui),
+                    AppView::Template => {
+                        let tpl_out = draw_template_studio_view(
+                            ui,
+                            &self.palette,
+                            &mut self.templates,
+                            &mut self.template_studio,
+                        );
+                        if tpl_out.templates_changed {
+                            self.frame_parser = MultiFrameParser::new(self.templates.clone())
+                                .unwrap_or_else(|_| {
+                                    MultiFrameParser::new(Vec::new()).expect("empty parser")
+                                });
+                            self.dirty_templates_since.get_or_insert_with(Instant::now);
+                        }
+                    }
+                    AppView::Tools => {
+                        let tk_out = draw_toolkit_view(ui, &self.palette, &mut self.toolkit);
+                        if tk_out.settings_changed {
+                            self.dirty_tools_since.get_or_insert_with(Instant::now);
+                        }
+                    }
                 }
             });
 
-        // 3. Active Flyout (mutually exclusive)
-        if self.active_flyout == ActiveFlyout::Palette {
-            let pal_out = draw_palette_flyout(
-                &ctx,
-                &mut self.palette,
-                &mut self.perf,
-                &mut self.palette_flyout_state,
-            );
-            if pal_out.font_family_changed {
-                self.fonts_report =
-                    load_system_fonts_with_custom(&ctx, &self.palette.ui_font_family);
+        // 3. Active Flyout (strictly mutually exclusive via FlyoutController)
+        match self.flyout_ctrl.active_flyout() {
+            ActiveFlyout::Palette => {
+                let pal_out = draw_palette_flyout(
+                    &ctx,
+                    &mut self.palette,
+                    &mut self.perf,
+                    &mut self.palette_flyout_state,
+                );
+                if pal_out.font_family_changed {
+                    self.fonts_report = if self.terminal_cjk_loaded {
+                        load_system_fonts_with_terminal_cjk(&ctx, &self.palette.ui_font_family)
+                    } else {
+                        load_system_fonts_with_custom(&ctx, &self.palette.ui_font_family)
+                    };
+                }
+                if pal_out.perf_changed {
+                    self.terminal
+                        .sync_scrollback_limit(self.perf.terminal_scrollback());
+                }
+                if pal_out.palette_changed || pal_out.perf_changed {
+                    self.palette.apply_to_ctx_with_perf(&ctx, Some(&self.perf));
+                    self.sync_dwm_colors();
+                    self.mark_ui_dirty();
+                }
+                if pal_out.open_logs_dir {
+                    let _ = open_directory_in_explorer(&self.storage.roots().logs_dir);
+                }
+                if pal_out.close_requested {
+                    self.flyout_ctrl.close_all();
+                }
             }
-            if pal_out.perf_changed {
-                self.terminal
-                    .sync_scrollback_limit(self.perf.terminal_scrollback());
+            ActiveFlyout::Update => {
+                let activity = self.build_active_session_summary();
+                let upd_out =
+                    draw_update_flyout(&ctx, &self.palette, &mut self.update_flyout, &activity);
+                if upd_out.settings_changed {
+                    self.dirty_update_since.get_or_insert_with(Instant::now);
+                }
+                if upd_out.trigger_check {
+                    self.update_flyout.trigger_check(&ctx, true);
+                }
+                if upd_out.trigger_download {
+                    self.update_flyout.trigger_download(&ctx);
+                }
+                if upd_out.confirm_restart_update {
+                    self.execute_restart_update(&ctx);
+                }
+                if let Some(url) = upd_out.open_release_url {
+                    Self::open_external_url(&url);
+                }
+                if upd_out.close_requested {
+                    self.flyout_ctrl.close_all();
+                }
             }
-            if pal_out.palette_changed || pal_out.perf_changed {
-                self.palette.apply_to_ctx_with_perf(&ctx, Some(&self.perf));
-                self.sync_dwm_colors();
-                self.mark_ui_dirty();
+            ActiveFlyout::Support => {
+                let env_info = self.build_environment_info();
+                let sup_out =
+                    draw_support_flyout(&ctx, &self.palette, &mut self.support_flyout, &env_info);
+                if sup_out.settings_changed {
+                    self.dirty_feedback_since.get_or_insert_with(Instant::now);
+                }
+                if sup_out.open_logs_dir {
+                    let _ = open_directory_in_explorer(&self.storage.roots().logs_dir);
+                }
+                if sup_out.test_health_requested {
+                    self.support_flyout.trigger_health_check(&ctx);
+                }
+                if sup_out.export_zip_requested {
+                    let def_name = format!(
+                        "SerialTool_Diag_{}.zip",
+                        Local::now().format("%Y%m%d_%H%M%S")
+                    );
+                    if let Some(path) = pick_save_file(
+                        self.hwnd_for_dialog(),
+                        "导出脱敏诊断包",
+                        &def_name,
+                        "zip",
+                        &[("ZIP 诊断包 (*.zip)", "*.zip")],
+                        None,
+                    ) {
+                        self.support_flyout.export_offline_zip(&env_info, &path);
+                    }
+                }
+                if sup_out.submit_logs_requested {
+                    self.support_flyout.trigger_submit_logs(&ctx, env_info);
+                } else if sup_out.submit_feedback_requested {
+                    self.support_flyout.trigger_submit_feedback(&ctx, env_info);
+                }
+                if sup_out.close_requested {
+                    self.flyout_ctrl.close_all();
+                }
             }
-            if pal_out.open_logs_dir {
-                let _ = open_directory_in_explorer(&self.storage.roots().logs_dir);
-            }
-            if pal_out.close_requested {
-                self.active_flyout = ActiveFlyout::None;
-            }
-        } else {
-            self.draw_support_or_update_flyout(&ctx);
+            ActiveFlyout::None => {}
         }
     }
 

@@ -1,0 +1,922 @@
+//! Milestone M3 Test Suite:
+//! - All 12 Category D `PopupToggleGuardTests` equivalent flyout mutual-exclusion & toggle determinism tests
+//! - All 16 remaining Category B `DiagnosticSupportTests` ZIP/HTTP loopback integration tests
+//! - Headless `egui 0.38` render tests for View 4 (`TemplateStudioView`), View 5 (all 7 `ToolkitView` panels),
+//!   `UpdateFlyout` (active-session restart confirmation & loopback check/download), `SupportFlyout`
+//!   (double-consent `.dmp` guard & unread crash badge), and `--enable-crash-test` crash/hang E2E!
+
+use std::io::Read;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use chrono::Utc;
+use serialtool_core::config::{
+    FeedbackSettingsData, ToolsSettingsDto, UpdateSettingsData, UpdateSourceMode,
+};
+use serialtool_core::diagnostics::{
+    DiagnosticEnvironmentInfo, FeedbackCategory, FeedbackDraft, LogSubmissionDraft,
+    PrivacyRedactionOptions,
+};
+use serialtool_core::framing::FrameTemplate;
+use serialtool_platform::crash_logger::{
+    UiHeartbeat, configure_crash_test_flag, is_crash_test_enabled, spawn_ui_watchdog,
+    write_crash_report_to_dir,
+};
+use serialtool_platform::diagnostic_client::{DiagnosticServiceConfig, DiagnosticSupportService};
+use serialtool_platform::update_service::{UpdateEndpoints, UpdateServiceClient};
+use serialtool_ui::{ActiveFlyout, BaudComboBoxState, Palette52};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
+
+use crate::flyout_guard::{FlyoutAnchor, FlyoutController};
+use crate::support_flyout::{SupportFlyoutState, draw_support_flyout};
+use crate::template_view::{TemplateStudioState, draw_template_studio_view};
+use crate::toolkit_view::{ToolkitViewState, draw_toolkit_view};
+use crate::update_flyout::{
+    ActiveSessionSummary, UpdateFlyoutState, UpdatePhase, draw_update_flyout,
+};
+
+// =========================================================================
+// Category D: 12 Flyout Mutual-Exclusion & Deterministic Toggle Tests
+// (1:1 parity with `tests/SerialTool.Core.Tests/PopupToggleGuardTests.cs`)
+// =========================================================================
+
+#[test]
+fn d_flyout_01_fast_click_on_same_anchor_stays_closed_and_immediate_reopen_works() {
+    let mut ctrl = FlyoutController::new();
+    assert_eq!(ctrl.toggle_top_flyout(ActiveFlyout::Palette), ActiveFlyout::Palette);
+
+    // Passive pointer-down on same anchor closes and suppresses matching click reopen
+    ctrl.on_pointer_down(Some(FlyoutAnchor::Palette));
+    assert_eq!(ctrl.active_flyout(), ActiveFlyout::None);
+    assert!(ctrl.has_pending_suppression());
+
+    assert_eq!(ctrl.toggle_top_flyout(ActiveFlyout::Palette), ActiveFlyout::None);
+    ctrl.on_pointer_up_completed();
+    assert!(!ctrl.has_pending_suppression());
+
+    // Immediate next click reopens with zero dead-zone delay
+    assert_eq!(ctrl.toggle_top_flyout(ActiveFlyout::Palette), ActiveFlyout::Palette);
+}
+
+#[test]
+fn d_flyout_02_slow_hold_click_still_stays_closed_without_reopen() {
+    let mut ctrl = FlyoutController::new();
+    ctrl.toggle_top_flyout(ActiveFlyout::Update);
+    ctrl.on_pointer_down(Some(FlyoutAnchor::Update));
+    // Even after long hold (>400ms equivalent), suppression remains active until click/release
+    assert!(ctrl.has_pending_suppression());
+    assert_eq!(ctrl.toggle_top_flyout(ActiveFlyout::Update), ActiveFlyout::None);
+    ctrl.on_pointer_up_completed();
+    assert_eq!(ctrl.active_flyout(), ActiveFlyout::None);
+    // Next click opens immediately
+    assert_eq!(ctrl.toggle_top_flyout(ActiveFlyout::Update), ActiveFlyout::Update);
+}
+
+#[test]
+fn d_flyout_03_press_on_trigger_then_drag_off_does_not_eat_next_click() {
+    let mut ctrl = FlyoutController::new();
+    ctrl.toggle_top_flyout(ActiveFlyout::Support);
+    ctrl.on_pointer_down(Some(FlyoutAnchor::Support));
+    assert!(ctrl.has_pending_suppression());
+    // User drags off and releases elsewhere -> no Click event fired, only pointer-up completes
+    ctrl.on_pointer_up_completed();
+    assert!(!ctrl.has_pending_suppression());
+    // Next genuine click opens on first try
+    assert_eq!(ctrl.toggle_top_flyout(ActiveFlyout::Support), ActiveFlyout::Support);
+}
+
+#[test]
+fn d_flyout_04_lost_mouse_up_outside_window_cleared_by_next_pointer_down() {
+    let mut ctrl = FlyoutController::new();
+    ctrl.toggle_top_flyout(ActiveFlyout::Palette);
+    ctrl.on_pointer_down(Some(FlyoutAnchor::Palette));
+    assert!(ctrl.has_pending_suppression());
+    // Simulate lost mouse-up outside window; next pointer-down clears stale suppression
+    ctrl.on_pointer_down(Some(FlyoutAnchor::Palette));
+    assert!(!ctrl.has_pending_suppression());
+    assert_eq!(ctrl.toggle_top_flyout(ActiveFlyout::Palette), ActiveFlyout::Palette);
+}
+
+#[test]
+fn d_flyout_05_click_outside_then_immediate_trigger_click_opens_without_delay() {
+    let mut ctrl = FlyoutController::new();
+    ctrl.toggle_top_flyout(ActiveFlyout::Update);
+    ctrl.on_click_outside();
+    assert_eq!(ctrl.active_flyout(), ActiveFlyout::None);
+    assert!(!ctrl.has_pending_suppression());
+    assert_eq!(ctrl.toggle_top_flyout(ActiveFlyout::Update), ActiveFlyout::Update);
+}
+
+#[test]
+fn d_flyout_06_multi_anchor_same_closes_different_switches_in_one_click() {
+    let mut ctrl = FlyoutController::new();
+    assert_eq!(ctrl.toggle_color_popover(37), Some(37)); // TX
+    assert_eq!(ctrl.toggle_color_popover(38), Some(38)); // RX switches in 1 click!
+    assert_eq!(ctrl.toggle_color_popover(38), None); // Same anchor closes
+    assert_eq!(ctrl.toggle_color_popover(37), Some(37)); // Immediate reopen
+}
+
+#[test]
+fn d_flyout_07_baud_dropdown_real_toggle_cycle_open_close_reopen() {
+    let mut ctrl = FlyoutController::new();
+    let mut baud = BaudComboBoxState::new(115_200);
+    assert!(ctrl.toggle_baud_dropdown());
+    baud.open();
+    assert!(baud.is_open);
+
+    ctrl.on_pointer_down(Some(FlyoutAnchor::BaudDropdown));
+    assert!(!ctrl.is_baud_dropdown_open());
+    assert!(!ctrl.toggle_baud_dropdown()); // Suppressed reopen
+    ctrl.on_pointer_up_completed();
+    baud.close();
+    assert!(!baud.is_open);
+
+    assert!(ctrl.toggle_baud_dropdown());
+    baud.open();
+    assert!(baud.is_open);
+}
+
+#[test]
+fn d_flyout_08_palette_and_nested_font_menu_coordinate_cleanly() {
+    let mut ctrl = FlyoutController::new();
+    assert_eq!(ctrl.toggle_top_flyout(ActiveFlyout::Palette), ActiveFlyout::Palette);
+    assert!(ctrl.toggle_nested_font_menu());
+    assert!(ctrl.is_nested_font_menu_open());
+    // Escape closes nested font menu FIRST while keeping PaletteFlyout open!
+    assert!(ctrl.on_escape());
+    assert!(!ctrl.is_nested_font_menu_open());
+    assert_eq!(ctrl.active_flyout(), ActiveFlyout::Palette);
+    // Second Escape closes PaletteFlyout
+    assert!(ctrl.on_escape());
+    assert_eq!(ctrl.active_flyout(), ActiveFlyout::None);
+}
+
+#[test]
+fn d_flyout_09_top_level_palette_update_support_strictly_mutually_exclusive() {
+    let mut ctrl = FlyoutController::new();
+    assert_eq!(ctrl.toggle_top_flyout(ActiveFlyout::Palette), ActiveFlyout::Palette);
+    assert!(ctrl.toggle_nested_font_menu());
+    // Clicking Update swaps cleanly in one click AND closes nested Palette menu!
+    assert_eq!(ctrl.toggle_top_flyout(ActiveFlyout::Update), ActiveFlyout::Update);
+    assert!(!ctrl.is_nested_font_menu_open());
+    // Clicking Support swaps cleanly
+    assert_eq!(ctrl.toggle_top_flyout(ActiveFlyout::Support), ActiveFlyout::Support);
+    // Clicking Support again closes cleanly
+    assert_eq!(ctrl.toggle_top_flyout(ActiveFlyout::Support), ActiveFlyout::None);
+}
+
+#[test]
+fn d_flyout_10_programmatic_close_never_suppresses_subsequent_click() {
+    let mut ctrl = FlyoutController::new();
+    ctrl.toggle_top_flyout(ActiveFlyout::Support);
+    ctrl.close_all();
+    assert_eq!(ctrl.active_flyout(), ActiveFlyout::None);
+    assert!(!ctrl.has_pending_suppression());
+    assert_eq!(ctrl.toggle_top_flyout(ActiveFlyout::Support), ActiveFlyout::Support);
+}
+
+#[test]
+fn d_flyout_11_cross_anchor_pointer_down_does_not_suppress_different_target() {
+    let mut ctrl = FlyoutController::new();
+    ctrl.toggle_top_flyout(ActiveFlyout::Palette);
+    // Pointer down on Update (not Palette): Palette wasn't the anchor under pointer,
+    // so clicking Update immediately opens Update without suppression.
+    ctrl.on_pointer_down(Some(FlyoutAnchor::Update));
+    assert!(!ctrl.has_pending_suppression());
+    assert_eq!(ctrl.toggle_top_flyout(ActiveFlyout::Update), ActiveFlyout::Update);
+}
+
+#[test]
+fn d_flyout_12_headless_views_4_5_and_update_support_flyouts_render_cleanly() {
+    let ctx = egui::Context::default();
+    let palette = Palette52::default();
+    let mut templates = FrameTemplate::default_presets();
+    let mut tpl_state = TemplateStudioState::default();
+    let mut tk_state = ToolkitViewState::from_settings(ToolsSettingsDto::default());
+    let dir = tempfile::tempdir().unwrap();
+    let mut upd_state = UpdateFlyoutState::new(
+        UpdateSettingsData::default(),
+        UpdateEndpoints::default(),
+        dir.path().join("staging"),
+        "1.9.0".into(),
+        Some("1.8.5"),
+    );
+    upd_state.phase = UpdatePhase::ReadyToRestart;
+    upd_state.restart_confirm_open = true;
+
+    let svc_cfg = make_test_diag_cfg(dir.path(), None, None);
+    let mut sup_state = SupportFlyoutState::new(FeedbackSettingsData::default(), svc_cfg, "1.9.0".into());
+    assert!(!sup_state.include_crash_dumps, ".dmp MUST default unchecked");
+    sup_state.include_crash_dumps = true;
+    assert!(sup_state.dumps_need_confirmation(), "must require explicit second consent for .dmp");
+    assert!(!sup_state.build_log_draft().include_crash_dumps);
+    sup_state.confirm_unredacted_dumps = true;
+    assert!(!sup_state.dumps_need_confirmation());
+    assert!(sup_state.build_log_draft().include_crash_dumps);
+
+    let env_info = sample_env_info();
+    let activity = ActiveSessionSummary {
+        main_connected: true,
+        main_link_label: "COM4 · 115200".into(),
+        main_logging: true,
+        active_terminal_count: 1,
+        active_terminal_log_count: 1,
+    };
+    assert!(activity.warning_text().contains("COM4"));
+
+    // Render TemplateStudioView + all 7 ToolkitView panels + UpdateFlyout + SupportFlyout (both tabs)
+    for tool_idx in 0..7 {
+        tk_state.settings.selected_tool_index = Some(tool_idx);
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let _ = draw_template_studio_view(ui, &palette, &mut templates, &mut tpl_state);
+            let _ = draw_toolkit_view(ui, &palette, &mut tk_state);
+            let _ = draw_update_flyout(ui.ctx(), &palette, &mut upd_state, &activity);
+            sup_state.active_tab = (tool_idx as usize) % 2;
+            let _ = draw_support_flyout(ui.ctx(), &palette, &mut sup_state, &env_info);
+        });
+        out.textures_delta.clear();
+    }
+}
+
+// =========================================================================
+// Category B: 16 Remaining Diagnostic ZIP & Loopback HTTP Worker Tests
+// (1:1 parity with `tests/SerialTool.Core.Tests/DiagnosticSupportTests.cs`)
+// =========================================================================
+
+fn make_test_diag_cfg(
+    root: &std::path::Path,
+    built_in_url: Option<String>,
+    built_in_key: Option<String>,
+) -> DiagnosticServiceConfig {
+    let app_dir = root.join("Logs").join("app");
+    let crash_dir = root.join("Logs").join("crash");
+    let sess_dir = root.join("Logs").join("sessions");
+    let _ = std::fs::create_dir_all(&app_dir);
+    let _ = std::fs::create_dir_all(&crash_dir);
+    let _ = std::fs::create_dir_all(&sess_dir);
+    DiagnosticServiceConfig {
+        app_log_dir: app_dir,
+        crash_log_dir: crash_dir,
+        session_log_dirs: vec![sess_dir],
+        built_in_endpoint_url: built_in_url,
+        built_in_app_key: built_in_key,
+        redaction_options: PrivacyRedactionOptions {
+            machine_name: Some("DEV-WORKSTATION".into()),
+            user_name: Some("alice".into()),
+            base_directory: Some(root.display().to_string()),
+        },
+        max_upload_bytes: 2 * 1024 * 1024,
+    }
+}
+
+fn sample_env_info() -> DiagnosticEnvironmentInfo {
+    DiagnosticEnvironmentInfo {
+        app_version: "1.9.0".into(),
+        os_version: "Windows x86_64".into(),
+        dot_net_version: "Rust 1.9.0".into(),
+        os_architecture: "x86_64".into(),
+        process_architecture: "x86_64".into(),
+        performance_mode: "auto".into(),
+        is_low_power: false,
+        low_power_reason: "自动 · 当前标准".into(),
+        active_view_name: "调试".into(),
+        connection_summary: "COM4 · 115200".into(),
+    }
+}
+
+async fn spawn_mock_http_server(
+    status_line: &'static str,
+    response_body: String,
+    captured_out: Arc<Mutex<Vec<String>>>,
+) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        if let Ok((mut stream, _)) = listener.accept().await {
+            let mut buf = vec![0u8; 256 * 1024];
+            let mut total = 0usize;
+            loop {
+                let n = tokio::time::timeout(
+                    Duration::from_millis(300),
+                    stream.read(&mut buf[total..]),
+                )
+                .await
+                .ok()
+                .and_then(|r| r.ok())
+                .unwrap_or(0);
+                if n == 0 {
+                    break;
+                }
+                total += n;
+                // Check Content-Length to stop promptly
+                let req_str = String::from_utf8_lossy(&buf[..total]);
+                if let Some(hdr_end) = req_str.find("\r\n\r\n") {
+                    let cl = req_str[..hdr_end]
+                        .lines()
+                        .find_map(|l| {
+                            let (k, v) = l.split_once(':')?;
+                            if k.eq_ignore_ascii_case("content-length") {
+                                v.trim().parse::<usize>().ok()
+                            } else {
+                                None
+                            }
+                        })
+                        .unwrap_or(0);
+                    if total >= hdr_end + 4 + cl {
+                        break;
+                    }
+                }
+            }
+            captured_out
+                .lock()
+                .unwrap()
+                .push(String::from_utf8_lossy(&buf[..total]).into_owned());
+            let resp = format!(
+                "HTTP/1.1 {status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                response_body.len(),
+                response_body
+            );
+            let _ = stream.write_all(resp.as_bytes()).await;
+            let _ = stream.shutdown().await;
+        }
+    });
+    format!("http://127.0.0.1:{}", addr.port())
+}
+
+#[test]
+fn b_diag_01_large_single_line_app_log_tail_never_empty() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = make_test_diag_cfg(dir.path(), None, None);
+    let huge = "X".repeat(400_000) + "TAIL_MARKER_98765";
+    std::fs::write(cfg.app_log_dir.join("app_20261224.log"), huge).unwrap();
+
+    let svc = DiagnosticSupportService::new(cfg).unwrap();
+    let zip_path = dir.path().join("out.zip");
+    let draft = LogSubmissionDraft {
+        title: "large".into(),
+        problem_description: "test".into(),
+        reproduction_steps: String::new(),
+        redact_privacy: true,
+        include_app_logs: true,
+        include_crash_logs: false,
+        include_crash_dumps: false,
+        include_session_logs: false,
+        selected_session_log_paths: Vec::new(),
+    };
+    let res = svc.export_diagnostic_zip(&draft, &sample_env_info(), &zip_path);
+    assert!(res.success);
+    let mut archive = zip::ZipArchive::new(std::fs::File::open(&zip_path).unwrap()).unwrap();
+    let mut summary = String::new();
+    archive.by_name("summary.md").unwrap().read_to_string(&mut summary).unwrap();
+    assert!(summary.contains("TAIL_MARKER_98765"));
+}
+
+#[test]
+fn b_diag_02_full_workflow_scan_unread_crash_ack_and_redacted_zip() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = make_test_diag_cfg(dir.path(), None, None);
+    std::fs::write(
+        cfg.app_log_dir.join("app_20261224.log"),
+        r"Connected ssh://admin:secret123@192.168.50.9:22 from C:\Users\alice\docs\key.pem",
+    )
+    .unwrap();
+    std::fs::write(
+        cfg.crash_log_dir.join("crash_20261224_120000_test.log"),
+        "Panic at DEV-WORKSTATION with host 10.20.30.40",
+    )
+    .unwrap();
+    std::fs::write(
+        cfg.crash_log_dir.join("crash_20261224_120000_test.dmp"),
+        b"MDMP_BINARY_DUMP",
+    )
+    .unwrap();
+
+    let svc = DiagnosticSupportService::new(cfg).unwrap();
+    let inv = svc.scan_logs();
+    assert_eq!(inv.app_logs.len(), 1);
+    assert_eq!(inv.crash_logs.len(), 1);
+    assert_eq!(inv.crash_dumps.len(), 1);
+
+    let mut settings = FeedbackSettingsData::default();
+    let now = Utc::now().timestamp();
+    let unread = svc.detect_unread_crash(&settings, now).expect("should detect unread crash");
+    assert_eq!(unread.crash_count, 1);
+
+    // Acknowledge crash -> unread clears
+    settings.last_acknowledged_crash_utc = Some(Utc::now().to_rfc3339());
+    assert!(svc.detect_unread_crash(&settings, now + 10).is_none());
+
+    // Export ZIP without dumps -> secrets redacted, .dmp absent
+    let zip_path = dir.path().join("diag.zip");
+    let draft = LogSubmissionDraft {
+        title: "crash".into(),
+        problem_description: r"Path C:\Users\alice\test".into(),
+        reproduction_steps: String::new(),
+        redact_privacy: true,
+        include_app_logs: true,
+        include_crash_logs: true,
+        include_crash_dumps: false,
+        include_session_logs: false,
+        selected_session_log_paths: Vec::new(),
+    };
+    let res = svc.export_diagnostic_zip(&draft, &sample_env_info(), &zip_path);
+    assert!(res.success);
+    assert!(res.redaction_count > 0);
+
+    let mut archive = zip::ZipArchive::new(std::fs::File::open(&zip_path).unwrap()).unwrap();
+    assert!(archive.by_name("crash_dumps/crash_20261224_120000_test.dmp").is_err());
+    let mut app_txt = String::new();
+    archive.by_name("app_logs/app_20261224.log").unwrap().read_to_string(&mut app_txt).unwrap();
+    assert!(!app_txt.contains("secret123"));
+    assert!(!app_txt.contains("192.168.50.9"));
+    assert!(!app_txt.contains("alice"));
+}
+
+#[test]
+fn b_diag_03_endpoint_precedence_custom_overrides_built_in() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = make_test_diag_cfg(
+        dir.path(),
+        Some("https://builtin.example.com".into()),
+        Some("BUILTIN-SECRET".into()),
+    );
+    let svc = DiagnosticSupportService::new(cfg).unwrap();
+    let mut settings = FeedbackSettingsData::default();
+    assert_eq!(
+        svc.effective_endpoint(&settings).as_deref(),
+        Some("https://builtin.example.com")
+    );
+    settings.submission_endpoint_url = Some("https://custom.example.com/".into());
+    assert_eq!(
+        svc.effective_endpoint(&settings).as_deref(),
+        Some("https://custom.example.com")
+    );
+}
+
+#[test]
+fn b_diag_04_feedback_settings_backward_compatible_json_preserves_unknown_fields() {
+    let raw = r#"{"PreferRedactPrivacy":null,"SubmissionEndpointUrl":"https://intake.test","FutureField":42}"#;
+    let parsed = FeedbackSettingsData::from_json_str(raw).unwrap();
+    assert!(parsed.prefer_redact_privacy, "null PreferRedactPrivacy defaults true");
+    assert_eq!(parsed.submission_endpoint_url.as_deref(), Some("https://intake.test"));
+    let out = parsed.to_json_pretty().unwrap();
+    assert!(out.contains("\"FutureField\": 42"));
+}
+
+#[test]
+fn b_diag_05_test_endpoint_reachable_200_success() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    rt.block_on(async {
+        let cap = Arc::new(Mutex::new(Vec::new()));
+        let url = spawn_mock_http_server(
+            "200 OK",
+            r#"{"ok":true,"service":"serialtool-intake","version":"1.2.0","maxUploadBytes":10485760}"#.into(),
+            cap.clone(),
+        )
+        .await;
+        let dir = tempfile::tempdir().unwrap();
+        let svc = DiagnosticSupportService::new(make_test_diag_cfg(dir.path(), None, None)).unwrap();
+        let h = svc.test_endpoint(&FeedbackSettingsData::default(), Some(&url), "1.9.0").await;
+        assert!(h.is_reachable);
+        assert_eq!(h.service_name.as_deref(), Some("serialtool-intake"));
+        assert_eq!(h.max_upload_bytes, Some(10_485_760));
+    });
+}
+
+#[test]
+fn b_diag_06_test_endpoint_503_and_invalid_url_error_mapping() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    rt.block_on(async {
+        let cap = Arc::new(Mutex::new(Vec::new()));
+        let url = spawn_mock_http_server("503 Service Unavailable", r#"{"error":"maintenance"}"#.into(), cap).await;
+        let dir = tempfile::tempdir().unwrap();
+        let svc = DiagnosticSupportService::new(make_test_diag_cfg(dir.path(), None, None)).unwrap();
+
+        let h503 = svc.test_endpoint(&FeedbackSettingsData::default(), Some(&url), "1.9.0").await;
+        assert!(!h503.is_reachable);
+
+        let hbad = svc
+            .test_endpoint(&FeedbackSettingsData::default(), Some("http://remote-insecure.example.com"), "1.9.0")
+            .await;
+        assert!(!hbad.is_reachable);
+        assert!(hbad.message.contains("HTTPS"));
+    });
+}
+
+#[test]
+fn b_diag_07_submit_logs_direct_multipart_wire_contract_and_builtin_key() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    rt.block_on(async {
+        let cap = Arc::new(Mutex::new(Vec::new()));
+        let url = spawn_mock_http_server(
+            "200 OK",
+            r#"{"ok":true,"submissionId":"LOG-20261224-ABCD","issueNumber":88,"bundleUploaded":true}"#.into(),
+            cap.clone(),
+        )
+        .await;
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = make_test_diag_cfg(dir.path(), Some(url.clone()), Some("BUILTIN-APP-KEY-99".into()));
+        std::fs::write(cfg.app_log_dir.join("app_20261224.log"), "hello log").unwrap();
+        let svc = DiagnosticSupportService::new(cfg).unwrap();
+        let draft = LogSubmissionDraft {
+            title: "wire check".into(),
+            problem_description: "multipart verify".into(),
+            reproduction_steps: String::new(),
+            redact_privacy: true,
+            include_app_logs: true,
+            include_crash_logs: false,
+            include_crash_dumps: false,
+            include_session_logs: false,
+            selected_session_log_paths: Vec::new(),
+        };
+        let res = svc.submit_logs_direct(&FeedbackSettingsData::default(), &draft, &sample_env_info()).await;
+        assert!(res.success);
+        assert_eq!(res.issue_number, Some(88));
+        assert!(res.bundle_uploaded);
+
+        let reqs = cap.lock().unwrap();
+        let raw = &reqs[0];
+        assert!(raw.contains("POST /api/v1/logs"));
+        assert!(raw.to_ascii_lowercase().contains("x-serialtool-app-key: builtin-app-key-99"));
+        assert!(raw.contains("name=\"metadata\""));
+        assert!(raw.contains("name=\"bundle\""));
+    });
+}
+
+#[test]
+fn b_diag_08_host_scoped_app_key_never_leaks_to_third_party_endpoint() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = make_test_diag_cfg(
+        dir.path(),
+        Some("https://official.example.com".into()),
+        Some("SECRET-OFFICIAL-KEY".into()),
+    );
+    let svc = DiagnosticSupportService::new(cfg).unwrap();
+    let mut settings = FeedbackSettingsData::default();
+    assert_eq!(
+        svc.resolve_app_key_for_endpoint(&settings, "https://official.example.com/api/v1/logs").as_deref(),
+        Some("SECRET-OFFICIAL-KEY")
+    );
+    assert_eq!(
+        svc.resolve_app_key_for_endpoint(&settings, "https://evil-third-party.example.com/api/v1/logs"),
+        None,
+        "built-in app key MUST NEVER leak to another origin!"
+    );
+    settings.submission_app_key = Some("CUSTOM-KEY".into());
+    assert_eq!(
+        svc.resolve_app_key_for_endpoint(&settings, "https://custom.example.com").as_deref(),
+        Some("CUSTOM-KEY")
+    );
+}
+
+#[test]
+fn b_diag_09_submit_logs_unconfigured_endpoint_fails_cleanly() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    rt.block_on(async {
+        let dir = tempfile::tempdir().unwrap();
+        let svc = DiagnosticSupportService::new(make_test_diag_cfg(dir.path(), None, None)).unwrap();
+        let draft = LogSubmissionDraft {
+            title: "t".into(),
+            problem_description: "d".into(),
+            reproduction_steps: String::new(),
+            redact_privacy: true,
+            include_app_logs: true,
+            include_crash_logs: false,
+            include_crash_dumps: false,
+            include_session_logs: false,
+            selected_session_log_paths: Vec::new(),
+        };
+        let res = svc.submit_logs_direct(&FeedbackSettingsData::default(), &draft, &sample_env_info()).await;
+        assert!(!res.success);
+        assert!(res.message.contains("尚未配置"));
+    });
+}
+
+#[test]
+fn b_diag_10_submit_logs_oversize_bundle_rejected_and_temp_zip_cleaned() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    rt.block_on(async {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = make_test_diag_cfg(dir.path(), Some("http://127.0.0.1:9".into()), None);
+        cfg.max_upload_bytes = 64; // Tiny cap forces oversize rejection
+        std::fs::write(cfg.app_log_dir.join("app_20261224.log"), "A".repeat(4096)).unwrap();
+        let svc = DiagnosticSupportService::new(cfg).unwrap();
+        let draft = LogSubmissionDraft {
+            title: "oversize".into(),
+            problem_description: "huge".into(),
+            reproduction_steps: String::new(),
+            redact_privacy: true,
+            include_app_logs: true,
+            include_crash_logs: false,
+            include_crash_dumps: false,
+            include_session_logs: false,
+            selected_session_log_paths: Vec::new(),
+        };
+        let res = svc.submit_logs_direct(&FeedbackSettingsData::default(), &draft, &sample_env_info()).await;
+        assert!(!res.success);
+        assert_eq!(res.error_detail.as_deref(), Some("payload_too_large"));
+        // Verify temp zip cleaned up
+        if let Some(sub_id) = res.submission_id {
+            assert!(!std::env::temp_dir().join(format!("SerialTool_Diag_{sub_id}.zip")).exists());
+        }
+    });
+}
+
+#[test]
+fn b_diag_11_submit_logs_http_429_error_mapping_and_temp_cleanup() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    rt.block_on(async {
+        let cap = Arc::new(Mutex::new(Vec::new()));
+        let url = spawn_mock_http_server(
+            "429 Too Many Requests",
+            r#"{"ok":false,"error":"rate_limited","message":"提交过于频繁"}"#.into(),
+            cap,
+        )
+        .await;
+        let dir = tempfile::tempdir().unwrap();
+        let svc = DiagnosticSupportService::new(make_test_diag_cfg(dir.path(), Some(url), None)).unwrap();
+        let draft = LogSubmissionDraft {
+            title: "t".into(),
+            problem_description: "d".into(),
+            reproduction_steps: String::new(),
+            redact_privacy: true,
+            include_app_logs: false,
+            include_crash_logs: false,
+            include_crash_dumps: false,
+            include_session_logs: false,
+            selected_session_log_paths: Vec::new(),
+        };
+        let res = svc.submit_logs_direct(&FeedbackSettingsData::default(), &draft, &sample_env_info()).await;
+        assert!(!res.success);
+        assert_eq!(res.http_status_code, 429);
+        if let Some(sub_id) = res.submission_id {
+            assert!(!std::env::temp_dir().join(format!("SerialTool_Diag_{sub_id}.zip")).exists());
+        }
+    });
+}
+
+#[test]
+fn b_diag_12_submit_logs_network_refused_cleans_up_temp_zip() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    rt.block_on(async {
+        // Bind and immediately drop a local port so connection is refused fast
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+
+        let dir = tempfile::tempdir().unwrap();
+        let svc = DiagnosticSupportService::new(make_test_diag_cfg(
+            dir.path(),
+            Some(format!("http://127.0.0.1:{port}")),
+            None,
+        ))
+        .unwrap();
+        let draft = LogSubmissionDraft {
+            title: "neterr".into(),
+            problem_description: "refused".into(),
+            reproduction_steps: String::new(),
+            redact_privacy: true,
+            include_app_logs: false,
+            include_crash_logs: false,
+            include_crash_dumps: false,
+            include_session_logs: false,
+            selected_session_log_paths: Vec::new(),
+        };
+        let res = svc.submit_logs_direct(&FeedbackSettingsData::default(), &draft, &sample_env_info()).await;
+        assert!(!res.success);
+        assert_eq!(res.error_detail.as_deref(), Some("network_error"));
+        if let Some(sub_id) = res.submission_id {
+            assert!(!std::env::temp_dir().join(format!("SerialTool_Diag_{sub_id}.zip")).exists());
+        }
+    });
+}
+
+#[test]
+fn b_diag_13_submit_feedback_direct_json_wire_contract() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    rt.block_on(async {
+        let cap = Arc::new(Mutex::new(Vec::new()));
+        let url = spawn_mock_http_server(
+            "200 OK",
+            r#"{"ok":true,"submissionId":"FB-20261224-1234","issueNumber":105}"#.into(),
+            cap.clone(),
+        )
+        .await;
+        let dir = tempfile::tempdir().unwrap();
+        let svc = DiagnosticSupportService::new(make_test_diag_cfg(dir.path(), Some(url), None)).unwrap();
+        let draft = FeedbackDraft {
+            category: FeedbackCategory::BugReport,
+            title: "SSH 断线重连建议".into(),
+            description: "在 192.168.88.20 测试时断开".into(),
+            expected_outcome: "自动提示重连".into(),
+            include_environment_info: true,
+        };
+        let res = svc
+            .submit_feedback_direct(&FeedbackSettingsData::default(), &draft, &sample_env_info())
+            .await;
+        assert!(res.success);
+        assert_eq!(res.issue_number, Some(105));
+        let raw = &cap.lock().unwrap()[0];
+        assert!(raw.contains("POST /api/v1/feedback"));
+        assert!(raw.contains("\"category\":\"BugReport\""));
+        assert!(!raw.contains("192.168.88.20"), "IP in feedback MUST be redacted!");
+    });
+}
+
+#[test]
+fn b_diag_14_submit_feedback_empty_rejected_locally() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    rt.block_on(async {
+        let dir = tempfile::tempdir().unwrap();
+        let svc = DiagnosticSupportService::new(make_test_diag_cfg(
+            dir.path(),
+            Some("http://127.0.0.1:9".into()),
+            None,
+        ))
+        .unwrap();
+        let draft = FeedbackDraft {
+            category: FeedbackCategory::Other,
+            title: "   ".into(),
+            description: "".into(),
+            expected_outcome: String::new(),
+            include_environment_info: false,
+        };
+        let res = svc
+            .submit_feedback_direct(&FeedbackSettingsData::default(), &draft, &sample_env_info())
+            .await;
+        assert!(!res.success);
+        assert!(res.message.contains("请至少填写"));
+    });
+}
+
+#[test]
+fn b_diag_15_submit_feedback_oversize_rejected_locally() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    rt.block_on(async {
+        let dir = tempfile::tempdir().unwrap();
+        let svc = DiagnosticSupportService::new(make_test_diag_cfg(
+            dir.path(),
+            Some("http://127.0.0.1:9".into()),
+            None,
+        ))
+        .unwrap();
+        let draft = FeedbackDraft {
+            category: FeedbackCategory::FeatureSuggestion,
+            title: "Huge".into(),
+            description: "Z".repeat(140_000),
+            expected_outcome: String::new(),
+            include_environment_info: false,
+        };
+        let res = svc
+            .submit_feedback_direct(&FeedbackSettingsData::default(), &draft, &sample_env_info())
+            .await;
+        assert!(!res.success);
+        assert!(res.message.contains("128 KB"));
+    });
+}
+
+#[test]
+fn b_diag_16_export_zip_dump_toggle_and_crash_test_end_to_end() {
+    let dir = tempfile::tempdir().unwrap();
+    // 1. Verify --enable-crash-test flag parser
+    assert!(configure_crash_test_flag(&["--enable-crash-test".into()]));
+    assert!(is_crash_test_enabled());
+
+    let crash_dir = dir.path().join("Logs").join("crash");
+    std::fs::create_dir_all(&crash_dir).unwrap();
+
+    // 2. Simulate controlled crash report + .dmp (non-fatal flag so static FATAL_REPORTED doesn't collide)
+    let log_path = write_crash_report_to_dir(
+        Some(&crash_dir),
+        "Ctrl+Alt+F12 受控崩溃测试",
+        "CONTROLLED_CRASH_TEST backtrace",
+        true,
+        false,
+    )
+    .expect("crash report written");
+    assert!(log_path.exists());
+    let dmp_path = log_path.with_extension("dmp");
+    assert!(dmp_path.exists(), "MiniDumpWriteDump must generate .dmp alongside .log");
+
+    // 3. Simulate fast UI hang watchdog trigger (3 missed cycles -> hang report + .dmp)
+    let hb = UiHeartbeat::new();
+    let wd = spawn_ui_watchdog(
+        crash_dir.clone(),
+        hb.clone(),
+        Duration::from_millis(40),
+        Duration::from_secs(5),
+        2,
+    );
+    std::thread::sleep(Duration::from_millis(220));
+    hb.beat();
+    std::thread::sleep(Duration::from_millis(70));
+    hb.stop();
+    let _ = wd.join();
+
+    // 4. Verify next-launch SupportFlyout detects unread crash badge & dump inclusion toggle works
+    let cfg = make_test_diag_cfg(dir.path(), None, None);
+    let sup = SupportFlyoutState::new(FeedbackSettingsData::default(), cfg.clone(), "1.9.0".into());
+    assert!(sup.has_unread_crash(), "next launch MUST display unread crash badge!");
+    assert!(!sup.inventory.crash_dumps.is_empty());
+
+    let svc = DiagnosticSupportService::new(cfg).unwrap();
+    let zip_with_dmp = dir.path().join("with_dmp.zip");
+    let draft_with = LogSubmissionDraft {
+        title: "with dump".into(),
+        problem_description: "test".into(),
+        reproduction_steps: String::new(),
+        redact_privacy: true,
+        include_app_logs: false,
+        include_crash_logs: true,
+        include_crash_dumps: true,
+        include_session_logs: false,
+        selected_session_log_paths: Vec::new(),
+    };
+    let res = svc.export_diagnostic_zip(&draft_with, &sample_env_info(), &zip_with_dmp);
+    assert!(res.success);
+    let archive = zip::ZipArchive::new(std::fs::File::open(&zip_with_dmp).unwrap()).unwrap();
+    let has_dmp = (0..archive.len()).any(|i| archive.name_for_index(i).is_some_and(|n| n.ends_with(".dmp")));
+    assert!(has_dmp, "explicitly confirmed dump export must pack .dmp");
+}
+
+#[test]
+fn m3_update_flyout_loopback_check_and_verified_download() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    rt.block_on(async {
+        // Create valid minimal PE64 payload (>= 1 MiB) + matching SHA-256
+        let mut fake_pe = vec![0u8; 2 * 1024 * 1024];
+        fake_pe[0..2].copy_from_slice(b"MZ");
+        fake_pe[0x3C..0x40].copy_from_slice(&0x80u32.to_le_bytes());
+        fake_pe[0x80..0x84].copy_from_slice(b"PE\0\0");
+        fake_pe[0x84..0x86].copy_from_slice(&0x8664u16.to_le_bytes()); // IMAGE_FILE_MACHINE_AMD64
+        fake_pe[0x98..0x9A].copy_from_slice(&0x020Bu16.to_le_bytes()); // PE32+ optional magic
+        let sha = serialtool_core::sha256_hex_bytes(&fake_pe);
+
+        // Spawn loopback server serving /manifest.json then /SerialTool.exe
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base_url = format!("http://127.0.0.1:{}", addr.port());
+        let manifest_json = format!(
+            r#"{{"schemaVersion":1,"appName":"Serial Tool","version":"1.9.1","tagName":"v1.9.1","title":"v1.9.1 Test","releaseNotes":"Loopback update test","packages":[{{"rid":"win-x64","assetName":"SerialTool.exe","url":"{base_url}/SerialTool.exe","sha256":"{sha}","sizeBytes":{},"selfContained":true}}]}}"#,
+            fake_pe.len()
+        );
+        let pe_clone = fake_pe.clone();
+        tokio::spawn(async move {
+            for _ in 0..2 {
+                if let Ok((mut s, _)) = listener.accept().await {
+                    let mut buf = [0u8; 4096];
+                    let n = s.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    if req.starts_with("GET /manifest.json") {
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            manifest_json.len(),
+                            manifest_json
+                        );
+                        let _ = s.write_all(resp.as_bytes()).await;
+                    } else {
+                        let hdr = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            pe_clone.len()
+                        );
+                        let _ = s.write_all(hdr.as_bytes()).await;
+                        let _ = s.write_all(&pe_clone).await;
+                    }
+                    let _ = s.shutdown().await;
+                }
+            }
+        });
+
+        let client = UpdateServiceClient::new(
+            serialtool_core::updating::AppSemVer::try_parse(Some("1.9.0")).unwrap(),
+            UpdateEndpoints::loopback(Some(format!("{base_url}/manifest.json")), None),
+        )
+        .unwrap();
+        let settings = UpdateSettingsData {
+            source_mode: UpdateSourceMode::OfficialMirror,
+            ..Default::default()
+        };
+        let chk = client.check_for_updates(&settings, true, None).await.unwrap();
+        let cand = chk.candidate.expect("candidate returned");
+        assert_eq!(cand.tag_name, "v1.9.1");
+
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("SerialTool_1.9.1.exe");
+        let prog_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let p2 = Arc::clone(&prog_hits);
+        let dl = client
+            .download_and_verify_with_progress(
+                &cand,
+                &dest,
+                Some(Arc::new(move |_, _| {
+                    p2.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                })),
+            )
+            .await
+            .unwrap();
+        assert_eq!(dl.actual_sha256, sha);
+        assert!(dest.exists());
+        assert!(prog_hits.load(std::sync::atomic::Ordering::Relaxed) >= 1);
+    });
+}

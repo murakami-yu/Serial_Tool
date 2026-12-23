@@ -2,9 +2,16 @@
 
 mod app;
 mod debug_view;
+mod flyout_guard;
 #[cfg(test)]
 mod m2_tests;
+#[cfg(test)]
+mod m3_tests;
+mod support_flyout;
+mod template_view;
 mod terminal_view;
+mod toolkit_view;
+mod update_flyout;
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -40,7 +47,9 @@ fn main() {
     let startup_args = parse_startup_args(&raw_args);
     let custom_config_dir = parse_extra_cli_flag(&raw_args, "--config-dir");
     let qa_screenshots_dir = parse_extra_cli_flag(&raw_args, "--qa-screenshots");
+    let qa_m3_screenshots_dir = parse_extra_cli_flag(&raw_args, "--qa-m3-screenshots");
     let _ = configure_crash_test_flag(&raw_args);
+    let release_label = env!("SERIALTOOL_RELEASE_LABEL");
 
     // 1. Single-file temporary updater helper mode (Section 3.3)
     if let Some(ref helper_args) = startup_args.helper_mode {
@@ -65,7 +74,7 @@ fn main() {
 
     // 2. Initialize AppLogger & CrashLogger (panic hook + Win32 SEH + 5s UI watchdog)
     let app_log = Some(Arc::new(AppLogger::open(roots.logs_dir.join("app"))));
-    let crash_dir = install_crash_logger(&roots.logs_dir, env!("CARGO_PKG_VERSION"));
+    let crash_dir = install_crash_logger(&roots.logs_dir, release_label);
     let ui_heartbeat = UiHeartbeat::new();
     let _watchdog = spawn_ui_watchdog(
         crash_dir.clone(),
@@ -76,8 +85,9 @@ fn main() {
     );
     if let Some(ref log) = app_log {
         log.info(&format!(
-            "Serial Tool v{} starting (config={})",
-            env!("CARGO_PKG_VERSION"),
+            "Serial Tool v{} starting (sha={}, config={})",
+            release_label,
+            env!("SERIALTOOL_GIT_SHA"),
             roots.config_dir.display()
         ));
     }
@@ -86,7 +96,7 @@ fn main() {
     let migration_guard = MigrationGuard::begin_if_upgraded(
         &exe_path,
         &roots.config_dir,
-        env!("CARGO_PKG_VERSION"),
+        release_label,
         &startup_args,
     )
     .ok()
@@ -102,7 +112,7 @@ fn main() {
 
     let native_options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title(format!("Serial Tool v{}", env!("CARGO_PKG_VERSION")))
+            .with_title(format!("Serial Tool v{release_label}"))
             .with_inner_size([1360.0, 820.0])
             .with_min_inner_size([960.0, 620.0])
             .with_decorations(false),
@@ -113,11 +123,18 @@ fn main() {
         ..Default::default()
     };
 
+    let (qa_dir, qa_m3_mode) = if let Some(m3) = qa_m3_screenshots_dir {
+        (Some(m3), true)
+    } else {
+        (qa_screenshots_dir, false)
+    };
+
     let launch_opts = AppLaunchOptions {
         roots: roots.clone(),
         startup_args,
         migration_guard,
-        qa_screenshots_dir,
+        qa_screenshots_dir: qa_dir,
+        qa_m3_mode,
         app_log,
         crash_dir,
         ui_heartbeat,
