@@ -1,0 +1,25 @@
+[package]
+name = "serialtool-backends"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Transport backends (Serial with Win32 DCB extensions, TCP, SSH, Telnet, RTT, Local PTY) and background session actor"
+
+[dependencies]
+bytes.workspace = true
+crossbeam-channel.workspace = true
+serial2.workspace = true
+serialtool-core.workspace = true
+thiserror.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows = { workspace = true, features = [
+    "Win32_Devices_Communication",
+    "Win32_Foundation",
+] }
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

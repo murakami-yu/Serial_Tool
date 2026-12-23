@@ -1,0 +1,594 @@
+//! Headless Spike verification CLI:
+//! - `scan`: SetupAPI + SERIALCOMM enumeration with latency & VID/PID
+//! - `conpty-stress`: real Win32 ConPTY open/echo/exit/teardown stress test
+//! - `stream-bench`: 1 MiB/s continuous background session stream + logger integrity benchmark
+//! - `loopback-rehearsal`: isolated HTTP loopback update + pre-first-frame recovery + Rust helper rollback
+
+use std::fs;
+use std::io::{Read, Write};
+use std::net::TcpListener;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use bytes::Bytes;
+use clap::{Parser, Subcommand};
+use crossbeam_channel::bounded;
+use serialtool_backends::{
+    BackendError, BackendEvent, BackgroundSession, BusBackend, SessionCommand, SessionEvent,
+    SessionKey, SessionLogger, SessionLoggerConfig, TimedChunk,
+};
+use serialtool_core::{
+    MirrorManifest, MirrorPackage, TxLineEnding, build_tx_payload, format_hex, sha256_hex_bytes,
+};
+use serialtool_platform::enumerate_serial_ports;
+use serialtool_platform::process_metrics::current_process_memory;
+use serialtool_platform::self_update::{HelperOutcome, UpgradeStage, UpgradeTransaction};
+
+#[derive(Parser)]
+#[command(name = "serialtool-cli", version)]
+struct Cli {
+    #[command(subcommand)]
+    cmd: Cmd,
+}
+
+#[derive(Subcommand)]
+enum Cmd {
+    /// Enumerate serial ports via SetupAPI + SERIALCOMM and report latency.
+    Scan,
+    /// Run N real Win32 ConPTY spawn -> echo -> exit -> teardown cycles.
+    ConptyStress {
+        #[arg(long, default_value_t = 10)]
+        iterations: usize,
+    },
+    /// Run continuous 1 MiB/s background stream + timeout framing + SessionLogger benchmark.
+    StreamBench {
+        #[arg(long, default_value_t = 60)]
+        seconds: u64,
+        #[arg(long, default_value_t = 1_048_576)]
+        bytes_per_sec: u64,
+    },
+    /// Run isolated loopback upgrade, pre-first-frame failure recovery, and Rust helper rollback rehearsals.
+    LoopbackRehearsal {
+        /// Path to the built Rust Spike executable (`SerialTool.exe`).
+        #[arg(long)]
+        spike_exe: PathBuf,
+        /// Optional path to WPF v1.8.5 executable for side-by-side copy verification.
+        #[arg(long)]
+        wpf_exe: Option<PathBuf>,
+        /// Isolated rehearsal directory (e.g. `dist/rehearsal/spike-run-1`).
+        #[arg(long)]
+        work_dir: PathBuf,
+    },
+}
+
+fn main() {
+    let cli = Cli::parse();
+    match cli.cmd {
+        Cmd::Scan => cmd_scan(),
+        Cmd::ConptyStress { iterations } => cmd_conpty_stress(iterations),
+        Cmd::StreamBench {
+            seconds,
+            bytes_per_sec,
+        } => cmd_stream_bench(seconds, bytes_per_sec),
+        Cmd::LoopbackRehearsal {
+            spike_exe,
+            wpf_exe,
+            work_dir,
+        } => cmd_loopback_rehearsal(&spike_exe, wpf_exe.as_deref(), &work_dir),
+    }
+}
+
+fn cmd_scan() {
+    let t0 = Instant::now();
+    let ports = enumerate_serial_ports();
+    let ms = t0.elapsed().as_secs_f64() * 1000.0;
+    println!("SetupAPI+SERIALCOMM enumeration: {} port(s) in {ms:.2} ms", ports.len());
+    for p in ports {
+        println!(
+            "  - {} | display={:?} | vid={:?} | pid={:?}",
+            p.port_name,
+            p.display_name,
+            p.usb_vid.map(|v| format!("0x{v:04X}")),
+            p.usb_pid.map(|v| format!("0x{v:04X}")),
+        );
+    }
+
+    // Also print AT 4 line-ending check
+    println!("AT line-ending verification (v1.8.5 indices):");
+    for idx in 0..=3 {
+        let le = TxLineEnding::from_index(idx);
+        let text_wire = build_tx_payload("AT", false, le).unwrap();
+        let hex_wire = build_tx_payload("41 54", true, le).unwrap();
+        println!(
+            "  index={idx} ({}): text('AT')={} | hex('41 54')={}",
+            le.label(),
+            format_hex(&text_wire),
+            format_hex(&hex_wire)
+        );
+    }
+}
+
+fn cmd_conpty_stress(iterations: usize) {
+    #[cfg(not(windows))]
+    {
+        let _ = iterations;
+        eprintln!("ConPTY stress test is Windows-only.");
+        std::process::exit(1);
+    }
+
+    #[cfg(windows)]
+    {
+        use serialtool_platform::windows::conpty::{ConPtyEvent, ConPtySession};
+
+        let start = Instant::now();
+        let mut natural_exits = 0usize;
+        let mut echoed_ok = 0usize;
+        let mut teardown_timeouts = 0usize;
+
+        for i in 0..iterations {
+            let (tx, rx) = bounded::<ConPtyEvent>(1024);
+            let session = ConPtySession::spawn("cmd.exe /Q", 80, 24, None, tx)
+                .unwrap_or_else(|e| panic!("iter {i}: spawn failed: {e}"));
+
+            let token = format!("ST_PTY_OK_{i}");
+            let cmd_line = format!("echo {token}\r\nexit\r\n");
+            session
+                .write(cmd_line.as_bytes())
+                .unwrap_or_else(|e| panic!("iter {i}: write failed: {e}"));
+
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let mut output = String::new();
+            let mut got_exit = false;
+
+            while Instant::now() < deadline {
+                match rx.recv_timeout(Duration::from_millis(50)) {
+                    Ok(ConPtyEvent::Data(b)) => {
+                        output.push_str(&String::from_utf8_lossy(&b));
+                        if output.contains(&token) && got_exit {
+                            break;
+                        }
+                    }
+                    Ok(ConPtyEvent::Exited(_)) => {
+                        got_exit = true;
+                        // Drain any trailing bytes briefly
+                        while let Ok(ConPtyEvent::Data(b)) = rx.try_recv() {
+                            output.push_str(&String::from_utf8_lossy(&b));
+                        }
+                        break;
+                    }
+                    Err(crossbeam_channel::RecvTimeoutError::Timeout) => {
+                        if got_exit {
+                            break;
+                        }
+                    }
+                    Err(crossbeam_channel::RecvTimeoutError::Disconnected) => break,
+                }
+            }
+
+            if output.contains(&token) {
+                echoed_ok += 1;
+            }
+            if got_exit {
+                natural_exits += 1;
+            }
+            if !session.dispose_for_exit_blocking(Duration::from_secs(2)) {
+                teardown_timeouts += 1;
+            }
+        }
+
+        let elapsed = start.elapsed().as_secs_f64();
+        println!(
+            "ConPTY stress complete: iterations={iterations}, echoed_ok={echoed_ok}, natural_exits={natural_exits}, teardown_timeouts={teardown_timeouts}, elapsed={elapsed:.2}s"
+        );
+        if echoed_ok != iterations || teardown_timeouts > 0 {
+            std::process::exit(2);
+        }
+    }
+}
+
+struct NullBackend;
+impl BusBackend for NullBackend {
+    fn name(&self) -> &'static str {
+        "BenchNull"
+    }
+    fn is_open(&self) -> bool {
+        true
+    }
+    fn try_write(&self, _key: SessionKey, _data: Bytes) -> Result<u64, BackendError> {
+        Ok(1)
+    }
+    fn close(&self) {}
+}
+
+fn cmd_stream_bench(seconds: u64, bytes_per_sec: u64) {
+    let dir = std::env::temp_dir().join(format!("st_stream_bench_{}", std::process::id()));
+    let _ = fs::create_dir_all(&dir);
+    let log_path = dir.join("bench_session.log");
+
+    let (ev_tx, ev_rx) = bounded::<SessionEvent>(4096);
+    let (ui_tx, ui_rx) = bounded::<serialtool_backends::SessionFrameNotice>(2048);
+    let key = SessionKey {
+        id: 1,
+        generation: 1,
+    };
+
+    // Use 0ms timeout framing so each sequenced 1024B packet is framed immediately & logged!
+    let session = BackgroundSession::spawn(key, Arc::new(NullBackend), ev_rx, ui_tx, 0);
+    let logger = SessionLogger::open(&log_path, false, SessionLoggerConfig::default())
+        .expect("open bench session logger");
+    session.send_command(SessionCommand::SetLogger(Some(logger)));
+
+    // Drain UI notices periodically in a simulated UI consumer (even if slower than producer, background logger must lose 0 frames!)
+    let stop_drain = Arc::new(AtomicBool::new(false));
+    let stop_drain_clone = Arc::clone(&stop_drain);
+    let drain_thread = thread::spawn(move || {
+        let mut drained = 0u64;
+        while !stop_drain_clone.load(Ordering::Acquire) {
+            while ui_rx.try_recv().is_ok() {
+                drained += 1;
+            }
+            thread::sleep(Duration::from_millis(16));
+        }
+        while ui_rx.try_recv().is_ok() {
+            drained += 1;
+        }
+        drained
+    });
+
+    let chunk_size = 1024usize;
+    let total_target_bytes = seconds * bytes_per_sec;
+    let total_chunks = total_target_bytes / chunk_size as u64;
+    let start = Instant::now();
+    let mut sent_bytes = 0u64;
+    let mut peak_ws_mib = 0.0f64;
+
+    for seq in 0..total_chunks {
+        let target_elapsed = Duration::from_secs_f64((seq as f64 * chunk_size as f64) / bytes_per_sec as f64);
+        let now_elapsed = start.elapsed();
+        if target_elapsed > now_elapsed {
+            thread::sleep(target_elapsed - now_elapsed);
+        }
+
+        let mut payload = vec![0x5Au8; chunk_size];
+        payload[0..8].copy_from_slice(&seq.to_le_bytes());
+        ev_tx
+            .send(SessionEvent {
+                key,
+                event: BackendEvent::Data(TimedChunk {
+                    wall_time: SystemTime::now(),
+                    mono_us: start.elapsed().as_micros() as u64,
+                    data: Bytes::from(payload),
+                }),
+            })
+            .expect("send bench chunk");
+        sent_bytes += chunk_size as u64;
+
+        if seq % 1024 == 0 {
+            let ws = current_process_memory().working_set_mib();
+            if ws > peak_ws_mib {
+                peak_ws_mib = ws;
+            }
+        }
+    }
+
+    // Allow background session & logger to drain cleanly
+    thread::sleep(Duration::from_millis(250));
+    let elapsed_s = start.elapsed().as_secs_f64();
+    let metrics = session.shutdown();
+    stop_drain.store(true, Ordering::SeqCst);
+    let ui_drained = drain_thread.join().unwrap_or(0);
+
+    let log_meta = fs::metadata(&log_path).expect("bench log file exists");
+    let end_mem = current_process_memory();
+    if end_mem.working_set_mib() > peak_ws_mib {
+        peak_ws_mib = end_mem.working_set_mib();
+    }
+
+    // Verify exact line count == total_chunks (zero sequence loss in SessionLogger!)
+    let line_count = fs::read_to_string(&log_path)
+        .map(|s| s.lines().count() as u64)
+        .unwrap_or(0);
+
+    let _ = fs::remove_dir_all(&dir);
+
+    let actual_mib_s = (sent_bytes as f64 / (1024.0 * 1024.0)) / elapsed_s.max(0.001);
+    println!(
+        "StreamBench complete:\n  duration={elapsed_s:.2}s | rate={actual_mib_s:.2} MiB/s | sent_bytes={sent_bytes} ({total_chunks} chunks)\n  frames_assembled={} | log_lines={line_count} | log_file_mib={:.2}\n  ui_drained={ui_drained} | display_dropped={} | write_failures={}\n  peak_ws_mib={peak_ws_mib:.2} | end_ws_mib={:.2}",
+        metrics.frames_assembled,
+        log_meta.len() as f64 / (1024.0 * 1024.0),
+        metrics.display_dropped_notices,
+        metrics.write_failures,
+        end_mem.working_set_mib(),
+    );
+
+    if metrics.frames_assembled != total_chunks || line_count != total_chunks {
+        eprintln!(
+            "ERROR: sequence loss detected! expected={total_chunks}, assembled={}, logged={line_count}",
+            metrics.frames_assembled
+        );
+        std::process::exit(3);
+    }
+}
+
+fn cmd_loopback_rehearsal(spike_exe: &Path, wpf_exe: Option<&Path>, work_dir: &Path) {
+    assert!(spike_exe.is_file(), "spike_exe not found: {}", spike_exe.display());
+    let _ = fs::remove_dir_all(work_dir);
+    fs::create_dir_all(work_dir).expect("create rehearsal dir");
+    let work_dir = fs::canonicalize(work_dir).expect("canonicalize rehearsal work_dir");
+    let work_dir = work_dir.as_path();
+    let spike_exe = fs::canonicalize(spike_exe).expect("canonicalize spike_exe");
+    let spike_exe = spike_exe.as_path();
+    let wpf_exe = wpf_exe.and_then(|p| fs::canonicalize(p).ok());
+    let wpf_exe = wpf_exe.as_deref();
+
+    let spike_bytes = fs::read(spike_exe).expect("read spike exe");
+    let spike_sha256 = sha256_hex_bytes(&spike_bytes);
+    let spike_size = spike_bytes.len() as u64;
+
+    // 1. Start local loopback HTTP manifest + package server (127.0.0.1:0)
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback server");
+    let addr = listener.local_addr().unwrap();
+    let _ = listener.set_nonblocking(true);
+
+    let manifest = MirrorManifest {
+        schema_version: 1,
+        app_name: "Serial Tool".into(),
+        version: "1.9.0-spike.1".into(),
+        tag_name: "v1.9.0-spike.1".into(),
+        title: "Serial Tool v1.9.0-spike.1 — Loopback Rehearsal".into(),
+        channel: "preview".into(),
+        prerelease: true,
+        published_at: "2026-12-23T14:00:00Z".into(),
+        release_notes: "- Spike loopback rehearsal package".into(),
+        html_url: format!("http://{addr}/releases/tag/v1.9.0-spike.1"),
+        packages: vec![MirrorPackage {
+            rid: "win-x64".into(),
+            asset_name: "SerialTool.exe".into(),
+            url: "./latest/SerialTool.exe".into(),
+            sha256: spike_sha256.clone(),
+            size_bytes: spike_size,
+            self_contained: true,
+        }],
+    };
+    let manifest_json = serde_json::to_vec_pretty(&manifest).unwrap();
+
+    let stop_srv = Arc::new(AtomicBool::new(false));
+    let stop_srv_clone = Arc::clone(&stop_srv);
+    let srv_manifest = manifest_json.clone();
+    let srv_exe = spike_bytes.clone();
+    let srv_handle = thread::spawn(move || {
+        while !stop_srv_clone.load(Ordering::Acquire) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let mut req_buf = [0u8; 2048];
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                    if let Ok(n) = stream.read(&mut req_buf) {
+                        let req = String::from_utf8_lossy(&req_buf[..n]);
+                        let first_line = req.lines().next().unwrap_or("");
+                        if first_line.contains("GET /manifest.json") {
+                            let hdr = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                srv_manifest.len()
+                            );
+                            let _ = stream.write_all(hdr.as_bytes());
+                            let _ = stream.write_all(&srv_manifest);
+                        } else if first_line.contains("GET /latest/SerialTool.exe") {
+                            let hdr = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                srv_exe.len()
+                            );
+                            let _ = stream.write_all(hdr.as_bytes());
+                            let _ = stream.write_all(&srv_exe);
+                        } else {
+                            let resp = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                            let _ = stream.write_all(resp.as_bytes());
+                        }
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(15));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    println!("Loopback server listening on http://{addr}/manifest.json (sha256={spike_sha256}, size={spike_size} B)");
+
+    // Verify loopback manifest fetch + download + SHA-256 + PE64
+    let downloaded_path = work_dir.join("downloaded_spike.exe");
+    let fetched_manifest = http_get_loopback(addr, "/manifest.json").expect("GET /manifest.json");
+    let parsed_manifest: MirrorManifest = serde_json::from_slice(&fetched_manifest).expect("parse manifest");
+    assert_eq!(parsed_manifest.schema_version, 1);
+    let pkg = &parsed_manifest.packages[0];
+    let downloaded_exe = http_get_loopback(addr, "/latest/SerialTool.exe").expect("GET /latest/SerialTool.exe");
+    fs::write(&downloaded_path, &downloaded_exe).expect("write downloaded exe");
+    serialtool_platform::self_update::verify_staged_package(&downloaded_path, &pkg.sha256)
+        .expect("PE64 + SHA-256 verification passed");
+    println!("[PASS] Loopback manifest fetch + PE64 + SHA-256 triple gate verified");
+
+    // Seed helper: creates isolated Config/ + unrelated .old file
+    let seed_config = |dir: &Path| -> (PathBuf, String) {
+        let cfg = dir.join("Config");
+        fs::create_dir_all(&cfg).unwrap();
+        let sample_ui = r##"{"Baud":"921600","TxLineEndingIndex":3,"ActivePresetName":"iOS 深色","MainBg":"#111114"}"##;
+        fs::write(cfg.join("ui_settings.json"), sample_ui).unwrap();
+        fs::write(dir.join("UnrelatedTool.exe.old"), b"DO_NOT_DELETE").unwrap();
+        (cfg, sha256_hex_bytes(sample_ui.as_bytes()))
+    };
+
+    // --- Scenario A: WPF v1.8.5 -> Rust Spike normal first-frame confirmation ---
+    let scen_a = work_dir.join("scenario_a_wpf_to_rust_ok");
+    fs::create_dir_all(&scen_a).unwrap();
+    let (cfg_a, cfg_a_sha) = seed_config(&scen_a);
+    let old_backup_a = scen_a.join("SerialTool.exe.old");
+    if let Some(wpf) = wpf_exe.filter(|p| p.is_file()) {
+        fs::copy(wpf, &old_backup_a).unwrap();
+    } else {
+        fs::write(&old_backup_a, b"MZ_FAKE_WPF_185").unwrap();
+    }
+    let target_a = scen_a.join("SerialTool.exe");
+    fs::copy(&downloaded_path, &target_a).unwrap();
+    let confirm_a = scen_a.join("first_frame.ok");
+
+    let status_a = Command::new(&target_a)
+        .current_dir(&scen_a)
+        .arg("--wait-pid")
+        .arg("999999")
+        .arg("--cleanup-old")
+        .arg(&old_backup_a)
+        .arg("--updated-from")
+        .arg("1.8.5")
+        .arg("--confirm-file")
+        .arg(&confirm_a)
+        .arg("--auto-exit-after-first-frame")
+        .status()
+        .expect("spawn Scenario A");
+    assert!(status_a.success(), "Scenario A failed with {status_a}");
+    assert!(confirm_a.is_file(), "Scenario A first-frame confirmation missing");
+    // Give background cleanup thread a moment to delete verified old backup
+    thread::sleep(Duration::from_millis(300));
+    assert!(!old_backup_a.exists(), "Scenario A old backup should be cleaned up after confirmation");
+    assert!(
+        scen_a.join("UnrelatedTool.exe.old").exists(),
+        "Scenario A must NEVER delete unrelated .old files!"
+    );
+    let tx_a: UpgradeTransaction = serde_json::from_slice(
+        &fs::read(scen_a.join(".update_staging").join("pending_upgrade.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(tx_a.stage, UpgradeStage::Confirmed);
+    assert_eq!(
+        sha256_hex_bytes(&fs::read(cfg_a.join("ui_settings.json")).unwrap()),
+        cfg_a_sha
+    );
+    println!("[PASS] Scenario A: WPF v1.8.5 -> Rust Spike first-frame confirmation, private snapshot, strict cleanup");
+
+    // --- Scenario B: WPF v1.8.5 -> Rust Spike pre-first-frame failure recovery ---
+    let scen_b = work_dir.join("scenario_b_pre_first_frame_fail");
+    fs::create_dir_all(&scen_b).unwrap();
+    let (cfg_b, cfg_b_sha) = seed_config(&scen_b);
+    let old_backup_b = scen_b.join("SerialTool.exe.old");
+    let wpf_orig_sha = if let Some(wpf) = wpf_exe.filter(|p| p.is_file()) {
+        fs::copy(wpf, &old_backup_b).unwrap();
+        sha256_hex_bytes(&fs::read(wpf).unwrap())
+    } else {
+        fs::write(&old_backup_b, b"MZ_FAKE_WPF_185_B").unwrap();
+        sha256_hex_bytes(b"MZ_FAKE_WPF_185_B")
+    };
+    let target_b = scen_b.join("SerialTool.exe");
+    fs::copy(&downloaded_path, &target_b).unwrap();
+
+    let status_b = Command::new(&target_b)
+        .current_dir(&scen_b)
+        .arg("--wait-pid")
+        .arg("999999")
+        .arg("--cleanup-old")
+        .arg(&old_backup_b)
+        .arg("--updated-from")
+        .arg("1.8.5")
+        .arg("--simulate-pre-first-frame-fail")
+        .status()
+        .expect("spawn Scenario B");
+    assert!(!status_b.success(), "Scenario B expected non-zero exit");
+    assert!(old_backup_b.is_file(), "Scenario B MUST preserve SerialTool.exe.old on pre-first-frame crash!");
+    assert_eq!(
+        sha256_hex_bytes(&fs::read(cfg_b.join("ui_settings.json")).unwrap()),
+        cfg_b_sha,
+        "Scenario B MUST NOT corrupt or overwrite user Config/!"
+    );
+    let tx_b: UpgradeTransaction = serde_json::from_slice(
+        &fs::read(scen_b.join(".update_staging").join("pending_upgrade.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(tx_b.stage, UpgradeStage::PendingFirstFrame);
+    assert!(tx_b.config_snapshot_dir.as_ref().is_some_and(|p| p.join("ui_settings.json").is_file()));
+
+    // Verify manual recovery steps: move failed exe aside, restore SerialTool.exe.old -> SerialTool.exe
+    fs::rename(&target_b, scen_b.join("SerialTool.failed.exe")).unwrap();
+    fs::rename(&old_backup_b, &target_b).unwrap();
+    assert_eq!(sha256_hex_bytes(&fs::read(&target_b).unwrap()), wpf_orig_sha);
+    println!("[PASS] Scenario B: Pre-first-frame failure preserves old WPF exe + config snapshot + manual recovery verified");
+
+    // --- Scenario C: Rust single-file temp helper automatic rollback on pre-first-frame failure/timeout ---
+    let scen_c = work_dir.join("scenario_c_rust_helper_rollback");
+    fs::create_dir_all(&scen_c).unwrap();
+    let (cfg_c, cfg_c_sha) = seed_config(&scen_c);
+    let target_c = scen_c.join("SerialTool.exe");
+    let old_rust_payload = fs::read(spike_exe).unwrap();
+    // Copy current exe as "old v1.9.0" and also stage a copy as "new v1.9.1"
+    fs::write(&target_c, &old_rust_payload).unwrap();
+    let old_rust_sha = sha256_hex_bytes(&old_rust_payload);
+
+    let staged_new_c = scen_c.join(".update_staging").join("SerialTool_v1.9.1.verified.exe");
+    fs::create_dir_all(staged_new_c.parent().unwrap()).unwrap();
+    fs::copy(&downloaded_path, &staged_new_c).unwrap();
+
+    // Create temporary single-file helper copy of the same Rust exe!
+    let helper_copy = std::env::temp_dir().join(format!(
+        "SerialTool_helper_{}_{}.exe",
+        std::process::id(),
+        SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis()
+    ));
+    fs::copy(spike_exe, &helper_copy).unwrap();
+    let helper_result_file = scen_c.join("helper_outcome.json");
+
+    let status_c = Command::new(&helper_copy)
+        .arg("--update-helper")
+        .arg("--helper-old-pid")
+        .arg("999999")
+        .arg("--helper-target-exe")
+        .arg(&target_c)
+        .arg("--helper-staged-exe")
+        .arg(&staged_new_c)
+        .arg("--helper-sha256")
+        .arg(&spike_sha256)
+        .arg("--helper-config-dir")
+        .arg(&cfg_c)
+        .arg("--helper-confirm-timeout-ms")
+        .arg("1500")
+        .arg("--helper-forward-arg")
+        .arg("--simulate-pre-first-frame-fail")
+        .arg("--helper-result-file")
+        .arg(&helper_result_file)
+        .status()
+        .expect("spawn Rust helper");
+    let _ = fs::remove_file(&helper_copy);
+
+    let outcome: HelperOutcome = serde_json::from_slice(&fs::read(&helper_result_file).unwrap()).unwrap();
+    assert_eq!(status_c.code(), Some(2), "helper should exit code 2 on clean rollback");
+    assert!(outcome.rolled_back && outcome.old_exe_restored && outcome.config_restored);
+    assert_eq!(sha256_hex_bytes(&fs::read(&target_c).unwrap()), old_rust_sha);
+    assert_eq!(
+        sha256_hex_bytes(&fs::read(cfg_c.join("ui_settings.json")).unwrap()),
+        cfg_c_sha
+    );
+    assert!(
+        scen_c.join("UnrelatedTool.exe.old").exists(),
+        "Scenario C must NEVER touch unrelated .old files!"
+    );
+    println!(
+        "[PASS] Scenario C: Rust single-file temp helper automatic rollback verified ({})",
+        outcome.detail
+    );
+
+    stop_srv.store(true, Ordering::SeqCst);
+    let _ = srv_handle.join();
+}
+
+fn http_get_loopback(addr: std::net::SocketAddr, path: &str) -> std::io::Result<Vec<u8>> {
+    let mut stream = std::net::TcpStream::connect_timeout(&addr, Duration::from_secs(3))?;
+    let req = format!("GET {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n");
+    stream.write_all(req.as_bytes())?;
+    let mut raw = Vec::new();
+    stream.read_to_end(&mut raw)?;
+    let sep = raw
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidData, "missing HTTP header end"))?;
+    Ok(raw[sep + 4..].to_vec())
+}
