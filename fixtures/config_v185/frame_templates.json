@@ -1,0 +1,326 @@
+[
+  {
+    "name": "Modbus-RTU \u8BFB\u54CD\u5E94 (03)",
+    "format": "binary",
+    "framingMode": "length",
+    "defaultBigEndian": true,
+    "timeoutMs": 20,
+    "header": "01",
+    "footer": "",
+    "fields": [
+      {
+        "kind": "cmd",
+        "label": "\u529F\u80FD\u7801",
+        "size": 1,
+        "matchHex": "",
+        "bigEndian": false,
+        "lengthScope": "payload",
+        "lengthOffset": 0,
+        "dataFixedSize": 0,
+        "scanToFooter": false,
+        "subFields": []
+      },
+      {
+        "kind": "length",
+        "label": "\u5B57\u8282\u6570",
+        "size": 1,
+        "matchHex": "",
+        "bigEndian": true,
+        "lengthScope": "payload",
+        "lengthOffset": 0,
+        "dataFixedSize": 0,
+        "scanToFooter": false,
+        "subFields": []
+      },
+      {
+        "kind": "data",
+        "label": "\u5BC4\u5B58\u5668\u6570\u636E",
+        "size": 0,
+        "matchHex": "",
+        "bigEndian": false,
+        "lengthScope": "payload",
+        "lengthOffset": 0,
+        "dataFixedSize": 0,
+        "scanToFooter": false,
+        "subFields": [
+          {
+            "name": "reg0",
+            "dataType": "u16",
+            "offset": 0,
+            "length": 0,
+            "bigEndian": true,
+            "scale": 0.1,
+            "unit": "\u00B0C"
+          },
+          {
+            "name": "reg1",
+            "dataType": "u16",
+            "offset": 2,
+            "length": 0,
+            "bigEndian": true,
+            "scale": 0.01,
+            "unit": "V"
+          }
+        ]
+      }
+    ],
+    "checksum": "crc16Modbus",
+    "checksumBigEndian": false,
+    "checksumScope": "all",
+    "maxFrameLength": 256,
+    "sampleHex": "01 03 04 00 FA 01 2C DA 4F",
+    "enabled": true
+  },
+  {
+    "name": "Modbus-RTU \u8BFB\u8BF7\u6C42 (03)",
+    "format": "binary",
+    "framingMode": "fixed",
+    "defaultBigEndian": true,
+    "timeoutMs": 20,
+    "header": "01",
+    "footer": "",
+    "fields": [
+      {
+        "kind": "cmd",
+        "label": "\u529F\u80FD\u7801",
+        "size": 1,
+        "matchHex": "",
+        "bigEndian": false,
+        "lengthScope": "payload",
+        "lengthOffset": 0,
+        "dataFixedSize": 0,
+        "scanToFooter": false,
+        "subFields": []
+      },
+      {
+        "kind": "data",
+        "label": "\u5BC4\u5B58\u5668\u533A\u95F4",
+        "size": 0,
+        "matchHex": "",
+        "bigEndian": false,
+        "lengthScope": "payload",
+        "lengthOffset": 0,
+        "dataFixedSize": 4,
+        "scanToFooter": false,
+        "subFields": [
+          {
+            "name": "startAddr",
+            "dataType": "u16",
+            "offset": 0,
+            "length": 0,
+            "bigEndian": true,
+            "scale": 1,
+            "unit": ""
+          },
+          {
+            "name": "regCount",
+            "dataType": "u16",
+            "offset": 2,
+            "length": 0,
+            "bigEndian": true,
+            "scale": 1,
+            "unit": "reg"
+          }
+        ]
+      }
+    ],
+    "checksum": "crc16Modbus",
+    "checksumBigEndian": false,
+    "checksumScope": "all",
+    "maxFrameLength": 64,
+    "sampleHex": "01 03 00 00 00 02 C4 0B",
+    "enabled": true
+  },
+  {
+    "name": "AA55 \u4F20\u611F\u5668\u9065\u6D4B\u5E27",
+    "format": "binary",
+    "framingMode": "length",
+    "defaultBigEndian": true,
+    "timeoutMs": 20,
+    "header": "AA 55",
+    "footer": "",
+    "fields": [
+      {
+        "kind": "length",
+        "label": "\u5E27\u957F",
+        "size": 1,
+        "matchHex": "",
+        "bigEndian": true,
+        "lengthScope": "cmdAndPayload",
+        "lengthOffset": 0,
+        "dataFixedSize": 0,
+        "scanToFooter": false,
+        "subFields": []
+      },
+      {
+        "kind": "cmd",
+        "label": "\u547D\u4EE4",
+        "size": 1,
+        "matchHex": "",
+        "bigEndian": false,
+        "lengthScope": "payload",
+        "lengthOffset": 0,
+        "dataFixedSize": 0,
+        "scanToFooter": false,
+        "subFields": []
+      },
+      {
+        "kind": "data",
+        "label": "\u9065\u6D4B\u8F7D\u8377",
+        "size": 0,
+        "matchHex": "",
+        "bigEndian": false,
+        "lengthScope": "payload",
+        "lengthOffset": 0,
+        "dataFixedSize": 0,
+        "scanToFooter": false,
+        "subFields": [
+          {
+            "name": "temp",
+            "dataType": "i16",
+            "offset": 0,
+            "length": 0,
+            "bigEndian": true,
+            "scale": 0.01,
+            "unit": "\u00B0C"
+          },
+          {
+            "name": "humi",
+            "dataType": "u8",
+            "offset": 2,
+            "length": 0,
+            "bigEndian": true,
+            "scale": 0.5,
+            "unit": "%"
+          },
+          {
+            "name": "vbat",
+            "dataType": "u16",
+            "offset": 3,
+            "length": 0,
+            "bigEndian": true,
+            "scale": 0.001,
+            "unit": "V"
+          }
+        ]
+      }
+    ],
+    "checksum": "crc16Ccitt",
+    "checksumBigEndian": true,
+    "checksumScope": "all",
+    "maxFrameLength": 128,
+    "sampleHex": "AA 55 06 81 09 E3 74 0E 7E 53 0F",
+    "enabled": true
+  },
+  {
+    "name": "EM \u5E27\u5C3E\u5B9A\u754C\u534F\u8BAE",
+    "format": "binary",
+    "framingMode": "footer",
+    "defaultBigEndian": false,
+    "timeoutMs": 20,
+    "header": "EA",
+    "footer": "ED",
+    "fields": [
+      {
+        "kind": "addr",
+        "label": "\u8BBE\u5907\u5730\u5740",
+        "size": 1,
+        "matchHex": "01",
+        "bigEndian": false,
+        "lengthScope": "payload",
+        "lengthOffset": 0,
+        "dataFixedSize": 0,
+        "scanToFooter": false,
+        "subFields": []
+      },
+      {
+        "kind": "cmd",
+        "label": "\u547D\u4EE4",
+        "size": 1,
+        "matchHex": "",
+        "bigEndian": false,
+        "lengthScope": "payload",
+        "lengthOffset": 0,
+        "dataFixedSize": 0,
+        "scanToFooter": false,
+        "subFields": []
+      },
+      {
+        "kind": "data",
+        "label": "\u8F7D\u8377",
+        "size": 0,
+        "matchHex": "",
+        "bigEndian": false,
+        "lengthScope": "payload",
+        "lengthOffset": 0,
+        "dataFixedSize": 0,
+        "scanToFooter": true,
+        "subFields": [
+          {
+            "name": "status",
+            "dataType": "u8",
+            "offset": 0,
+            "length": 0,
+            "bigEndian": false,
+            "scale": 1,
+            "unit": ""
+          },
+          {
+            "name": "adc",
+            "dataType": "u16",
+            "offset": 1,
+            "length": 0,
+            "bigEndian": false,
+            "scale": 0.001,
+            "unit": "V"
+          }
+        ]
+      }
+    ],
+    "checksum": "crc16Modbus",
+    "checksumBigEndian": false,
+    "checksumScope": "afterHeader",
+    "maxFrameLength": 256,
+    "sampleHex": "EA 01 12 01 7E 0E ED 1C ED",
+    "enabled": false
+  },
+  {
+    "name": "NMEA / ASCII \u884C\u534F\u8BAE",
+    "format": "ascii",
+    "framingMode": "footer",
+    "defaultBigEndian": true,
+    "timeoutMs": 30,
+    "header": "24",
+    "footer": "0D 0A",
+    "fields": [
+      {
+        "kind": "data",
+        "label": "ASCII \u6B63\u6587",
+        "size": 0,
+        "matchHex": "",
+        "bigEndian": false,
+        "lengthScope": "payload",
+        "lengthOffset": 0,
+        "dataFixedSize": 0,
+        "scanToFooter": true,
+        "subFields": [
+          {
+            "name": "sentence",
+            "dataType": "ascii",
+            "offset": 0,
+            "length": 0,
+            "bigEndian": true,
+            "scale": 1,
+            "unit": ""
+          }
+        ]
+      }
+    ],
+    "checksum": "xor",
+    "checksumBigEndian": true,
+    "checksumScope": "afterHeader",
+    "maxFrameLength": 512,
+    "sampleHex": "24 54 45 4D 50 2C 32 35 2E 33 31 2C 35 38 2E 32 36 0D 0A",
+    "enabled": false
+  }
+]

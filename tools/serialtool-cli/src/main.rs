@@ -69,6 +69,11 @@ enum Cmd {
         #[arg(long)]
         work_dir: PathBuf,
     },
+    /// Run standalone M0 core throughput benchmarks (FrameParser, TextDecode, Hex, RxTextSearch).
+    CoreBench {
+        #[arg(long, default_value_t = 3)]
+        repeats: usize,
+    },
 }
 
 fn main() {
@@ -86,6 +91,7 @@ fn main() {
             wpf_exe,
             work_dir,
         } => cmd_loopback_rehearsal(&spike_exe, wpf_exe.as_deref(), &work_dir),
+        Cmd::CoreBench { repeats } => cmd_core_bench(repeats),
     }
 }
 
@@ -841,4 +847,236 @@ fn http_get_loopback(addr: std::net::SocketAddr, path: &str) -> std::io::Result<
         .position(|w| w == b"\r\n\r\n")
         .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidData, "missing HTTP header end"))?;
     Ok(raw[sep + 4..].to_vec())
+}
+
+fn cmd_core_bench(repeats: usize) {
+    use serialtool_core::framing::{FrameParser, FrameTemplate};
+    use serialtool_core::hex as core_hex;
+    use serialtool_core::rx_search::{RxSearchOptions, RxTextSearch};
+    use serialtool_core::text_decode::{self, StreamTextDecoder, TextEncodingMode};
+
+    let repeats = repeats.max(1);
+    println!("=== SerialTool M0 Standalone Core Throughput Benchmark (repeats={repeats}) ===");
+
+    // 1. FrameParser (AA55 sensor telemetry frames, 100,000 frames per run = 1.1 MB)
+    let tpl = FrameTemplate::default_presets()[2].clone(); // AA55 传感器遥测帧 (11 bytes/frame)
+    let sample_frame = core_hex::try_parse(Some(&tpl.sample_hex)).unwrap();
+    let frame_count = 100_000usize;
+    let mut frame_stream = Vec::with_capacity(sample_frame.len() * frame_count);
+    for _ in 0..frame_count {
+        frame_stream.extend_from_slice(&sample_frame);
+    }
+    let mut fp_rates = Vec::with_capacity(repeats);
+    let mut fp_fps = Vec::with_capacity(repeats);
+    for run in 0..=repeats {
+        let mut parser = FrameParser::new(tpl.clone()).unwrap();
+        let mut ok_frames = 0usize;
+        let t0 = Instant::now();
+        for chunk in frame_stream.chunks(4096) {
+            for f in parser.feed(chunk) {
+                if f.ok {
+                    ok_frames += 1;
+                }
+            }
+        }
+        let secs = t0.elapsed().as_secs_f64();
+        assert_eq!(ok_frames, frame_count);
+        if run > 0 {
+            fp_rates.push(frame_stream.len() as f64 / (1024.0 * 1024.0) / secs);
+            fp_fps.push(frame_count as f64 / secs);
+        }
+    }
+    fp_rates.sort_by(|a, b| a.total_cmp(b));
+    fp_fps.sort_by(|a, b| a.total_cmp(b));
+    println!(
+        "1) FrameParser (AA55 CRC16-CCITT, 4KB chunks): median {:.2} MiB/s ({:.0} frames/s) | runs={:.2?}",
+        fp_rates[fp_rates.len() / 2],
+        fp_fps[fp_fps.len() / 2],
+        fp_rates
+    );
+
+    // 2. TextDecode (StreamTextDecoder UTF-8 + GBK mixed 4 MiB stream)
+    let utf8_line = "2026-12-24 12:00:00.123 [RX] 温度=25.31°C 湿度=58.0% 电压=3.710V OK\r\n";
+    let mut utf8_buf = Vec::with_capacity(4 * 1024 * 1024);
+    while utf8_buf.len() < 4 * 1024 * 1024 {
+        utf8_buf.extend_from_slice(utf8_line.as_bytes());
+    }
+    let mut td_utf8_rates = Vec::with_capacity(repeats);
+    for run in 0..=repeats {
+        let mut dec = StreamTextDecoder::new();
+        let mut out_len = 0usize;
+        let t0 = Instant::now();
+        for chunk in utf8_buf.chunks(2048) {
+            out_len += dec.decode(chunk, TextEncodingMode::Auto, true).len();
+        }
+        out_len += dec.flush(TextEncodingMode::Auto, true).len();
+        let secs = t0.elapsed().as_secs_f64();
+        assert!(out_len > 0);
+        if run > 0 {
+            td_utf8_rates.push(utf8_buf.len() as f64 / (1024.0 * 1024.0) / secs);
+        }
+    }
+    td_utf8_rates.sort_by(|a, b| a.total_cmp(b));
+    println!(
+        "2) TextDecode (StreamTextDecoder Auto/UTF-8, 2KB chunks): median {:.2} MiB/s | runs={:.2?}",
+        td_utf8_rates[td_utf8_rates.len() / 2],
+        td_utf8_rates
+    );
+
+    let gbk_single = serialtool_core::toolkit::EncodingConverter::text_to_bytes(
+        Some(utf8_line),
+        serialtool_core::toolkit::TextEncodingKind::Gbk,
+    );
+    let mut gbk_buf = Vec::with_capacity(4 * 1024 * 1024);
+    while gbk_buf.len() < 4 * 1024 * 1024 {
+        gbk_buf.extend_from_slice(&gbk_single);
+    }
+    let mut td_gbk_rates = Vec::with_capacity(repeats);
+    for run in 0..=repeats {
+        let t0 = Instant::now();
+        let s = text_decode::to_display_with(&gbk_buf, TextEncodingMode::Gbk, true);
+        let secs = t0.elapsed().as_secs_f64();
+        assert!(!s.is_empty());
+        if run > 0 {
+            td_gbk_rates.push(gbk_buf.len() as f64 / (1024.0 * 1024.0) / secs);
+        }
+    }
+    td_gbk_rates.sort_by(|a, b| a.total_cmp(b));
+    println!(
+        "   TextDecode (GBK bulk 4 MiB): median {:.2} MiB/s | runs={:.2?}",
+        td_gbk_rates[td_gbk_rates.len() / 2],
+        td_gbk_rates
+    );
+
+    // 3. Hex encode_to_ascii_bytes & try_parse_into (8 MiB binary payload)
+    let raw_hex_src: Vec<u8> = (0..(8 * 1024 * 1024)).map(|i| (i & 0xFF) as u8).collect();
+    let mut ascii_dst = vec![0u8; 4096 * 3];
+    let mut hex_enc_rates = Vec::with_capacity(repeats);
+    for run in 0..=repeats {
+        let mut total_chars = 0usize;
+        let t0 = Instant::now();
+        for chunk in raw_hex_src.chunks(4096) {
+            total_chars += core_hex::encode_to_ascii_bytes(chunk, &mut ascii_dst);
+        }
+        let secs = t0.elapsed().as_secs_f64();
+        assert!(total_chars > 0);
+        if run > 0 {
+            hex_enc_rates.push(raw_hex_src.len() as f64 / (1024.0 * 1024.0) / secs);
+        }
+    }
+    hex_enc_rates.sort_by(|a, b| a.total_cmp(b));
+
+    let sample_hex_block = core_hex::encode(&raw_hex_src[..4096]);
+    let mut parse_dst = [0u8; 4096];
+    let parse_iters = 2048usize; // 8 MiB decoded
+    let mut hex_dec_rates = Vec::with_capacity(repeats);
+    for run in 0..=repeats {
+        let mut total_bytes = 0usize;
+        let t0 = Instant::now();
+        for _ in 0..parse_iters {
+            total_bytes += core_hex::try_parse_into(&sample_hex_block, &mut parse_dst).unwrap();
+        }
+        let secs = t0.elapsed().as_secs_f64();
+        assert_eq!(total_bytes, parse_iters * 4096);
+        if run > 0 {
+            hex_dec_rates.push(total_bytes as f64 / (1024.0 * 1024.0) / secs);
+        }
+    }
+    hex_dec_rates.sort_by(|a, b| a.total_cmp(b));
+    println!(
+        "3) Hex: encode_to_ascii_bytes median {:.2} MiB/s | try_parse_into median {:.2} MiB/s",
+        hex_enc_rates[hex_enc_rates.len() / 2],
+        hex_dec_rates[hex_dec_rates.len() / 2]
+    );
+
+    // 4. RxTextSearch (literal & smart-HEX search over 10,000 log lines)
+    use serialtool_core::rx_filter::HexRenderSegment;
+    let sample_err_bytes = core_hex::try_parse(Some("AA 55 06 81 09 E3 74 0E 7E 53 0F")).unwrap();
+    let sample_ok_bytes = core_hex::try_parse(Some("01 03 04 00 FA 01 2C DA 4F")).unwrap();
+    let mut lines: Vec<(String, usize, usize, Vec<u8>, Vec<HexRenderSegment>)> =
+        Vec::with_capacity(10_000);
+    let mut total_doc_bytes = 0usize;
+    for i in 0..10_000usize {
+        let prefix = format!("[12:00:{:02}.{:03}] ← ", i % 60, i % 1000);
+        let prefix_chars = prefix.chars().count();
+        if i % 100 == 0 {
+            let body = format!("AA 55 06 81 09 E3 74 0E 7E 53 0F │ ERROR_CODE={i}");
+            let body_chars = body.chars().count();
+            let line = format!("{prefix}{body}");
+            total_doc_bytes += line.len();
+            let seg = HexRenderSegment::new(prefix_chars, 0, sample_err_bytes.len());
+            lines.push((
+                line,
+                prefix_chars,
+                body_chars,
+                sample_err_bytes.clone(),
+                vec![seg],
+            ));
+        } else {
+            let body = "01 03 04 00 FA 01 2C DA 4F │ OK_TEMP=25.0C".to_string();
+            let body_chars = body.chars().count();
+            let line = format!("{prefix}{body}");
+            total_doc_bytes += line.len();
+            let seg = HexRenderSegment::new(prefix_chars, 0, sample_ok_bytes.len());
+            lines.push((
+                line,
+                prefix_chars,
+                body_chars,
+                sample_ok_bytes.clone(),
+                vec![seg],
+            ));
+        }
+    }
+    let lit_search = RxTextSearch::compile(
+        Some("ERROR_CODE"),
+        RxSearchOptions {
+            match_case: false,
+            use_regex: false,
+            smart_hex_bytes: false,
+        },
+    );
+    let hex_search = RxTextSearch::compile(
+        Some("AA 55 06 81"),
+        RxSearchOptions {
+            match_case: false,
+            use_regex: false,
+            smart_hex_bytes: true,
+        },
+    );
+    let mut srch_lit_rates = Vec::with_capacity(repeats);
+    let mut srch_hex_rates = Vec::with_capacity(repeats);
+    for run in 0..=repeats {
+        let t0 = Instant::now();
+        let mut lit_hits = 0usize;
+        for (line, b_start, b_len, raw, segs) in &lines {
+            lit_hits += lit_search
+                .find_matches_in_line(line, *b_start, *b_len, raw, false, segs, 64)
+                .len();
+        }
+        let s1 = t0.elapsed().as_secs_f64();
+        assert_eq!(lit_hits, 100);
+
+        let t1 = Instant::now();
+        let mut hex_hits = 0usize;
+        for (line, b_start, b_len, raw, segs) in &lines {
+            hex_hits += hex_search
+                .find_matches_in_line(line, *b_start, *b_len, raw, true, segs, 64)
+                .len();
+        }
+        let s2 = t1.elapsed().as_secs_f64();
+        assert_eq!(hex_hits, 100);
+
+        if run > 0 {
+            srch_lit_rates.push(total_doc_bytes as f64 / (1024.0 * 1024.0) / s1);
+            srch_hex_rates.push(total_doc_bytes as f64 / (1024.0 * 1024.0) / s2);
+        }
+    }
+    srch_lit_rates.sort_by(|a, b| a.total_cmp(b));
+    srch_hex_rates.sort_by(|a, b| a.total_cmp(b));
+    println!(
+        "4) RxTextSearch (10k lines, {:.2} KiB): literal median {:.2} MiB/s | smart-HEX median {:.2} MiB/s",
+        total_doc_bytes as f64 / 1024.0,
+        srch_lit_rates[srch_lit_rates.len() / 2],
+        srch_hex_rates[srch_hex_rates.len() / 2]
+    );
 }

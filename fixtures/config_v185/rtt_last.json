@@ -1,0 +1,8 @@
+{
+  "Device": "STM32F407VG",
+  "SpeedKhz": 4000,
+  "Iface": 0,
+  "Channel": 0,
+  "Reset": false,
+  "Sn": "000123456"
+}

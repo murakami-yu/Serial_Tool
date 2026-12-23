@@ -1,0 +1,14 @@
+{
+  "AutoCheckOnStartup": true,
+  "AutoDownloadInBackground": false,
+  "IncludePrerelease": false,
+  "SourceMode": "Auto",
+  "SkippedVersion": "",
+  "LastCheckedUtc": "2026-12-20T06:36:52.0116243+00:00",
+  "StableETag": "",
+  "PreviewETag": "",
+  "CachedStableJson": "",
+  "CachedPreviewJson": "",
+  "MirrorETag": "W/\u00226b1d9f8a-5d1\u0022",
+  "CachedMirrorJson": "{\r\n    \u0022schemaVersion\u0022:  1,\r\n    \u0022appName\u0022:  \u0022Serial Tool\u0022,\r\n    \u0022version\u0022:  \u00221.8.5\u0022,\r\n    \u0022tagName\u0022:  \u0022v1.8.5\u0022,\r\n    \u0022title\u0022:  \u0022Serial Tool v1.8.5 \u2014 \u7EC8\u7AEF\u6B63\u6587\u5B9E\u65F6\u8C03\u8272\u4E0E\u900F\u660E/\u767D\u5B57\u663E\u793A\u4FEE\u590D\u0022,\r\n    \u0022channel\u0022:  \u0022stable\u0022,\r\n    \u0022prerelease\u0022:  false,\r\n    \u0022publishedAt\u0022:  \u00222026-12-12T19:15:15Z\u0022,\r\n    \u0022releaseNotes\u0022:  \u0022- \u4F18\u5316\u8C03\u8272\u76D8\u4F4E\u9971\u548C\u8272\u62D6\u52A8\u4F53\u9A8C\uFF1A\u5728\u9ED8\u8BA4\u6D45\u7070\u7EC8\u7AEF\u6B63\u6587\u7B49\u4F4E\u9971\u548C\u989C\u8272\u4E0B\u76F4\u63A5\u62D6\u52A8\u8679\u5F69\u8272\u76F8\u6761\u65F6\uFF0C\u4F1A\u81EA\u52A8\u63D0\u5347\u9971\u548C\u5EA6\uFF0C\u5355\u62D6\u8272\u6761\u5373\u53EF\u76F4\u89C2\u5207\u6362\u5F69\u8272\u6587\u5B57\u3002\\n- \u4FEE\u590D\u7EC8\u7AEF\u89C6\u56FE\u989C\u8272\u900F\u660E\u5EA6\u4E22\u5931\u53CA\u7EAF\u9ED1\uFF08\u0060#000000\u0060\uFF09\u53CD\u663E\u663E\u793A\u5F02\u5E38\u7684\u95EE\u9898\uFF0C\u5B8C\u6574\u652F\u6301\u5E26\u900F\u660E\u901A\u9053\u7684\u5B9E\u65F6\u8C03\u8272\u3002\\n- \u540C\u6B65\u7EC8\u7AEF\u6B63\u6587\u989C\u8272\u4E0E\u8BBE\u5907\u8F93\u51FA\u7684\u5E38\u89C4/\u9AD8\u4EAE\u767D\u5B57\u663E\u793A\uFF0C\u540C\u65F6\u4FDD\u6301\u7EA2\u3001\u7EFF\u3001\u9EC4\u7B49\u5F69\u8272\u9AD8\u4EAE\u8F93\u51FA\u4E0D\u53D7\u5F71\u54CD\u3002\\n- \u4E3A\u8C03\u8272\u76D8\u300C\u7EC8\u7AEF\u300D\u5206\u7C7B\u5404\u9879\u8865\u5145\u60AC\u505C\u8BF4\u660E\u63D0\u793A\uFF0C\u65B9\u4FBF\u5FEB\u901F\u5B9A\u4F4D\u4E3B\u8FDE\u63A5\u3001SSH\u3001\u672C\u5730\u7EC8\u7AEF\u7B49\u7A97\u53E3\u7684\u914D\u8272\u9879\u3002\u0022,\r\n    \u0022htmlUrl\u0022:  \u0022https://github.com/murakami-yu/Serial_Tool/releases/tag/v1.8.5\u0022,\r\n    \u0022packages\u0022:  [\r\n                     {\r\n                         \u0022rid\u0022:  \u0022win-x64\u0022,\r\n                         \u0022assetName\u0022:  \u0022SerialTool.exe\u0022,\r\n                         \u0022url\u0022:  \u0022./latest/SerialTool.exe\u0022,\r\n                         \u0022sha256\u0022:  \u0022bd8db6e797d44d2636521af50669be5fe7123b2567564bcc198bd854edaceacd\u0022,\r\n                         \u0022sizeBytes\u0022:  89918771,\r\n                         \u0022selfContained\u0022:  true\r\n                     }\r\n                 ]\r\n}\n"
+}
