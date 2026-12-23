@@ -1,19 +1,21 @@
 //! Embedded VT100/xterm terminal widget backed by `alacritty_terminal 0.26` + Win32 `ConPtySession`,
-//! with full `egui 0.38` `ImeEvent` (`Preedit` / `Commit` / `DeleteSurrounding`) support and
-//! anchor freezing during composition.
+//! with reactive UI wakeup (`ctx.request_repaint()`), full ANSI 16/256/RGB colors, scrollback,
+//! and `egui 0.38` `ImeEvent` (`Preedit` / `Commit` / `DeleteSurrounding`) with anchor freezing.
 
 use std::collections::VecDeque;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use alacritty_terminal::event::{Event as TermEvent, EventListener};
-use alacritty_terminal::grid::Dimensions;
+use alacritty_terminal::grid::{Dimensions, Scroll};
 use alacritty_terminal::term::Config as TermConfig;
-use alacritty_terminal::vte::ansi;
+use alacritty_terminal::term::cell::Flags as CellFlags;
+use alacritty_terminal::vte::ansi::{self, Color as AnsiColor, NamedColor};
 use bytes::Bytes;
 use crossbeam_channel::{Receiver, bounded};
 use egui::{
-    Color32, Event, FontFamily, FontId, ImeEvent, Key, Modifiers, Pos2, Rect, Sense, Stroke, Ui,
-    Vec2, output::IMEOutput,
+    Color32, Context, CornerRadius, Event, FontFamily, FontId, ImeEvent, Key, Modifiers, Pos2,
+    Rect, RichText, Sense, Stroke, TextFormat, Ui, Vec2, output::IMEOutput, text::LayoutJob,
 };
 use serialtool_ui::{Palette52, TERMINAL_FONT_FAMILY};
 
@@ -54,7 +56,7 @@ pub struct ImeLogEntry {
     pub detail: String,
 }
 
-/// Interactive ConPTY + `alacritty_terminal` + `egui 0.38` IME widget for Spike testing.
+/// Interactive ConPTY + `alacritty_terminal` + `egui 0.38` IME widget.
 pub struct SpikeTerminalWidget {
     term: alacritty_terminal::Term<DummyListener>,
     parser: ansi::Processor,
@@ -65,6 +67,7 @@ pub struct SpikeTerminalWidget {
     inbox_bytes: usize,
     pub dropped_display_bytes: u64,
     pub total_rx_bytes: u64,
+    auto_started_once: bool,
 
     // IME state (frozen anchor during active preedit)
     pub preedit_text: String,
@@ -118,6 +121,7 @@ impl SpikeTerminalWidget {
             inbox_bytes: 0,
             dropped_display_bytes: 0,
             total_rx_bytes: 0,
+            auto_started_once: false,
             preedit_text: String::new(),
             preedit_active_range: None,
             frozen_ime_rect: None,
@@ -134,22 +138,58 @@ impl SpikeTerminalWidget {
         }
     }
 
-    pub fn start_shell(&mut self) {
+    /// Auto-start PowerShell the first time the user opens the Terminal tab.
+    pub fn ensure_started(&mut self, ctx: &Context) {
+        if !self.auto_started_once {
+            self.auto_started_once = true;
+            self.start_shell(ctx);
+        }
+    }
+
+    #[must_use]
+    pub fn is_shell_running(&self) -> bool {
+        #[cfg(windows)]
+        {
+            self.pty.as_ref().is_some_and(ConPtySession::is_open)
+        }
+        #[cfg(not(windows))]
+        {
+            false
+        }
+    }
+
+    pub fn start_shell(&mut self, ctx: &Context) {
         #[cfg(windows)]
         {
             self.stop_shell();
+            // Clear screen buffer for a fresh session
+            self.parser.advance(&mut self.term, b"\x1b[2J\x1b[H");
             let (tx, rx) = bounded::<ConPtyEvent>(4096);
-            match ConPtySession::spawn(self.shell_command.clone(), self.cols, self.rows, None, tx) {
+            let wake_ctx = ctx.clone();
+            let wakeup: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+                wake_ctx.request_repaint();
+            });
+            match ConPtySession::spawn_with_wakeup(
+                self.shell_command.clone(),
+                self.cols,
+                self.rows,
+                None,
+                tx,
+                Some(wakeup),
+            ) {
                 Ok(session) => {
                     self.shell_status = format!("运行中 (PID {})", session.pid);
                     self.pty = Some(session);
                     self.pty_rx = Some(rx);
+                    ctx.request_repaint();
                 }
                 Err(err) => {
                     self.shell_status = format!("启动失败: {err}");
                 }
             }
         }
+        #[cfg(not(windows))]
+        let _ = ctx;
     }
 
     pub fn stop_shell(&mut self) {
@@ -188,8 +228,9 @@ impl SpikeTerminalWidget {
     }
 
     /// Drain ConPTY channel into bounded inbox and pump at most 64 KiB into `alacritty_terminal`.
-    /// Returns `true` if more buffered data remains (caller should request repaint).
+    /// Returns `true` if data was processed or more remains (caller should request repaint).
     pub fn pump_frame(&mut self) -> bool {
+        let mut got_any = false;
         #[cfg(windows)]
         {
             let mut pending_chunks = Vec::new();
@@ -202,6 +243,9 @@ impl SpikeTerminalWidget {
                     }
                 }
             }
+            if !pending_chunks.is_empty() {
+                got_any = true;
+            }
             for bytes in pending_chunks {
                 self.enqueue_display_bytes(bytes);
             }
@@ -209,6 +253,7 @@ impl SpikeTerminalWidget {
                 self.shell_status = reason;
                 self.pty = None;
                 self.pty_rx = None;
+                got_any = true;
             }
         }
 
@@ -220,8 +265,9 @@ impl SpikeTerminalWidget {
             self.inbox_bytes = self.inbox_bytes.saturating_sub(chunk.len());
             consumed += chunk.len();
             self.parser.advance(&mut self.term, &chunk);
+            got_any = true;
         }
-        !self.inbox.is_empty()
+        got_any || !self.inbox.is_empty()
     }
 
     pub fn write_to_pty(&mut self, bytes: &[u8]) {
@@ -244,31 +290,62 @@ impl SpikeTerminalWidget {
     }
 
     pub fn ui(&mut self, ui: &mut Ui, palette: &Palette52) {
-        ui.horizontal(|ui| {
-            ui.label(format!("Shell: {}", self.shell_status));
-            if ui.button("启动/重启 PowerShell").clicked() {
-                self.start_shell();
-            }
-            if ui.button("停止 Shell").clicked() {
-                self.stop_shell();
-            }
-            ui.separator();
-            ui.checkbox(&mut self.use_fallback_input_bar, "启用底部 IME 兜底输入条");
-            ui.label(format!(
-                "字号 {:.1}pt | 网格 {}×{} | RX {} B | 显示丢弃 {} B",
-                self.font_size, self.cols, self.rows, self.total_rx_bytes, self.dropped_display_bytes
-            ));
+        let ctx = ui.ctx().clone();
+        self.ensure_started(&ctx);
+
+        // Toolbar card
+        palette.card_frame().show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                let running = self.is_shell_running();
+                let dot_color = if running {
+                    palette.color32(42) // Ok
+                } else {
+                    palette.color32(22) // Muted
+                };
+                ui.label(RichText::new("●").color(dot_color));
+                ui.label(RichText::new(format!("本地终端: {}", self.shell_status)).strong());
+                if ui.button("重启 PowerShell").clicked() {
+                    self.start_shell(&ctx);
+                }
+                if running && ui.button("停止").clicked() {
+                    self.stop_shell();
+                }
+                if ui.button("清屏").clicked() {
+                    self.parser.advance(&mut self.term, b"\x1b[2J\x1b[H");
+                }
+                ui.separator();
+                ui.checkbox(&mut self.use_fallback_input_bar, "底部 IME 兜底输入条");
+                ui.separator();
+                ui.label(
+                    RichText::new(format!(
+                        "{:.0}pt · {}×{} · RX {} B · 丢弃 {} B",
+                        self.font_size,
+                        self.cols,
+                        self.rows,
+                        self.total_rx_bytes,
+                        self.dropped_display_bytes
+                    ))
+                    .color(palette.color32(22)),
+                );
+            });
         });
+
+        ui.add_space(6.0);
 
         let font_id = FontId::new(self.font_size, FontFamily::Name(TERMINAL_FONT_FAMILY.into()));
         let ppp = ui.ctx().pixels_per_point();
-        let raw_cell_w = ui.fonts_mut(|f| f.glyph_width(&font_id, 'W')).max(6.0);
-        let raw_cell_h = ui.fonts_mut(|f| f.row_height(&font_id)).max(12.0);
+        let raw_cell_w = ui.fonts_mut(|f| f.glyph_width(&font_id, 'W')).max(7.0);
+        let raw_cell_h = ui.fonts_mut(|f| f.row_height(&font_id)).max(15.0);
         let cell_w = (raw_cell_w * ppp).round() / ppp;
         let cell_h = (raw_cell_h * ppp).round() / ppp;
 
+        let bottom_reserve = if self.use_fallback_input_bar {
+            86.0
+        } else {
+            46.0
+        };
         let avail = ui.available_size();
-        let canvas_h = (avail.y - if self.use_fallback_input_bar { 120.0 } else { 88.0 }).max(180.0);
+        let canvas_h = (avail.y - bottom_reserve).max(200.0);
         let (rect, response) = ui.allocate_exact_size(
             Vec2::new(avail.x.max(240.0), canvas_h),
             Sense::click_and_drag(),
@@ -277,8 +354,8 @@ impl SpikeTerminalWidget {
             response.request_focus();
         }
 
-        // Resize terminal grid if viewport size changed
-        let pad = 6.0;
+        // Resize terminal grid when viewport changes
+        let pad = 8.0;
         let new_cols = (((rect.width() - pad * 2.0) / cell_w).floor() as u16).clamp(20, 300);
         let new_rows = (((rect.height() - pad * 2.0) / cell_h).floor() as u16).clamp(4, 120);
         if new_cols != self.cols || new_rows != self.rows {
@@ -294,71 +371,160 @@ impl SpikeTerminalWidget {
             }
         }
 
-        // Ctrl+Wheel zoom (quantized to 0.5pt to protect glyph atlas)
+        // Ctrl+Wheel zoom or normal scrollback wheel
         if response.hovered() {
             let (ctrl, scroll_y) = ui.input(|i| (i.modifiers.ctrl, i.smooth_scroll_delta.y));
             if ctrl && scroll_y.abs() > 0.1 {
                 let step = if scroll_y > 0.0 { 1.0 } else { -1.0 };
                 self.font_size = (self.font_size + step).clamp(9.0, 28.0);
-            }
-        }
-
-        // Paint terminal background and visible rows
-        let term_bg = palette.color32(47); // TermContentBg
-        let term_fg = palette.color32(48); // TermText
-        let cursor_col = palette.color32(50); // TermCursorHex
-
-        let painter = ui.painter_at(rect);
-        painter.rect_filled(rect, 4.0, term_bg);
-
-        let content = self.term.renderable_content();
-        let cursor_point = content.cursor.point;
-        let mut lines_text: Vec<String> = vec![String::new(); self.rows as usize];
-
-        for indexed in content.display_iter {
-            let line_idx = indexed.point.line.0;
-            if line_idx >= 0 && (line_idx as usize) < lines_text.len() {
-                let c = indexed.cell.c;
-                if !indexed
-                    .cell
-                    .flags
-                    .contains(alacritty_terminal::term::cell::Flags::WIDE_CHAR_SPACER)
-                {
-                    lines_text[line_idx as usize].push(c);
+            } else if !ctrl && scroll_y.abs() > 1.0 {
+                let delta_lines = (scroll_y / 16.0).round() as i32;
+                if delta_lines != 0 {
+                    self.term.scroll_display(Scroll::Delta(delta_lines));
                 }
             }
         }
 
-        for (row_idx, line) in lines_text.iter().enumerate() {
-            let trimmed = line.trim_end();
-            if !trimmed.is_empty() {
-                let y = rect.top() + pad + row_idx as f32 * cell_h;
-                painter.text(
-                    Pos2::new(rect.left() + pad, y),
-                    egui::Align2::LEFT_TOP,
-                    trimmed,
-                    font_id.clone(),
-                    term_fg,
-                );
+        // Paint terminal background, focus border, ANSI-colored rows, and cursor
+        let term_bg = palette.color32(47); // TermContentBg
+        let term_fg = palette.color32(48); // TermText
+        let cursor_col = palette.color32(50); // TermCursorHex
+        let border_col = if response.has_focus() {
+            palette.color32(23) // Accent focus ring
+        } else {
+            palette.color32(12) // Border
+        };
+
+        let painter = ui.painter_at(rect);
+        painter.rect_filled(rect, CornerRadius::same(8), term_bg);
+        painter.rect_stroke(
+            rect,
+            CornerRadius::same(8),
+            Stroke::new(if response.has_focus() { 1.5 } else { 1.0 }, border_col),
+            egui::StrokeKind::Inside,
+        );
+
+        let content = self.term.renderable_content();
+        let display_offset = content.display_offset as i32;
+        let cursor_point = content.cursor.point;
+
+        // Collect rows with per-cell foreground/background colors
+        let row_count = self.rows as usize;
+        let mut row_jobs: Vec<LayoutJob> = (0..row_count).map(|_| LayoutJob::default()).collect();
+        let mut row_has_text = vec![false; row_count];
+
+        // Buffer per-row runs to minimize LayoutJob sections
+        let mut cur_row_idx: Option<usize> = None;
+        let mut run_text = String::new();
+        let mut run_fg = term_fg;
+        let mut run_bg = Color32::TRANSPARENT;
+
+        let flush_run = |row_idx: usize,
+                         text: &mut String,
+                         fg: Color32,
+                         bg: Color32,
+                         jobs: &mut [LayoutJob],
+                         has_text: &mut [bool],
+                         fid: &FontId| {
+            if !text.is_empty() && row_idx < jobs.len() {
+                if !text.trim().is_empty() || bg != Color32::TRANSPARENT {
+                    has_text[row_idx] = true;
+                }
+                let fmt = TextFormat {
+                    font_id: fid.clone(),
+                    color: fg,
+                    background: bg,
+                    ..Default::default()
+                };
+                jobs[row_idx].append(text, 0.0, fmt);
+                text.clear();
             }
+        };
+
+        for indexed in content.display_iter {
+            let visual_row = indexed.point.line.0 + display_offset;
+            if visual_row < 0 || (visual_row as usize) >= row_count {
+                continue;
+            }
+            let r = visual_row as usize;
+            if indexed.cell.flags.contains(CellFlags::WIDE_CHAR_SPACER) {
+                continue;
+            }
+
+            let inverse = indexed.cell.flags.contains(CellFlags::INVERSE);
+            let mut fg = resolve_ansi_color(indexed.cell.fg, term_fg, term_bg, true);
+            let mut bg = resolve_ansi_color(indexed.cell.bg, term_fg, term_bg, false);
+            if inverse {
+                std::mem::swap(&mut fg, &mut bg);
+            }
+            let bg_paint = if bg == term_bg { Color32::TRANSPARENT } else { bg };
+
+            if cur_row_idx != Some(r) || fg != run_fg || bg_paint != run_bg {
+                if let Some(prev_r) = cur_row_idx {
+                    flush_run(
+                        prev_r,
+                        &mut run_text,
+                        run_fg,
+                        run_bg,
+                        &mut row_jobs,
+                        &mut row_has_text,
+                        &font_id,
+                    );
+                }
+                cur_row_idx = Some(r);
+                run_fg = fg;
+                run_bg = bg_paint;
+            }
+            run_text.push(indexed.cell.c);
+        }
+        if let Some(prev_r) = cur_row_idx {
+            flush_run(
+                prev_r,
+                &mut run_text,
+                run_fg,
+                run_bg,
+                &mut row_jobs,
+                &mut row_has_text,
+                &font_id,
+            );
         }
 
-        // Cursor rect (for both painting and IME candidate anchor)
-        let cur_row = cursor_point.line.0.max(0) as f32;
+        for (r, job) in row_jobs.into_iter().enumerate() {
+            if !row_has_text[r] {
+                continue;
+            }
+            let y = rect.top() + pad + r as f32 * cell_h;
+            let galley = painter.layout_job(job);
+            painter.galley(Pos2::new(rect.left() + pad, y), galley, term_fg);
+        }
+
+        // Cursor rect (for painting and IME candidate anchor)
+        let cur_row = (cursor_point.line.0 + display_offset).max(0) as f32;
         let cur_col = cursor_point.column.0 as f32;
         let cursor_rect = Rect::from_min_size(
-            Pos2::new(rect.left() + pad + cur_col * cell_w, rect.top() + pad + cur_row * cell_h),
+            Pos2::new(
+                rect.left() + pad + cur_col * cell_w,
+                rect.top() + pad + cur_row * cell_h,
+            ),
             Vec2::new(cell_w, cell_h),
         );
-        painter.rect_filled(
-            Rect::from_min_size(cursor_rect.min, Vec2::new(2.0, cell_h)),
-            0.0,
-            cursor_col,
-        );
+        if response.has_focus() {
+            painter.rect_filled(
+                Rect::from_min_size(cursor_rect.min, Vec2::new(2.5, cell_h)),
+                0.0,
+                cursor_col,
+            );
+        } else {
+            painter.rect_stroke(
+                cursor_rect,
+                0.0,
+                Stroke::new(1.0, cursor_col),
+                egui::StrokeKind::Inside,
+            );
+        }
 
         // Handle keyboard & egui 0.38 ImeEvent when focused (and not using fallback bar)
         if response.has_focus() && !self.use_fallback_input_bar {
-            // Freeze IME anchor while preedit is non-empty so rapid TUI redraws never bounce the candidate box!
             let ime_anchor = if !self.preedit_text.is_empty() {
                 *self.frozen_ime_rect.get_or_insert(cursor_rect)
             } else {
@@ -386,7 +552,7 @@ impl SpikeTerminalWidget {
                                 self.preedit_text.clear();
                                 self.preedit_active_range = None;
                                 self.frozen_ime_rect = None;
-                                self.log_ime("Preedit(empty/cleared)");
+                                self.log_ime("Preedit(清空)");
                             } else {
                                 if self.frozen_ime_rect.is_none() {
                                     self.frozen_ime_rect = Some(cursor_rect);
@@ -394,7 +560,7 @@ impl SpikeTerminalWidget {
                                 self.preedit_text = text.clone();
                                 self.preedit_active_range = active_range_chars.clone();
                                 self.log_ime(format!(
-                                    "Preedit(text={text:?}, range={active_range_chars:?})"
+                                    "Preedit({text:?}, range={active_range_chars:?})"
                                 ));
                             }
                         }
@@ -414,7 +580,6 @@ impl SpikeTerminalWidget {
                             self.log_ime(format!(
                                 "DeleteSurrounding(before={before_chars}, after={after_chars})"
                             ));
-                            // Only handle within local preedit if active; never send destructive burst blindly
                             for _ in 0..before_chars {
                                 self.preedit_text.pop();
                             }
@@ -450,11 +615,11 @@ impl SpikeTerminalWidget {
                     anchor.min,
                     Vec2::new(galley.size().x + 8.0, cell_h + 2.0),
                 );
-                painter.rect_filled(box_rect, 2.0, Color32::from_rgb(35, 85, 165));
+                painter.rect_filled(box_rect, 3.0, palette.color32(23)); // Accent
                 painter.galley(
                     Pos2::new(box_rect.left() + 4.0, box_rect.top() + 1.0),
                     galley,
-                    Color32::WHITE,
+                    palette.color32(24), // AccentFg
                 );
                 painter.line_segment(
                     [
@@ -465,7 +630,6 @@ impl SpikeTerminalWidget {
                 );
             }
         } else if !self.preedit_text.is_empty() {
-            // Lost focus: clear stale preedit cleanly
             self.preedit_text.clear();
             self.preedit_active_range = None;
             self.frozen_ime_rect = None;
@@ -473,27 +637,109 @@ impl SpikeTerminalWidget {
 
         // Optional fallback floating IME input bar
         if self.use_fallback_input_bar {
+            ui.add_space(4.0);
             ui.horizontal(|ui| {
                 ui.label("兜底中文输入:");
-                let edit = ui.text_edit_singleline(&mut self.fallback_input_buf);
-                let submit = ui.button("发送至终端").clicked()
+                let edit = ui.add(
+                    egui::TextEdit::singleline(&mut self.fallback_input_buf)
+                        .desired_width((ui.available_width() - 110.0).max(160.0))
+                        .hint_text("输入中文或命令后按回车发送至终端"),
+                );
+                let submit = ui.button("发送").clicked()
                     || (edit.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)));
                 if submit && !self.fallback_input_buf.is_empty() {
                     let s = std::mem::take(&mut self.fallback_input_buf);
                     self.write_to_pty(s.as_bytes());
                     self.write_to_pty(b"\r");
+                    edit.request_focus();
                 }
             });
         }
 
-        // Recent IME diagnostic log strip
-        ui.separator();
+        // Legible IME diagnostic bar
+        ui.add_space(4.0);
         ui.horizontal_wrapped(|ui| {
-            ui.small("IME 事件日志:");
-            for entry in self.ime_log.iter().rev().take(4) {
-                ui.small(format!("[{}ms] {}", entry.elapsed_ms, entry.detail));
+            let focus_hint = if response.has_focus() {
+                "终端已聚焦（可直接打字 / 切中文输入法）"
+            } else {
+                "点击上方黑色终端区域获取焦点后即可输入"
+            };
+            ui.label(RichText::new(focus_hint).color(palette.color32(22)));
+            if !self.ime_log.is_empty() {
+                ui.separator();
+                ui.label(RichText::new("最近 IME:").color(palette.color32(22)));
+                for entry in self.ime_log.iter().rev().take(3) {
+                    ui.monospace(format!("[{}ms] {}", entry.elapsed_ms, entry.detail));
+                }
             }
         });
+    }
+}
+
+/// Resolve ANSI 16/256/RGB color, preserving v1.8.5's rule that default foreground & ANSI white
+/// follow `TermText` while semantic colors (red/green/yellow/blue/magenta/cyan) stay vivid.
+fn resolve_ansi_color(color: AnsiColor, term_fg: Color32, term_bg: Color32, is_fg: bool) -> Color32 {
+    match color {
+        AnsiColor::Spec(rgb) => Color32::from_rgb(rgb.r, rgb.g, rgb.b),
+        AnsiColor::Named(named) => match named {
+            NamedColor::Foreground | NamedColor::BrightForeground | NamedColor::DimForeground => {
+                term_fg
+            }
+            NamedColor::Background => term_bg,
+            NamedColor::White | NamedColor::BrightWhite | NamedColor::DimWhite if is_fg => term_fg,
+            NamedColor::White => Color32::from_rgb(0xD6, 0xD9, 0xE0),
+            NamedColor::BrightWhite => Color32::from_rgb(0xFF, 0xFF, 0xFF),
+            NamedColor::DimWhite => Color32::from_rgb(0xA0, 0xA4, 0xAC),
+            NamedColor::Black => Color32::from_rgb(0x1E, 0x1E, 0x22),
+            NamedColor::BrightBlack | NamedColor::DimBlack => Color32::from_rgb(0x6E, 0x72, 0x7A),
+            NamedColor::Red | NamedColor::DimRed => Color32::from_rgb(0xE0, 0x56, 0x56),
+            NamedColor::BrightRed => Color32::from_rgb(0xFF, 0x6B, 0x6B),
+            NamedColor::Green | NamedColor::DimGreen => Color32::from_rgb(0x4E, 0xC9, 0x7A),
+            NamedColor::BrightGreen => Color32::from_rgb(0x6C, 0xE8, 0x96),
+            NamedColor::Yellow | NamedColor::DimYellow => Color32::from_rgb(0xE5, 0xB5, 0x3A),
+            NamedColor::BrightYellow => Color32::from_rgb(0xFF, 0xD1, 0x5C),
+            NamedColor::Blue | NamedColor::DimBlue => Color32::from_rgb(0x4B, 0x9A, 0xF5),
+            NamedColor::BrightBlue => Color32::from_rgb(0x73, 0xB8, 0xFF),
+            NamedColor::Magenta | NamedColor::DimMagenta => Color32::from_rgb(0xC6, 0x78, 0xDD),
+            NamedColor::BrightMagenta => Color32::from_rgb(0xDF, 0x9B, 0xF5),
+            NamedColor::Cyan | NamedColor::DimCyan => Color32::from_rgb(0x46, 0xC2, 0xCB),
+            NamedColor::BrightCyan => Color32::from_rgb(0x70, 0xE2, 0xEB),
+            NamedColor::Cursor => term_fg,
+        },
+        AnsiColor::Indexed(idx) => xterm_256_color(idx),
+    }
+}
+
+fn xterm_256_color(idx: u8) -> Color32 {
+    match idx {
+        0 => Color32::from_rgb(0x1E, 0x1E, 0x22),
+        1 => Color32::from_rgb(0xE0, 0x56, 0x56),
+        2 => Color32::from_rgb(0x4E, 0xC9, 0x7A),
+        3 => Color32::from_rgb(0xE5, 0xB5, 0x3A),
+        4 => Color32::from_rgb(0x4B, 0x9A, 0xF5),
+        5 => Color32::from_rgb(0xC6, 0x78, 0xDD),
+        6 => Color32::from_rgb(0x46, 0xC2, 0xCB),
+        7 => Color32::from_rgb(0xD6, 0xD9, 0xE0),
+        8 => Color32::from_rgb(0x6E, 0x72, 0x7A),
+        9 => Color32::from_rgb(0xFF, 0x6B, 0x6B),
+        10 => Color32::from_rgb(0x6C, 0xE8, 0x96),
+        11 => Color32::from_rgb(0xFF, 0xD1, 0x5C),
+        12 => Color32::from_rgb(0x73, 0xB8, 0xFF),
+        13 => Color32::from_rgb(0xDF, 0x9B, 0xF5),
+        14 => Color32::from_rgb(0x70, 0xE2, 0xEB),
+        15 => Color32::from_rgb(0xFF, 0xFF, 0xFF),
+        16..=231 => {
+            let n = idx - 16;
+            let r = n / 36;
+            let g = (n % 36) / 6;
+            let b = n % 6;
+            let cv = |v: u8| if v == 0 { 0 } else { 55 + v * 40 };
+            Color32::from_rgb(cv(r), cv(g), cv(b))
+        }
+        232..=255 => {
+            let gray = 8 + (idx - 232) * 10;
+            Color32::from_rgb(gray, gray, gray)
+        }
     }
 }
 

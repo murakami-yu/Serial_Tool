@@ -334,6 +334,24 @@ impl BackgroundSession {
         ui_notice_tx: Sender<SessionFrameNotice>,
         rx_timeout_ms: u32,
     ) -> Self {
+        Self::spawn_with_wakeup(
+            initial_key,
+            initial_backend,
+            backend_rx,
+            ui_notice_tx,
+            rx_timeout_ms,
+            None,
+        )
+    }
+
+    pub fn spawn_with_wakeup(
+        initial_key: SessionKey,
+        initial_backend: Arc<dyn BusBackend>,
+        backend_rx: Receiver<SessionEvent>,
+        ui_notice_tx: Sender<SessionFrameNotice>,
+        rx_timeout_ms: u32,
+        on_wakeup: Option<Arc<dyn Fn() + Send + Sync>>,
+    ) -> Self {
         let (cmd_tx, cmd_rx) = bounded::<SessionCommand>(256);
         let metrics = Arc::new(Mutex::new(SessionMetrics::default()));
         let running = Arc::new(AtomicBool::new(true));
@@ -353,6 +371,7 @@ impl BackgroundSession {
                     m_clone,
                     r_clone,
                     rx_timeout_ms,
+                    on_wakeup,
                 );
             })
             .expect("spawn background session thread");
@@ -407,7 +426,13 @@ fn run_session_loop(
     metrics: Arc<Mutex<SessionMetrics>>,
     running: Arc<AtomicBool>,
     rx_timeout_ms: u32,
+    on_wakeup: Option<Arc<dyn Fn() + Send + Sync>>,
 ) {
+    let wake = || {
+        if let Some(ref cb) = on_wakeup {
+            cb();
+        }
+    };
     let epoch = Instant::now();
     let mut assembler = RxTimeoutAssembler::new(rx_timeout_ms, 65_536);
     let mut rules: Vec<AutoReplyRule> = Vec::new();
@@ -544,6 +569,7 @@ fn run_session_loop(
                                 &ui_notice_tx,
                                 &metrics,
                             );
+                            wake();
                         }
                     }
                     BackendEvent::WriteCompleted { bytes, .. } => {
@@ -551,6 +577,7 @@ fn run_session_loop(
                             m.write_completions += 1;
                             m.tx_bytes += bytes as u64;
                         }
+                        wake();
                     }
                     BackendEvent::WriteFailed {
                         written, reason, ..
@@ -560,6 +587,7 @@ fn run_session_loop(
                             m.tx_bytes += written as u64;
                             m.last_error = Some(reason);
                         }
+                        wake();
                     }
                     BackendEvent::Disconnected { reason } => {
                         assembler.reset();
@@ -567,11 +595,13 @@ fn run_session_loop(
                         if let Ok(mut m) = metrics.lock() {
                             m.last_error = Some(reason);
                         }
+                        wake();
                     }
                     BackendEvent::Warning(w) => {
                         if let Ok(mut m) = metrics.lock() {
                             m.last_error = Some(w);
                         }
+                        wake();
                     }
                 }
             }
@@ -592,6 +622,7 @@ fn run_session_loop(
                 &ui_notice_tx,
                 &metrics,
             );
+            wake();
         }
 
         // 4. Fire due delayed auto-replies ONLY if their generation still matches `current_key`

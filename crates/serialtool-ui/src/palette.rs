@@ -4,7 +4,12 @@
 //! Stores non-premultiplied ARGB (`u8` channels) so RGB survives transparent alpha roundtrips
 //! (`#00RRGGBB` stays lossless on save/reload!).
 
-use egui::{Color32, Context, Stroke, Visuals};
+use std::collections::BTreeMap;
+
+use egui::{
+    Color32, Context, CornerRadius, FontFamily, FontId, Frame, Margin, Shadow, Stroke, Style,
+    TextStyle, Visuals, vec2,
+};
 use serialtool_core::UiSettingsFile;
 
 /// Non-premultiplied ARGB color matching WPF `#RRGGBB` / `#AARRGGBB` exact serialization.
@@ -231,6 +236,26 @@ impl Palette52 {
         self.colors[index].to_color32()
     }
 
+    /// Rounded iOS-style primary card container (`Panel` fill + 1px `Border` + 10pt radius).
+    #[must_use]
+    pub fn card_frame(&self) -> Frame {
+        Frame::new()
+            .fill(self.color32(7)) // Panel
+            .stroke(Stroke::new(1.0, self.color32(12))) // Border
+            .corner_radius(CornerRadius::same(10))
+            .inner_margin(Margin::same(12))
+    }
+
+    /// Rounded secondary card container (`SubCard` fill + 1px `Border` + 8pt radius).
+    #[must_use]
+    pub fn subcard_frame(&self) -> Frame {
+        Frame::new()
+            .fill(self.color32(8)) // SubCard
+            .stroke(Stroke::new(1.0, self.color32(12))) // Border
+            .corner_radius(CornerRadius::same(8))
+            .inner_margin(Margin::same(8))
+    }
+
     pub fn apply_to_ctx(&self, ctx: &Context) {
         let is_dark = self.colors[0].is_dark_luma();
         let mut v = if is_dark {
@@ -269,9 +294,58 @@ impl Palette52 {
         v.widgets.active.bg_fill = self.color32(23); // Accent
         v.widgets.active.weak_bg_fill = self.color32(23);
         v.widgets.active.bg_stroke = Stroke::new(1.0, self.color32(23));
-        v.widgets.active.fg_stroke = Stroke::new(1.0, self.color32(24)); // AccentFg
+        // NOTE: In egui, `Visuals::strong_text_color()` reads `widgets.active.fg_stroke.color`!
+        // Keep it set to primary `Text` so `.strong()` headings stay crisp on Light & Dark cards
+        // (primary accent buttons explicitly set `AccentFg` text color).
+        v.widgets.active.fg_stroke = Stroke::new(1.5, self.color32(21)); // Text
 
-        ctx.set_visuals(v);
+        let btn_radius = CornerRadius::same(7);
+        v.text_edit_bg_color = Some(self.color32(9)); // InputBg
+        v.window_corner_radius = CornerRadius::same(10);
+        v.menu_corner_radius = CornerRadius::same(8);
+        let shadow_alpha = if is_dark { 96 } else { 28 };
+        v.popup_shadow = Shadow {
+            offset: [0, 4],
+            blur: 12,
+            spread: 0,
+            color: Color32::from_black_alpha(shadow_alpha),
+        };
+        v.widgets.noninteractive.weak_bg_fill = self.color32(8); // SubCard
+        v.widgets.noninteractive.corner_radius = CornerRadius::same(10);
+        v.widgets.inactive.corner_radius = btn_radius;
+        v.widgets.hovered.corner_radius = btn_radius;
+        v.widgets.active.corner_radius = btn_radius;
+        v.widgets.open.bg_fill = self.color32(10); // SelBg
+        v.widgets.open.weak_bg_fill = self.color32(27);
+        v.widgets.open.bg_stroke = Stroke::new(1.0, self.color32(23));
+        v.widgets.open.fg_stroke = Stroke::new(1.0, self.color32(21));
+        v.widgets.open.corner_radius = btn_radius;
+
+        let mut style = Style {
+            visuals: v,
+            ..(*ctx.global_style()).clone()
+        };
+        let text_styles: BTreeMap<TextStyle, FontId> = [
+            (TextStyle::Heading, FontId::new(16.0, FontFamily::Proportional)),
+            (TextStyle::Body, FontId::new(13.0, FontFamily::Proportional)),
+            (TextStyle::Button, FontId::new(12.5, FontFamily::Proportional)),
+            (TextStyle::Monospace, FontId::new(13.0, FontFamily::Monospace)),
+            (TextStyle::Small, FontId::new(11.5, FontFamily::Proportional)),
+        ]
+        .into();
+        style.text_styles = text_styles;
+        style.spacing.item_spacing = vec2(8.0, 6.0);
+        style.spacing.button_padding = vec2(10.0, 5.0);
+        style.spacing.interact_size.y = 28.0;
+        style.spacing.window_margin = Margin::same(10);
+
+        let target_theme = if is_dark {
+            egui::Theme::Dark
+        } else {
+            egui::Theme::Light
+        };
+        ctx.set_style_of(target_theme, style);
+        ctx.set_theme(target_theme);
     }
 
     /// Load from `UiSettingsFile` following Section 5.5 precedence (preset base -> explicit overrides -> legacy TxColor/RxColor).

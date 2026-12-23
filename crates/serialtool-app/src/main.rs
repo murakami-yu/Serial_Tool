@@ -54,7 +54,7 @@ fn main() {
     let native_options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title(format!("Serial Tool v{} Spike", env!("CARGO_PKG_VERSION")))
-            .with_inner_size([1240.0, 780.0])
+            .with_inner_size([1160.0, 700.0])
             .with_min_inner_size([860.0, 560.0])
             .with_decorations(false),
         #[cfg(all(feature = "wgpu-renderer", not(feature = "glow-renderer")))]

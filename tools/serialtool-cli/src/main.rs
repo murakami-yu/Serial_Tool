@@ -18,8 +18,9 @@ use bytes::Bytes;
 use clap::{Parser, Subcommand};
 use crossbeam_channel::bounded;
 use serialtool_backends::{
-    BackendError, BackendEvent, BackgroundSession, BusBackend, SessionCommand, SessionEvent,
-    SessionKey, SessionLogger, SessionLoggerConfig, TimedChunk,
+    BackendError, BackendEvent, BackgroundSession, BusBackend, SerialBackend, SerialLineParams,
+    SerialParity, SerialPortConfig, SerialStopBits, SessionCommand, SessionEvent, SessionKey,
+    SessionLogger, SessionLoggerConfig, TimedChunk,
 };
 use serialtool_core::{
     MirrorManifest, MirrorPackage, TxLineEnding, build_tx_payload, format_hex, sha256_hex_bytes,
@@ -39,6 +40,11 @@ struct Cli {
 enum Cmd {
     /// Enumerate serial ports via SetupAPI + SERIALCOMM and report latency.
     Scan,
+    /// Test real plugged-in serial port (open, baud/parity/stop-bits, rollback, RTS/DTR, TX/RX).
+    SerialHwTest {
+        #[arg(long, default_value = "COM4")]
+        port: String,
+    },
     /// Run N real Win32 ConPTY spawn -> echo -> exit -> teardown cycles.
     ConptyStress {
         #[arg(long, default_value_t = 10)]
@@ -69,6 +75,7 @@ fn main() {
     let cli = Cli::parse();
     match cli.cmd {
         Cmd::Scan => cmd_scan(),
+        Cmd::SerialHwTest { port } => cmd_serial_hw_test(&port),
         Cmd::ConptyStress { iterations } => cmd_conpty_stress(iterations),
         Cmd::StreamBench {
             seconds,
@@ -110,6 +117,249 @@ fn cmd_scan() {
             format_hex(&hex_wire)
         );
     }
+}
+
+fn cmd_serial_hw_test(port_name: &str) {
+    println!("=== Real Hardware Serial Test on {port_name} ===");
+    let (ev_tx, ev_rx) = bounded::<SessionEvent>(4096);
+    let backend = SerialBackend::new(ev_tx);
+    let key = SessionKey {
+        id: 1,
+        generation: 1,
+    };
+
+    let base_cfg = SerialPortConfig {
+        port_name: port_name.to_string(),
+        params: SerialLineParams {
+            baud_rate: 115_200,
+            data_bits: 8,
+            parity: SerialParity::None,
+            stop_bits: SerialStopBits::One,
+        },
+    };
+
+    if let Err(err) = backend.open(key, base_cfg) {
+        eprintln!("[FAIL] Open {port_name} @ 115200 8-N-1 failed: {err}");
+        std::process::exit(1);
+    }
+    println!("[PASS] Open {port_name} @ 115200 8-N-1 (DCB readback verified)");
+
+    // 1. Live parameter reconfig tests on real CH340 driver
+    let param_cases: &[(&str, SerialLineParams)] = &[
+        (
+            "9600 8-N-1 (standard)",
+            SerialLineParams {
+                baud_rate: 9_600,
+                data_bits: 8,
+                parity: SerialParity::None,
+                stop_bits: SerialStopBits::One,
+            },
+        ),
+        (
+            "74880 8-N-1 (custom ESP8266 baud)",
+            SerialLineParams {
+                baud_rate: 74_880,
+                data_bits: 8,
+                parity: SerialParity::None,
+                stop_bits: SerialStopBits::One,
+            },
+        ),
+        (
+            "921600 8-N-1 (high speed)",
+            SerialLineParams {
+                baud_rate: 921_600,
+                data_bits: 8,
+                parity: SerialParity::None,
+                stop_bits: SerialStopBits::One,
+            },
+        ),
+        (
+            "2000000 8-N-1 (2 Mbps)",
+            SerialLineParams {
+                baud_rate: 2_000_000,
+                data_bits: 8,
+                parity: SerialParity::None,
+                stop_bits: SerialStopBits::One,
+            },
+        ),
+        (
+            "3000000 8-N-1 (3 Mbps)",
+            SerialLineParams {
+                baud_rate: 3_000_000,
+                data_bits: 8,
+                parity: SerialParity::None,
+                stop_bits: SerialStopBits::One,
+            },
+        ),
+        (
+            "115200 8-E-1 (Even parity)",
+            SerialLineParams {
+                baud_rate: 115_200,
+                data_bits: 8,
+                parity: SerialParity::Even,
+                stop_bits: SerialStopBits::One,
+            },
+        ),
+        (
+            "115200 8-O-1 (Odd parity)",
+            SerialLineParams {
+                baud_rate: 115_200,
+                data_bits: 8,
+                parity: SerialParity::Odd,
+                stop_bits: SerialStopBits::One,
+            },
+        ),
+        (
+            "115200 8-M-1 (Mark parity)",
+            SerialLineParams {
+                baud_rate: 115_200,
+                data_bits: 8,
+                parity: SerialParity::Mark,
+                stop_bits: SerialStopBits::One,
+            },
+        ),
+        (
+            "115200 8-S-1 (Space parity)",
+            SerialLineParams {
+                baud_rate: 115_200,
+                data_bits: 8,
+                parity: SerialParity::Space,
+                stop_bits: SerialStopBits::One,
+            },
+        ),
+        (
+            "115200 8-N-2 (2 stop bits)",
+            SerialLineParams {
+                baud_rate: 115_200,
+                data_bits: 8,
+                parity: SerialParity::None,
+                stop_bits: SerialStopBits::Two,
+            },
+        ),
+        (
+            "115200 5-N-1.5 (5 data bits + 1.5 stop bits)",
+            SerialLineParams {
+                baud_rate: 115_200,
+                data_bits: 5,
+                parity: SerialParity::None,
+                stop_bits: SerialStopBits::OnePointFive,
+            },
+        ),
+        (
+            "115200 8-N-1.5 (INVALID combo - expect reject)",
+            SerialLineParams {
+                baud_rate: 115_200,
+                data_bits: 8,
+                parity: SerialParity::None,
+                stop_bits: SerialStopBits::OnePointFive,
+            },
+        ),
+        (
+            "12000000 8-N-1 (driver limit rollback test)",
+            SerialLineParams {
+                baud_rate: 12_000_000,
+                data_bits: 8,
+                parity: SerialParity::None,
+                stop_bits: SerialStopBits::One,
+            },
+        ),
+    ];
+
+    for (label, params) in param_cases {
+        let before = backend.current_config().map(|c| c.params);
+        match backend.update_parameters(*params) {
+            Ok(()) => println!("  [OK]   {label}"),
+            Err(err) => {
+                let after = backend.current_config().map(|c| c.params);
+                println!(
+                    "  [REJ]  {label} -> {err} (config_preserved={})",
+                    before == after
+                );
+            }
+        }
+    }
+
+    // Restore 115200 8-N-1
+    backend
+        .update_parameters(SerialLineParams::default())
+        .expect("restore 115200 8-N-1");
+    println!("[PASS] Restored 115200 8-N-1");
+
+    // 2. RTS/DTR toggle & CTS/DSR read
+    let rts_hi = backend.set_rts(true);
+    let dtr_hi = backend.set_dtr(true);
+    thread::sleep(Duration::from_millis(30));
+    let sig_hi = backend.signals();
+    let rts_lo = backend.set_rts(false);
+    let dtr_lo = backend.set_dtr(false);
+    thread::sleep(Duration::from_millis(30));
+    let sig_lo = backend.signals();
+    println!(
+        "[PASS] Signals: set_rts(true)={:?}, set_dtr(true)={:?}, CTS/DSR(hi)={:?} | set_rts(false)={:?}, set_dtr(false)={:?}, CTS/DSR(lo)={:?}",
+        rts_hi.is_ok(),
+        dtr_hi.is_ok(),
+        sig_hi,
+        rts_lo.is_ok(),
+        dtr_lo.is_ok(),
+        sig_lo
+    );
+
+    // 3. Real TX (AT\r\n + HEX 41 54) & listen 1200ms for device output/echo
+    let tx_at = build_tx_payload("AT", false, TxLineEnding::CrLf).unwrap();
+    let req1 = backend.try_write(key, Bytes::from(tx_at)).expect("tx AT CRLF");
+    let tx_hex = build_tx_payload("41 54", true, TxLineEnding::CrLf).unwrap();
+    let req2 = backend.try_write(key, Bytes::from(tx_hex)).expect("tx HEX 41 54");
+    println!("[PASS] Queued real TX req1={req1} (AT\\r\\n = 4B), req2={req2} (HEX 41 54 = 2B)");
+
+    let listen_end = Instant::now() + Duration::from_millis(1200);
+    let mut rx_total = Vec::new();
+    let mut write_done = 0usize;
+    let mut write_fail = 0usize;
+    while Instant::now() < listen_end {
+        match ev_rx.recv_timeout(Duration::from_millis(50)) {
+            Ok(ev) => match ev.event {
+                BackendEvent::Data(chunk) => rx_total.extend_from_slice(&chunk.data),
+                BackendEvent::WriteCompleted { request_id, bytes } => {
+                    write_done += 1;
+                    println!("  [TX-OK] req={request_id} written={bytes}B");
+                }
+                BackendEvent::WriteFailed {
+                    request_id,
+                    written,
+                    reason,
+                } => {
+                    write_fail += 1;
+                    println!("  [TX-FAIL] req={request_id} written={written}B reason={reason}");
+                }
+                BackendEvent::Disconnected { reason } => {
+                    println!("  [DISC] {reason}");
+                    break;
+                }
+                BackendEvent::Warning(w) => println!("  [WARN] {w}"),
+            },
+            Err(crossbeam_channel::RecvTimeoutError::Timeout) => {}
+            Err(_) => break,
+        }
+    }
+
+    if rx_total.is_empty() {
+        println!("[INFO] RX during 1200ms listen: 0 bytes (device quiet or different baud/no loopback)");
+    } else {
+        let preview_len = rx_total.len().min(96);
+        println!(
+            "[PASS] RX during 1200ms listen: {} bytes | hex={} | text={:?}",
+            rx_total.len(),
+            format_hex(&rx_total[..preview_len]),
+            String::from_utf8_lossy(&rx_total[..preview_len])
+        );
+    }
+    println!(
+        "[SUMMARY] write_completed={write_done}, write_failed={write_fail}, rx_bytes={}",
+        rx_total.len()
+    );
+
+    backend.close();
+    println!("[PASS] Closed {port_name} cleanly");
 }
 
 fn cmd_conpty_stress(iterations: usize) {

@@ -99,6 +99,18 @@ impl ConPtySession {
         working_dir: Option<&Path>,
         events: Sender<ConPtyEvent>,
     ) -> io::Result<Self> {
+        Self::spawn_with_wakeup(command_line, cols, rows, working_dir, events, None)
+    }
+
+    /// Spawn a new ConPTY child shell with an optional reactive UI wakeup callback.
+    pub fn spawn_with_wakeup(
+        command_line: impl Into<String>,
+        cols: u16,
+        rows: u16,
+        working_dir: Option<&Path>,
+        events: Sender<ConPtyEvent>,
+        on_wakeup: Option<Arc<dyn Fn() + Send + Sync>>,
+    ) -> io::Result<Self> {
         let command_line = command_line.into();
         if command_line.trim().is_empty() {
             return Err(io::Error::new(
@@ -260,6 +272,7 @@ impl ConPtySession {
         // Reader thread
         let reader_shared = Arc::clone(&shared);
         let reader_events = events.clone();
+        let reader_wakeup = on_wakeup.clone();
         let out_read_raw = out_read.0 as usize;
         let read_handle = thread::Builder::new()
             .name("ConPtyRead".into())
@@ -280,10 +293,16 @@ impl ConPtySession {
                     }
                     let chunk = Bytes::copy_from_slice(&buf[..n as usize]);
                     let _ = reader_events.try_send(ConPtyEvent::Data(chunk));
+                    if let Some(ref cb) = reader_wakeup {
+                        cb();
+                    }
                 }
 
                 if natural_eof {
                     reader_shared.notify_exit_once(&reader_events, "本地终端已退出");
+                    if let Some(ref cb) = reader_wakeup {
+                        cb();
+                    }
                 }
             })?;
 
@@ -291,6 +310,7 @@ impl ConPtySession {
         // until ClosePseudoConsole is called, so we must watch `hProcess` directly.
         let wait_shared = Arc::clone(&shared);
         let wait_events = events;
+        let wait_wakeup = on_wakeup;
         let proc_raw = pi.hProcess.0 as usize;
         let wait_handle = thread::Builder::new()
             .name("ConPtyExitWatch".into())
@@ -307,6 +327,9 @@ impl ConPtySession {
                         && !wait_shared.torn_down.load(Ordering::Acquire)
                     {
                         wait_shared.notify_exit_once(&wait_events, "本地终端已退出");
+                        if let Some(ref cb) = wait_wakeup {
+                            cb();
+                        }
                         spawn_teardown(Arc::clone(&wait_shared), false);
                     }
                 }

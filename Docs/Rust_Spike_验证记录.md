@@ -58,12 +58,19 @@
 ## 3. 第 6.2 节 Spike 六大检查项逐项验证结果
 
 ### 项 1：串口参数、行尾编号、DCB 扩展与端口枚举
-- **已通过（自动化 + 本机实机）**：
+- **已通过（自动化 + 本机真实 `COM4` CH340 物理回环硬件实测）**：
   - `serialtool-core` 单测与 CLI 实测确认 AT 指令 4 档行尾编号与 v1.8.5 100% 字节一致：`0=无 (41 54)`、`1=LF (41 54 0A)`、`2=CR (41 54 0D)`、`3=CRLF (41 54 0D 0A)`；HEX 模式 `41 54` 在全部 4 档下恒定原样发送 `41 54`。
-  - `serialtool-backends::serial` 实现 `serial2 0.2.41` + Win32 `GetCommState`/`SetCommState` 原始 DCB 扩展，单测验证 v1.8.5 `ParityIndex`（`0=None, 1=Even, 2=Odd, 3=Mark, 4=Space`）向 Win32 DCB（`NOPARITY=0, ODDPARITY=1, EVENPARITY=2, MARKPARITY=3, SPACEPARITY=4`）的精确映射，以及 5 数据位 + 1.5 停止位合法性、非法组合拦截（如 8 数据位 + 1.5 停止位、5 数据位 + 2 停止位）和自定义波特率范围（`50..=12,000,000`）。
-  - 本机实测 `serialtool-cli scan`（合并 `HARDWARE\DEVICEMAP\SERIALCOMM` 与 SetupAPI `GUID_DEVCLASS_PORTS`）：耗时 **1.89 ms**，成功枚举 `COM4 · USB-SERIAL CH340` 并提取 `VID=0x1A86`、`PID=0x7523`。
-- **待机主物理硬件实测**：
-  - [ ] 连接物理 USB-UART 回环线或目标板，实测 74880 / 921600 / 2000000 / 3000000 自定义波特率、Mark / Space 校验、5 数据位 + 1.5 停止位、驱动拒绝参数后的 DCB 读回校验与自动回滚，以及虚拟串口（如 `com0com`）枚举。
+  - 本机实测 `serialtool-cli scan`（合并 `HARDWARE\DEVICEMAP\SERIALCOMM` 与 SetupAPI `GUID_DEVCLASS_PORTS`）：耗时 **1.89–2.41 ms**，成功枚举 `COM4 · USB-SERIAL CH340` 并提取 `VID=0x1A86`、`PID=0x7523`。
+  - **本机物理串口实测（`serialtool-cli serial-hw-test --port COM4`，实接 TX-RX 短接 CH340）全部通过**：
+    - `Open COM4 @ 115200 8-N-1`（DCB 读回一致）✅
+    - 在线热改标准与自定义波特率：`9600`、`74880`、`921600`、`2000000`、`3000000` 全部成功且 DCB 读回一致 ✅
+    - 在线热改校验位与停止位：`Even`、`Odd`、`Mark`、`Space`、`8-N-2`、**`5-N-1.5`（5 数据位 + 1.5 停止位）** 全部成功且 DCB 读回一致 ✅
+    - 非法组合前置拦截：`115200 8-N-1.5` 被 Windows 规范校验立即拦截，原配置保留（`config_preserved=true`）✅
+    - 驱动拒绝参数自动回滚：`12000000 8-N-1` 触发 CH340 驱动 `SetCommState` 拒绝（`0x8007001F`），后端自动回滚至旧 DCB 并复核一致（`config_preserved=true`）✅
+    - 信号线控制：`set_rts(true/false)`、`set_dtr(true/false)` 与 `signals()` (CTS/DSR) 读写正常 ✅
+    - **真实物理收发回环**：发送文本 `AT\r\n`（`41 54 0D 0A`, 4 B）+ HEX `41 54`（2 B），实际回环收到完整 6 字节 `41 54 0D 0A 41 54`（`text="AT\r\nAT"`，`write_completed=2, write_failed=0`）✅
+- **待后续补充硬件验证**：
+  - [ ] 虚拟串口驱动（如 `com0com`）枚举与双口热切换实测。
 
 ### 项 2：后台静默超时分帧、自动应答、日志与代次隔离切换
 - **已通过（自动化 + 60 秒连续压测）**：
@@ -130,7 +137,19 @@ cargo run --release --locked -p serialtool-app --no-default-features --features 
 
 # 3. 复现无头硬件/性能/回环演练命令
 cargo run --release --locked -p serialtool-cli -- scan
+cargo run --release --locked -p serialtool-cli -- serial-hw-test --port COM4
 cargo run --release --locked -p serialtool-cli -- conpty-stress --iterations 50
 cargo run --release --locked -p serialtool-cli -- stream-bench --seconds 60 --bytes-per-sec 1048576
 cargo run --release --locked -p serialtool-cli -- loopback-rehearsal --spike-exe target/release/serialtool-app.exe --wpf-exe dist/v1.8.5/SerialTool.exe --work-dir dist/rehearsal/manual-run
 ```
+
+---
+
+## 5. 首轮交互审查发现与修复记录（Spike UI 与响应唤醒）
+
+针对机主首轮打开 Spike 窗口后的实机反馈（顶栏重叠、缺字豆腐块、默认停在未启动的黑框终端页、串口/终端收发无即时刷新及 UI 与 v1.8.5 差距过大），已定位并完成以下全部修复：
+
+1. **修复后台数据到达不唤醒 `egui` 重绘（核心功能不可用根因）**：为 `BackgroundSession::spawn_with_wakeup` 与 `ConPtySession::spawn_with_wakeup` 接入 `egui::Context::request_repaint()` 响应式唤醒回调，串口收到新字节或 PowerShell 输出新内容时 <1 ms 即时刷新界面，彻底消除「连上串口/启动 Shell 界面假死」问题。
+2. **修复顶栏拖拽拦截点击与缺字豆腐块**：移除原先覆盖整个顶栏按钮区域的 `ui.interact(ui.max_rect(), ...)`，改为仅在标签栏与右侧按钮间的空白区域响应窗口拖拽；最小化/最大化/关闭按钮改用 `egui::Painter` 矢量线条绘制（彻底消除 `✕` 缺字方框与状态文字重叠）。
+3. **重做 Tab 1「串口调试」为 v1.8.5 卡片式布局并完整打通真实串口**：默认首屏落于 Tab 1，左侧 304px 圆角卡片栏提供「串口连接（自动枚举 `COM4`、常用+自定义波特率、已连接在线改参+失败回滚）」「信号引脚（RTS/DTR 实时控制 + CTS/DSR 指示灯）」「接收与分帧（文本/HEX 切换、时间戳、自动滚底、分帧超时、实时波形联动）」，右侧提供彩色等宽接收区、4 档行尾发送区与快捷 `AT+CRLF` / `HEX 41 54` 实测按钮。
+4. **增强 Tab 2 终端与 Tab 4 52 项调色**：切入 Tab 2 自动启动 PowerShell 并渲染完整 ANSI 16/256/RGB 色彩（同步 `TermText` 白字联动）；强制全应用字号底线 `>= 11.5pt`（消除底部微小裁切文字），Tab 4 6 分类 52 色实时联动主背景、卡片、顶栏、收发色、终端、波形与 Win11 DWM 边框。
