@@ -19,3 +19,13 @@ Device_Log/
 # Cloudflare Wrangler & local build secrets (never commit!)
 .wrangler/
 *.Local.props
+
+# Rust 构建产物
+/target/
+**/*.rs.bk
+
+# 本地私有构建环境变量（对应原 *.Local.props，绝不入 Git）
+scripts/publish.local.ps1
+.env.local
+/LOG_TRACKER/
+/知识库/
