@@ -212,8 +212,13 @@ impl ConPtySession {
             si.lpAttributeList = attr_list;
 
             let mut cmd_w: Vec<u16> = command_line.encode_utf16().chain(Some(0)).collect();
-            let work_dir_w: Option<Vec<u16>> = working_dir
+            let default_profile = std::env::var_os("USERPROFILE")
+                .map(std::path::PathBuf::from)
+                .filter(|p| p.is_dir());
+            let effective_dir = working_dir
                 .filter(|p| p.is_dir())
+                .or(default_profile.as_deref());
+            let work_dir_w: Option<Vec<u16>> = effective_dir
                 .map(|p| p.as_os_str().to_string_lossy().encode_utf16().chain(Some(0)).collect());
 
             let mut pi: PROCESS_INFORMATION = zeroed();

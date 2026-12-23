@@ -44,18 +44,25 @@ winres = "0.1"
 # --- Core Runtime, Concurrency & Serialization ---
 base64 = "0.22"
 bytes = "1"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 crossbeam-channel = "0.5"
 encoding_rs = "0.8"
 fancy-regex = "0.14"
+libloading = "0.8"
 memchr = "2"
 regex = "1"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "multipart", "json", "stream", "gzip", "deflate"] }
+russh = "0.52"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
+socket2 = { version = "0.5", features = ["all"] }
 hex = "0.4"
 thiserror = "2"
+tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "sync", "time", "macros"] }
 tracing = "0.1"
 url = "2"
+zip = { version = "2", default-features = false, features = ["deflate"] }
 clap = { version = "4", features = ["derive"] }
 tempfile = "3"
 

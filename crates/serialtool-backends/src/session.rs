@@ -22,6 +22,7 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use crossbeam_channel::{Receiver, Sender, bounded};
+use serialtool_core::text_decode::{StreamTextDecoder, TextEncodingMode};
 use serialtool_core::{AutoReplyRule, RxTimeoutAssembler, format_hex};
 
 use crate::{BackendEvent, BusBackend, SessionEvent, SessionKey};
@@ -184,6 +185,93 @@ impl SessionLogger {
 impl Drop for SessionLogger {
     fn drop(&mut self) {
         self.stop_inner();
+    }
+}
+
+/// Per-terminal-session live logger (Section 6.2 M1):
+/// 1. Atomically flushes the existing terminal scrollback snapshot on start.
+/// 2. Seamlessly streams subsequent live raw chunks through [`StreamTextDecoder`] without overlap or gaps.
+/// 3. Cleanly flushes incomplete multibyte tails when the user switches encoding mid-session.
+pub struct TerminalSessionLogger {
+    inner: Mutex<TerminalLogState>,
+    logger: SessionLogger,
+}
+
+struct TerminalLogState {
+    mode: TextEncodingMode,
+    decoder: StreamTextDecoder,
+    snapshot_written: bool,
+}
+
+impl TerminalSessionLogger {
+    /// Start logging for a terminal tab: immediately enqueues `initial_scrollback` (if non-empty)
+    /// before any live bytes arrive so history + live output have zero overlap and zero gaps.
+    pub fn start(
+        path: &Path,
+        initial_scrollback: &str,
+        encoding_mode: TextEncodingMode,
+        cfg: SessionLoggerConfig,
+    ) -> io::Result<Self> {
+        let logger = SessionLogger::open(path, false, cfg)?;
+        if !initial_scrollback.is_empty() {
+            logger.enqueue(Bytes::copy_from_slice(initial_scrollback.as_bytes()));
+        }
+        Ok(Self {
+            inner: Mutex::new(TerminalLogState {
+                mode: encoding_mode,
+                decoder: StreamTextDecoder::new(),
+                snapshot_written: !initial_scrollback.is_empty(),
+            }),
+            logger,
+        })
+    }
+
+    #[must_use]
+    pub fn snapshot_was_written(&self) -> bool {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .snapshot_written
+    }
+
+    /// Switch text encoding mid-session, flushing any buffered multibyte tail under the old mode first.
+    pub fn set_encoding_mode(&self, next_mode: TextEncodingMode) {
+        let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let old_mode = st.mode;
+        if old_mode == next_mode {
+            return;
+        }
+        let tail = st.decoder.flush(old_mode, true);
+        if !tail.is_empty() {
+            self.logger.enqueue(Bytes::from(tail));
+        }
+        st.mode = next_mode;
+    }
+
+    /// Append live terminal RX bytes (decoded continuously without losing cross-chunk multibyte chars).
+    pub fn append_live_bytes(&self, raw: &[u8]) {
+        if raw.is_empty() {
+            return;
+        }
+        let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mode = st.mode;
+        let text = st.decoder.decode(raw, mode, true);
+        if !text.is_empty() {
+            self.logger.enqueue(Bytes::from(text));
+        }
+    }
+
+    /// Flush decoder tail and close the underlying [`SessionLogger`] cleanly.
+    pub fn close(self) -> LoggerStats {
+        {
+            let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let mode = st.mode;
+            let tail = st.decoder.flush(mode, true);
+            if !tail.is_empty() {
+                self.logger.enqueue(Bytes::from(tail));
+            }
+        }
+        self.logger.close()
     }
 }
 

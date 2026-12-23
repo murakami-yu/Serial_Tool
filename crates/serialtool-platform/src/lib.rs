@@ -1,8 +1,12 @@
 //! OS platform abstraction layer for Serial Tool v1.9.0.
 
+pub mod app_log;
+pub mod crash_logger;
+pub mod diagnostic_client;
 pub mod paths;
 pub mod process_metrics;
 pub mod self_update;
+pub mod update_service;
 
 #[cfg(windows)]
 pub mod windows;

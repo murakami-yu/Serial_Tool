@@ -1,21 +1,43 @@
-//! Transport backends and generation-isolated background session actor for Serial Tool v1.9.0.
+//! Transport backends (Serial, TCP, Telnet, SSH, J-Link RTT, ConPTY)
+//! and generation-isolated background session actor for Serial Tool v1.9.0.
 
+pub mod errors;
+pub mod pty;
+pub mod rtt;
+pub mod runtime;
 pub mod serial;
 pub mod session;
+pub mod ssh;
+pub mod tcp;
+pub mod telnet;
 
 use std::time::SystemTime;
 
 use bytes::Bytes;
 use thiserror::Error;
 
+pub use errors::{BackendErrorKind, BackendErrors, extract_win32_error_code};
+pub use pty::{ConPtyBackend, ConPtyConfig};
+pub use rtt::{
+    JLinkEmuConnectInfo, JLinkNative, RttBackend, RttConfig, RttEngine, RttProbeInfo,
+    RttProbeScanResult,
+};
 pub use serial::{
     SerialBackend, SerialLineParams, SerialParity, SerialPortConfig, SerialStopBits,
     validate_serial_line_params,
 };
 pub use session::{
     BackgroundSession, LoggerStats, SessionCommand, SessionFrameNotice, SessionLogger,
-    SessionLoggerConfig, SessionMetrics,
+    SessionLoggerConfig, SessionMetrics, TerminalSessionLogger,
 };
+pub use ssh::{
+    HostKeyChallengeHook, HostKeyDecision, KnownHostsStore, SshBackend, SshConfig,
+    SshHostKeyChallenge,
+};
+pub use tcp::{
+    DEFAULT_TCP_CONNECT_TIMEOUT_MS, DEFAULT_TCP_WRITE_TIMEOUT_MS, TcpBackend, TcpConfig,
+};
+pub use telnet::{TelnetBackend, TelnetConfig, TelnetFeedResult, TelnetNegotiator};
 
 /// Monotonic connection identifier + switch generation (prevents stale port-A replies from leaking to port-B).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

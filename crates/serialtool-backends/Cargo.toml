@@ -6,16 +6,25 @@ rust-version.workspace = true
 description = "Transport backends (Serial with Win32 DCB extensions, TCP, SSH, Telnet, RTT, Local PTY) and background session actor"
 
 [dependencies]
+base64.workspace = true
 bytes.workspace = true
 crossbeam-channel.workspace = true
+libloading.workspace = true
+memchr.workspace = true
+russh.workspace = true
 serial2.workspace = true
 serialtool-core.workspace = true
+serialtool-platform.workspace = true
+sha2.workspace = true
+socket2.workspace = true
 thiserror.workspace = true
+tokio.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 windows = { workspace = true, features = [
     "Win32_Devices_Communication",
     "Win32_Foundation",
+    "Win32_System_Registry",
 ] }
 
 [dev-dependencies]

@@ -388,39 +388,62 @@ impl SerialBackend {
     }
 
     pub fn set_rts(&self, enabled: bool) -> Result<(), BackendError> {
-        self.rts_state.store(enabled, Ordering::Relaxed);
         let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(active) = guard.as_ref() {
-            active
-                .port
-                .set_rts(enabled)
-                .map_err(|e| BackendError::Io(format!("设置 RTS 失败: {e}")))?;
+        let Some(active) = guard.as_ref() else {
+            self.rts_state.store(false, Ordering::Relaxed);
+            return Ok(());
+        };
+        match active.port.set_rts(enabled) {
+            Ok(()) => {
+                self.rts_state.store(enabled, Ordering::Relaxed);
+                Ok(())
+            }
+            Err(_) => {
+                // Silent convergence on cheap USB-UART adapters that refuse modem control lines
+                Ok(())
+            }
         }
-        Ok(())
     }
 
     pub fn set_dtr(&self, enabled: bool) -> Result<(), BackendError> {
-        self.dtr_state.store(enabled, Ordering::Relaxed);
         let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(active) = guard.as_ref() {
-            active
-                .port
-                .set_dtr(enabled)
-                .map_err(|e| BackendError::Io(format!("设置 DTR 失败: {e}")))?;
+        let Some(active) = guard.as_ref() else {
+            self.dtr_state.store(false, Ordering::Relaxed);
+            return Ok(());
+        };
+        match active.port.set_dtr(enabled) {
+            Ok(()) => {
+                self.dtr_state.store(enabled, Ordering::Relaxed);
+                Ok(())
+            }
+            Err(_) => {
+                // Silent convergence on cheap USB-UART adapters that refuse modem control lines
+                Ok(())
+            }
         }
-        Ok(())
+    }
+
+    #[must_use]
+    pub fn rts_enabled(&self) -> bool {
+        self.is_open() && self.rts_state.load(Ordering::Relaxed)
+    }
+
+    #[must_use]
+    pub fn dtr_enabled(&self) -> bool {
+        self.is_open() && self.dtr_state.load(Ordering::Relaxed)
     }
 
     #[must_use]
     pub fn signals(&self) -> (bool, bool) {
         let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(active) = guard.as_ref() {
-            if let Ok(cts) = active.port.read_cts() {
-                self.last_cts.store(cts, Ordering::Relaxed);
-            }
-            if let Ok(dsr) = active.port.read_dsr() {
-                self.last_dsr.store(dsr, Ordering::Relaxed);
-            }
+        let Some(active) = guard.as_ref() else {
+            return (false, false);
+        };
+        if let Ok(cts) = active.port.read_cts() {
+            self.last_cts.store(cts, Ordering::Relaxed);
+        }
+        if let Ok(dsr) = active.port.read_dsr() {
+            self.last_dsr.store(dsr, Ordering::Relaxed);
         }
         (
             self.last_cts.load(Ordering::Relaxed),

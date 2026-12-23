@@ -74,6 +74,42 @@ enum Cmd {
         #[arg(long, default_value_t = 3)]
         repeats: usize,
     },
+    /// Run M1 headless serial benchmark (real COM hardware check + background session throughput).
+    SerialBench {
+        #[arg(long, default_value = "COM4")]
+        port: String,
+        #[arg(long, default_value_t = 2)]
+        stream_seconds: u64,
+    },
+    /// Run M1 headless SSH connectivity & TOFU known_hosts verification.
+    SshCheck {
+        #[arg(long)]
+        host: String,
+        #[arg(long, default_value_t = 22)]
+        port: u16,
+        #[arg(long, default_value = "root")]
+        user: String,
+        #[arg(long)]
+        password: Option<String>,
+        #[arg(long)]
+        key_file: Option<PathBuf>,
+        #[arg(long)]
+        known_hosts: Option<PathBuf>,
+        #[arg(long, default_value_t = false)]
+        trust_new: bool,
+    },
+    /// Run M1 headless J-Link RTT probe scan & pre-OpenEx non-hang verification.
+    RttCheck {
+        #[arg(long, default_value = "Cortex-M4")]
+        device: String,
+        #[arg(long)]
+        probe_sn: Option<u32>,
+    },
+    /// Verify all 11 v1.8.5 golden config fixtures and core algorithm invariants.
+    GoldenDiff {
+        #[arg(long, default_value = "fixtures/config_v185")]
+        fixtures_dir: PathBuf,
+    },
 }
 
 fn main() {
@@ -92,6 +128,29 @@ fn main() {
             work_dir,
         } => cmd_loopback_rehearsal(&spike_exe, wpf_exe.as_deref(), &work_dir),
         Cmd::CoreBench { repeats } => cmd_core_bench(repeats),
+        Cmd::SerialBench {
+            port,
+            stream_seconds,
+        } => cmd_serial_bench(&port, stream_seconds),
+        Cmd::SshCheck {
+            host,
+            port,
+            user,
+            password,
+            key_file,
+            known_hosts,
+            trust_new,
+        } => cmd_ssh_check(
+            &host,
+            port,
+            &user,
+            password,
+            key_file,
+            known_hosts,
+            trust_new,
+        ),
+        Cmd::RttCheck { device, probe_sn } => cmd_rtt_check(&device, probe_sn),
+        Cmd::GoldenDiff { fixtures_dir } => cmd_golden_diff(&fixtures_dir),
     }
 }
 
@@ -1079,4 +1138,163 @@ fn cmd_core_bench(repeats: usize) {
         srch_lit_rates[srch_lit_rates.len() / 2],
         srch_hex_rates[srch_hex_rates.len() / 2]
     );
+}
+
+fn cmd_serial_bench(port: &str, stream_seconds: u64) {
+    println!("=== M1 SerialBench: Hardware Check ({port}) + Background Stream ({stream_seconds}s) ===");
+    cmd_serial_hw_test(port);
+    if stream_seconds > 0 {
+        cmd_stream_bench(stream_seconds, 1_048_576);
+    }
+}
+
+fn cmd_ssh_check(
+    host: &str,
+    port: u16,
+    user: &str,
+    password: Option<String>,
+    key_file: Option<PathBuf>,
+    known_hosts_path: Option<PathBuf>,
+    trust_new: bool,
+) {
+    use serialtool_backends::{HostKeyDecision, KnownHostsStore, SshBackend, SshConfig};
+
+    println!("=== M1 SSH Check: {user}@{host}:{port} ===");
+    let (ev_tx, ev_rx) = bounded::<SessionEvent>(128);
+    let kh = known_hosts_path.map(KnownHostsStore::open);
+    let backend = SshBackend::new(ev_tx, kh);
+    backend.set_host_key_challenge_hook(Arc::new(move |ch| {
+        println!(
+            "  [TOFU] host={}:{} alg={} fp={} changed={}",
+            ch.host, ch.port, ch.algorithm, ch.fingerprint_sha256, ch.changed
+        );
+        let decision = if trust_new && !ch.changed {
+            HostKeyDecision::TrustAndSave
+        } else {
+            HostKeyDecision::Reject
+        };
+        let _ = ch.responder.send(decision);
+    }));
+
+    let cfg = SshConfig {
+        host: host.to_string(),
+        port,
+        username: user.to_string(),
+        password,
+        key_file_path: key_file,
+        key_passphrase: None,
+        cols: 80,
+        rows: 24,
+    };
+    let key = SessionKey { id: 1, generation: 1 };
+    match backend.open(key, cfg) {
+        Ok(()) => {
+            println!("[PASS] SSH connected & PTY shell opened");
+            let _ = backend.try_write(key, Bytes::from_static(b"echo SERIALTOOL_SSH_OK\n"));
+            let deadline = Instant::now() + Duration::from_secs(2);
+            let mut rx = Vec::new();
+            while Instant::now() < deadline {
+                if let Ok(ev) = ev_rx.recv_timeout(Duration::from_millis(50))
+                    && let BackendEvent::Data(chunk) = ev.event
+                {
+                    rx.extend_from_slice(&chunk.data);
+                }
+            }
+            println!("[INFO] Received {} bytes", rx.len());
+            backend.close();
+        }
+        Err(err) => {
+            println!("[FAIL] SSH check failed: {err}");
+            std::process::exit(1);
+        }
+    }
+}
+
+fn cmd_rtt_check(device: &str, probe_sn: Option<u32>) {
+    use serialtool_backends::{RttBackend, RttConfig};
+
+    println!("=== M1 J-Link RTT Check (device={device}, probe_sn={probe_sn:?}) ===");
+    let (ev_tx, _ev_rx) = bounded::<SessionEvent>(64);
+    let rtt = RttBackend::new(ev_tx);
+
+    let t0 = Instant::now();
+    let scan = rtt.scan_detailed();
+    let scan_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    println!(
+        "[SCAN] dll_loaded={} probes={} ({scan_ms:.2} ms) | {}",
+        scan.dll_loaded,
+        scan.probes.len(),
+        scan.diagnostic_message
+    );
+    for p in &scan.probes {
+        println!("  - S/N {} ({})", p.serial_number, p.display_name);
+    }
+
+    // Verify pre-OpenEx non-hang guard when no probe is attached or target S/N missing
+    let mut cfg = RttConfig::new(device);
+    cfg.serial_number = probe_sn.or_else(|| if scan.probes.is_empty() { None } else { Some(999_999_999) });
+    let t1 = Instant::now();
+    let res = rtt.open(SessionKey { id: 1, generation: 1 }, cfg);
+    let open_ms = t1.elapsed().as_secs_f64() * 1000.0;
+    match res {
+        Ok(()) => {
+            println!("[PASS] RTT opened on real probe in {open_ms:.2} ms");
+            rtt.close();
+        }
+        Err(err) => {
+            println!("[PASS-NON-HANG] Pre-OpenEx guard returned cleanly in {open_ms:.2} ms: {err}");
+        }
+    }
+}
+
+fn cmd_golden_diff(fixtures_dir: &Path) {
+    use serialtool_core::config::{
+        FeedbackSettingsData, ToolsSettingsDto, UiSettingsFile, UpdateSettingsData,
+        load_auto_replies_from_str, load_field_plots_from_str, load_frame_templates_from_str,
+        load_known_hosts_from_str, load_rtt_last_from_str, load_send_frames_from_str,
+        load_terminal_sessions_from_str,
+    };
+
+    println!("=== M1 Golden Diff Verification ({}) ===", fixtures_dir.display());
+    let read = |name: &str| {
+        fs::read_to_string(fixtures_dir.join(name))
+            .unwrap_or_else(|e| panic!("failed to read fixture {name}: {e}"))
+    };
+
+    let ui = UiSettingsFile::from_json_str(&read("ui_settings.json")).expect("ui_settings");
+    assert_eq!(ui.color_tokens_52().len(), 52);
+    assert!(ui.extra.is_empty());
+
+    let tpls = load_frame_templates_from_str(&read("frame_templates.json")).expect("frame_templates");
+    assert_eq!(tpls.templates.len(), 5);
+
+    let frames = load_send_frames_from_str(&read("send_frames.json")).expect("send_frames");
+    assert_eq!(frames.len(), 8);
+
+    let plots = load_field_plots_from_str(&read("field_plots.json")).expect("field_plots");
+    assert_eq!(plots.len(), 1);
+
+    let replies = load_auto_replies_from_str(&read("auto_reply.json")).expect("auto_reply");
+    assert_eq!(replies.len(), 2);
+
+    let kh = load_known_hosts_from_str(&read("known_hosts.json")).expect("known_hosts");
+    assert_eq!(kh.len(), 2);
+
+    let sessions =
+        load_terminal_sessions_from_str(&read("terminal_sessions.json")).expect("terminal_sessions");
+    assert_eq!(sessions.len(), 3);
+
+    let rtt = load_rtt_last_from_str(&read("rtt_last.json")).expect("rtt_last").unwrap();
+    assert_eq!(rtt.device, "STM32F407VG");
+
+    let tools = ToolsSettingsDto::from_json_str(&read("tools_settings.json")).expect("tools_settings");
+    assert!(tools.extra.is_empty());
+
+    let upd = UpdateSettingsData::from_json_str(&read("update_settings.json")).expect("update_settings");
+    assert!(upd.extra.is_empty());
+
+    let fb = FeedbackSettingsData::from_json_str(&read("feedback_settings.json")).expect("feedback_settings");
+    assert!(fb.extra.is_empty());
+
+    println!("[PASS] All 11 v1.8.5 golden fixtures parsed & validated with 0 unmodeled keys.");
 }
