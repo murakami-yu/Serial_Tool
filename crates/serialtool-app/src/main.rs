@@ -1,20 +1,46 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod app;
-mod terminal_widget;
+mod debug_view;
+#[cfg(test)]
+mod m2_tests;
+mod terminal_view;
 
 use std::path::PathBuf;
-use std::time::Instant;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
+use serialtool_platform::app_log::AppLogger;
+use serialtool_platform::crash_logger::{
+    CONSECUTIVE_MISSED_THRESHOLD, SLEEP_JUMP_THRESHOLD_MS, UiHeartbeat, WATCHDOG_POLL_MS,
+    configure_crash_test_flag, install_crash_logger, spawn_ui_watchdog,
+};
 use serialtool_platform::paths::StorageRoots;
 use serialtool_platform::self_update::{MigrationGuard, parse_startup_args, run_update_helper};
 
-use crate::app::SerialToolSpikeApp;
+use crate::app::{AppLaunchOptions, SerialToolApp};
+
+fn parse_extra_cli_flag(args: &[String], flag: &str) -> Option<PathBuf> {
+    let mut i = 0;
+    while i < args.len() {
+        if args[i] == flag && i + 1 < args.len() {
+            return Some(PathBuf::from(&args[i + 1]));
+        }
+        if let Some(rest) = args[i].strip_prefix(&format!("{flag}=")) {
+            return Some(PathBuf::from(rest));
+        }
+        i += 1;
+    }
+    None
+}
 
 fn main() {
     let process_start = Instant::now();
     let raw_args: Vec<String> = std::env::args().skip(1).collect();
     let startup_args = parse_startup_args(&raw_args);
+    let custom_config_dir = parse_extra_cli_flag(&raw_args, "--config-dir");
+    let qa_screenshots_dir = parse_extra_cli_flag(&raw_args, "--qa-screenshots");
+    let _ = configure_crash_test_flag(&raw_args);
 
     // 1. Single-file temporary updater helper mode (Section 3.3)
     if let Some(ref helper_args) = startup_args.helper_mode {
@@ -31,9 +57,32 @@ fn main() {
         .parent()
         .map(std::path::Path::to_path_buf)
         .unwrap_or_else(|| PathBuf::from("."));
-    let roots = StorageRoots::resolve_for_exe_dir(&exe_dir);
+    let mut roots = StorageRoots::resolve_for_exe_dir(&exe_dir);
+    if let Some(cfg_override) = custom_config_dir {
+        let _ = std::fs::create_dir_all(&cfg_override);
+        roots.config_dir = cfg_override;
+    }
 
-    // 2. Begin upgrade transaction & private config snapshot BEFORE graphics or config writes!
+    // 2. Initialize AppLogger & CrashLogger (panic hook + Win32 SEH + 5s UI watchdog)
+    let app_log = Some(Arc::new(AppLogger::open(roots.logs_dir.join("app"))));
+    let crash_dir = install_crash_logger(&roots.logs_dir, env!("CARGO_PKG_VERSION"));
+    let ui_heartbeat = UiHeartbeat::new();
+    let _watchdog = spawn_ui_watchdog(
+        crash_dir.clone(),
+        ui_heartbeat.clone(),
+        Duration::from_millis(WATCHDOG_POLL_MS),
+        Duration::from_millis(SLEEP_JUMP_THRESHOLD_MS),
+        CONSECUTIVE_MISSED_THRESHOLD,
+    );
+    if let Some(ref log) = app_log {
+        log.info(&format!(
+            "Serial Tool v{} starting (config={})",
+            env!("CARGO_PKG_VERSION"),
+            roots.config_dir.display()
+        ));
+    }
+
+    // 3. Begin upgrade transaction & private config snapshot BEFORE graphics or config writes!
     let migration_guard = MigrationGuard::begin_if_upgraded(
         &exe_path,
         &roots.config_dir,
@@ -43,7 +92,7 @@ fn main() {
     .ok()
     .flatten();
 
-    // 3. Fault-injection hook for pre-first-frame failure recovery rehearsal
+    // 4. Fault-injection hook for pre-first-frame failure recovery rehearsal
     if startup_args.simulate_pre_first_frame_fail {
         eprintln!(
             "SIMULATED_PRE_FIRST_FRAME_FAILURE: exiting before graphics init; config & .old backup remain untouched."
@@ -53,9 +102,9 @@ fn main() {
 
     let native_options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title(format!("Serial Tool v{} Spike", env!("CARGO_PKG_VERSION")))
-            .with_inner_size([1160.0, 700.0])
-            .with_min_inner_size([860.0, 560.0])
+            .with_title(format!("Serial Tool v{}", env!("CARGO_PKG_VERSION")))
+            .with_inner_size([1360.0, 820.0])
+            .with_min_inner_size([960.0, 620.0])
             .with_decorations(false),
         #[cfg(all(feature = "wgpu-renderer", not(feature = "glow-renderer")))]
         renderer: eframe::Renderer::Wgpu,
@@ -64,21 +113,23 @@ fn main() {
         ..Default::default()
     };
 
+    let launch_opts = AppLaunchOptions {
+        roots: roots.clone(),
+        startup_args,
+        migration_guard,
+        qa_screenshots_dir,
+        app_log,
+        crash_dir,
+        ui_heartbeat,
+    };
+
     let run_res = eframe::run_native(
-        "Serial Tool Spike",
+        "Serial Tool",
         native_options,
-        Box::new(move |cc| {
-            Ok(Box::new(SerialToolSpikeApp::new(
-                cc,
-                process_start,
-                startup_args,
-                migration_guard,
-            )))
-        }),
+        Box::new(move |cc| Ok(Box::new(SerialToolApp::new(cc, process_start, launch_opts)))),
     );
 
     if let Err(err) = run_res {
-        // Explicit renderer-unavailable recovery notice (Section 6.2 checklist #4)
         let log_path = roots.logs_dir.join("startup_renderer_error.log");
         let _ = std::fs::create_dir_all(&roots.logs_dir);
         let msg = format!(

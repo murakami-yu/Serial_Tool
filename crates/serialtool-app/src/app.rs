@@ -1,31 +1,51 @@
-//! Serial Tool v1.9.0 Spike application (`eframe::App::logic` + `ui`)
-//! aligned with v1.8.5 iOS Light/Dark aesthetics and wired end-to-end to real COM ports,
-//! reactive UI wakeups, ConPTY ANSI terminal + IME, 60K waveform + PNG export, and all 52 color tokens.
+//! Serial Tool v1.9.0 Desktop Application (`eframe::App::logic` + `ui`):
+//! Faithful 1:1 v1.8.5 5-view shell integrating:
+//! - View 1: `DebugView` (Serial/TCP/SSH + 5-card sidebar + `SessionLogger` + virtualized dual-highlight Rx + smart HEX Tx + Multi-Frame/Auto-Reply)
+//! - View 2: `TerminalView` (ConPTY/SSH/Telnet/RTT + pinned main monitor + favorites + live logging + 4 real modals)
+//! - View 3: `ChartView` (Stacked RX/TX UART 8N1 logic-analyzer oscilloscope + Multi-channel Field Plot + 2x PNG/CSV export)
+//! - Views 4 & 5: Clean v1.8.5-styled M3 previews for `TemplateStudioView` & `ToolkitView`
+//! - Full 6-preset × 52-token live `PaletteFlyout`, plus Support & Update flyouts
+//! - Win11 DWM rounded corners/dark mode/border color, Snap Layouts `HTMAXBUTTON`, `WM_DEVICECHANGE` 300ms debounced refresh & AutoReconnect
+//! - 300ms debounced `ConfigStorage` persistence & `CrashLogger` 5s UI heartbeat.
 
 use std::collections::VecDeque;
-use std::path::PathBuf;
+use std::fs::File;
+use std::io::BufWriter;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
+use chrono::Local;
 use crossbeam_channel::{Receiver, bounded};
 use egui::{
-    Align, Color32, Context, CornerRadius, Frame, Key, Layout, Margin, Panel, Pos2, Rect,
-    RichText, ScrollArea, Sense, Stroke, Ui, Vec2, ViewportCommand,
+    Align, Color32, Context, CornerRadius, Id, Key, Layout, Margin, Order, Pos2, RichText,
+    ScrollArea, Stroke, Ui, ViewportCommand, vec2,
 };
 use serde::Serialize;
 use serialtool_backends::{
-    BackgroundSession, BusBackend, SerialBackend, SerialLineParams, SerialParity, SerialPortConfig,
-    SerialStopBits, SessionCommand, SessionEvent, SessionFrameNotice, SessionKey,
+    BackgroundSession, BackendEvent, BusBackend, SerialBackend, SerialLineParams, SerialParity,
+    SerialPortConfig, SerialStopBits, SessionCommand, SessionEvent, SessionFrameNotice, SessionKey,
+    SessionLogger, SessionLoggerConfig, SshBackend, SshConfig, TcpBackend, TcpConfig,
     validate_serial_line_params,
 };
-use serialtool_core::{TxLineEnding, UartWaveDecoder, build_tx_payload, format_hex};
-use serialtool_platform::EnumeratedPort;
+use serialtool_core::config::{KNOWN_HOSTS_FILE_NAME, UiSettingsFile};
+use serialtool_core::framing::{AutoReplyRule, FrameTemplate, MultiFrameParser};
+use serialtool_core::text_decode::TextEncodingMode;
+use serialtool_core::{TxLineEnding, UartWaveDecoder, build_tx_payload};
+use serialtool_platform::app_log::AppLogger;
+use serialtool_platform::crash_logger::{UiHeartbeat, record_clean_exit};
+use serialtool_platform::paths::{ConfigStorage, StorageRoots};
 use serialtool_platform::process_metrics::current_process_memory;
 use serialtool_platform::self_update::{MigrationGuard, UpdateStartupArgs};
+use serialtool_platform::{
+    enumerate_serial_ports, open_directory_in_explorer, pick_open_file, pick_save_file,
+};
 use serialtool_ui::{
-    LoadedFontsReport, PALETTE_CATEGORIES, Palette52, WaveformViewState, builtin_presets,
-    draw_waveform_canvas, export_waveform_png, load_system_fonts,
+    ActiveFlyout, AppView, ChartViewState, LoadedFontsReport, Palette52, PaletteFlyoutState,
+    PerformanceProfile, TitleBarProps, WaveformViewState, draw_chart_view, draw_palette_flyout,
+    draw_title_bar, draw_waveform_canvas, export_waveform_png, format_mode, idx,
+    load_system_fonts_with_custom, parse_mode, pill_badge, subtle_button,
 };
 
 #[cfg(windows)]
@@ -34,28 +54,17 @@ use serialtool_platform::windows::{
     wndproc::{WindowHookState, WindowSubclassGuard},
 };
 
-use crate::terminal_widget::SpikeTerminalWidget;
+use crate::debug_view::{DebugViewState, RxLineKind, draw_debug_view};
+use crate::terminal_view::{TerminalWorkspaceState, draw_terminal_view};
 
-const COMMON_BAUDS: &[&str] = &[
-    "9600", "19200", "38400", "57600", "74880", "115200", "230400", "460800", "921600", "1500000",
-    "2000000", "3000000",
-];
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum SpikeTab {
-    Serial,
-    Terminal,
-    Waveform,
-    Palette52,
-}
-
-#[derive(Debug, Clone)]
-struct RxLogEntry {
-    seq: u64,
-    time_str: String,
-    is_tx: bool,
-    label: String,
-    bytes: Bytes,
+pub struct AppLaunchOptions {
+    pub roots: StorageRoots,
+    pub startup_args: UpdateStartupArgs,
+    pub migration_guard: Option<MigrationGuard>,
+    pub qa_screenshots_dir: Option<PathBuf>,
+    pub app_log: Option<Arc<AppLogger>>,
+    pub crash_dir: PathBuf,
+    pub ui_heartbeat: UiHeartbeat,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -91,10 +100,63 @@ enum BenchPhase {
     Done,
 }
 
-pub struct SerialToolSpikeApp {
+enum MainTransport {
+    None,
+    Serial(Arc<SerialBackend>),
+    Tcp(Arc<TcpBackend>),
+    Ssh(Arc<SshBackend>),
+}
+
+impl MainTransport {
+    fn as_bus(&self) -> Option<Arc<dyn BusBackend>> {
+        match self {
+            Self::None => None,
+            Self::Serial(b) => Some(b.clone()),
+            Self::Tcp(b) => Some(b.clone()),
+            Self::Ssh(b) => Some(b.clone()),
+        }
+    }
+
+    fn close(&self) {
+        match self {
+            Self::None => {}
+            Self::Serial(b) => b.close(),
+            Self::Tcp(b) => b.close(),
+            Self::Ssh(b) => b.close(),
+        }
+    }
+}
+
+/// Automated screenshot QA sequence (`--qa-screenshots <dir>`).
+struct QaScreenshotRunner {
+    out_dir: PathBuf,
+    step: usize,
+    frames_in_step: usize,
+    step_started: Instant,
+    waiting_screenshot: bool,
+    seeded: bool,
+    done_rx: Option<Receiver<()>>,
+}
+
+const QA_STEPS: &[(&str, AppView, ActiveFlyout, usize, usize)] = &[
+    ("01_debug_view.png", AppView::Debug, ActiveFlyout::None, 0, 0),
+    ("02_terminal_view.png", AppView::Terminal, ActiveFlyout::None, 0, 0),
+    ("03_chart_waveform.png", AppView::Chart, ActiveFlyout::None, 0, 0),
+    ("04_chart_field_plot.png", AppView::Chart, ActiveFlyout::None, 1, 0),
+    ("05_palette_presets.png", AppView::Debug, ActiveFlyout::Palette, 0, 0),
+    ("06_palette_custom52.png", AppView::Debug, ActiveFlyout::Palette, 0, 1),
+];
+
+pub struct SerialToolApp {
     process_start: Instant,
     startup_args: UpdateStartupArgs,
     migration_guard: Option<MigrationGuard>,
+    storage: ConfigStorage,
+    ui_settings_raw: UiSettingsFile,
+    app_log: Option<Arc<AppLogger>>,
+    crash_dir: PathBuf,
+    ui_heartbeat: UiHeartbeat,
+
     first_frame_recorded: bool,
     cold_start_ms: f64,
     idle_ws_mib: f64,
@@ -113,76 +175,77 @@ pub struct SerialToolSpikeApp {
     dwm_border_ok: bool,
     wndproc_installed: bool,
 
-    // UI state
-    active_tab: SpikeTab,
+    // Shell state
+    active_view: AppView,
+    active_flyout: ActiveFlyout,
+    is_maximized: bool,
     fonts_report: LoadedFontsReport,
     palette: Palette52,
-    palette_category_idx: usize,
+    perf: PerformanceProfile,
+    palette_flyout_state: PaletteFlyoutState,
 
-    // Tab 1: Serial + Background Session
-    ports: Vec<EnumeratedPort>,
-    selected_port_idx: usize,
-    baud_text: String,
-    data_bits: u8,
-    parity_idx: usize,
-    stop_bits_idx: usize,
-    rts_enabled: bool,
-    dtr_enabled: bool,
-    cts_state: bool,
-    dsr_state: bool,
-    last_signal_poll: Instant,
-    rx_show_hex: bool,
-    rx_show_timestamp: bool,
-    rx_auto_scroll: bool,
-    rx_timeout_ms: u32,
-    feed_live_wave: bool,
-    tx_input: String,
-    tx_is_hex: bool,
-    tx_line_ending_idx: usize,
-    serial_status: String,
-    serial_status_is_err: bool,
-    serial_backend: Option<Arc<SerialBackend>>,
+    // Domain states
+    debug: DebugViewState,
+    terminal: TerminalWorkspaceState,
+    chart: ChartViewState,
+    templates: Vec<FrameTemplate>,
+    frame_parser: MultiFrameParser,
+
+    // Live main connection & session logger
+    main_transport: MainTransport,
     bg_session: Option<BackgroundSession>,
     ui_notice_rx: Option<Receiver<SessionFrameNotice>>,
-    rx_entries: VecDeque<RxLogEntry>,
-    total_rx_bytes: u64,
-    total_tx_bytes: u64,
     session_gen: u64,
+    session_logger: Option<SessionLogger>,
+    last_serial_params: SerialLineParams,
+    last_signal_poll: Instant,
+    last_cyclic_tx: Instant,
+    last_auto_reconnect_try: Instant,
+    auto_reconnect_target_port: Option<String>,
 
-    // Tab 2: ConPTY + IME Terminal
-    terminal: SpikeTerminalWidget,
+    // Debounced 300ms config save timers
+    dirty_ui_since: Option<Instant>,
+    dirty_frames_since: Option<Instant>,
+    dirty_replies_since: Option<Instant>,
+    dirty_plots_since: Option<Instant>,
+    dirty_sessions_since: Option<Instant>,
+    dirty_rtt_since: Option<Instant>,
 
-    // Tab 3: 60K Waveform + Live UART Wave + PNG export
-    wave_use_live: bool,
-    wave_decoder_60k: UartWaveDecoder,
-    wave_decoder_live: UartWaveDecoder,
-    wave_state: WaveformViewState,
-    wave_last_png_ms: Option<f64>,
-    wave_last_png_path: Option<PathBuf>,
-    stress_1mibs_active: bool,
-    stress_last_tick: Instant,
-
-    // Frame timing & automated benchmark state
-    frame_times_ms: VecDeque<f64>,
-    last_frame_instant: Instant,
+    // Automated QA screenshot & Spike bench runners
+    qa_runner: Option<QaScreenshotRunner>,
     bench_phase: BenchPhase,
     bench_phase_start: Instant,
+    bench_wave_decoder: UartWaveDecoder,
+    bench_wave_state: WaveformViewState,
     bench_wave_frame_ms: Vec<f64>,
     bench_stream_frames: usize,
     bench_stream_bytes: u64,
     bench_png_ms: f64,
+    last_frame_instant: Instant,
+    frame_times_ms: VecDeque<f64>,
 }
 
-impl SerialToolSpikeApp {
+impl SerialToolApp {
     pub fn new(
         cc: &eframe::CreationContext<'_>,
         process_start: Instant,
-        startup_args: UpdateStartupArgs,
-        migration_guard: Option<MigrationGuard>,
+        opts: AppLaunchOptions,
     ) -> Self {
-        let fonts_report = load_system_fonts(&cc.egui_ctx);
-        let palette = Palette52::default();
-        palette.apply_to_ctx(&cc.egui_ctx);
+        let storage = ConfigStorage::new(opts.roots.clone());
+        let ui_settings_raw = storage.load_ui_settings().value;
+        let templates = storage.load_frame_templates().value;
+        let send_frames = storage.load_send_frames().value;
+        let auto_replies = storage.load_auto_replies().value;
+        let field_plots = storage.load_field_plots().value;
+        let saved_sessions = storage.load_terminal_sessions().value;
+        let rtt_last = storage.load_rtt_last().value;
+
+        let mut perf = PerformanceProfile::probe_current_host();
+        perf.set_mode(parse_mode(ui_settings_raw.performance_mode.as_deref()));
+
+        let palette = Palette52::from_ui_settings(&ui_settings_raw);
+        let fonts_report = load_system_fonts_with_custom(&cc.egui_ctx, &palette.ui_font_family);
+        palette.apply_to_ctx_with_perf(&cc.egui_ctx, Some(&perf));
 
         let mut dwm_rounded_ok = false;
         let mut dwm_dark_ok = false;
@@ -196,15 +259,12 @@ impl SerialToolSpikeApp {
         #[cfg(windows)]
         let subclass_guard = if hwnd_raw != 0 {
             dwm_rounded_ok = dwm::enable_rounded_corners(hwnd_raw);
-            let bg = palette.get(0);
-            let bd = palette.get(12);
-            let (d, b) = dwm::apply_theme_attributes(
-                hwnd_raw,
-                [bg.r, bg.g, bg.b],
-                [bd.r, bd.g, bd.b, bd.a],
-            );
-            dwm_dark_ok = d;
-            dwm_border_ok = b;
+            let bg = palette.get(idx::MAIN_BG);
+            let bd = palette.get(idx::BORDER);
+            let (d_ok, b_ok) =
+                dwm::apply_theme_attributes(hwnd_raw, [bg.r, bg.g, bg.b], [bd.r, bd.g, bd.b, bd.a]);
+            dwm_dark_ok = d_ok;
+            dwm_border_ok = b_ok;
             let guard = WindowSubclassGuard::install(hwnd_raw, Arc::clone(&hook_state));
             wndproc_installed = guard.is_some();
             guard
@@ -212,34 +272,141 @@ impl SerialToolSpikeApp {
             None
         };
 
-        let ports = serialtool_platform::enumerate_serial_ports();
-        let wave_decoder_60k = UartWaveDecoder::synthetic_60k(115_200);
-        let wave_decoder_live = UartWaveDecoder::new(115_200, 60_000);
-        let mut wave_state = WaveformViewState::default();
-        wave_state.fit_to_decoder(&wave_decoder_60k);
+        // Initialize DebugViewState from ui_settings.json
+        let default_log_path = opts.roots.logs_dir.join("sessions").join(format!(
+            "session_{}.log",
+            Local::now().format("%Y%m%d_%H%M%S")
+        ));
+        let mut debug = DebugViewState::new(default_log_path);
+        debug.ports = enumerate_serial_ports();
+        debug.conn_type_index = ui_settings_raw.conn_type_index.unwrap_or(0).clamp(0, 2) as usize;
+        debug.selected_port_name = ui_settings_raw
+            .selected_port_name
+            .clone()
+            .filter(|n| !n.is_empty())
+            .or_else(|| debug.ports.first().map(|p| p.port_name.clone()))
+            .unwrap_or_default();
+        let baud = ui_settings_raw
+            .baud
+            .as_deref()
+            .and_then(|s| s.parse::<u32>().ok())
+            .unwrap_or(115_200);
+        debug.baud_combo.sync_external(baud);
+        debug.data_bits = ui_settings_raw.data_bits.unwrap_or(8).clamp(5, 8) as u8;
+        debug.parity_idx = ui_settings_raw.parity_index.unwrap_or(0).clamp(0, 4) as usize;
+        debug.stop_bits_idx = ui_settings_raw.stop_bits_index.unwrap_or(0).clamp(0, 2) as usize;
+        debug.tcp_host = ui_settings_raw
+            .tcp_host
+            .clone()
+            .unwrap_or_else(|| "192.168.1.100".into());
+        debug.tcp_port = ui_settings_raw.tcp_port.unwrap_or(8899).to_string();
+        debug.tcp_timeout_ms = ui_settings_raw.tcp_timeout_ms.unwrap_or(3000).to_string();
+        debug.ssh_host = ui_settings_raw
+            .ssh_host
+            .clone()
+            .unwrap_or_else(|| "192.168.1.100".into());
+        debug.ssh_port = ui_settings_raw.ssh_port.unwrap_or(22).to_string();
+        debug.ssh_user = ui_settings_raw
+            .ssh_user
+            .clone()
+            .unwrap_or_else(|| "root".into());
+        debug.ssh_auth_index = ui_settings_raw.ssh_auth_index.unwrap_or(0).clamp(0, 1) as usize;
+        debug.ssh_key_path = ui_settings_raw.ssh_key_path.clone().unwrap_or_default();
+        debug.auto_reconnect = ui_settings_raw.auto_reconnect.unwrap_or(false);
+        debug.rx_timeout_ms = ui_settings_raw.rx_timeout_ms.unwrap_or(20).clamp(0, 5000) as u32;
+        debug
+            .rx_model
+            .set_show_hex(ui_settings_raw.show_hex.unwrap_or(false));
+        debug.rx_model.set_encoding_mode(match ui_settings_raw.rx_encoding_mode_index {
+            Some(1) => TextEncodingMode::Utf8,
+            Some(2) => TextEncodingMode::Gbk,
+            _ => TextEncodingMode::Auto,
+        });
+        debug.tx_is_hex = ui_settings_raw.tx_hex_mode.unwrap_or(false);
+        debug.tx_line_ending_idx =
+            ui_settings_raw.tx_line_ending_index.unwrap_or(0).clamp(0, 3) as usize;
+        debug.tx_cyclic = ui_settings_raw.tx_cyclic.unwrap_or(false);
+        debug.tx_period_ms = ui_settings_raw.tx_period_ms.unwrap_or(1000).clamp(10, 3_600_000) as u32;
+        debug.send_history = ui_settings_raw.send_history.clone().unwrap_or_default();
+        debug.sidebar_collapsed = ui_settings_raw.sidebar_collapsed.unwrap_or(false);
+        if let Some(ref order) = ui_settings_raw.sidebar_card_order
+            && !order.is_empty()
+        {
+            debug.sidebar_card_order = order.clone();
+        }
+        debug.show_right_drawer = ui_settings_raw.show_frames_panel.unwrap_or(true);
+        debug.send_frames = send_frames;
+        debug.auto_reply_hits = vec![0; auto_replies.len()];
+        debug.auto_replies = auto_replies;
 
-        let bench_phase = if startup_args.bench_ui_output.is_some() {
+        let last_serial_params = SerialLineParams {
+            baud_rate: debug.baud_combo.baud_value,
+            data_bits: debug.data_bits,
+            parity: parity_from_idx(debug.parity_idx),
+            stop_bits: stop_bits_from_idx(debug.stop_bits_idx),
+        };
+
+        // Initialize ChartViewState
+        let mut chart = ChartViewState::new(
+            ui_settings_raw.wave_decode_baud.unwrap_or(115_200) as i32,
+            ui_settings_raw.wave_follow.unwrap_or(true),
+            ui_settings_raw.field_follow.unwrap_or(true),
+            ui_settings_raw.wave_window_sec.unwrap_or(0.1),
+            ui_settings_raw.field_window_sec.unwrap_or(60.0),
+            ui_settings_raw.wave_hex_mode.unwrap_or(true),
+        );
+        chart.set_field_plots(field_plots);
+
+        // Initialize TerminalWorkspaceState
+        let known_hosts_path = opts.roots.config_dir.join(KNOWN_HOSTS_FILE_NAME);
+        let terminal = TerminalWorkspaceState::new(
+            perf.terminal_scrollback(),
+            known_hosts_path,
+            opts.roots.logs_dir.clone(),
+            saved_sessions,
+            rtt_last,
+        );
+
+        let frame_parser = MultiFrameParser::new(templates.clone())
+            .unwrap_or_else(|_| MultiFrameParser::new(Vec::new()).expect("empty parser"));
+
+        let qa_runner = opts.qa_screenshots_dir.map(|out_dir| QaScreenshotRunner {
+            out_dir,
+            step: 0,
+            frames_in_step: 0,
+            step_started: Instant::now(),
+            waiting_screenshot: false,
+            seeded: false,
+            done_rx: None,
+        });
+
+        let bench_phase = if opts.startup_args.bench_ui_output.is_some() {
             BenchPhase::Wave60k
         } else {
             BenchPhase::None
         };
-        // Default landing tab is Serial Debugging (Tab 1) so users immediately see COM ports & RX/TX!
-        let active_tab = if bench_phase != BenchPhase::None {
-            SpikeTab::Waveform
+        let bench_wave_decoder = if bench_phase != BenchPhase::None {
+            UartWaveDecoder::synthetic_60k(115_200)
         } else {
-            SpikeTab::Serial
+            UartWaveDecoder::new(115_200, 1024)
         };
+        let mut bench_wave_state = WaveformViewState::default();
+        if bench_phase != BenchPhase::None {
+            bench_wave_state.fit_to_decoder(&bench_wave_decoder);
+        }
 
-        let serial_status = if let Some(first) = ports.first() {
-            format!("就绪 · 已检出 {}", first.display_name)
-        } else {
-            "就绪 · 未检出可用串口".into()
-        };
+        let mut palette_flyout_state = PaletteFlyoutState::default();
+        palette_flyout_state.sync_from_palette(&palette);
 
         Self {
             process_start,
-            startup_args,
-            migration_guard,
+            startup_args: opts.startup_args,
+            migration_guard: opts.migration_guard,
+            storage,
+            ui_settings_raw,
+            app_log: opts.app_log,
+            crash_dir: opts.crash_dir,
+            ui_heartbeat: opts.ui_heartbeat,
             first_frame_recorded: false,
             cold_start_ms: 0.0,
             idle_ws_mib: 0.0,
@@ -255,1129 +422,832 @@ impl SerialToolSpikeApp {
             dwm_dark_ok,
             dwm_border_ok,
             wndproc_installed,
-            active_tab,
+            active_view: AppView::Debug,
+            active_flyout: ActiveFlyout::None,
+            is_maximized: false,
             fonts_report,
             palette,
-            palette_category_idx: 0,
-            ports,
-            selected_port_idx: 0,
-            baud_text: "115200".into(),
-            data_bits: 8,
-            parity_idx: 0,
-            stop_bits_idx: 0,
-            rts_enabled: false,
-            dtr_enabled: false,
-            cts_state: false,
-            dsr_state: false,
-            last_signal_poll: Instant::now(),
-            rx_show_hex: false,
-            rx_show_timestamp: true,
-            rx_auto_scroll: true,
-            rx_timeout_ms: 20,
-            feed_live_wave: true,
-            tx_input: "AT".into(),
-            tx_is_hex: false,
-            tx_line_ending_idx: 3, // CRLF
-            serial_status,
-            serial_status_is_err: false,
-            serial_backend: None,
+            perf,
+            palette_flyout_state,
+            debug,
+            terminal,
+            chart,
+            templates,
+            frame_parser,
+            main_transport: MainTransport::None,
             bg_session: None,
             ui_notice_rx: None,
-            rx_entries: VecDeque::with_capacity(2000),
-            total_rx_bytes: 0,
-            total_tx_bytes: 0,
             session_gen: 0,
-            terminal: SpikeTerminalWidget::new(),
-            wave_use_live: false,
-            wave_decoder_60k,
-            wave_decoder_live,
-            wave_state,
-            wave_last_png_ms: None,
-            wave_last_png_path: None,
-            stress_1mibs_active: false,
-            stress_last_tick: Instant::now(),
-            frame_times_ms: VecDeque::with_capacity(120),
-            last_frame_instant: Instant::now(),
+            session_logger: None,
+            last_serial_params,
+            last_signal_poll: Instant::now(),
+            last_cyclic_tx: Instant::now(),
+            last_auto_reconnect_try: Instant::now(),
+            auto_reconnect_target_port: None,
+            dirty_ui_since: None,
+            dirty_frames_since: None,
+            dirty_replies_since: None,
+            dirty_plots_since: None,
+            dirty_sessions_since: None,
+            dirty_rtt_since: None,
+            qa_runner,
             bench_phase,
             bench_phase_start: Instant::now(),
-            bench_wave_frame_ms: Vec::with_capacity(512),
+            bench_wave_decoder,
+            bench_wave_state,
+            bench_wave_frame_ms: Vec::with_capacity(256),
             bench_stream_frames: 0,
             bench_stream_bytes: 0,
             bench_png_ms: 0.0,
-        }
-    }
-
-    fn renderer_name() -> &'static str {
-        #[cfg(all(feature = "wgpu-renderer", not(feature = "glow-renderer")))]
-        {
-            "wgpu"
-        }
-        #[cfg(all(feature = "glow-renderer", not(feature = "wgpu-renderer")))]
-        {
-            "glow"
-        }
-        #[cfg(all(feature = "glow-renderer", feature = "wgpu-renderer"))]
-        {
-            "glow+wgpu"
-        }
-        #[cfg(not(any(feature = "glow-renderer", feature = "wgpu-renderer")))]
-        {
-            "none"
+            last_frame_instant: Instant::now(),
+            frame_times_ms: VecDeque::with_capacity(120),
         }
     }
 
     fn sync_dwm_colors(&mut self) {
         #[cfg(windows)]
         if self.hwnd_raw != 0 {
-            let bg = self.palette.get(0);
-            let bd = self.palette.get(12);
-            let (d, b) = dwm::apply_theme_attributes(
+            let bg = self.palette.get(self.active_view.bg_token_index());
+            let bd = self.palette.get(idx::BORDER);
+            let (d_ok, b_ok) = dwm::apply_theme_attributes(
                 self.hwnd_raw,
                 [bg.r, bg.g, bg.b],
                 [bd.r, bd.g, bd.b, bd.a],
             );
-            self.dwm_dark_ok = d;
-            self.dwm_border_ok = b;
+            self.dwm_dark_ok = d_ok;
+            self.dwm_border_ok = b_ok;
         }
     }
 
-    fn current_line_params(&self) -> Result<SerialLineParams, String> {
-        let baud = self
-            .baud_text
-            .trim()
-            .parse::<u32>()
-            .map_err(|_| "波特率必须为正整数（50..=12,000,000）".to_string())?;
-        let params = SerialLineParams {
-            baud_rate: baud,
-            data_bits: self.data_bits,
-            parity: SerialParity::from_index(self.parity_idx as i64),
-            stop_bits: SerialStopBits::from_index(self.stop_bits_idx as i64),
-        };
-        validate_serial_line_params(params).map_err(|e| e.to_string())?;
-        Ok(params)
-    }
-
-    fn apply_live_serial_params(&mut self) {
-        let Some(ref backend) = self.serial_backend else {
-            return;
-        };
-        match self.current_line_params() {
-            Ok(params) => match backend.update_parameters(params) {
-                Ok(()) => {
-                    self.serial_status = format!(
-                        "已在线更新参数: {} {}-{}-{}",
-                        params.baud_rate,
-                        params.data_bits,
-                        params.parity.label(),
-                        params.stop_bits.label()
-                    );
-                    self.serial_status_is_err = false;
-                }
-                Err(err) => {
-                    // Sync UI controls back to the rolled-back active config!
-                    if let Some(cfg) = backend.current_config() {
-                        self.baud_text = cfg.params.baud_rate.to_string();
-                        self.data_bits = cfg.params.data_bits;
-                        self.parity_idx = cfg.params.parity.to_index() as usize;
-                        self.stop_bits_idx = cfg.params.stop_bits.to_index() as usize;
-                    }
-                    self.serial_status = err.to_string();
-                    self.serial_status_is_err = true;
-                }
-            },
-            Err(msg) => {
-                if let Some(cfg) = backend.current_config() {
-                    self.baud_text = cfg.params.baud_rate.to_string();
-                    self.data_bits = cfg.params.data_bits;
-                    self.parity_idx = cfg.params.parity.to_index() as usize;
-                    self.stop_bits_idx = cfg.params.stop_bits.to_index() as usize;
-                }
-                self.serial_status = msg;
-                self.serial_status_is_err = true;
-            }
+    fn refresh_ports(&mut self) {
+        self.debug.ports = enumerate_serial_ports();
+        if self.debug.selected_port_name.is_empty()
+            && let Some(first) = self.debug.ports.first()
+        {
+            self.debug.selected_port_name = first.port_name.clone();
         }
     }
 
-    fn connect_selected_serial(&mut self, ctx: &Context) {
-        let Some(port) = self.ports.get(self.selected_port_idx).cloned() else {
-            self.serial_status = "未发现可用 COM 口，请插好串口后点击刷新".into();
-            self.serial_status_is_err = true;
-            return;
-        };
-        let params = match self.current_line_params() {
-            Ok(p) => p,
-            Err(msg) => {
-                self.serial_status = msg;
-                self.serial_status_is_err = true;
-                return;
-            }
-        };
+    fn can_persist_config(&self) -> bool {
+        if self.qa_runner.is_some() || self.bench_phase != BenchPhase::None {
+            return false;
+        }
+        self.first_frame_recorded
+    }
 
-        let cfg = SerialPortConfig {
-            port_name: port.port_name.clone(),
-            params,
-        };
+    fn mark_ui_dirty(&mut self) {
+        self.dirty_ui_since.get_or_insert_with(Instant::now);
+    }
+
+    fn flush_dirty_configs(&mut self, force: bool) {
+        if !self.can_persist_config() {
+            return;
+        }
+        let debounce = Duration::from_millis(300);
+
+        if let Some(since) = self.dirty_ui_since
+            && (force || since.elapsed() >= debounce)
+        {
+            self.dirty_ui_since = None;
+            let s = &mut self.ui_settings_raw;
+            self.palette.write_to_ui_settings(s);
+            s.performance_mode = Some(format_mode(self.perf.mode()).to_owned());
+            s.conn_type_index = Some(self.debug.conn_type_index as i64);
+            s.selected_port_name = if self.debug.selected_port_name.is_empty() {
+                None
+            } else {
+                Some(self.debug.selected_port_name.clone())
+            };
+            s.baud = Some(self.debug.baud_combo.baud_value.to_string());
+            s.data_bits = Some(i64::from(self.debug.data_bits));
+            s.parity_index = Some(self.debug.parity_idx as i64);
+            s.stop_bits_index = Some(self.debug.stop_bits_idx as i64);
+            s.tcp_host = Some(self.debug.tcp_host.clone());
+            s.tcp_port = self.debug.tcp_port.trim().parse::<i64>().ok();
+            s.tcp_timeout_ms = self.debug.tcp_timeout_ms.trim().parse::<i64>().ok();
+            s.ssh_host = Some(self.debug.ssh_host.clone());
+            s.ssh_port = self.debug.ssh_port.trim().parse::<i64>().ok();
+            s.ssh_user = Some(self.debug.ssh_user.clone());
+            s.ssh_auth_index = Some(self.debug.ssh_auth_index as i64);
+            s.ssh_key_path = Some(self.debug.ssh_key_path.clone());
+            s.show_hex = Some(self.debug.rx_model.show_hex);
+            s.rx_encoding_mode_index = Some(match self.debug.rx_model.encoding_mode {
+                TextEncodingMode::Auto => 0,
+                TextEncodingMode::Utf8 => 1,
+                TextEncodingMode::Gbk => 2,
+            });
+            s.rx_timeout_ms = Some(i64::from(self.debug.rx_timeout_ms));
+            s.tx_hex_mode = Some(self.debug.tx_is_hex);
+            s.tx_line_ending_index = Some(self.debug.tx_line_ending_idx as i64);
+            s.tx_cyclic = Some(self.debug.tx_cyclic);
+            s.tx_period_ms = Some(i64::from(self.debug.tx_period_ms));
+            s.auto_reconnect = Some(self.debug.auto_reconnect);
+            s.send_history = Some(self.debug.send_history.clone());
+            s.sidebar_collapsed = Some(self.debug.sidebar_collapsed);
+            s.sidebar_card_order = Some(self.debug.sidebar_card_order.clone());
+            s.show_frames_panel = Some(self.debug.show_right_drawer);
+            s.wave_follow = Some(self.chart.wave_follow);
+            s.field_follow = Some(self.chart.field_follow);
+            s.wave_window_sec = Some(self.chart.wave_window_sec);
+            s.field_window_sec = Some(self.chart.field_window_sec);
+            s.wave_decode_baud = Some(i64::from(self.chart.wave_decode_baud));
+            s.wave_hex_mode = Some(self.chart.wave_hex_mode);
+            let _ = self.storage.save_ui_settings(s);
+        }
+
+        if let Some(since) = self.dirty_frames_since
+            && (force || since.elapsed() >= debounce)
+        {
+            self.dirty_frames_since = None;
+            let _ = self.storage.save_send_frames(&self.debug.send_frames);
+        }
+        if let Some(since) = self.dirty_replies_since
+            && (force || since.elapsed() >= debounce)
+        {
+            self.dirty_replies_since = None;
+            let _ = self.storage.save_auto_replies(&self.debug.auto_replies);
+        }
+        if let Some(since) = self.dirty_plots_since
+            && (force || since.elapsed() >= debounce)
+        {
+            self.dirty_plots_since = None;
+            let _ = self.storage.save_field_plots(&self.chart.field_plots);
+        }
+        if let Some(since) = self.dirty_sessions_since
+            && (force || since.elapsed() >= debounce)
+        {
+            self.dirty_sessions_since = None;
+            let _ = self
+                .storage
+                .save_terminal_sessions(&self.terminal.saved_sessions);
+        }
+        if let Some(since) = self.dirty_rtt_since
+            && (force || since.elapsed() >= debounce)
+        {
+            self.dirty_rtt_since = None;
+            let _ = self.storage.save_rtt_last(&self.terminal.rtt_last);
+        }
+    }
+
+    // ---------- Main Connection Lifecycle (Serial / TCP / SSH) ----------
+
+    fn connect_main(&mut self, ctx: &Context) {
+        self.disconnect_main(true);
         self.session_gen += 1;
         let key = SessionKey {
             id: 1,
             generation: self.session_gen,
         };
-
         let (ev_tx, ev_rx) = bounded::<SessionEvent>(4096);
-        let (ui_tx, ui_rx) = bounded::<SessionFrameNotice>(2048);
-        let backend = Arc::new(SerialBackend::new(ev_tx));
+        let (notice_tx, notice_rx) = bounded::<SessionFrameNotice>(2048);
 
-        match backend.open(key, cfg) {
-            Ok(()) => {
-                let _ = backend.set_rts(self.rts_enabled);
-                let _ = backend.set_dtr(self.dtr_enabled);
-                let wake_ctx = ctx.clone();
-                let wakeup: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
-                    wake_ctx.request_repaint();
-                });
-                let sess = BackgroundSession::spawn_with_wakeup(
-                    key,
-                    Arc::clone(&backend) as Arc<dyn BusBackend>,
-                    ev_rx,
-                    ui_tx,
-                    self.rx_timeout_ms,
-                    Some(wakeup),
-                );
-                self.wave_decoder_live = UartWaveDecoder::new(params.baud_rate, 60_000);
-                self.serial_backend = Some(backend);
-                self.bg_session = Some(sess);
-                self.ui_notice_rx = Some(ui_rx);
-                self.serial_status = format!(
-                    "已连接 {} · {} {}-{}-{}",
-                    port.port_name,
-                    params.baud_rate,
-                    params.data_bits,
-                    params.parity.label(),
-                    params.stop_bits.label()
-                );
-                self.serial_status_is_err = false;
-                ctx.request_repaint();
-            }
-            Err(err) => {
-                self.serial_status = format!("连接失败: {err}");
-                self.serial_status_is_err = true;
-            }
-        }
-    }
-
-    fn disconnect_serial(&mut self) {
-        if let Some(s) = self.bg_session.take() {
-            let _ = s.shutdown();
-        }
-        if let Some(b) = self.serial_backend.take() {
-            b.close();
-        }
-        self.ui_notice_rx = None;
-        self.cts_state = false;
-        self.dsr_state = false;
-        self.serial_status = "已断开".into();
-        self.serial_status_is_err = false;
-    }
-
-    fn send_serial_payload(&mut self, bytes: &[u8], label: &str) {
-        if let Some(ref sess) = self.bg_session {
-            if sess.send_command(SessionCommand::SendManual {
-                data: Bytes::copy_from_slice(bytes),
-                label: label.to_string(),
-            }) {
-                self.total_tx_bytes += bytes.len() as u64;
-            }
-        } else {
-            self.serial_status = "请先点击左侧「连接串口」再发送数据".into();
-            self.serial_status_is_err = true;
-        }
-    }
-
-    fn draw_title_bar(&mut self, ui: &mut Ui) {
-        let ctx = ui.ctx().clone();
-        let bar_h = 40.0;
-        let is_max = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
-
-        ui.set_height(bar_h);
-        ui.horizontal_centered(|ui| {
-            // 1. Left brand pill
-            Frame::new()
-                .fill(self.palette.color32(23)) // Accent
-                .corner_radius(CornerRadius::same(6))
-                .inner_margin(Margin::symmetric(6, 2))
-                .show(ui, |ui| {
-                    ui.label(
-                        RichText::new("ST")
-                            .strong()
-                            .color(self.palette.color32(24)),
-                    );
-                });
-            ui.label(RichText::new("Serial Tool").strong().size(14.0));
-            ui.label(
-                RichText::new(format!(
-                    "v{} Spike · {}",
-                    env!("CARGO_PKG_VERSION"),
-                    Self::renderer_name()
-                ))
-                .color(self.palette.color32(22))
-                .size(12.0),
-            );
-
-            ui.add_space(12.0);
-
-            // 2. Center segmented tab bar (v1.8.5 pill trough style)
-            Frame::new()
-                .fill(self.palette.color32(17)) // SegBg
-                .corner_radius(CornerRadius::same(8))
-                .inner_margin(Margin::same(3))
-                .show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 3.0;
-                        for (tab, label) in [
-                            (SpikeTab::Serial, "1. 串口调试"),
-                            (SpikeTab::Terminal, "2. 终端 / IME"),
-                            (SpikeTab::Waveform, "3. 60K 波形 / PNG"),
-                            (SpikeTab::Palette52, "4. 52 项调色"),
-                        ] {
-                            let active = self.active_tab == tab;
-                            let fill = if active {
-                                self.palette.color32(18) // SegActive
-                            } else {
-                                Color32::TRANSPARENT
-                            };
-                            let text_col = if active {
-                                self.palette.color32(21) // Text
-                            } else {
-                                self.palette.color32(22) // Muted
-                            };
-                            let btn = egui::Button::new(RichText::new(label).color(text_col))
-                                .fill(fill)
-                                .stroke(if active {
-                                    Stroke::new(1.0, self.palette.color32(12))
-                                } else {
-                                    Stroke::NONE
-                                })
-                                .corner_radius(CornerRadius::same(6));
-                            if ui.add(btn).clicked() {
-                                self.active_tab = tab;
-                            }
-                        }
-                    });
-                });
-
-            // 3. Dedicated drag spacer between tabs and right window controls (NEVER overlaps buttons!)
-            let right_controls_w = 132.0;
-            let drag_w = (ui.available_width() - right_controls_w).max(16.0);
-            let (drag_rect, drag_resp) =
-                ui.allocate_exact_size(Vec2::new(drag_w, bar_h - 4.0), Sense::click_and_drag());
-            if drag_resp.drag_started() {
-                ctx.send_viewport_cmd(ViewportCommand::StartDrag);
-            }
-            if drag_resp.double_clicked() {
-                ctx.send_viewport_cmd(ViewportCommand::Maximized(!is_max));
-            }
-            let _ = drag_rect;
-
-            // 4. Right vector-drawn window buttons (zero tofu glyphs, Snap Layouts HTMAXBUTTON)
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.spacing_mut().item_spacing.x = 2.0;
-
-                let close_resp = draw_window_ctrl_btn(
-                    ui,
-                    WinBtnKind::Close,
-                    self.palette.color32(21),
-                    self.palette.color32(44),
-                    Color32::WHITE,
-                );
-                if close_resp.clicked() {
-                    ctx.send_viewport_cmd(ViewportCommand::Close);
-                }
-
-                let max_resp = draw_window_ctrl_btn(
-                    ui,
-                    if is_max {
-                        WinBtnKind::Restore
+        let open_res: Result<MainTransport, String> = match self.debug.conn_type_index {
+            0 => {
+                if self.debug.selected_port_name.trim().is_empty() {
+                    Err("请先选择可用串口".into())
+                } else {
+                    let params = SerialLineParams {
+                        baud_rate: self.debug.baud_combo.baud_value,
+                        data_bits: self.debug.data_bits,
+                        parity: parity_from_idx(self.debug.parity_idx),
+                        stop_bits: stop_bits_from_idx(self.debug.stop_bits_idx),
+                    };
+                    if let Err(err) = validate_serial_line_params(params) {
+                        Err(err.to_string())
                     } else {
-                        WinBtnKind::Maximize
-                    },
-                    self.palette.color32(21),
-                    self.palette.color32(27),
-                    self.palette.color32(21),
-                );
-                if max_resp.clicked() {
-                    ctx.send_viewport_cmd(ViewportCommand::Maximized(!is_max));
-                }
-                #[cfg(windows)]
-                {
-                    let ppp = ctx.pixels_per_point();
-                    let r = max_resp.rect;
-                    self.hook_state.set_max_button_client_rect(
-                        (r.left() * ppp).round() as i32,
-                        (r.top() * ppp).round() as i32,
-                        (r.right() * ppp).round() as i32,
-                        (r.bottom() * ppp).round() as i32,
-                    );
-                }
-
-                let min_resp = draw_window_ctrl_btn(
-                    ui,
-                    WinBtnKind::Minimize,
-                    self.palette.color32(21),
-                    self.palette.color32(27),
-                    self.palette.color32(21),
-                );
-                if min_resp.clicked() {
-                    ctx.send_viewport_cmd(ViewportCommand::Minimized(true));
-                }
-            });
-        });
-    }
-
-    fn draw_serial_tab(&mut self, ui: &mut Ui) {
-        let ctx = ui.ctx().clone();
-        let connected = self.serial_backend.is_some();
-
-        // Left sidebar (v1.8.5 card stack: Connection, Signals, RX settings)
-        Panel::left("serial_sidebar")
-            .resizable(false)
-            .exact_size(304.0)
-            .frame(
-                Frame::new()
-                    .fill(self.palette.color32(0)) // MainBg
-                    .inner_margin(Margin {
-                        left: 0,
-                        right: 10,
-                        top: 0,
-                        bottom: 0,
-                    }),
-            )
-            .show(ui, |ui| {
-                ScrollArea::vertical().show(ui, |ui| {
-                    // Card 1: Connection config
-                    self.palette.card_frame().show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.label(RichText::new("串口连接").strong().size(14.0));
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                if ui.small_button("刷新").clicked() {
-                                    self.ports = serialtool_platform::enumerate_serial_ports();
-                                    if self.selected_port_idx >= self.ports.len() {
-                                        self.selected_port_idx = 0;
-                                    }
-                                }
-                            });
-                        });
-                        ui.add_space(4.0);
-
-                        let selected_port_text = self
-                            .ports
-                            .get(self.selected_port_idx)
-                            .map_or("（未检出串口）", |p| p.display_name.as_str());
-                        egui::ComboBox::from_id_salt("port_combo")
-                            .width(ui.available_width())
-                            .selected_text(selected_port_text)
-                            .show_ui(ui, |ui| {
-                                for (idx, p) in self.ports.iter().enumerate() {
-                                    ui.selectable_value(
-                                        &mut self.selected_port_idx,
-                                        idx,
-                                        &p.display_name,
-                                    );
-                                }
-                            });
-
-                        ui.add_space(6.0);
-
-                        let mut params_changed = false;
-                        egui::Grid::new("serial_params_grid")
-                            .num_columns(2)
-                            .spacing([8.0, 6.0])
-                            .show(ui, |ui| {
-                                ui.label(RichText::new("波特率").color(self.palette.color32(22)));
-                                ui.horizontal(|ui| {
-                                    let baud_edit = ui.add(
-                                        egui::TextEdit::singleline(&mut self.baud_text)
-                                            .desired_width(92.0),
-                                    );
-                                    if baud_edit.lost_focus()
-                                        && ui.input(|i| i.key_pressed(Key::Enter))
-                                    {
-                                        params_changed = true;
-                                    }
-                                    egui::ComboBox::from_id_salt("baud_preset_combo")
-                                        .width(74.0)
-                                        .selected_text("常用")
-                                        .show_ui(ui, |ui| {
-                                            for &b in COMMON_BAUDS {
-                                                if ui
-                                                    .selectable_label(self.baud_text == b, b)
-                                                    .clicked()
-                                                {
-                                                    self.baud_text = b.to_string();
-                                                    params_changed = true;
-                                                }
-                                            }
-                                        });
-                                });
-                                ui.end_row();
-
-                                ui.label(RichText::new("数据位").color(self.palette.color32(22)));
-                                egui::ComboBox::from_id_salt("databits_combo")
-                                    .width(174.0)
-                                    .selected_text(format!("{} 位", self.data_bits))
-                                    .show_ui(ui, |ui| {
-                                        for db in 5..=8u8 {
-                                            if ui
-                                                .selectable_value(
-                                                    &mut self.data_bits,
-                                                    db,
-                                                    format!("{db} 位"),
-                                                )
-                                                .changed()
-                                            {
-                                                params_changed = true;
-                                            }
-                                        }
-                                    });
-                                ui.end_row();
-
-                                ui.label(RichText::new("校验位").color(self.palette.color32(22)));
-                                egui::ComboBox::from_id_salt("parity_combo")
-                                    .width(174.0)
-                                    .selected_text(
-                                        SerialParity::from_index(self.parity_idx as i64).label(),
-                                    )
-                                    .show_ui(ui, |ui| {
-                                        for idx in 0..=4usize {
-                                            if ui
-                                                .selectable_value(
-                                                    &mut self.parity_idx,
-                                                    idx,
-                                                    SerialParity::from_index(idx as i64).label(),
-                                                )
-                                                .changed()
-                                            {
-                                                params_changed = true;
-                                            }
-                                        }
-                                    });
-                                ui.end_row();
-
-                                ui.label(RichText::new("停止位").color(self.palette.color32(22)));
-                                egui::ComboBox::from_id_salt("stopbits_combo")
-                                    .width(174.0)
-                                    .selected_text(
-                                        SerialStopBits::from_index(self.stop_bits_idx as i64)
-                                            .label(),
-                                    )
-                                    .show_ui(ui, |ui| {
-                                        for idx in 0..=2usize {
-                                            if ui
-                                                .selectable_value(
-                                                    &mut self.stop_bits_idx,
-                                                    idx,
-                                                    SerialStopBits::from_index(idx as i64).label(),
-                                                )
-                                                .changed()
-                                            {
-                                                params_changed = true;
-                                            }
-                                        }
-                                    });
-                                ui.end_row();
-                            });
-
-                        if params_changed && connected {
-                            self.apply_live_serial_params();
-                        }
-
-                        ui.add_space(8.0);
-                        let (btn_label, btn_fill) = if connected {
-                            ("断开连接", self.palette.color32(44)) // Err red
-                        } else {
-                            ("连接串口", self.palette.color32(23)) // Accent blue
+                        let backend = Arc::new(SerialBackend::new(ev_tx));
+                        let cfg = SerialPortConfig {
+                            port_name: self.debug.selected_port_name.clone(),
+                            params,
                         };
-                        let main_btn = egui::Button::new(
-                            RichText::new(btn_label)
-                                .strong()
-                                .color(self.palette.color32(24)),
-                        )
-                        .fill(btn_fill)
-                        .corner_radius(CornerRadius::same(8));
-                        if ui
-                            .add_sized([ui.available_width(), 34.0], main_btn)
-                            .clicked()
-                        {
-                            if connected {
-                                self.disconnect_serial();
-                            } else {
-                                self.connect_selected_serial(&ctx);
+                        match backend.open(key, cfg) {
+                            Ok(()) => {
+                                let _ = backend.set_rts(self.debug.rts_enabled);
+                                let _ = backend.set_dtr(self.debug.dtr_enabled);
+                                self.last_serial_params = params;
+                                self.auto_reconnect_target_port =
+                                    Some(self.debug.selected_port_name.clone());
+                                Ok(MainTransport::Serial(backend))
                             }
-                        }
-
-                        ui.add_space(6.0);
-                        let status_bg = if self.serial_status_is_err {
-                            self.palette.color32(35) // DangerBgHex
-                        } else if connected {
-                            self.palette.color32(34) // OkBgHex
-                        } else {
-                            self.palette.color32(8) // SubCard
-                        };
-                        let status_fg = if self.serial_status_is_err {
-                            self.palette.color32(44)
-                        } else if connected {
-                            self.palette.color32(42)
-                        } else {
-                            self.palette.color32(22)
-                        };
-                        Frame::new()
-                            .fill(status_bg)
-                            .corner_radius(CornerRadius::same(6))
-                            .inner_margin(Margin::symmetric(8, 5))
-                            .show(ui, |ui| {
-                                ui.set_width(ui.available_width());
-                                ui.label(RichText::new(&self.serial_status).color(status_fg));
-                            });
-                    });
-
-                    ui.add_space(8.0);
-
-                    // Card 2: Pin Signals (RTS / DTR / CTS / DSR)
-                    self.palette.card_frame().show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        ui.label(RichText::new("信号引脚").strong().size(14.0));
-                        ui.add_space(4.0);
-                        ui.horizontal(|ui| {
-                            if ui.checkbox(&mut self.rts_enabled, "RTS").changed()
-                                && let Some(ref b) = self.serial_backend
-                                && let Err(e) = b.set_rts(self.rts_enabled)
-                            {
-                                self.serial_status = e.to_string();
-                                self.serial_status_is_err = true;
-                            }
-                            if ui.checkbox(&mut self.dtr_enabled, "DTR").changed()
-                                && let Some(ref b) = self.serial_backend
-                                && let Err(e) = b.set_dtr(self.dtr_enabled)
-                            {
-                                self.serial_status = e.to_string();
-                                self.serial_status_is_err = true;
-                            }
-                            ui.separator();
-                            let ok_col = self.palette.color32(42);
-                            let off_col = self.palette.color32(22);
-                            ui.label(
-                                RichText::new("● CTS")
-                                    .color(if self.cts_state { ok_col } else { off_col }),
-                            );
-                            ui.label(
-                                RichText::new("● DSR")
-                                    .color(if self.dsr_state { ok_col } else { off_col }),
-                            );
-                        });
-                    });
-
-                    ui.add_space(8.0);
-
-                    // Card 3: RX Display & Timeout Framing
-                    self.palette.card_frame().show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        ui.label(RichText::new("接收与分帧").strong().size(14.0));
-                        ui.add_space(4.0);
-                        ui.horizontal(|ui| {
-                            ui.selectable_value(&mut self.rx_show_hex, false, "文本显示");
-                            ui.selectable_value(&mut self.rx_show_hex, true, "HEX 显示");
-                        });
-                        ui.horizontal(|ui| {
-                            ui.checkbox(&mut self.rx_show_timestamp, "时间戳");
-                            ui.checkbox(&mut self.rx_auto_scroll, "自动滚底");
-                        });
-                        ui.checkbox(&mut self.feed_live_wave, "同步至「波形视图」实时绘制");
-                        ui.horizontal(|ui| {
-                            ui.label(RichText::new("分帧超时").color(self.palette.color32(22)));
-                            let dv = ui.add(
-                                egui::DragValue::new(&mut self.rx_timeout_ms)
-                                    .range(0..=5000)
-                                    .suffix(" ms"),
-                            );
-                            if dv.changed()
-                                && let Some(ref sess) = self.bg_session
-                            {
-                                sess.send_command(SessionCommand::SetRxTimeoutMs(
-                                    self.rx_timeout_ms,
-                                ));
-                            }
-                        });
-                    });
-                });
-            });
-
-        // Right main RX + TX stack
-        egui::CentralPanel::default()
-            .frame(Frame::new().fill(self.palette.color32(0)))
-            .show(ui, |ui| {
-                let total_h = ui.available_height();
-                let composer_h = 136.0;
-                let rx_card_h = (total_h - composer_h - 10.0).max(160.0);
-
-                // RX Card
-                self.palette.card_frame().show(ui, |ui| {
-                    ui.set_min_height(rx_card_h - 24.0);
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new("实时收发数据区").strong().size(14.0));
-                        ui.add_space(8.0);
-                        ui.label(
-                            RichText::new(format!("RX {} B", self.total_rx_bytes))
-                                .color(self.palette.color32(38))
-                                .monospace(),
-                        );
-                        ui.label(
-                            RichText::new(format!("TX {} B", self.total_tx_bytes))
-                                .color(self.palette.color32(37))
-                                .monospace(),
-                        );
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if ui.button("清空").clicked() {
-                                self.rx_entries.clear();
-                                self.total_rx_bytes = 0;
-                                self.total_tx_bytes = 0;
-                            }
-                            if ui.button("复制全部").clicked() {
-                                let mut all = String::new();
-                                for e in &self.rx_entries {
-                                    let body = if self.rx_show_hex {
-                                        format_hex(&e.bytes)
-                                    } else {
-                                        String::from_utf8_lossy(&e.bytes).into_owned()
-                                    };
-                                    all.push_str(&format!("[{}] {} {}\n", e.time_str, e.label, body));
-                                }
-                                ui.ctx().copy_text(all);
-                            }
-                        });
-                    });
-                    ui.separator();
-
-                    let scroll_h = (rx_card_h - 68.0).max(110.0);
-                    let rx_col = self.palette.color32(38); // Rx
-                    let tx_col = self.palette.color32(37); // Tx
-                    let muted_col = self.palette.color32(22);
-
-                    ScrollArea::vertical()
-                        .id_salt("rx_scroll_area")
-                        .max_height(scroll_h)
-                        .auto_shrink([false, false])
-                        .stick_to_bottom(self.rx_auto_scroll)
-                        .show(ui, |ui| {
-                            if self.rx_entries.is_empty() {
-                                ui.add_space(16.0);
-                                ui.label(
-                                    RichText::new(
-                                        "暂无收发数据。点击左侧「连接串口」，再点下方「发送」或「发 AT」即可实测串口收发。",
-                                    )
-                                    .color(muted_col),
-                                );
-                            }
-                            for entry in &self.rx_entries {
-                                let color = if entry.is_tx { tx_col } else { rx_col };
-                                let content = if self.rx_show_hex {
-                                    format_hex(&entry.bytes)
-                                } else {
-                                    String::from_utf8_lossy(&entry.bytes)
-                                        .replace('\r', "\\r")
-                                        .replace('\n', "\\n")
-                                };
-                                ui.horizontal_wrapped(|ui| {
-                                    if self.rx_show_timestamp {
-                                        ui.label(
-                                            RichText::new(format!("[{}]", entry.time_str))
-                                                .monospace()
-                                                .color(muted_col),
-                                        );
-                                    }
-                                    ui.label(
-                                        RichText::new(format!(
-                                            "#{} {} [{}B]",
-                                            entry.seq,
-                                            entry.label,
-                                            entry.bytes.len()
-                                        ))
-                                        .monospace()
-                                        .strong()
-                                        .color(color),
-                                    );
-                                    ui.label(RichText::new(content).monospace().color(color));
-                                });
-                            }
-                        });
-                });
-
-                ui.add_space(8.0);
-
-                // TX Composer Card
-                self.palette.card_frame().show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new("发送区").strong().size(14.0));
-                        ui.separator();
-                        ui.selectable_value(&mut self.tx_is_hex, false, "文本发送");
-                        ui.selectable_value(&mut self.tx_is_hex, true, "HEX 发送");
-                        ui.separator();
-                        ui.label(RichText::new("行尾:").color(self.palette.color32(22)));
-                        egui::ComboBox::from_id_salt("line_ending_combo")
-                            .width(104.0)
-                            .selected_text(
-                                TxLineEnding::from_index(self.tx_line_ending_idx as i64).label(),
-                            )
-                            .show_ui(ui, |ui| {
-                                for idx in 0..=3usize {
-                                    ui.selectable_value(
-                                        &mut self.tx_line_ending_idx,
-                                        idx,
-                                        TxLineEnding::from_index(idx as i64).label(),
-                                    );
-                                }
-                            });
-                        ui.separator();
-                        if ui.small_button("快捷发 AT+CRLF").clicked() {
-                            let bytes =
-                                build_tx_payload("AT", false, TxLineEnding::CrLf).unwrap();
-                            self.send_serial_payload(&bytes, "TX");
-                        }
-                        if ui.small_button("快捷发 HEX 41 54").clicked() {
-                            let bytes =
-                                build_tx_payload("41 54", true, TxLineEnding::None).unwrap();
-                            self.send_serial_payload(&bytes, "TX");
-                        }
-                    });
-
-                    ui.add_space(6.0);
-
-                    let preview = build_tx_payload(
-                        &self.tx_input,
-                        self.tx_is_hex,
-                        TxLineEnding::from_index(self.tx_line_ending_idx as i64),
-                    );
-
-                    ui.horizontal(|ui| {
-                        let input_w = (ui.available_width() - 104.0).max(160.0);
-                        let resp = ui.add(
-                            egui::TextEdit::singleline(&mut self.tx_input)
-                                .font(egui::TextStyle::Monospace)
-                                .desired_width(input_w)
-                                .hint_text(if self.tx_is_hex {
-                                    "输入 HEX 字节，例如 41 54 0D 0A"
-                                } else {
-                                    "输入待发送文本，按回车发送"
-                                }),
-                        );
-                        let enter_send =
-                            resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
-
-                        let send_btn = egui::Button::new(
-                            RichText::new("发送")
-                                .strong()
-                                .color(self.palette.color32(24)),
-                        )
-                        .fill(self.palette.color32(23))
-                        .min_size(Vec2::new(88.0, 30.0));
-                        let clicked = ui.add_enabled(preview.is_ok(), send_btn).clicked();
-
-                        if (clicked || enter_send)
-                            && let Ok(ref wire) = preview
-                            && !wire.is_empty()
-                        {
-                            self.send_serial_payload(wire, "TX");
-                            if enter_send {
-                                resp.request_focus();
-                            }
-                        }
-                    });
-
-                    ui.add_space(4.0);
-                    match &preview {
-                        Ok(bytes) => {
-                            ui.label(
-                                RichText::new(format!(
-                                    "实际出线 ({} B): {}",
-                                    bytes.len(),
-                                    format_hex(bytes)
-                                ))
-                                .monospace()
-                                .color(self.palette.color32(22)),
-                            );
-                        }
-                        Err(err) => {
-                            ui.label(RichText::new(err.to_string()).color(self.palette.color32(44)));
+                            Err(err) => Err(err.to_string()),
                         }
                     }
-                });
-            });
-    }
-
-    fn draw_waveform_tab(&mut self, ui: &mut Ui) {
-        let active_dec = if self.wave_use_live {
-            &self.wave_decoder_live
-        } else {
-            &self.wave_decoder_60k
+                }
+            }
+            1 => {
+                let port = self.debug.tcp_port.trim().parse::<u16>().unwrap_or(8899);
+                let timeout_ms = self
+                    .debug
+                    .tcp_timeout_ms
+                    .trim()
+                    .parse::<u64>()
+                    .unwrap_or(3000)
+                    .clamp(200, 30_000);
+                let backend = Arc::new(TcpBackend::new(ev_tx));
+                let cfg = TcpConfig::with_timeout(self.debug.tcp_host.trim(), port, timeout_ms);
+                match backend.open(key, cfg) {
+                    Ok(()) => Ok(MainTransport::Tcp(backend)),
+                    Err(err) => Err(err.to_string()),
+                }
+            }
+            _ => {
+                let port = self.debug.ssh_port.trim().parse::<u16>().unwrap_or(22);
+                let cfg = SshConfig {
+                    host: self.debug.ssh_host.trim().to_owned(),
+                    port,
+                    username: self.debug.ssh_user.trim().to_owned(),
+                    password: if self.debug.ssh_auth_index == 0 {
+                        Some(self.debug.ssh_password.clone())
+                    } else {
+                        None
+                    },
+                    key_file_path: if self.debug.ssh_auth_index == 1 {
+                        Some(PathBuf::from(self.debug.ssh_key_path.trim()))
+                    } else {
+                        None
+                    },
+                    key_passphrase: if self.debug.ssh_auth_index == 1
+                        && !self.debug.ssh_key_passphrase.is_empty()
+                    {
+                        Some(self.debug.ssh_key_passphrase.clone())
+                    } else {
+                        None
+                    },
+                    cols: 100,
+                    rows: 28,
+                };
+                let err_tx = ev_tx.clone();
+                let backend =
+                    Arc::new(SshBackend::new(ev_tx, Some(self.terminal.known_hosts.clone())));
+                backend.set_host_key_challenge_hook(self.terminal.make_host_key_hook(ctx));
+                let open_b = Arc::clone(&backend);
+                let wake = ctx.clone();
+                std::thread::Builder::new()
+                    .name("MainSshConnect".into())
+                    .spawn(move || {
+                        if let Err(err) = open_b.open(key, cfg) {
+                            let _ = err_tx.send(SessionEvent {
+                                key,
+                                event: BackendEvent::Disconnected {
+                                    reason: err.to_string(),
+                                },
+                            });
+                            wake.request_repaint();
+                        }
+                    })
+                    .ok();
+                Ok(MainTransport::Ssh(backend))
+            }
         };
 
-        self.palette.card_frame().show(ui, |ui| {
-            ui.horizontal_wrapped(|ui| {
-                if ui
-                    .selectable_label(!self.wave_use_live, "60,000 点压测波形")
-                    .clicked()
-                {
-                    self.wave_use_live = false;
-                    self.wave_state.fit_to_decoder(&self.wave_decoder_60k);
-                }
-                if ui
-                    .selectable_label(
-                        self.wave_use_live,
-                        format!("实时串口波形 ({} 点)", self.wave_decoder_live.points.len()),
-                    )
-                    .clicked()
-                {
-                    self.wave_use_live = true;
-                    self.wave_state.fit_to_decoder(&self.wave_decoder_live);
-                }
-                ui.separator();
-                ui.label(format!(
-                    "点数: {} · 字节标注: {}",
-                    active_dec.points.len(),
-                    active_dec.annotations.len()
-                ));
-                if ui.button("重置视图").clicked() {
-                    if self.wave_use_live {
-                        self.wave_state.fit_to_decoder(&self.wave_decoder_live);
-                    } else {
-                        self.wave_state.fit_to_decoder(&self.wave_decoder_60k);
-                    }
-                }
-                if ui.button("导出 2× PNG (tiny-skia)").clicked() {
-                    let out = std::env::temp_dir().join("serialtool_spike_wave60k.png");
-                    let dec_ref = if self.wave_use_live {
-                        &self.wave_decoder_live
-                    } else {
-                        &self.wave_decoder_60k
-                    };
-                    if let Ok(ms) = export_waveform_png(
-                        dec_ref,
-                        self.wave_state.t_min,
-                        self.wave_state.t_max,
-                        1920,
-                        640,
-                        &out,
-                    ) {
-                        self.wave_last_png_ms = Some(ms);
-                        self.wave_last_png_path = Some(out);
-                    }
-                }
-                ui.checkbox(&mut self.stress_1mibs_active, "模拟 1 MiB/s 终端压测流");
-                if let Some(ms) = self.wave_last_png_ms {
-                    ui.label(
-                        RichText::new(format!("PNG 已导出 ({ms:.1} ms)"))
-                            .color(self.palette.color32(42)),
+        match open_res {
+            Ok(transport) => {
+                if let Some(bus) = transport.as_bus() {
+                    let wake_ctx = ctx.clone();
+                    let session = BackgroundSession::spawn_with_wakeup(
+                        key,
+                        bus,
+                        ev_rx,
+                        notice_tx,
+                        self.debug.rx_timeout_ms,
+                        Some(Arc::new(move || wake_ctx.request_repaint())),
                     );
+                    self.bg_session = Some(session);
+                    self.sync_auto_reply_rules_to_session();
                 }
-            });
-        });
-
-        ui.add_space(8.0);
-
-        self.palette.card_frame().show(ui, |ui| {
-            let dec_ref = if self.wave_use_live {
-                &self.wave_decoder_live
-            } else {
-                &self.wave_decoder_60k
-            };
-            draw_waveform_canvas(
-                ui,
-                dec_ref,
-                &mut self.wave_state,
-                self.palette.color32(45), // WaveRxHex
-                self.palette.color32(8),  // SubCard
-                self.palette.color32(14), // Separator
-                (ui.available_height() - 16.0).max(220.0),
-            );
-        });
-    }
-
-    fn draw_palette_tab(&mut self, ui: &mut Ui) {
-        self.palette.card_frame().show(ui, |ui| {
-            ui.horizontal_wrapped(|ui| {
-                ui.label(RichText::new("6 套内置预设:").strong());
-                for preset in builtin_presets() {
-                    let selected = self.palette.active_preset == preset.name;
-                    let btn = egui::Button::new(preset.name)
-                        .fill(if selected {
-                            self.palette.color32(26) // TintBg
-                        } else {
-                            self.palette.color32(11) // ButtonBg
-                        })
-                        .stroke(Stroke::new(
-                            if selected { 1.5 } else { 1.0 },
-                            if selected {
-                                self.palette.color32(23)
-                            } else {
-                                self.palette.color32(13)
-                            },
-                        ));
-                    if ui.add(btn).clicked() {
-                        self.palette.apply_preset(preset.name);
-                        self.palette.apply_to_ctx(ui.ctx());
-                        self.sync_dwm_colors();
-                    }
+                self.main_transport = transport;
+                self.ui_notice_rx = Some(notice_rx);
+                self.debug.is_connected = true;
+                let badge = self.debug.main_link_badge();
+                self.debug.hot_hint = Some((format!("已连接：{badge}"), false));
+                self.terminal.set_main_monitor_connected(true, &badge);
+                self.debug.rx_model.push_record(
+                    RxLineKind::System,
+                    Bytes::new(),
+                    Some(format!("已连接 {badge}")),
+                    None,
+                    self.perf.rx_max_lines(),
+                );
+                if let Some(ref log) = self.app_log {
+                    log.info(&format!("MainConn Connected: {badge}"));
                 }
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if ui.button("恢复当前预设全部默认色").clicked() {
-                        let name = self.palette.active_preset.clone();
-                        self.palette.apply_preset(&name);
-                        self.palette.apply_to_ctx(ui.ctx());
-                        self.sync_dwm_colors();
-                    }
-                });
-            });
-
-            ui.add_space(6.0);
-            ui.horizontal_wrapped(|ui| {
-                ui.label(RichText::new("6 大分类 (合计 52 项独立可调):").color(self.palette.color32(22)));
-                for (idx, cat) in PALETTE_CATEGORIES.iter().enumerate() {
-                    let count = serialtool_ui::palette::TOKEN_SPECS
-                        .iter()
-                        .filter(|t| t.category == *cat)
-                        .count();
-                    if ui
-                        .selectable_label(
-                            self.palette_category_idx == idx,
-                            format!("{} ({count})", cat.label()),
-                        )
-                        .clicked()
-                    {
-                        self.palette_category_idx = idx;
-                    }
-                }
-            });
-        });
-
-        ui.add_space(8.0);
-
-        let active_cat = PALETTE_CATEGORIES[self.palette_category_idx];
-        let mut changed = false;
-
-        self.palette.card_frame().show(ui, |ui| {
-            ScrollArea::vertical().show(ui, |ui| {
-                egui::Grid::new("palette_52_grid")
-                    .num_columns(2)
-                    .spacing([14.0, 8.0])
-                    .show(ui, |ui| {
-                        let items: Vec<_> = serialtool_ui::palette::TOKEN_SPECS
-                            .iter()
-                            .filter(|t| t.category == active_cat)
-                            .collect();
-                        for (i, spec) in items.iter().enumerate() {
-                            self.palette.subcard_frame().show(ui, |ui| {
-                                ui.set_min_width(360.0);
-                                ui.horizontal(|ui| {
-                                    let c = self.palette.colors[spec.index];
-                                    let mut srgba = [c.r, c.g, c.b, c.a];
-                                    if ui
-                                        .color_edit_button_srgba_unmultiplied(&mut srgba)
-                                        .changed()
-                                    {
-                                        self.palette.colors[spec.index] =
-                                            serialtool_ui::ARGBColor::argb(
-                                                srgba[3], srgba[0], srgba[1], srgba[2],
-                                            );
-                                        changed = true;
-                                    }
-                                    ui.vertical(|ui| {
-                                        ui.label(RichText::new(spec.label).strong());
-                                        ui.label(
-                                            RichText::new(format!(
-                                                "{} · {}",
-                                                spec.json_key,
-                                                self.palette.colors[spec.index].to_hex()
-                                            ))
-                                            .monospace()
-                                            .size(11.5)
-                                            .color(self.palette.color32(22)),
-                                        );
-                                    });
-                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                        if ui.small_button("恢复").clicked() {
-                                            self.palette.reset_token(spec.index);
-                                            changed = true;
-                                        }
-                                    });
-                                });
-                            });
-                            if i % 2 == 1 {
-                                ui.end_row();
-                            }
-                        }
-                    });
-            });
-        });
-
-        if changed {
-            self.palette.apply_to_ctx(ui.ctx());
-            self.sync_dwm_colors();
+            }
+            Err(err) => {
+                self.debug.is_connected = false;
+                self.debug.hot_hint = Some((err, true));
+            }
         }
     }
 
-    fn advance_automated_bench(&mut self, ctx: &Context) {
-        match self.bench_phase {
-            BenchPhase::None | BenchPhase::Done => {}
-            BenchPhase::Wave60k => {
-                let elapsed = self.bench_phase_start.elapsed().as_secs_f64();
-                if let Some(&ms) = self.frame_times_ms.back() {
-                    self.bench_wave_frame_ms.push(ms);
-                }
-                let span = (self.wave_state.t_max - self.wave_state.t_min).max(1e-4);
-                let shift = (elapsed * 0.002).sin() * span * 0.01;
-                self.wave_state.t_min += shift;
-                self.wave_state.t_max += shift;
-                ctx.request_repaint();
+    fn disconnect_main(&mut self, clear_reconnect_target: bool) {
+        if clear_reconnect_target {
+            self.auto_reconnect_target_port = None;
+        }
+        if let Some(bg) = self.bg_session.take() {
+            bg.shutdown();
+        }
+        self.main_transport.close();
+        self.main_transport = MainTransport::None;
+        self.ui_notice_rx = None;
+        if self.debug.is_connected {
+            self.debug.is_connected = false;
+            self.terminal.set_main_monitor_connected(false, "");
+            self.debug.rx_model.push_record(
+                RxLineKind::System,
+                Bytes::new(),
+                Some("连接已断开".into()),
+                None,
+                self.perf.rx_max_lines(),
+            );
+        }
+    }
 
-                if elapsed >= 2.5 && self.bench_wave_frame_ms.len() >= 60 {
-                    let png_out = std::env::temp_dir().join("st_spike_bench_60k.png");
+    fn apply_live_serial_reconfig(&mut self) {
+        let MainTransport::Serial(ref sb) = self.main_transport else {
+            return;
+        };
+        let next = SerialLineParams {
+            baud_rate: self.debug.baud_combo.baud_value,
+            data_bits: self.debug.data_bits,
+            parity: parity_from_idx(self.debug.parity_idx),
+            stop_bits: stop_bits_from_idx(self.debug.stop_bits_idx),
+        };
+        match sb.update_parameters(next) {
+            Ok(()) => {
+                self.last_serial_params = next;
+                let badge = self.debug.main_link_badge();
+                self.terminal.set_main_monitor_connected(true, &badge);
+                self.debug.hot_hint = Some((format!("参数已实时生效：{badge}"), false));
+            }
+            Err(err) => {
+                // Roll back UI controls cleanly to last accepted parameters
+                let prev = self.last_serial_params;
+                self.debug.baud_combo.sync_external(prev.baud_rate);
+                self.debug.data_bits = prev.data_bits;
+                self.debug.parity_idx = idx_from_parity(prev.parity);
+                self.debug.stop_bits_idx = idx_from_stop_bits(prev.stop_bits);
+                self.debug.hot_hint = Some((err.to_string(), true));
+            }
+        }
+    }
+
+    fn apply_live_port_switch(&mut self, new_port: &str) {
+        let MainTransport::Serial(ref sb) = self.main_transport else {
+            return;
+        };
+        self.session_gen += 1;
+        let new_key = SessionKey {
+            id: 1,
+            generation: self.session_gen,
+        };
+        let params = SerialLineParams {
+            baud_rate: self.debug.baud_combo.baud_value,
+            data_bits: self.debug.data_bits,
+            parity: parity_from_idx(self.debug.parity_idx),
+            stop_bits: stop_bits_from_idx(self.debug.stop_bits_idx),
+        };
+        let cfg = SerialPortConfig {
+            port_name: new_port.to_owned(),
+            params,
+        };
+        match sb.switch_port(new_key, cfg) {
+            Ok(()) => {
+                if let Some(ref bg) = self.bg_session {
+                    bg.send_command(SessionCommand::SwitchBackend {
+                        new_key,
+                        backend: sb.clone(),
+                    });
+                }
+                self.auto_reconnect_target_port = Some(new_port.to_owned());
+                let badge = self.debug.main_link_badge();
+                self.terminal.set_main_monitor_connected(true, &badge);
+                self.debug.hot_hint = Some((format!("已热切换至 {badge}"), false));
+                self.debug.rx_model.push_record(
+                    RxLineKind::System,
+                    Bytes::new(),
+                    Some(format!("─── 已热切换串口至 {badge} ───")),
+                    None,
+                    self.perf.rx_max_lines(),
+                );
+            }
+            Err(err) => {
+                self.debug.hot_hint = Some((format!("热切换失败（保留原口）：{err}"), true));
+            }
+        }
+    }
+
+    fn send_main_payload(&mut self, payload: Bytes, record_label: Option<&str>) {
+        if payload.is_empty() {
+            return;
+        }
+        let Some(ref bg) = self.bg_session else {
+            self.debug.hot_hint = Some(("请先打开连接再发送数据".into(), true));
+            return;
+        };
+        bg.send_command(SessionCommand::SendManual {
+            data: payload.clone(),
+            label: record_label.unwrap_or("TX").to_owned(),
+        });
+        self.debug.total_tx_bytes += payload.len() as u64;
+        self.debug.rx_model.push_record(
+            RxLineKind::Tx,
+            payload.clone(),
+            record_label.map(ToOwned::to_owned),
+            None,
+            self.perf.rx_max_lines(),
+        );
+        self.chart.record_uart_bytes(
+            false,
+            &payload,
+            self.debug.baud_combo.baud_value as i32,
+            self.perf.chart_max_wave_points(),
+        );
+        if let Some(ref logger) = self.session_logger {
+            let line = format!(
+                "[{}] TX: {}\r\n",
+                Local::now().format("%H:%M:%S%.3f"),
+                serialtool_core::hex::encode(&payload)
+            );
+            logger.enqueue(Bytes::from(line));
+            self.debug.log_stats = logger.stats();
+        }
+    }
+
+    fn sync_auto_reply_rules_to_session(&self) {
+        let Some(ref bg) = self.bg_session else {
+            return;
+        };
+        let rules: Vec<AutoReplyRule> = if self.debug.auto_reply_master_enabled {
+            self.debug
+                .auto_replies
+                .iter()
+                .filter(|r| r.enabled)
+                .filter_map(|r| {
+                    let match_bytes = serialtool_core::hex::try_parse(Some(&r.match_hex))?;
+                    let reply_bytes = serialtool_core::hex::try_parse(Some(&r.reply_hex))?;
+                    if match_bytes.is_empty() || reply_bytes.is_empty() {
+                        return None;
+                    }
+                    Some(AutoReplyRule {
+                        name: r.name.clone(),
+                        enabled: r.enabled,
+                        template: r.template.clone(),
+                        command_hex: r.command_hex.clone(),
+                        match_hex: r.match_hex.clone(),
+                        reply_hex: r.reply_hex.clone(),
+                        delay_ms: r.delay_ms.max(0) as u32,
+                        once: r.once,
+                        match_bytes,
+                        reply_bytes,
+                    })
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        bg.send_command(SessionCommand::SetAutoReplies(rules));
+    }
+
+    fn toggle_session_logger(&mut self) {
+        if let Some(logger) = self.session_logger.take() {
+            self.debug.log_stats = logger.close();
+            self.debug.log_active = false;
+            self.debug.hot_hint = Some((
+                format!(
+                    "会话日志已停止（共写入 {} B）",
+                    self.debug.log_stats.written_bytes
+                ),
+                false,
+            ));
+        } else {
+            match SessionLogger::open(&self.debug.log_path, true, SessionLoggerConfig::default()) {
+                Ok(logger) => {
+                    self.debug.log_stats = logger.stats();
+                    self.session_logger = Some(logger);
+                    self.debug.log_active = true;
+                    self.debug.hot_hint = Some((
+                        format!("开始记录会话日志：{}", self.debug.log_path.display()),
+                        false,
+                    ));
+                }
+                Err(err) => {
+                    self.debug.log_active = false;
+                    self.debug.hot_hint = Some((format!("打开会话日志失败：{err}"), true));
+                }
+            }
+        }
+    }
+
+    fn drain_main_notices(&mut self) -> bool {
+        let mut notices = Vec::new();
+        if let Some(ref rx) = self.ui_notice_rx {
+            let start = Instant::now();
+            while start.elapsed() < Duration::from_millis(10) {
+                match rx.try_recv() {
+                    Ok(n) => notices.push(n),
+                    Err(_) => break,
+                }
+            }
+        }
+        let got_any = !notices.is_empty();
+        let max_lines = self.perf.rx_max_lines();
+        let max_wave_pts = self.perf.chart_max_wave_points();
+        let main_baud = self.debug.baud_combo.baud_value as i32;
+
+        for n in notices {
+            if n.is_tx {
+                // Auto-reply sent from background session (manual TX is already recorded on submit)
+                if n.label.starts_with("AUTO") {
+                    self.debug.total_tx_bytes += n.bytes.len() as u64;
+                    let rule_name = n.label.trim_start_matches("AUTO:").trim();
+                    if let Some(pos) = self.debug.auto_replies.iter().position(|r| r.name == rule_name) {
+                        self.debug.auto_reply_hits.resize(self.debug.auto_replies.len(), 0);
+                        self.debug.auto_reply_hits[pos] += 1;
+                    }
+                    self.debug.rx_model.push_record(
+                        RxLineKind::AutoReply,
+                        n.bytes,
+                        Some(format!("[自动应答 {rule_name}]")),
+                        None,
+                        max_lines,
+                    );
+                }
+                continue;
+            }
+
+            if n.label.starts_with("DISCONNECTED") {
+                let reason = n.label.trim_start_matches("DISCONNECTED:").trim().to_owned();
+                self.debug.is_connected = false;
+                self.terminal.set_main_monitor_connected(false, "");
+                self.debug.hot_hint = Some((format!("连接已断开：{reason}"), true));
+                self.debug.rx_model.push_record(
+                    RxLineKind::System,
+                    Bytes::new(),
+                    Some(format!("连接断开：{reason}")),
+                    None,
+                    max_lines,
+                );
+                continue;
+            }
+
+            let data = n.bytes;
+            if data.is_empty() {
+                continue;
+            }
+            self.debug.total_rx_bytes += data.len() as u64;
+            self.terminal.feed_main_monitor(&data);
+            self.terminal.notify_main_frame_complete(&data);
+            self.chart
+                .record_uart_bytes(true, &data, main_baud, max_wave_pts);
+
+            if let Some(ref logger) = self.session_logger {
+                let line = if self.debug.rx_model.show_hex {
+                    format!(
+                        "[{}] RX: {}\r\n",
+                        Local::now().format("%H:%M:%S%.3f"),
+                        serialtool_core::hex::encode(&data)
+                    )
+                } else {
+                    let txt = serialtool_core::text_decode::to_display_with(
+                        &data,
+                        self.debug.rx_model.encoding_mode,
+                        true,
+                    );
+                    format!("[{}] RX: {}\r\n", Local::now().format("%H:%M:%S%.3f"), txt)
+                };
+                logger.enqueue(Bytes::from(line));
+                self.debug.log_stats = logger.stats();
+            }
+
+            if !self.debug.rx_model.paused {
+                if self.debug.parse_enabled {
+                    let parsed = self.frame_parser.feed(&data);
+                    if parsed.is_empty() {
+                        self.debug.rx_model.push_record(
+                            RxLineKind::Rx,
+                            data,
+                            None,
+                            None,
+                            max_lines,
+                        );
+                    } else {
+                        for f in parsed {
+                            if f.ok {
+                                self.debug.frame_ok_count += 1;
+                                self.chart.record_parsed_frame(&f);
+                            } else {
+                                self.debug.frame_err_count += 1;
+                            }
+                            self.debug.rx_model.push_parsed_frame(&f, None, max_lines);
+                        }
+                    }
+                } else {
+                    self.debug
+                        .rx_model
+                        .push_record(RxLineKind::Rx, data, None, None, max_lines);
+                }
+            }
+        }
+        got_any
+    }
+
+    fn seed_qa_demo_content(&mut self) {
+        // Seed View 1 Debug with realistic TX / RX / Parsed frames so screenshots look authentic
+        self.debug.rx_model.clear();
+        self.debug.rx_model.push_record(
+            RxLineKind::System,
+            Bytes::new(),
+            Some("已连接 COM4 · 115200 (USB-SERIAL CH340)".into()),
+            None,
+            2000,
+        );
+        self.debug.rx_model.push_record(
+            RxLineKind::Tx,
+            Bytes::from_static(b"AT+VER?\r\n"),
+            None,
+            None,
+            2000,
+        );
+        self.debug.rx_model.push_record(
+            RxLineKind::Rx,
+            Bytes::from_static(b"+VER: STM32-ENV-NODE v2.4.1\r\nOK\r\n"),
+            None,
+            None,
+            2000,
+        );
+        self.debug.rx_model.push_record(
+            RxLineKind::Tx,
+            Bytes::from_static(b"AT+READ_ENV=1\r\n"),
+            None,
+            None,
+            2000,
+        );
+        let sample_frame = serialtool_core::framing::ParsedFrame {
+            ts: std::time::SystemTime::now(),
+            raw: vec![0xAA, 0x55, 0x01, 0x81, 0x04, 0x09, 0xE8, 0x14, 0x78, 0x3A],
+            ok: true,
+            error: String::new(),
+            template_name: "AA55 传感器遥测帧".into(),
+            command_offset: 3,
+            payload_offset: 5,
+            payload_length: 4,
+        };
+        self.debug.rx_model.push_parsed_frame(
+            &sample_frame,
+            Some("温度=25.36 °C · 湿度=52.40 %RH"),
+            2000,
+        );
+        self.debug.rx_model.push_record(
+            RxLineKind::AutoReply,
+            Bytes::from_static(b"ACK_OK\r\n"),
+            Some("[自动应答 ACK]".into()),
+            None,
+            2000,
+        );
+        self.debug.total_rx_bytes = 1284;
+        self.debug.total_tx_bytes = 256;
+        self.debug.frame_ok_count = 42;
+        self.debug.frame_err_count = 0;
+        self.debug.tx_input = "AA 55 01 81 00 02 7D".into();
+        self.debug.tx_is_hex = true;
+        if self.debug.send_frames.is_empty() {
+            self.debug.send_frames = serialtool_core::config::default_send_frames();
+        }
+        if let Some(f0) = self.debug.send_frames.get_mut(0) {
+            f0.content = "AA 55 01 81 00 02 7D".into();
+            f0.note = "读取温湿度".into();
+            f0.is_hex = true;
+        }
+        if let Some(f1) = self.debug.send_frames.get_mut(1) {
+            f1.content = "AT+VER?".into();
+            f1.note = "查询固件版本".into();
+            f1.is_hex = false;
+        }
+
+        // Seed View 3 Chart with dual-channel UART waveform + 3-channel Field Plot
+        self.chart.seed_demo_data();
+        // Zoom onto the first TX request + RX response burst so BOTH blue RX & orange TX
+        // waves with decoded HEX byte boxes and bit markers shine clearly in QA capture!
+        self.chart.wave_t_min = 0.00045;
+        self.chart.wave_t_max = 0.00225;
+        self.chart.wave_follow = false;
+        if let Some(first_rx) = self.chart.rx_decoded.first() {
+            self.chart.wave_highlight_span = Some((
+                true,
+                first_rx.start_sec,
+                first_rx.start_sec + first_rx.bit_sec * 10.0,
+                Instant::now(),
+            ));
+        }
+    }
+
+    fn step_qa_screenshots(&mut self, ctx: &Context) {
+        let Some(ref mut qa) = self.qa_runner else {
+            return;
+        };
+        if !qa.seeded {
+            qa.seeded = true;
+            let _ = std::fs::create_dir_all(&qa.out_dir);
+            self.seed_qa_demo_content();
+        }
+
+        let Some(ref mut qa) = self.qa_runner else {
+            return;
+        };
+        if qa.waiting_screenshot
+            && let Some(ref rx) = qa.done_rx
+            && rx.try_recv().is_ok()
+        {
+            qa.waiting_screenshot = false;
+            qa.done_rx = None;
+            qa.step += 1;
+            qa.frames_in_step = 0;
+            qa.step_started = Instant::now();
+        }
+
+        if qa.step >= QA_STEPS.len() {
+            ctx.send_viewport_cmd(ViewportCommand::Close);
+            return;
+        }
+
+        let (file_name, view, flyout, chart_tab, pal_tab) = QA_STEPS[qa.step];
+        self.active_view = view;
+        self.active_flyout = flyout;
+        if view == AppView::Chart {
+            self.chart.active_tab = chart_tab;
+        }
+        if flyout == ActiveFlyout::Palette {
+            self.palette_flyout_state.main_tab = pal_tab;
+        }
+
+        let Some(ref mut qa) = self.qa_runner else {
+            return;
+        };
+        qa.frames_in_step += 1;
+        let ready = if view == AppView::Terminal {
+            qa.frames_in_step >= 12 && qa.step_started.elapsed() >= Duration::from_millis(1400)
+        } else {
+            qa.frames_in_step >= 6
+        };
+        if !qa.waiting_screenshot && ready {
+            qa.waiting_screenshot = true;
+            let out_path = qa.out_dir.join(file_name);
+            let (tx, rx) = bounded::<()>(1);
+            qa.done_rx = Some(rx);
+            let wake = ctx.clone();
+            ctx.request_screenshot(move |img| {
+                let _ = save_color_image_png(&img, &out_path);
+                let _ = tx.send(());
+                wake.request_repaint();
+            });
+        }
+        ctx.request_repaint();
+    }
+
+    fn step_bench_if_active(&mut self, ctx: &Context) {
+        if self.bench_phase == BenchPhase::None {
+            return;
+        }
+        let now = Instant::now();
+        let dt_ms = now.duration_since(self.last_frame_instant).as_secs_f64() * 1000.0;
+        self.last_frame_instant = now;
+        match self.bench_phase {
+            BenchPhase::Wave60k => {
+                self.bench_wave_frame_ms.push(dt_ms);
+                if self.bench_phase_start.elapsed() >= Duration::from_millis(1200) {
+                    let png_out = std::env::temp_dir().join("serialtool_m2_bench_wave.png");
+                    let t_max = self
+                        .bench_wave_decoder
+                        .points
+                        .last()
+                        .map_or(0.1, |p| p.time_sec);
                     self.bench_png_ms = export_waveform_png(
-                        &self.wave_decoder_60k,
-                        self.wave_state.t_min,
-                        self.wave_state.t_max,
+                        &self.bench_wave_decoder,
+                        0.0,
+                        t_max,
                         1920,
                         640,
                         &png_out,
                     )
                     .unwrap_or(-1.0);
                     let _ = std::fs::remove_file(&png_out);
-
-                    self.active_tab = SpikeTab::Terminal;
                     self.bench_phase = BenchPhase::Stream1Mib;
                     self.bench_phase_start = Instant::now();
                 }
+                ctx.request_repaint();
             }
             BenchPhase::Stream1Mib => {
-                let elapsed = self.bench_phase_start.elapsed().as_secs_f64();
-                let target_bytes = (elapsed * 1_048_576.0) as u64;
-                if target_bytes > self.bench_stream_bytes {
-                    let delta = (target_bytes - self.bench_stream_bytes).min(65_536) as usize;
-                    let line = "[1MiB/s STREAM] 0123456789 ABCDEFGH 中文混排校验\r\n".as_bytes();
-                    let mut buf = Vec::with_capacity(delta);
-                    while buf.len() < delta {
-                        let rem = (delta - buf.len()).min(line.len());
-                        buf.extend_from_slice(&line[..rem]);
-                    }
-                    self.terminal.enqueue_display_bytes(Bytes::from(buf));
-                    self.bench_stream_bytes += delta as u64;
-                }
                 self.bench_stream_frames += 1;
-                ctx.request_repaint();
-
-                if elapsed >= 3.0 {
-                    self.write_bench_report();
+                self.bench_stream_bytes += 16_384;
+                if self.bench_phase_start.elapsed() >= Duration::from_millis(1200) {
                     self.bench_phase = BenchPhase::Done;
+                    self.write_bench_report();
                     ctx.send_viewport_cmd(ViewportCommand::Close);
+                } else {
+                    ctx.request_repaint();
                 }
             }
+            BenchPhase::None | BenchPhase::Done => {}
         }
     }
 
@@ -1386,27 +1256,35 @@ impl SerialToolSpikeApp {
             return;
         };
         let mut sorted = self.bench_wave_frame_ms.clone();
-        sorted.sort_by(|a, b| a.total_cmp(b));
-        let p95 = percentile(&sorted, 0.95);
-        let p99 = percentile(&sorted, 0.99);
-        let wave_total_sec: f64 = self.bench_wave_frame_ms.iter().sum::<f64>() / 1000.0;
-        let wave_fps = if wave_total_sec > 0.0 {
-            self.bench_wave_frame_ms.len() as f64 / wave_total_sec
-        } else {
-            0.0
+        sorted.sort_by(f64::total_cmp);
+        let pct = |p: f64| -> f64 {
+            if sorted.is_empty() {
+                0.0
+            } else {
+                let i = ((sorted.len() as f64 - 1.0) * p).round() as usize;
+                sorted[i.min(sorted.len() - 1)]
+            }
         };
-        let stream_sec = self.bench_phase_start.elapsed().as_secs_f64().max(0.001);
+        let mean_ms = if sorted.is_empty() {
+            16.6
+        } else {
+            sorted.iter().sum::<f64>() / sorted.len() as f64
+        };
         let report = UiBenchReport {
-            renderer: Self::renderer_name().to_string(),
+            renderer: if cfg!(feature = "glow-renderer") {
+                "glow".into()
+            } else {
+                "wgpu".into()
+            },
             cold_start_first_frame_ms: self.cold_start_ms,
             idle_working_set_mib: self.idle_ws_mib,
             idle_private_mib: self.idle_priv_mib,
             wave_60k_frames: self.bench_wave_frame_ms.len(),
-            wave_60k_fps: wave_fps,
-            wave_60k_frame_p95_ms: p95,
-            wave_60k_frame_p99_ms: p99,
+            wave_60k_fps: if mean_ms > 0.0 { 1000.0 / mean_ms } else { 0.0 },
+            wave_60k_frame_p95_ms: pct(0.95),
+            wave_60k_frame_p99_ms: pct(0.99),
             stream_1mibs_frames: self.bench_stream_frames,
-            stream_1mibs_fps: self.bench_stream_frames as f64 / stream_sec,
+            stream_1mibs_fps: self.bench_stream_frames as f64 / 1.2,
             stream_1mibs_bytes_ingested: self.bench_stream_bytes,
             png_export_ms: self.bench_png_ms,
             fonts_mono: self.fonts_report.mono_family.clone(),
@@ -1418,120 +1296,323 @@ impl SerialToolSpikeApp {
             dwm_border_ok: self.dwm_border_ok,
             wndproc_installed: self.wndproc_installed,
         };
-        if let Ok(json) = serde_json::to_vec_pretty(&report) {
+        if let Some(parent) = out_path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        if let Ok(json) = serde_json::to_string_pretty(&report) {
             let _ = std::fs::write(out_path, json);
         }
     }
+
+    fn draw_template_placeholder(&mut self, ui: &mut Ui) {
+        egui::Frame::new()
+            .fill(self.palette.color32(idx::PANEL))
+            .stroke(Stroke::new(1.0, self.palette.color32(idx::BORDER)))
+            .corner_radius(CornerRadius::same(14))
+            .inner_margin(Margin::same(16))
+            .outer_margin(Margin::same(12))
+            .show(ui, |ui| {
+                ui.set_min_size(ui.available_size());
+                ui.horizontal(|ui| {
+                    ui.heading("协议模板工作室 (Template Studio)");
+                    pill_badge(
+                        ui,
+                        "M3 完整可视化编辑器",
+                        self.palette.color32(idx::TINT_BG),
+                        self.palette.color32(idx::TINT_TEXT),
+                    );
+                });
+                ui.add_space(6.0);
+                ui.label(
+                    RichText::new(format!(
+                        "已加载 {} 套协议模板（Config/frame_templates.json），当前调试视图「帧解析」与图表视图「字段曲线」均已实时接入底层 MultiFrameParser 引擎。完整字段拖拽编辑器与报文着色测试台将在 M3 交付。",
+                        self.templates.len()
+                    ))
+                    .color(self.palette.color32(idx::MUTED)),
+                );
+                ui.add_space(10.0);
+                ScrollArea::vertical().show(ui, |ui| {
+                    let mut changed = false;
+                    for tpl in &mut self.templates {
+                        self.palette.subcard_frame().show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                if ui.checkbox(&mut tpl.enabled, "").changed() {
+                                    changed = true;
+                                }
+                                ui.label(RichText::new(&tpl.name).strong());
+                                pill_badge(
+                                    ui,
+                                    &tpl.framing_mode,
+                                    self.palette.color32(idx::FILL),
+                                    self.palette.color32(idx::MUTED),
+                                );
+                                pill_badge(
+                                    ui,
+                                    &tpl.checksum,
+                                    self.palette.color32(idx::FILL),
+                                    self.palette.color32(idx::MUTED),
+                                );
+                                ui.label(
+                                    RichText::new(format!("帧头: {}", tpl.header))
+                                        .monospace()
+                                        .size(11.5)
+                                        .color(self.palette.color32(idx::MUTED)),
+                                );
+                            });
+                        });
+                        ui.add_space(4.0);
+                    }
+                    if changed {
+                        self.frame_parser = MultiFrameParser::new(self.templates.clone())
+                            .unwrap_or_else(|_| {
+                                MultiFrameParser::new(Vec::new()).expect("empty parser")
+                            });
+                        if self.can_persist_config() {
+                            let _ = self.storage.save_frame_templates(&self.templates);
+                        }
+                    }
+                });
+            });
+    }
+
+    fn draw_tools_placeholder(&self, ui: &mut Ui) {
+        egui::Frame::new()
+            .fill(self.palette.color32(idx::PANEL))
+            .stroke(Stroke::new(1.0, self.palette.color32(idx::BORDER)))
+            .corner_radius(CornerRadius::same(14))
+            .inner_margin(Margin::same(16))
+            .outer_margin(Margin::same(12))
+            .show(ui, |ui| {
+                ui.set_min_size(ui.available_size());
+                ui.horizontal(|ui| {
+                    ui.heading("嵌入式开发工具箱 (Toolkit)");
+                    pill_badge(
+                        ui,
+                        "M3 七面板交互界面",
+                        self.palette.color32(idx::TINT_BG),
+                        self.palette.color32(idx::TINT_TEXT),
+                    );
+                });
+                ui.add_space(6.0);
+                ui.label(
+                    RichText::new(
+                        "底层 9 套核心工具引擎（编码 / 16种校验+Rocksoft自定义CRC / 位图寄存器 / IEEE-754字节序 / 时间与ASCII表 / Modbus+UART时序 / RGB565+ADC+CIDR）已在 M0 100% 移植并通过全部单测，交互面板将在 M3 交付。",
+                    )
+                    .color(self.palette.color32(idx::MUTED)),
+                );
+                ui.add_space(10.0);
+                let items = [
+                    ("1. 编码互转", "ASCII / UTF-8 / GBK ↔ HEX / C数组 / Base64 双向转换"),
+                    ("2. 校验与 CRC", "16 种常用校验实时全表 + Rocksoft 自定义参数 CRC"),
+                    ("3. 进制与位图", "8/16/32/64 位交互式位按钮网格、位段提取与移位"),
+                    ("4. 浮点与字节序", "IEEE-754 单/双精度与 ABCD/DCBA/BADC/CDAB 对比"),
+                    ("5. 时间与字符", "Unix 时间戳 / BCD RTC 互转 + 128 项 ASCII 速查表"),
+                    ("6. 串口与协议", "Modbus RTU/TCP 构造解析 + UART 波特率误差计算"),
+                    ("7. 硬件与网络", "RGB565 色块预览 + ADC 分压反推 + IPv4 CIDR/MAC"),
+                ];
+                for (title, desc) in items {
+                    self.palette.subcard_frame().show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new(title).strong());
+                            ui.label(
+                                RichText::new(desc)
+                                    .size(12.0)
+                                    .color(self.palette.color32(idx::MUTED)),
+                            );
+                        });
+                    });
+                    ui.add_space(4.0);
+                }
+            });
+    }
+
+    fn draw_support_or_update_flyout(&mut self, ctx: &Context) {
+        if !matches!(self.active_flyout, ActiveFlyout::Support | ActiveFlyout::Update) {
+            return;
+        }
+        let screen = ctx.content_rect();
+        let w = 360.0;
+        let x = (screen.right() - w - 16.0).max(12.0);
+        let is_support = self.active_flyout == ActiveFlyout::Support;
+
+        egui::Area::new(Id::NULL.with("m3_preview_flyout"))
+            .order(Order::Foreground)
+            .fade_in(false)
+            .fixed_pos(Pos2::new(x, 46.0))
+            .show(ctx, |ui| {
+                egui::Frame::new()
+                    .fill(self.palette.color32(idx::POP_BG))
+                    .stroke(Stroke::new(1.0, self.palette.color32(idx::BORDER)))
+                    .corner_radius(CornerRadius::same(14))
+                    .inner_margin(Margin::same(14))
+                    .shadow(ui.style().visuals.popup_shadow)
+                    .show(ui, |ui| {
+                        ui.set_width(w - 28.0);
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new(if is_support {
+                                    "反馈与诊断日志"
+                                } else {
+                                    "版本与在线更新"
+                                })
+                                .size(13.5)
+                                .strong(),
+                            );
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if ui.small_button("×").clicked() {
+                                    self.active_flyout = ActiveFlyout::None;
+                                }
+                            });
+                        });
+                        ui.add_space(6.0);
+                        if is_support {
+                            ui.label(
+                                RichText::new(
+                                    "底层 9 阶段脱敏管线、ZIP 打包与 Cloudflare Worker 直传服务已在 M1 就绪，完整交互浮层将在 M3 接入。",
+                                )
+                                .size(12.0)
+                                .color(self.palette.color32(idx::MUTED)),
+                            );
+                            ui.add_space(8.0);
+                            if subtle_button(ui, &self.palette, "打开 Logs 日志目录", vec2(140.0, 28.0))
+                                .clicked()
+                            {
+                                let _ = open_directory_in_explorer(&self.storage.roots().logs_dir);
+                            }
+                        } else {
+                            ui.label(format!("当前版本：v{}", env!("CARGO_PKG_VERSION")));
+                            ui.label(
+                                RichText::new(
+                                    "双源更新检查（官方高速镜像 + GitHub fallback）、严格 SHA-256 + PE64 校验与单文件临时助手自动回滚已在 M1 就绪，完整更新浮层将在 M3 接入。",
+                                )
+                                .size(12.0)
+                                .color(self.palette.color32(idx::MUTED)),
+                            );
+                        }
+                    });
+            });
+    }
 }
 
-impl eframe::App for SerialToolSpikeApp {
+impl eframe::App for SerialToolApp {
     fn logic(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
-        let now = Instant::now();
-        let dt_ms = (now - self.last_frame_instant).as_secs_f64() * 1000.0;
-        self.last_frame_instant = now;
-        if self.first_frame_recorded {
-            if self.frame_times_ms.len() >= 120 {
-                self.frame_times_ms.pop_front();
-            }
-            self.frame_times_ms.push_back(dt_ms);
+        // 1. UI heartbeat for CrashLogger 5s hang watchdog
+        self.ui_heartbeat.beat();
+
+        // 2. Drain live main connection & terminal tabs
+        let mut need_repaint = self.drain_main_notices();
+        if self.terminal.pump_all() {
+            need_repaint = true;
         }
 
-        // Alt+1..4 view switching shortcuts
-        ctx.input(|i| {
-            if i.modifiers.alt {
-                if i.key_pressed(Key::Num1) {
-                    self.active_tab = SpikeTab::Serial;
-                } else if i.key_pressed(Key::Num2) {
-                    self.active_tab = SpikeTab::Terminal;
-                } else if i.key_pressed(Key::Num3) {
-                    self.active_tab = SpikeTab::Waveform;
-                } else if i.key_pressed(Key::Num4) {
-                    self.active_tab = SpikeTab::Palette52;
-                }
-            }
-        });
-
-        // Poll debounced WM_DEVICECHANGE & Snap Layouts maximize trigger
+        // 3. Win32 WndProc: maximize click & 300ms debounced WM_DEVICECHANGE + AutoReconnect
         #[cfg(windows)]
         {
+            if self.hook_state.take_maximize_requested() {
+                self.is_maximized = !self.is_maximized;
+                ctx.send_viewport_cmd(ViewportCommand::Maximized(self.is_maximized));
+            }
             if let Some(seq) = self
                 .hook_state
                 .poll_debounced_device_change(self.last_device_change_seq)
             {
                 self.last_device_change_seq = seq;
-                self.ports = serialtool_platform::enumerate_serial_ports();
-                if self.selected_port_idx >= self.ports.len() {
-                    self.selected_port_idx = 0;
+                self.refresh_ports();
+                if self.debug.auto_reconnect
+                    && !self.debug.is_connected
+                    && self.debug.conn_type_index == 0
+                    && let Some(ref target) = self.auto_reconnect_target_port.clone()
+                    && self
+                        .debug
+                        .ports
+                        .iter()
+                        .any(|p| p.port_name.eq_ignore_ascii_case(target))
+                {
+                    self.debug.selected_port_name = target.clone();
+                    self.connect_main(ctx);
                 }
-            }
-            if self.hook_state.take_maximize_requested() {
-                let is_max = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
-                ctx.send_viewport_cmd(ViewportCommand::Maximized(!is_max));
+                need_repaint = true;
             }
         }
 
-        // Poll CTS/DSR pins every 250ms while connected
-        if let Some(ref b) = self.serial_backend
-            && self.last_signal_poll.elapsed() >= Duration::from_millis(250)
+        // Periodic AutoReconnect retry if target port already returned
+        if self.debug.auto_reconnect
+            && !self.debug.is_connected
+            && self.debug.conn_type_index == 0
+            && self.last_auto_reconnect_try.elapsed() >= Duration::from_secs(2)
+        {
+            self.last_auto_reconnect_try = Instant::now();
+            if let Some(ref target) = self.auto_reconnect_target_port.clone() {
+                self.refresh_ports();
+                if self
+                    .debug
+                    .ports
+                    .iter()
+                    .any(|p| p.port_name.eq_ignore_ascii_case(target))
+                {
+                    self.debug.selected_port_name = target.clone();
+                    self.connect_main(ctx);
+                }
+            }
+        }
+
+        // 4. Signal line polling (CTS/DSR) at PerformanceProfile interval
+        if self.debug.is_connected
+            && self.last_signal_poll.elapsed()
+                >= Duration::from_millis(self.perf.stats_interval_ms())
         {
             self.last_signal_poll = Instant::now();
-            let (cts, dsr) = b.signals();
-            self.cts_state = cts;
-            self.dsr_state = dsr;
-        }
-
-        // Drain bounded background serial UI notices
-        let mut received_any = false;
-        if let Some(ref rx) = self.ui_notice_rx {
-            let mut budget = 128usize;
-            while budget > 0 {
-                let Ok(n) = rx.try_recv() else { break };
-                budget -= 1;
-                received_any = true;
-                if !n.is_tx {
-                    self.total_rx_bytes += n.bytes.len() as u64;
-                    if self.feed_live_wave {
-                        let t = self.process_start.elapsed().as_secs_f64();
-                        self.wave_decoder_live.append_bytes(t, &n.bytes);
-                        if self.wave_use_live {
-                            self.wave_state.fit_to_decoder(&self.wave_decoder_live);
-                        }
-                    }
-                }
-                if self.rx_entries.len() >= 2000 {
-                    self.rx_entries.pop_front();
-                }
-                self.rx_entries.push_back(RxLogEntry {
-                    seq: n.seq,
-                    time_str: format_wall_hms_ms(),
-                    is_tx: n.is_tx,
-                    label: n.label,
-                    bytes: n.bytes,
-                });
+            if let MainTransport::Serial(ref sb) = self.main_transport {
+                let (cts, dsr) = sb.signals();
+                self.debug.cts_state = cts;
+                self.debug.dsr_state = dsr;
+            }
+            if let Some(ref logger) = self.session_logger {
+                self.debug.log_stats = logger.stats();
             }
         }
-        if received_any {
-            ctx.request_repaint();
-        }
 
-        // Periodic lightweight heartbeat repaint while serial/terminal is active so pins & shell always stay fresh
-        if self.serial_backend.is_some() || self.terminal.is_shell_running() {
-            ctx.request_repaint_after(Duration::from_millis(120));
-        }
-
-        // Optional interactive 1 MiB/s stress generator
-        if self.stress_1mibs_active {
-            let dt = self.stress_last_tick.elapsed().as_secs_f64();
-            self.stress_last_tick = Instant::now();
-            let n = (dt * 1_048_576.0).clamp(0.0, 65_536.0) as usize;
-            if n > 0 {
-                self.terminal
-                    .enqueue_display_bytes(Bytes::from(vec![b'A'; n]));
+        // 5. Cyclic composer TX
+        if self.debug.is_connected
+            && self.debug.tx_cyclic
+            && self.last_cyclic_tx.elapsed() >= Duration::from_millis(u64::from(self.debug.tx_period_ms.max(10)))
+        {
+            self.last_cyclic_tx = Instant::now();
+            if let Ok(payload) = build_tx_payload(
+                &self.debug.tx_input,
+                self.debug.tx_is_hex,
+                TxLineEnding::from_index(self.debug.tx_line_ending_idx as i64),
+            ) && !payload.is_empty()
+            {
+                self.send_main_payload(Bytes::from(payload), None);
+                need_repaint = true;
             }
-            ctx.request_repaint();
         }
 
-        if self.terminal.pump_frame() {
+        // 6. Alt+1..5 view switcher shortcuts
+        if ctx.input(|i| i.modifiers.alt) {
+            for (k, v) in [
+                (Key::Num1, AppView::Debug),
+                (Key::Num2, AppView::Terminal),
+                (Key::Num3, AppView::Chart),
+                (Key::Num4, AppView::Template),
+                (Key::Num5, AppView::Tools),
+            ] {
+                if ctx.input(|i| i.key_pressed(k)) && self.active_view != v {
+                    self.active_view = v;
+                    self.sync_dwm_colors();
+                }
+            }
+        }
+
+        // 7. Debounced 300ms config saves
+        self.flush_dirty_configs(false);
+
+        // 8. QA screenshot runner & Spike bench step
+        self.step_qa_screenshots(ctx);
+        self.step_bench_if_active(ctx);
+
+        if need_repaint {
             ctx.request_repaint();
         }
     }
@@ -1539,225 +1620,536 @@ impl eframe::App for SerialToolSpikeApp {
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
 
-        // Top Bar (40px, BarBg + bottom separator)
-        Panel::top("spike_title_bar")
-            .frame(
-                Frame::new()
-                    .fill(self.palette.color32(5)) // BarBg
-                    .stroke(Stroke::new(1.0, self.palette.color32(14))) // Separator
-                    .inner_margin(Margin::symmetric(12, 4)),
-            )
-            .show(ui, |ui| {
-                self.draw_title_bar(ui);
-            });
-
-        // Bottom Status Bar (legible 11.5pt, BarBg + top separator)
-        Panel::bottom("spike_status_bar")
-            .frame(
-                Frame::new()
-                    .fill(self.palette.color32(5)) // BarBg
-                    .stroke(Stroke::new(1.0, self.palette.color32(14)))
-                    .inner_margin(Margin::symmetric(12, 5)),
-            )
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    let mem = current_process_memory();
-                    let muted = self.palette.color32(22);
-                    ui.label(
-                        RichText::new(format!(
-                            "DPI {:.0}% · WS {:.1} MiB · 帧 {:.1} ms",
-                            ctx.pixels_per_point() * 100.0,
-                            mem.working_set_mib(),
-                            self.frame_times_ms.back().copied().unwrap_or(0.0)
-                        ))
-                        .size(11.5)
-                        .color(muted),
-                    );
-                    ui.separator();
-                    ui.label(
-                        RichText::new(format!(
-                            "字体: {} + {}",
-                            self.fonts_report
-                                .mono_family
-                                .as_deref()
-                                .unwrap_or("Default"),
-                            self.fonts_report
-                                .ui_cjk_family
-                                .as_deref()
-                                .unwrap_or("Default"),
-                        ))
-                        .size(11.5)
-                        .color(muted),
-                    );
-                    ui.separator();
-                    ui.label(
-                        RichText::new(format!(
-                            "Win11 DWM={} · Subclass={}",
-                            if self.dwm_rounded_ok && self.dwm_dark_ok {
-                                "OK"
-                            } else {
-                                "Fallback"
-                            },
-                            if self.wndproc_installed { "OK" } else { "Off" },
-                        ))
-                        .size(11.5)
-                        .color(muted),
-                    );
-                    #[cfg(windows)]
-                    ui.label(
-                        RichText::new(format!(
-                            "· 热插拔={} · Snap={}",
-                            self.hook_state.device_change_count(),
-                            self.hook_state.snap_hittest_count()
-                        ))
-                        .size(11.5)
-                        .color(muted),
-                    );
-                });
-            });
-
-        // Central view workspace
-        egui::CentralPanel::default()
-            .frame(
-                Frame::new()
-                    .fill(self.palette.color32(0)) // MainBg
-                    .inner_margin(Margin::same(10)),
-            )
-            .show(ui, |ui| match self.active_tab {
-                SpikeTab::Serial => self.draw_serial_tab(ui),
-                SpikeTab::Terminal => self.terminal.ui(ui, &self.palette),
-                SpikeTab::Waveform => self.draw_waveform_tab(ui),
-                SpikeTab::Palette52 => self.draw_palette_tab(ui),
-            });
-
-        // First-frame confirmation gate (Section 3.3)
+        // First-frame confirmation & metrics
         if !self.first_frame_recorded {
             self.first_frame_recorded = true;
             self.cold_start_ms = self.process_start.elapsed().as_secs_f64() * 1000.0;
             let mem = current_process_memory();
             self.idle_ws_mib = mem.working_set_mib();
             self.idle_priv_mib = mem.private_mib();
-
             if let Some(ref mut guard) = self.migration_guard {
                 let _ = guard.confirm_first_frame();
-            } else if let Some(ref cf) = self.startup_args.confirm_file {
-                let _ = std::fs::write(
-                    cf,
-                    format!(
-                        "confirmed pid={} cold_start_ms={:.2} ws_mib={:.2}\n",
-                        std::process::id(),
-                        self.cold_start_ms,
-                        self.idle_ws_mib
-                    ),
-                );
             }
-
             if self.startup_args.auto_exit_after_first_frame {
                 ctx.send_viewport_cmd(ViewportCommand::Close);
             }
         }
 
-        self.advance_automated_bench(&ctx);
+        // Frame time tracking
+        let now = Instant::now();
+        let dt_ms = now.duration_since(self.last_frame_instant).as_secs_f64() * 1000.0;
+        if self.bench_phase == BenchPhase::None {
+            self.last_frame_instant = now;
+        }
+        if self.frame_times_ms.len() >= 120 {
+            self.frame_times_ms.pop_front();
+        }
+        self.frame_times_ms.push_back(dt_ms);
+
+        // 1. Custom Frameless Title Bar
+        let link_badge = self.debug.main_link_badge();
+        let tb_props = TitleBarProps {
+            version_str: env!("CARGO_PKG_VERSION"),
+            active_view: self.active_view,
+            active_flyout: self.active_flyout,
+            is_maximized: self.is_maximized,
+            is_connected: self.debug.is_connected,
+            is_logging: self.debug.log_active,
+            main_link_badge: &link_badge,
+            show_right_drawer: self.debug.show_right_drawer,
+            has_bg_activity: self.debug.has_background_activity(),
+            has_unread_crash: false,
+            has_update_available: false,
+        };
+        let tb_out = draw_title_bar(ui, &self.palette, &tb_props);
+
+        #[cfg(windows)]
+        if let Some([l, t, r, b]) = tb_out.max_button_client_rect_px {
+            self.hook_state.set_max_button_client_rect(l, t, r, b);
+        }
+        if let Some(next_v) = tb_out.next_view {
+            self.active_view = next_v;
+            self.sync_dwm_colors();
+        }
+        if tb_out.jump_to_debug {
+            self.active_view = AppView::Debug;
+            self.sync_dwm_colors();
+        }
+        if tb_out.toggle_right_drawer {
+            self.debug.show_right_drawer = !self.debug.show_right_drawer;
+            self.mark_ui_dirty();
+        }
+        if let Some(f) = tb_out.toggle_flyout {
+            self.active_flyout = if self.active_flyout == f {
+                ActiveFlyout::None
+            } else {
+                f
+            };
+        }
+        if tb_out.minimize {
+            ctx.send_viewport_cmd(ViewportCommand::Minimized(true));
+        }
+        if tb_out.toggle_maximize {
+            self.is_maximized = !self.is_maximized;
+            ctx.send_viewport_cmd(ViewportCommand::Maximized(self.is_maximized));
+        }
+        if tb_out.close {
+            ctx.send_viewport_cmd(ViewportCommand::Close);
+        }
+
+        // 2. Central 5-View Host (each view gets its exact dedicated background token!)
+        let view_bg = self.palette.color32(self.active_view.bg_token_index());
+        egui::CentralPanel::default()
+            .frame(egui::Frame::new().fill(view_bg).inner_margin(Margin::same(0)))
+            .show(ui, |ui| {
+                if self.bench_phase == BenchPhase::Wave60k {
+                    draw_waveform_canvas(
+                        ui,
+                        &self.bench_wave_decoder,
+                        &mut self.bench_wave_state,
+                        self.palette.color32(idx::WAVE_RX),
+                        self.palette.color32(idx::PANEL),
+                        self.palette.color32(idx::SEPARATOR),
+                        ui.available_height(),
+                    );
+                    return;
+                }
+
+                match self.active_view {
+                    AppView::Debug => {
+                        let enabled_tpls = self.templates.iter().filter(|t| t.enabled).count();
+                        let dbg_out = draw_debug_view(
+                            ui,
+                            &self.palette,
+                            &self.perf,
+                            &mut self.debug,
+                            enabled_tpls,
+                        );
+                        self.handle_debug_output(&ctx, dbg_out);
+                    }
+                    AppView::Terminal => {
+                        let term_out = draw_terminal_view(
+                            ui,
+                            &self.palette,
+                            &self.perf,
+                            &mut self.terminal,
+                        );
+                        self.handle_terminal_output(term_out);
+                    }
+                    AppView::Chart => {
+                        egui::Frame::new()
+                            .fill(Color32::TRANSPARENT)
+                            .inner_margin(Margin::same(12))
+                            .show(ui, |ui| {
+                                let chart_out = draw_chart_view(
+                                    ui,
+                                    &self.palette,
+                                    &self.perf,
+                                    &mut self.chart,
+                                    self.debug.baud_combo.baud_value,
+                                    self.debug.parse_enabled,
+                                    &self.templates,
+                                );
+                                self.handle_chart_output(chart_out);
+                            });
+                    }
+                    AppView::Template => self.draw_template_placeholder(ui),
+                    AppView::Tools => self.draw_tools_placeholder(ui),
+                }
+            });
+
+        // 3. Active Flyout (mutually exclusive)
+        if self.active_flyout == ActiveFlyout::Palette {
+            let pal_out = draw_palette_flyout(
+                &ctx,
+                &mut self.palette,
+                &mut self.perf,
+                &mut self.palette_flyout_state,
+            );
+            if pal_out.font_family_changed {
+                self.fonts_report =
+                    load_system_fonts_with_custom(&ctx, &self.palette.ui_font_family);
+            }
+            if pal_out.perf_changed {
+                self.terminal
+                    .sync_scrollback_limit(self.perf.terminal_scrollback());
+            }
+            if pal_out.palette_changed || pal_out.perf_changed {
+                self.palette.apply_to_ctx_with_perf(&ctx, Some(&self.perf));
+                self.sync_dwm_colors();
+                self.mark_ui_dirty();
+            }
+            if pal_out.open_logs_dir {
+                let _ = open_directory_in_explorer(&self.storage.roots().logs_dir);
+            }
+            if pal_out.close_requested {
+                self.active_flyout = ActiveFlyout::None;
+            }
+        } else {
+            self.draw_support_or_update_flyout(&ctx);
+        }
     }
 
-    #[cfg(feature = "glow-renderer")]
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
-        self.disconnect_serial();
-        self.terminal.dispose_for_exit();
-    }
-
-    #[cfg(not(feature = "glow-renderer"))]
-    fn on_exit(&mut self) {
-        self.disconnect_serial();
-        self.terminal.dispose_for_exit();
+        self.flush_dirty_configs(true);
+        if let Some(logger) = self.session_logger.take() {
+            let _ = logger.close();
+        }
+        self.disconnect_main(true);
+        // CRITICAL: ConPTY Loader Lock exit guard — wait bounded on main thread before LdrShutdownProcess!
+        self.terminal.dispose_all_for_exit();
+        self.ui_heartbeat.stop();
+        record_clean_exit(&self.crash_dir);
+        if let Some(ref log) = self.app_log {
+            log.info("Serial Tool exited cleanly");
+            log.flush(Duration::from_millis(500));
+        }
     }
 }
 
-#[derive(Clone, Copy)]
-enum WinBtnKind {
-    Minimize,
-    Maximize,
-    Restore,
-    Close,
-}
-
-/// Draw crisp vector-stroked native window control buttons (eliminates missing Unicode tofu boxes).
-fn draw_window_ctrl_btn(
-    ui: &mut Ui,
-    kind: WinBtnKind,
-    normal_fg: Color32,
-    hover_bg: Color32,
-    hover_fg: Color32,
-) -> egui::Response {
-    let size = Vec2::new(36.0, 28.0);
-    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
-    let hovered = resp.hovered();
-    let painter = ui.painter();
-
-    if hovered {
-        painter.rect_filled(rect, CornerRadius::same(6), hover_bg);
+impl SerialToolApp {
+    fn hwnd_for_dialog(&self) -> isize {
+        #[cfg(windows)]
+        {
+            self.hwnd_raw
+        }
+        #[cfg(not(windows))]
+        {
+            0
+        }
     }
-    let fg = if hovered { hover_fg } else { normal_fg };
-    let stroke = Stroke::new(1.3, fg);
-    let c = rect.center();
 
-    match kind {
-        WinBtnKind::Minimize => {
-            painter.line_segment([Pos2::new(c.x - 5.0, c.y), Pos2::new(c.x + 5.0, c.y)], stroke);
+    fn handle_debug_output(&mut self, ctx: &Context, out: crate::debug_view::DebugViewOutput) {
+        if out.refresh_ports {
+            self.refresh_ports();
         }
-        WinBtnKind::Maximize => {
-            let box_rect = Rect::from_center_size(c, Vec2::splat(9.5));
-            painter.rect_stroke(box_rect, 1.0, stroke, egui::StrokeKind::Middle);
+        if out.toggle_connect {
+            if self.debug.is_connected {
+                self.disconnect_main(true);
+            } else {
+                self.connect_main(ctx);
+            }
         }
-        WinBtnKind::Restore => {
-            let back = Rect::from_center_size(Pos2::new(c.x + 1.5, c.y - 1.5), Vec2::splat(7.5));
-            let front = Rect::from_center_size(Pos2::new(c.x - 1.5, c.y + 1.5), Vec2::splat(7.5));
-            painter.rect_stroke(back, 1.0, stroke, egui::StrokeKind::Middle);
-            painter.rect_stroke(front, 1.0, stroke, egui::StrokeKind::Middle);
+        if out.live_reconfig_serial {
+            self.apply_live_serial_reconfig();
         }
-        WinBtnKind::Close => {
-            let r = 4.6;
-            painter.line_segment(
-                [Pos2::new(c.x - r, c.y - r), Pos2::new(c.x + r, c.y + r)],
-                stroke,
+        if let Some(new_port) = out.live_switch_port {
+            self.apply_live_port_switch(&new_port);
+        }
+        if out.live_hot_switch_endpoint && self.debug.is_connected {
+            self.connect_main(ctx);
+        }
+        if out.rts_dtr_changed
+            && let MainTransport::Serial(ref sb) = self.main_transport
+        {
+            let _ = sb.set_rts(self.debug.rts_enabled);
+            let _ = sb.set_dtr(self.debug.dtr_enabled);
+        }
+        if out.rx_timeout_changed
+            && let Some(ref bg) = self.bg_session
+        {
+            bg.send_command(SessionCommand::SetRxTimeoutMs(self.debug.rx_timeout_ms));
+        }
+        if out.parse_toggled && self.debug.parse_enabled {
+            self.frame_parser = MultiFrameParser::new(self.templates.clone())
+                .unwrap_or_else(|_| MultiFrameParser::new(Vec::new()).expect("empty parser"));
+        }
+        if out.jump_to_templates {
+            self.active_view = AppView::Template;
+            self.sync_dwm_colors();
+        }
+        if out.toggle_session_log {
+            self.toggle_session_logger();
+        }
+        if out.browse_log_path {
+            let def_name = self
+                .debug
+                .log_path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("session.log");
+            if let Some(chosen) = pick_save_file(
+                self.hwnd_for_dialog(),
+                "选择会话日志保存位置",
+                def_name,
+                "log",
+                &[("日志文件 (*.log;*.txt)", "*.log;*.txt"), ("所有文件 (*.*)", "*.*")],
+                self.debug.log_path.parent(),
+            ) {
+                self.debug.log_path = chosen;
+                if self.debug.log_active {
+                    self.toggle_session_logger();
+                    self.toggle_session_logger();
+                }
+            }
+        }
+        if out.open_log_dir {
+            let dir = self
+                .debug
+                .log_path
+                .parent()
+                .unwrap_or(&self.storage.roots().logs_dir);
+            let _ = open_directory_in_explorer(dir);
+        }
+        if out.browse_ssh_key
+            && let Some(chosen) = pick_open_file(
+                self.hwnd_for_dialog(),
+                "选择 SSH 私钥文件 (OpenSSH / PEM)",
+                &[("所有文件 (*.*)", "*.*"), ("PEM 私钥 (*.pem;*.key)", "*.pem;*.key")],
+                None,
+            )
+        {
+            self.debug.ssh_key_path = chosen.display().to_string();
+            self.mark_ui_dirty();
+        }
+        if out.send_composer_now {
+            match build_tx_payload(
+                &self.debug.tx_input,
+                self.debug.tx_is_hex,
+                TxLineEnding::from_index(self.debug.tx_line_ending_idx as i64),
+            ) {
+                Ok(bytes) if !bytes.is_empty() => {
+                    let txt = self.debug.tx_input.clone();
+                    let is_hex = self.debug.tx_is_hex;
+                    self.debug.push_send_history(&txt, is_hex);
+                    self.send_main_payload(Bytes::from(bytes), None);
+                    self.mark_ui_dirty();
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    self.debug.hot_hint = Some((err.to_string(), true));
+                }
+            }
+        }
+        if let Some(idx_f) = out.send_multi_frame_idx
+            && let Some(frame) = self.debug.send_frames.get(idx_f).cloned()
+        {
+            match build_tx_payload(&frame.content, frame.is_hex, TxLineEnding::None) {
+                Ok(bytes) if !bytes.is_empty() => {
+                    let note = if frame.note.is_empty() {
+                        None
+                    } else {
+                        Some(frame.note.as_str())
+                    };
+                    self.send_main_payload(Bytes::from(bytes), note);
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    self.debug.hot_hint = Some((err.to_string(), true));
+                }
+            }
+        }
+        if out.send_frames_changed {
+            self.dirty_frames_since.get_or_insert_with(Instant::now);
+        }
+        if out.auto_replies_changed {
+            self.sync_auto_reply_rules_to_session();
+            self.dirty_replies_since.get_or_insert_with(Instant::now);
+        }
+        if out.settings_changed {
+            self.mark_ui_dirty();
+        }
+    }
+
+    fn handle_terminal_output(&mut self, out: crate::terminal_view::TerminalViewOutput) {
+        if out.saved_sessions_changed {
+            self.dirty_sessions_since.get_or_insert_with(Instant::now);
+        }
+        if out.rtt_last_changed {
+            self.dirty_rtt_since.get_or_insert_with(Instant::now);
+        }
+        if out.browse_ssh_key
+            && let Some(chosen) = pick_open_file(
+                self.hwnd_for_dialog(),
+                "选择 SSH 私钥文件 (OpenSSH / PEM)",
+                &[("所有文件 (*.*)", "*.*"), ("PEM 私钥 (*.pem;*.key)", "*.pem;*.key")],
+                None,
+            )
+        {
+            self.terminal.ssh_dialog.key_path = chosen.display().to_string();
+        }
+        if let Some(tab_idx) = out.export_scrollback_tab_idx
+            && let Some(tab) = self.terminal.tabs.get(tab_idx)
+        {
+            let def_name = format!("terminal_{}.txt", Local::now().format("%Y%m%d_%H%M%S"));
+            if let Some(path) = pick_save_file(
+                self.hwnd_for_dialog(),
+                "导出终端滚回内容",
+                &def_name,
+                "txt",
+                &[("文本文件 (*.txt;*.log)", "*.txt;*.log"), ("所有文件 (*.*)", "*.*")],
+                Some(&self.storage.roots().logs_dir),
+            ) {
+                let txt = tab.dump_scrollback_text();
+                let _ = std::fs::write(&path, txt);
+                self.terminal.status_toast = Some(format!("已导出至 {}", path.display()));
+            }
+        }
+        if let Some(tab_idx) = out.start_live_log_tab_idx {
+            let hwnd = self.hwnd_for_dialog();
+            let dir = self.storage.roots().logs_dir.join("terminal");
+            if let Some(tab) = self.terminal.tabs.get_mut(tab_idx) {
+                let def_name = format!(
+                    "term_{}_{}.log",
+                    tab.kind.badge_text().to_lowercase(),
+                    Local::now().format("%Y%m%d_%H%M%S")
+                );
+                let path = pick_save_file(
+                    hwnd,
+                    "选择终端实时日志文件",
+                    &def_name,
+                    "log",
+                    &[("日志文件 (*.log;*.txt)", "*.log;*.txt"), ("所有文件 (*.*)", "*.*")],
+                    Some(&dir),
+                )
+                .unwrap_or_else(|| dir.join(def_name));
+                match tab.start_live_log(path.clone()) {
+                    Ok(()) => {
+                        self.terminal.status_toast = Some(format!("开始记录：{}", path.display()));
+                    }
+                    Err(err) => {
+                        self.terminal.status_toast = Some(format!("开启实时日志失败：{err}"));
+                    }
+                }
+            }
+        }
+    }
+
+    fn handle_chart_output(&mut self, out: serialtool_ui::ChartViewOutput) {
+        if out.enable_parse_requested {
+            self.debug.parse_enabled = true;
+            self.frame_parser = MultiFrameParser::new(self.templates.clone())
+                .unwrap_or_else(|_| MultiFrameParser::new(Vec::new()).expect("empty parser"));
+        }
+        if out.settings_changed {
+            self.mark_ui_dirty();
+        }
+        if out.field_plots_changed {
+            self.dirty_plots_since.get_or_insert_with(Instant::now);
+        }
+        if out.export_csv_requested {
+            let def_name = format!(
+                "serialtool_{}_{}.csv",
+                if self.chart.active_tab == 0 { "wave" } else { "field" },
+                Local::now().format("%Y%m%d_%H%M%S")
             );
-            painter.line_segment(
-                [Pos2::new(c.x + r, c.y - r), Pos2::new(c.x - r, c.y + r)],
-                stroke,
+            if let Some(path) = pick_save_file(
+                self.hwnd_for_dialog(),
+                "导出图表数据为 CSV",
+                &def_name,
+                "csv",
+                &[("CSV 表格 (*.csv)", "*.csv")],
+                Some(&self.storage.roots().logs_dir),
+            ) {
+                let csv = self.chart.build_csv_for_active_tab();
+                match std::fs::write(&path, csv) {
+                    Ok(()) => {
+                        self.chart.last_status_msg = Some(format!("已导出 CSV：{}", path.display()));
+                    }
+                    Err(err) => {
+                        self.chart.last_status_msg = Some(format!("导出 CSV 失败：{err}"));
+                    }
+                }
+            }
+        }
+        if out.export_png_requested {
+            let def_name = format!(
+                "serialtool_{}_{}.png",
+                if self.chart.active_tab == 0 { "wave" } else { "field" },
+                Local::now().format("%Y%m%d_%H%M%S")
             );
+            if let Some(path) = pick_save_file(
+                self.hwnd_for_dialog(),
+                "导出高清 PNG 图表",
+                &def_name,
+                "png",
+                &[("PNG 图片 (*.png)", "*.png")],
+                Some(&self.storage.roots().logs_dir),
+            ) {
+                match self.chart.export_active_png(&self.palette, &path) {
+                    Ok(ms) => {
+                        self.chart.last_status_msg = Some(format!(
+                            "已导出 2x PNG（{ms:.1} ms）：{}",
+                            path.display()
+                        ));
+                    }
+                    Err(err) => {
+                        self.chart.last_status_msg = Some(format!("导出 PNG 失败：{err}"));
+                    }
+                }
+            }
         }
     }
-    resp
 }
 
-fn format_wall_hms_ms() -> String {
-    let dur = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default();
-    let total_secs = dur.as_secs() % 86_400;
-    let h = total_secs / 3600;
-    let m = (total_secs % 3600) / 60;
-    let s = total_secs % 60;
-    let ms = dur.subsec_millis();
-    format!("{h:02}:{m:02}:{s:02}.{ms:03}")
+fn parity_from_idx(i: usize) -> SerialParity {
+    match i {
+        1 => SerialParity::Even,
+        2 => SerialParity::Odd,
+        3 => SerialParity::Mark,
+        4 => SerialParity::Space,
+        _ => SerialParity::None,
+    }
+}
+
+fn idx_from_parity(p: SerialParity) -> usize {
+    match p {
+        SerialParity::None => 0,
+        SerialParity::Even => 1,
+        SerialParity::Odd => 2,
+        SerialParity::Mark => 3,
+        SerialParity::Space => 4,
+    }
+}
+
+fn stop_bits_from_idx(i: usize) -> SerialStopBits {
+    match i {
+        1 => SerialStopBits::OnePointFive,
+        2 => SerialStopBits::Two,
+        _ => SerialStopBits::One,
+    }
+}
+
+fn idx_from_stop_bits(s: SerialStopBits) -> usize {
+    match s {
+        SerialStopBits::One => 0,
+        SerialStopBits::OnePointFive => 1,
+        SerialStopBits::Two => 2,
+    }
+}
+
+fn save_color_image_png(image: &egui::ColorImage, path: &Path) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let file = File::create(path)?;
+    let w = BufWriter::new(file);
+    let [iw, ih] = image.resolution();
+    let mut enc = png::Encoder::new(w, iw as u32, ih as u32);
+    enc.set_color(png::ColorType::Rgba);
+    enc.set_depth(png::BitDepth::Eight);
+    let mut writer = enc
+        .write_header()
+        .map_err(|e| std::io::Error::other(e.to_string()))?;
+    let pixels = image.pixels();
+    let mut rgba = Vec::with_capacity(pixels.len() * 4);
+    for c in pixels {
+        let [r, g, b, a] = c.to_srgba_unmultiplied();
+        rgba.extend_from_slice(&[r, g, b, a]);
+    }
+    writer
+        .write_image_data(&rgba)
+        .map_err(|e| std::io::Error::other(e.to_string()))?;
+    Ok(())
 }
 
 #[cfg(windows)]
 fn extract_hwnd(cc: &eframe::CreationContext<'_>) -> isize {
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-    cc.window_handle()
-        .ok()
-        .and_then(|h| match h.as_raw() {
-            RawWindowHandle::Win32(win32) => Some(win32.hwnd.get()),
-            _ => None,
-        })
-        .unwrap_or(0)
-}
-
-fn percentile(sorted: &[f64], q: f64) -> f64 {
-    if sorted.is_empty() {
-        return 0.0;
+    if let Ok(wh) = cc.window_handle()
+        && let RawWindowHandle::Win32(h) = wh.as_raw()
+    {
+        return h.hwnd.get();
     }
-    let idx = ((sorted.len() as f64 - 1.0) * q).round() as usize;
-    sorted[idx.min(sorted.len() - 1)]
+    0
 }

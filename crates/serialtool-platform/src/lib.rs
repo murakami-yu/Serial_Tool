@@ -32,3 +32,68 @@ pub fn enumerate_serial_ports() -> Vec<EnumeratedPort> {
         Vec::new()
     }
 }
+
+/// Show OS-native Open File dialog.
+pub fn pick_open_file(
+    hwnd_owner: isize,
+    title: &str,
+    filters: &[(&str, &str)],
+    initial_dir: Option<&std::path::Path>,
+) -> Option<std::path::PathBuf> {
+    #[cfg(windows)]
+    {
+        windows::dialogs::open_file_dialog(hwnd_owner, title, filters, initial_dir)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (hwnd_owner, title, filters, initial_dir);
+        None
+    }
+}
+
+/// Show OS-native Save File dialog.
+pub fn pick_save_file(
+    hwnd_owner: isize,
+    title: &str,
+    default_file_name: &str,
+    default_ext: &str,
+    filters: &[(&str, &str)],
+    initial_dir: Option<&std::path::Path>,
+) -> Option<std::path::PathBuf> {
+    #[cfg(windows)]
+    {
+        windows::dialogs::save_file_dialog(
+            hwnd_owner,
+            title,
+            default_file_name,
+            default_ext,
+            filters,
+            initial_dir,
+        )
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (
+            hwnd_owner,
+            title,
+            default_file_name,
+            default_ext,
+            filters,
+            initial_dir,
+        );
+        None
+    }
+}
+
+/// Open a directory in the host file explorer.
+pub fn open_directory_in_explorer(dir: &std::path::Path) -> std::io::Result<()> {
+    #[cfg(windows)]
+    {
+        windows::dialogs::open_directory_in_explorer(dir)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = dir;
+        Ok(())
+    }
+}

@@ -4288,9 +4288,12 @@ version = "1.9.0"
 dependencies = [
  "alacritty_terminal",
  "bytes",
+ "chrono",
  "crossbeam-channel",
  "eframe",
  "egui",
+ "encoding_rs",
+ "png 0.17.16",
  "raw-window-handle",
  "serde",
  "serde_json",
@@ -4298,6 +4301,7 @@ dependencies = [
  "serialtool-core",
  "serialtool-platform",
  "serialtool-ui",
+ "tempfile",
  "winres",
 ]
 

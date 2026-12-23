@@ -1,14 +1,46 @@
-//! Pure-Rust `egui 0.38` design system aligned with `Lyra` (`lyra-ui`):
-//! runtime OS CJK/monospace fonts via `fontdb 0.23`, full 6-category 52-token palette,
-//! and 60,000-point UART waveform renderer with `tiny-skia` offscreen PNG export.
+//! Pure-Rust `egui 0.38` design system aligned with SerialTool v1.8.5 and `Lyra`:
+//! - Runtime OS CJK/monospace fonts via `fontdb 0.23` (zero bundled fonts)
+//! - Full 6-preset × 6-category × 52-token real-time `Palette52` & `PaletteFlyout`
+//! - 3-tier `PerformanceProfile` (Auto / Standard / LowPower)
+//! - Custom frameless `AppTitleBar` (5 views + Win11 Snap Layouts rect reporting)
+//! - Reusable v1.8.5 widgets (`segmented_control`, `ios_switch`, `InlineBaudComboBox`, vector icons)
+//! - Intuitive v1.8.5 `ChartView` (stacked RX/TX UART 8N1 logic-analyzer oscilloscope + multi-channel field plot + 2x `tiny-skia` PNG & CSV export).
 
 pub mod fonts;
 pub mod palette;
+pub mod palette_flyout;
+pub mod performance;
+pub mod title_bar;
 pub mod waveform;
+pub mod widgets;
 
-pub use fonts::{LoadedFontsReport, TERMINAL_FONT_FAMILY, load_system_fonts};
-pub use palette::{
-    ARGBColor, PALETTE_CATEGORIES, Palette52, PalettePreset, TokenCategory, TokenSpec,
-    builtin_presets,
+pub use fonts::{
+    LoadedFontsReport, TERMINAL_FONT_FAMILY, load_system_fonts, load_system_fonts_with_custom,
 };
-pub use waveform::{WaveformViewState, draw_waveform_canvas, export_waveform_png};
+pub use palette::{
+    ACCENT_SWATCHES, ARGBColor, Derived12Tokens, HighlightPalette, PALETTE_CATEGORIES, Palette52,
+    PalettePreset, QUICK_SWATCHES, TOKEN_SPECS, TokenCategory, TokenSpec, blend_over,
+    builtin_presets, compute_default_term_tab_strip_bg, compute_derived_control_border,
+    compute_derived_separator, compute_highlight_palette, contrast_ratio,
+    derive_ansi_bright_white, ensure_chromatic_for_hue_pick, ensure_contrast_color, hsv_to_argb,
+    idx, pick_high_contrast_badge_colors, relative_luminance, rgb_to_hsv,
+};
+pub use palette_flyout::{
+    PaletteFlyoutOutput, PaletteFlyoutState, draw_palette_flyout,
+};
+pub use performance::{
+    LOW_CPU_CORE_THRESHOLD, LOW_MEMORY_THRESHOLD_BYTES, MIN_FULL_GPU_RENDER_TIER, PerformanceMode,
+    PerformanceProfile, evaluate_hardware, format_mode, parse_mode,
+};
+pub use title_bar::{ActiveFlyout, AppView, TitleBarOutput, TitleBarProps, draw_title_bar};
+pub use waveform::{
+    ChartViewOutput, ChartViewState, WaveformViewState, draw_chart_view, draw_waveform_canvas,
+    export_dual_uart_png, export_field_plot_png, export_waveform_png, format_freq_hz,
+    format_time_sec,
+};
+pub use widgets::{
+    BAUD_PRESETS, BaudComboBoxState, MAX_BAUD_INPUT, MIN_BAUD_INPUT, VectorIcon, danger_button,
+    draw_app_s1_icon, icon_button, inline_baud_combo, ios_switch, paint_checkerboard,
+    paint_vector_icon, paint_wavy_underline, pill_badge, primary_button, segmented_control,
+    status_dot, subtle_button, tinted_button,
+};

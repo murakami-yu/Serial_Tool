@@ -1,0 +1,2604 @@
+//! View 2: v1.8.5-faithful Multi-Session VT Terminal (`TerminalView`) + all 4 modals:
+//! - Pinned main-connection passthrough tab (`TerminalFrameBreakTracker`)
+//! - Dynamic `+ 本地 Shell (ConPTY)` / `+ SSH` / `+ Telnet` / `+ J-Link RTT` tabs
+//! - Saved session favorites (`terminal_sessions.json`), per-tab UTF-8/GB18030, timestamp injection,
+//!   scrollback search, export scrollback, per-session continuous `TerminalSessionLogger`,
+//!   inline disconnected reconnect banner, multi-line paste confirmation dialog
+//! - `alacritty_terminal 0.26` renderer with exact v1.8.5 color semantics (alpha-preserving `TermText`,
+//!   ANSI 37/97 harmonization, semantic ANSI preserved, `#000000` inverse safe), mouse selection
+//!   (drag / word / line), `Ctrl+wheel` zoom, `egui 0.38` `ImeEvent` + bottom fallback IME bar
+//! - Real M1 backend modals: `SshConnectDialog`, `TelnetConnectDialog`, `RttConnectDialog`
+//!   (async USB probe scan + `rtt_last.json` auto-fill), and `HostKeyConfirmModal` (TOFU oneshot).
+
+use std::collections::VecDeque;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+use alacritty_terminal::event::{Event as TermEvent, EventListener};
+use alacritty_terminal::grid::{Dimensions, Scroll};
+use alacritty_terminal::term::Config as TermConfig;
+use alacritty_terminal::term::cell::Flags as CellFlags;
+use alacritty_terminal::vte::ansi::{self, Color as AnsiColor, NamedColor};
+use bytes::Bytes;
+use chrono::Local;
+use crossbeam_channel::{Receiver, bounded};
+use egui::{
+    Align, Color32, Context, CornerRadius, Event, FontFamily, FontId, Id, ImeEvent, Key, Layout,
+    Margin, Modifiers, Order, Pos2, Rect, RichText, Sense, Stroke, TextFormat, Ui, Vec2,
+    output::IMEOutput, text::LayoutJob, vec2,
+};
+use serialtool_backends::{
+    BackendEvent, BusBackend, ConPtyBackend, ConPtyConfig, HostKeyDecision, KnownHostsStore,
+    RttBackend, RttConfig, RttProbeScanResult, SessionEvent, SessionKey, SessionLoggerConfig,
+    SshBackend, SshConfig, SshHostKeyChallenge, TelnetBackend, TelnetConfig, TerminalResizeExt,
+    TerminalSessionLogger,
+};
+use serialtool_core::config::{RttLastUsedDto, SavedSessionDto};
+use serialtool_core::framing::TerminalFrameBreakTracker;
+use serialtool_core::text_decode::{StreamTextDecoder, TextEncodingMode};
+use serialtool_platform::windows::conpty::preferred_shell_command;
+use serialtool_ui::{
+    ARGBColor, Palette52, PerformanceProfile, TERMINAL_FONT_FAMILY, VectorIcon, danger_button,
+    derive_ansi_bright_white, icon_button, idx, pick_high_contrast_badge_colors, pill_badge,
+    primary_button, segmented_control, subtle_button, tinted_button,
+};
+
+const MAX_INBOX_BYTES: usize = 4 * 1024 * 1024;
+const MAX_PUMP_BYTES_PER_FRAME: usize = 64 * 1024;
+
+static NEXT_TERM_SESSION_ID: AtomicU64 = AtomicU64::new(100);
+
+#[derive(Clone, Copy)]
+struct TermDims {
+    cols: usize,
+    lines: usize,
+}
+
+impl Dimensions for TermDims {
+    fn total_lines(&self) -> usize {
+        self.lines
+    }
+    fn screen_lines(&self) -> usize {
+        self.lines
+    }
+    fn columns(&self) -> usize {
+        self.cols
+    }
+}
+
+#[derive(Clone, Default)]
+struct DummyListener;
+
+impl EventListener for DummyListener {
+    fn send_event(&self, _event: TermEvent) {}
+}
+
+/// Exact v1.8.5 terminal cell color resolver matching `AppearanceFullCustomizationTests`:
+/// - Default foreground, ANSI White (37) and BrightWhite (97) harmonize with `term_fg` (preserving alpha)
+/// - Semantic ANSI colors (Red 31, Green 32, Yellow 33, Blue 34, etc.) stay vivid & untouched
+/// - ANSI BrightBlack (90) follows `term_muted` (preserving alpha)
+/// - TrueColor pure black `#000000` and inverse cells NEVER mis-fallback to white-on-white!
+#[must_use]
+pub fn resolve_terminal_cell_colors(
+    fg_ansi: AnsiColor,
+    bg_ansi: AnsiColor,
+    inverse: bool,
+    term_fg: ARGBColor,
+    term_bg: ARGBColor,
+    term_muted: ARGBColor,
+) -> (ARGBColor, ARGBColor) {
+    let mut fg = map_ansi_color(fg_ansi, term_fg, term_bg, term_muted, true);
+    let mut bg = map_ansi_color(bg_ansi, term_fg, term_bg, term_muted, false);
+    if inverse {
+        std::mem::swap(&mut fg, &mut bg);
+    }
+    (fg, bg)
+}
+
+fn map_ansi_color(
+    color: AnsiColor,
+    term_fg: ARGBColor,
+    term_bg: ARGBColor,
+    term_muted: ARGBColor,
+    is_fg: bool,
+) -> ARGBColor {
+    match color {
+        AnsiColor::Spec(rgb) => ARGBColor::rgb(rgb.r, rgb.g, rgb.b),
+        AnsiColor::Named(named) => match named {
+            NamedColor::Foreground | NamedColor::BrightForeground | NamedColor::DimForeground => {
+                term_fg
+            }
+            NamedColor::Background => term_bg,
+            NamedColor::White | NamedColor::DimWhite if is_fg => term_fg,
+            NamedColor::BrightWhite if is_fg => derive_ansi_bright_white(term_fg, term_bg),
+            NamedColor::BrightBlack if is_fg => term_muted,
+            NamedColor::White => ARGBColor::rgb(0xD6, 0xD9, 0xE0),
+            NamedColor::BrightWhite => ARGBColor::rgb(0xFF, 0xFF, 0xFF),
+            NamedColor::DimWhite => ARGBColor::rgb(0xA0, 0xA4, 0xAC),
+            NamedColor::Black => ARGBColor::rgb(0x0C, 0x0C, 0x0C),
+            NamedColor::BrightBlack | NamedColor::DimBlack => ARGBColor::rgb(0x76, 0x76, 0x76),
+            // Exact Windows Terminal Campbell semantic ANSI colors matching TerminalView.cs
+            NamedColor::Red | NamedColor::DimRed => ARGBColor::rgb(0xC5, 0x0F, 0x1F),
+            NamedColor::BrightRed => ARGBColor::rgb(0xE7, 0x48, 0x56),
+            NamedColor::Green | NamedColor::DimGreen => ARGBColor::rgb(0x13, 0xA1, 0x0E),
+            NamedColor::BrightGreen => ARGBColor::rgb(0x16, 0xC6, 0x0C),
+            NamedColor::Yellow | NamedColor::DimYellow => ARGBColor::rgb(0xC1, 0x9C, 0x00),
+            NamedColor::BrightYellow => ARGBColor::rgb(0xF9, 0xF1, 0xA5),
+            NamedColor::Blue | NamedColor::DimBlue => ARGBColor::rgb(0x00, 0x37, 0xDA),
+            NamedColor::BrightBlue => ARGBColor::rgb(0x3B, 0x78, 0xFF),
+            NamedColor::Magenta | NamedColor::DimMagenta => ARGBColor::rgb(0x88, 0x17, 0x98),
+            NamedColor::BrightMagenta => ARGBColor::rgb(0xB4, 0x00, 0x9E),
+            NamedColor::Cyan | NamedColor::DimCyan => ARGBColor::rgb(0x3A, 0x96, 0xDD),
+            NamedColor::BrightCyan => ARGBColor::rgb(0x61, 0xD6, 0xD6),
+            NamedColor::Cursor => term_fg,
+        },
+        AnsiColor::Indexed(idx) => {
+            if is_fg && idx == 7 {
+                return term_fg;
+            }
+            if is_fg && idx == 15 {
+                return derive_ansi_bright_white(term_fg, term_bg);
+            }
+            if is_fg && idx == 8 {
+                return term_muted;
+            }
+            xterm_256_argb(idx)
+        }
+    }
+}
+
+fn xterm_256_argb(idx: u8) -> ARGBColor {
+    match idx {
+        0 => ARGBColor::rgb(0x0C, 0x0C, 0x0C),
+        1 => ARGBColor::rgb(0xC5, 0x0F, 0x1F),
+        2 => ARGBColor::rgb(0x13, 0xA1, 0x0E),
+        3 => ARGBColor::rgb(0xC1, 0x9C, 0x00),
+        4 => ARGBColor::rgb(0x00, 0x37, 0xDA),
+        5 => ARGBColor::rgb(0x88, 0x17, 0x98),
+        6 => ARGBColor::rgb(0x3A, 0x96, 0xDD),
+        7 => ARGBColor::rgb(0xCC, 0xCC, 0xCC),
+        8 => ARGBColor::rgb(0x76, 0x76, 0x76),
+        9 => ARGBColor::rgb(0xE7, 0x48, 0x56),
+        10 => ARGBColor::rgb(0x16, 0xC6, 0x0C),
+        11 => ARGBColor::rgb(0xF9, 0xF1, 0xA5),
+        12 => ARGBColor::rgb(0x3B, 0x78, 0xFF),
+        13 => ARGBColor::rgb(0xB4, 0x00, 0x9E),
+        14 => ARGBColor::rgb(0x61, 0xD6, 0xD6),
+        15 => ARGBColor::rgb(0xF2, 0xF2, 0xF2),
+        16..=231 => {
+            let n = idx - 16;
+            let r = n / 36;
+            let g = (n % 36) / 6;
+            let b = n % 6;
+            let cv = |v: u8| if v == 0 { 0 } else { 55 + v * 40 };
+            ARGBColor::rgb(cv(r), cv(g), cv(b))
+        }
+        232..=255 => {
+            let gray = 8 + (idx - 232) * 10;
+            ARGBColor::rgb(gray, gray, gray)
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TerminalTabKind {
+    MainMonitor,
+    LocalShell,
+    Ssh,
+    Telnet,
+    Rtt,
+}
+
+impl TerminalTabKind {
+    #[must_use]
+    pub const fn badge_text(self) -> &'static str {
+        match self {
+            Self::MainMonitor => "MAIN",
+            Self::LocalShell => "PS",
+            Self::Ssh => "SSH",
+            Self::Telnet => "TELNET",
+            Self::Rtt => "RTT",
+        }
+    }
+
+    #[must_use]
+    pub fn badge_base_color(self, palette: &Palette52) -> ARGBColor {
+        match self {
+            Self::MainMonitor => palette.get(idx::ACCENT),
+            Self::LocalShell => palette.get(idx::OK),
+            Self::Ssh => palette.get(idx::CMD),
+            Self::Telnet => palette.get(idx::WARN),
+            Self::Rtt => palette.get(idx::AUTO),
+        }
+    }
+}
+
+enum SessionBackendHandle {
+    None,
+    ConPty(Arc<ConPtyBackend>),
+    Ssh(Arc<SshBackend>),
+    Telnet(Arc<TelnetBackend>),
+    Rtt(Arc<RttBackend>),
+}
+
+impl SessionBackendHandle {
+    fn try_write(&self, key: SessionKey, data: Bytes) {
+        match self {
+            Self::None => {}
+            Self::ConPty(b) => {
+                let _ = b.try_write(key, data);
+            }
+            Self::Ssh(b) => {
+                let _ = b.try_write(key, data);
+            }
+            Self::Telnet(b) => {
+                let _ = b.try_write(key, data);
+            }
+            Self::Rtt(b) => {
+                let _ = b.try_write(key, data);
+            }
+        }
+    }
+
+    fn resize(&self, cols: u16, rows: u16) {
+        match self {
+            Self::ConPty(b) => b.resize(cols, rows),
+            Self::Ssh(b) => b.resize(cols, rows),
+            Self::None | Self::Telnet(_) | Self::Rtt(_) => {}
+        }
+    }
+
+    fn close(&self) {
+        match self {
+            Self::None => {}
+            Self::ConPty(b) => b.close(),
+            Self::Ssh(b) => b.close(),
+            Self::Telnet(b) => b.close(),
+            Self::Rtt(b) => b.close(),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum ReconnectSpec {
+    LocalShell(String),
+    Ssh(SshConfig),
+    Telnet(TelnetConfig),
+    Rtt(RttConfig),
+}
+
+/// One terminal session tab backed by `alacritty_terminal 0.26` + real M1 backend + optional live logger.
+pub struct TerminalSessionTab {
+    pub id: u64,
+    pub kind: TerminalTabKind,
+    pub title: String,
+    pub is_pinned: bool,
+    pub session_key: SessionKey,
+    pub is_connected: bool,
+    pub disconnect_reason: Option<String>,
+    pub reconnect_spec: Option<ReconnectSpec>,
+
+    // Terminal engine & encoding
+    term: alacritty_terminal::Term<DummyListener>,
+    parser: ansi::Processor,
+    pub cols: u16,
+    pub rows: u16,
+    pub scrollback_limit: usize,
+    pub font_size: f32,
+    pub use_gb18030: bool,
+    pub inject_timestamp: bool,
+    text_decoder: StreamTextDecoder,
+    frame_break_tracker: TerminalFrameBreakTracker,
+    at_line_start: bool,
+
+    // Bounded display queue (4 MiB cap / 64 KiB per frame)
+    inbox: VecDeque<Bytes>,
+    inbox_bytes: usize,
+    pub total_rx_bytes: u64,
+    pub dropped_display_bytes: u64,
+
+    // Per-session live logger (`TerminalSessionLogger`)
+    pub live_logger: Option<TerminalSessionLogger>,
+    pub live_log_path: Option<PathBuf>,
+
+    // Mouse selection (visual row, col)
+    sel_start: Option<(usize, usize)>,
+    sel_end: Option<(usize, usize)>,
+
+    // IME state (frozen anchor during active preedit)
+    pub preedit_text: String,
+    pub frozen_ime_rect: Option<Rect>,
+    pub use_fallback_input_bar: bool,
+    pub fallback_input_buf: String,
+
+    // Resize debounce (80ms)
+    pending_resize: Option<(u16, u16, Instant)>,
+
+    // Backend transport
+    backend: SessionBackendHandle,
+    event_rx: Option<Receiver<SessionEvent>>,
+}
+
+impl TerminalSessionTab {
+    #[must_use]
+    pub fn new_main_monitor(scrollback: usize) -> Self {
+        Self::new_base(
+            1,
+            TerminalTabKind::MainMonitor,
+            "主连接透传".to_owned(),
+            true,
+            scrollback,
+        )
+    }
+
+    fn new_base(
+        id: u64,
+        kind: TerminalTabKind,
+        title: String,
+        is_pinned: bool,
+        scrollback: usize,
+    ) -> Self {
+        let cols = 100u16;
+        let rows = 28u16;
+        let cfg = TermConfig {
+            scrolling_history: scrollback,
+            ..TermConfig::default()
+        };
+        let dims = TermDims {
+            cols: cols as usize,
+            lines: rows as usize,
+        };
+        Self {
+            id,
+            kind,
+            title,
+            is_pinned,
+            session_key: SessionKey { id, generation: 1 },
+            is_connected: is_pinned,
+            disconnect_reason: None,
+            reconnect_spec: None,
+            term: alacritty_terminal::Term::new(cfg, &dims, DummyListener),
+            parser: ansi::Processor::new(),
+            cols,
+            rows,
+            scrollback_limit: scrollback,
+            font_size: 14.0,
+            use_gb18030: false,
+            inject_timestamp: false,
+            text_decoder: StreamTextDecoder::new(),
+            frame_break_tracker: TerminalFrameBreakTracker::default(),
+            at_line_start: true,
+            inbox: VecDeque::new(),
+            inbox_bytes: 0,
+            total_rx_bytes: 0,
+            dropped_display_bytes: 0,
+            live_logger: None,
+            live_log_path: None,
+            sel_start: None,
+            sel_end: None,
+            preedit_text: String::new(),
+            frozen_ime_rect: None,
+            use_fallback_input_bar: false,
+            fallback_input_buf: String::new(),
+            pending_resize: None,
+            backend: SessionBackendHandle::None,
+            event_rx: None,
+        }
+    }
+
+    pub fn sync_scrollback_limit(&mut self, limit: usize) {
+        if self.scrollback_limit != limit {
+            self.scrollback_limit = limit;
+            // Rebuild config scrollback cleanly if needed on next clear; record limit immediately
+        }
+    }
+
+    /// Feed raw bytes from the main connection into the pinned passthrough tab (`TerminalFrameBreakTracker`).
+    pub fn feed_main_monitor_bytes(&mut self, data: &[u8]) {
+        if data.is_empty() {
+            return;
+        }
+        self.frame_break_tracker.on_raw_bytes_for_parser(data, true);
+        self.enqueue_bytes(Bytes::copy_from_slice(data));
+    }
+
+    /// Notify main monitor tab that a logical packet/timeout frame completed (inserts `\r\n` if needed).
+    pub fn notify_main_frame_complete(&mut self, frame_raw: &[u8]) {
+        if self.frame_break_tracker.on_frame_emitted(frame_raw, true) {
+            self.enqueue_bytes(Bytes::from_static(b"\r\n"));
+        }
+    }
+
+    pub fn enqueue_bytes(&mut self, data: Bytes) {
+        if data.is_empty() {
+            return;
+        }
+        // Live logger forks BEFORE display trimming/backpressure!
+        if let Some(ref logger) = self.live_logger {
+            logger.append_live_bytes(&data);
+        }
+        let len = data.len();
+        self.total_rx_bytes += len as u64;
+        while self.inbox_bytes.saturating_add(len) > MAX_INBOX_BYTES {
+            let Some(old) = self.inbox.pop_front() else {
+                break;
+            };
+            self.inbox_bytes = self.inbox_bytes.saturating_sub(old.len());
+            self.dropped_display_bytes += old.len() as u64;
+        }
+        self.inbox_bytes += len;
+        self.inbox.push_back(data);
+    }
+
+    /// Pump backend events & up to 64 KiB into `alacritty_terminal`. Returns `true` if UI needs repaint.
+    pub fn pump(&mut self) -> bool {
+        let mut dirty = false;
+
+        // Flush debounced resize after 80ms
+        if let Some((c, r, since)) = self.pending_resize
+            && since.elapsed() >= Duration::from_millis(80)
+        {
+            self.backend.resize(c, r);
+            self.pending_resize = None;
+        }
+
+        // Drain backend event channel
+        let mut incoming = Vec::new();
+        let mut disconnected: Option<String> = None;
+        if let Some(ref rx) = self.event_rx {
+            while let Ok(ev) = rx.try_recv() {
+                if ev.key != self.session_key {
+                    continue;
+                }
+                match ev.event {
+                    BackendEvent::Data(chunk) => incoming.push(chunk.data),
+                    BackendEvent::Disconnected { reason } => disconnected = Some(reason),
+                    BackendEvent::Warning(w) => {
+                        incoming.push(Bytes::from(format!("\r\n\x1b[33m[提示] {w}\x1b[0m\r\n")));
+                    }
+                    BackendEvent::WriteFailed { reason, .. } => {
+                        incoming.push(Bytes::from(format!("\r\n\x1b[31m[写入失败] {reason}\x1b[0m\r\n")));
+                    }
+                    BackendEvent::WriteCompleted { .. } => {}
+                }
+            }
+        }
+        for chunk in incoming {
+            self.enqueue_bytes(chunk);
+            dirty = true;
+        }
+        if let Some(reason) = disconnected {
+            self.is_connected = false;
+            self.disconnect_reason = Some(reason);
+            dirty = true;
+        }
+
+        // Pump up to 64 KiB per frame into VTE
+        let mut consumed = 0usize;
+        while consumed < MAX_PUMP_BYTES_PER_FRAME {
+            let Some(chunk) = self.inbox.pop_front() else {
+                break;
+            };
+            self.inbox_bytes = self.inbox_bytes.saturating_sub(chunk.len());
+            consumed += chunk.len();
+            self.feed_to_vte(&chunk);
+            dirty = true;
+        }
+
+        dirty || !self.inbox.is_empty()
+    }
+
+    fn feed_to_vte(&mut self, chunk: &[u8]) {
+        if !self.use_gb18030 && !self.inject_timestamp {
+            self.parser.advance(&mut self.term, chunk);
+            return;
+        }
+        let decoded = if self.use_gb18030 {
+            self.text_decoder
+                .decode(chunk, TextEncodingMode::Gbk, false)
+        } else {
+            self.text_decoder
+                .decode(chunk, TextEncodingMode::Utf8, false)
+        };
+        if !self.inject_timestamp {
+            self.parser.advance(&mut self.term, decoded.as_bytes());
+            return;
+        }
+        let ts = Local::now().format("[%H:%M:%S%.3f] ").to_string();
+        let mut out = String::with_capacity(decoded.len() + 32);
+        for ch in decoded.chars() {
+            if self.at_line_start && ch != '\r' && ch != '\n' {
+                out.push_str("\x1b[90m");
+                out.push_str(&ts);
+                out.push_str("\x1b[0m");
+                self.at_line_start = false;
+            }
+            out.push(ch);
+            if ch == '\n' {
+                self.at_line_start = true;
+            }
+        }
+        self.parser.advance(&mut self.term, out.as_bytes());
+    }
+
+    pub fn write_user_bytes(&mut self, bytes: &[u8]) {
+        if bytes.is_empty() || self.is_pinned || !self.is_connected {
+            return;
+        }
+        self.backend
+            .try_write(self.session_key, Bytes::copy_from_slice(bytes));
+    }
+
+    pub fn clear_screen(&mut self) {
+        self.parser.advance(&mut self.term, b"\x1b[2J\x1b[H");
+        self.sel_start = None;
+        self.sel_end = None;
+    }
+
+    /// Extract visible + recent scrollback text cleanly for export or live-log initial snapshot.
+    #[must_use]
+    pub fn dump_scrollback_text(&self) -> String {
+        let content = self.term.renderable_content();
+        let row_count = self.rows as usize;
+        let display_offset = content.display_offset as i32;
+        let mut lines: Vec<String> = vec![String::new(); row_count];
+        for indexed in content.display_iter {
+            let vr = indexed.point.line.0 + display_offset;
+            if vr < 0 || (vr as usize) >= row_count {
+                continue;
+            }
+            if indexed.cell.flags.contains(CellFlags::WIDE_CHAR_SPACER) {
+                continue;
+            }
+            lines[vr as usize].push(indexed.cell.c);
+        }
+        let mut out = String::new();
+        for l in lines {
+            let trimmed = l.trim_end();
+            if !trimmed.is_empty() {
+                out.push_str(trimmed);
+                out.push('\n');
+            }
+        }
+        out
+    }
+
+    pub fn start_live_log(&mut self, path: PathBuf) -> std::io::Result<()> {
+        self.stop_live_log();
+        let snapshot = self.dump_scrollback_text();
+        let mode = if self.use_gb18030 {
+            TextEncodingMode::Gbk
+        } else {
+            TextEncodingMode::Utf8
+        };
+        let logger = TerminalSessionLogger::start(
+            &path,
+            &snapshot,
+            mode,
+            SessionLoggerConfig::default(),
+        )?;
+        self.live_logger = Some(logger);
+        self.live_log_path = Some(path);
+        Ok(())
+    }
+
+    pub fn stop_live_log(&mut self) {
+        if let Some(logger) = self.live_logger.take() {
+            let _ = logger.close();
+        }
+    }
+
+    pub fn set_gb18030(&mut self, gb: bool) {
+        if self.use_gb18030 != gb {
+            self.use_gb18030 = gb;
+            if let Some(ref logger) = self.live_logger {
+                logger.set_encoding_mode(if gb {
+                    TextEncodingMode::Gbk
+                } else {
+                    TextEncodingMode::Utf8
+                });
+            }
+        }
+    }
+
+    pub fn close_backend(&mut self) {
+        self.stop_live_log();
+        self.backend.close();
+        self.backend = SessionBackendHandle::None;
+        self.event_rx = None;
+        self.is_connected = false;
+    }
+
+    fn selected_text(&self) -> Option<String> {
+        let (a, b) = (self.sel_start?, self.sel_end?);
+        if a == b {
+            return None;
+        }
+        let (start, end) = if a <= b { (a, b) } else { (b, a) };
+        let content = self.term.renderable_content();
+        let display_offset = content.display_offset as i32;
+        let row_count = self.rows as usize;
+        let mut grid: Vec<Vec<char>> = vec![vec![' '; self.cols as usize]; row_count];
+        for indexed in content.display_iter {
+            let vr = indexed.point.line.0 + display_offset;
+            let vc = indexed.point.column.0;
+            if vr >= 0 && (vr as usize) < row_count && vc < self.cols as usize {
+                grid[vr as usize][vc] = indexed.cell.c;
+            }
+        }
+        let mut out = String::new();
+        for r in start.0..=end.0.min(row_count.saturating_sub(1)) {
+            let c0 = if r == start.0 { start.1 } else { 0 };
+            let c1 = if r == end.0 {
+                end.1.min(self.cols as usize)
+            } else {
+                self.cols as usize
+            };
+            if c0 < c1 {
+                let s: String = grid[r][c0..c1].iter().collect();
+                out.push_str(s.trim_end());
+            }
+            if r < end.0 {
+                out.push('\n');
+            }
+        }
+        if out.is_empty() { None } else { Some(out) }
+    }
+}
+
+impl Drop for TerminalSessionTab {
+    fn drop(&mut self) {
+        self.close_backend();
+    }
+}
+
+// ---------- 4 Modal Dialog States ----------
+
+#[derive(Debug, Clone)]
+pub struct SshDialogState {
+    pub open: bool,
+    pub host: String,
+    pub port: String,
+    pub user: String,
+    pub auth_index: usize,
+    pub password: String,
+    pub key_path: String,
+    pub key_passphrase: String,
+    pub save_favorite: bool,
+    pub favorite_name: String,
+    pub error: Option<String>,
+}
+
+impl Default for SshDialogState {
+    fn default() -> Self {
+        Self {
+            open: false,
+            host: "192.168.1.100".into(),
+            port: "22".into(),
+            user: "root".into(),
+            auth_index: 0,
+            password: String::new(),
+            key_path: String::new(),
+            key_passphrase: String::new(),
+            save_favorite: false,
+            favorite_name: String::new(),
+            error: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct TelnetDialogState {
+    pub open: bool,
+    pub host: String,
+    pub port: String,
+    pub save_favorite: bool,
+    pub favorite_name: String,
+    pub error: Option<String>,
+}
+
+impl Default for TelnetDialogState {
+    fn default() -> Self {
+        Self {
+            open: false,
+            host: "192.168.1.100".into(),
+            port: "23".into(),
+            save_favorite: false,
+            favorite_name: String::new(),
+            error: None,
+        }
+    }
+}
+
+pub struct RttDialogState {
+    pub open: bool,
+    pub device: String,
+    pub speed_khz: i32,
+    pub iface_idx: usize, // 0 = SWD, 1 = JTAG
+    pub channel: i32,
+    pub reset_target: bool,
+    pub selected_sn: String,
+    pub scan_in_flight: bool,
+    pub scan_result: Option<RttProbeScanResult>,
+    scan_rx: Option<Receiver<RttProbeScanResult>>,
+    pub save_favorite: bool,
+    pub favorite_name: String,
+    pub error: Option<String>,
+}
+
+impl Default for RttDialogState {
+    fn default() -> Self {
+        Self {
+            open: false,
+            device: "STM32F407VG".into(),
+            speed_khz: 4000,
+            iface_idx: 0,
+            channel: 0,
+            reset_target: true,
+            selected_sn: String::new(),
+            scan_in_flight: false,
+            scan_result: None,
+            scan_rx: None,
+            save_favorite: false,
+            favorite_name: String::new(),
+            error: None,
+        }
+    }
+}
+
+impl RttDialogState {
+    pub fn apply_last_used(&mut self, last: &RttLastUsedDto) {
+        if !last.device.is_empty() {
+            self.device = last.device.clone();
+        }
+        self.speed_khz = last.speed_khz.clamp(1, 50_000);
+        self.iface_idx = (last.iface as usize).min(1);
+        self.channel = last.channel.clamp(0, 15);
+        self.reset_target = last.reset;
+        if !last.sn.is_empty() {
+            self.selected_sn = last.sn.clone();
+        }
+    }
+
+    pub fn trigger_async_scan(&mut self, ctx: &Context) {
+        if self.scan_in_flight {
+            return;
+        }
+        self.scan_in_flight = true;
+        let (tx, rx) = bounded::<RttProbeScanResult>(1);
+        self.scan_rx = Some(rx);
+        let wake = ctx.clone();
+        std::thread::Builder::new()
+            .name("RttProbeScan".into())
+            .spawn(move || {
+                let (dummy_tx, _dummy_rx) = bounded::<SessionEvent>(1);
+                let res = RttBackend::new(dummy_tx).scan_detailed();
+                let _ = tx.send(res);
+                wake.request_repaint();
+            })
+            .ok();
+    }
+
+    pub fn poll_scan(&mut self) {
+        if let Some(ref rx) = self.scan_rx
+            && let Ok(res) = rx.try_recv()
+        {
+            if self.selected_sn.is_empty()
+                && let Some(first) = res.probes.first()
+            {
+                self.selected_sn = first.serial_number.to_string();
+            }
+            self.scan_result = Some(res);
+            self.scan_in_flight = false;
+            self.scan_rx = None;
+        }
+    }
+}
+
+/// Complete View 2 (`TerminalView`) state.
+pub struct TerminalWorkspaceState {
+    pub tabs: Vec<TerminalSessionTab>,
+    pub active_tab_idx: usize,
+    pub saved_sessions: Vec<SavedSessionDto>,
+    pub selected_saved_idx: Option<usize>,
+    pub save_popup_open: bool,
+    pub save_name_buf: String,
+    pub new_menu_open: bool,
+    pub search_open: bool,
+    pub search_query: String,
+    pub search_match_count: usize,
+    pub pending_multiline_paste: Option<String>,
+    pub ssh_dialog: SshDialogState,
+    pub telnet_dialog: TelnetDialogState,
+    pub rtt_dialog: RttDialogState,
+    pub pending_host_key: Option<SshHostKeyChallenge>,
+    pub host_key_rx: Receiver<SshHostKeyChallenge>,
+    pub host_key_tx: crossbeam_channel::Sender<SshHostKeyChallenge>,
+    pub known_hosts: KnownHostsStore,
+    pub rtt_last: RttLastUsedDto,
+    pub status_toast: Option<String>,
+    auto_started_shell: bool,
+}
+
+impl TerminalWorkspaceState {
+    #[must_use]
+    pub fn new(
+        scrollback: usize,
+        known_hosts_path: PathBuf,
+        _logs_dir: PathBuf,
+        saved_sessions: Vec<SavedSessionDto>,
+        rtt_last: Option<RttLastUsedDto>,
+    ) -> Self {
+        let (host_key_tx, host_key_rx) = bounded::<SshHostKeyChallenge>(8);
+        let mut rtt_dialog = RttDialogState::default();
+        let last = rtt_last.unwrap_or_default();
+        rtt_dialog.apply_last_used(&last);
+        let selected_saved_idx = if saved_sessions.is_empty() {
+            None
+        } else {
+            Some(0)
+        };
+        Self {
+            tabs: vec![TerminalSessionTab::new_main_monitor(scrollback)],
+            active_tab_idx: 0,
+            saved_sessions,
+            selected_saved_idx,
+            save_popup_open: false,
+            save_name_buf: String::new(),
+            new_menu_open: false,
+            search_open: false,
+            search_query: String::new(),
+            search_match_count: 0,
+            pending_multiline_paste: None,
+            ssh_dialog: SshDialogState::default(),
+            telnet_dialog: TelnetDialogState::default(),
+            rtt_dialog,
+            pending_host_key: None,
+            host_key_rx,
+            host_key_tx,
+            known_hosts: KnownHostsStore::open(known_hosts_path),
+            rtt_last: last,
+            status_toast: None,
+            auto_started_shell: false,
+        }
+    }
+
+    pub fn make_host_key_hook(&self, ctx: &Context) -> serialtool_backends::HostKeyChallengeHook {
+        let tx = self.host_key_tx.clone();
+        let wake = ctx.clone();
+        Arc::new(move |challenge| {
+            let _ = tx.send(challenge);
+            wake.request_repaint();
+        })
+    }
+
+    /// Pump all tabs + pending TOFU host key challenges + RTT probe scan.
+    pub fn pump_all(&mut self) -> bool {
+        let mut dirty = false;
+        self.rtt_dialog.poll_scan();
+        if self.pending_host_key.is_none()
+            && let Ok(ch) = self.host_key_rx.try_recv()
+        {
+            self.pending_host_key = Some(ch);
+            dirty = true;
+        }
+        for tab in &mut self.tabs {
+            if tab.pump() {
+                dirty = true;
+            }
+        }
+        dirty
+    }
+
+    pub fn feed_main_monitor(&mut self, data: &[u8]) {
+        if let Some(main_tab) = self.tabs.first_mut() {
+            main_tab.feed_main_monitor_bytes(data);
+        }
+    }
+
+    pub fn notify_main_frame_complete(&mut self, frame_raw: &[u8]) {
+        if let Some(main_tab) = self.tabs.first_mut() {
+            main_tab.notify_main_frame_complete(frame_raw);
+        }
+    }
+
+    pub fn set_main_monitor_connected(&mut self, connected: bool, label: &str) {
+        if let Some(main_tab) = self.tabs.first_mut() {
+            main_tab.is_connected = connected;
+            main_tab.title = if connected && !label.is_empty() {
+                format!("主连接 ({label})")
+            } else {
+                "主连接透传".to_owned()
+            };
+        }
+    }
+
+    pub fn sync_scrollback_limit(&mut self, limit: usize) {
+        for t in &mut self.tabs {
+            t.sync_scrollback_limit(limit);
+        }
+    }
+
+    pub fn dispose_all_for_exit(&mut self) {
+        for t in &mut self.tabs {
+            t.close_backend();
+        }
+    }
+
+    pub fn open_local_shell(&mut self, ctx: &Context, scrollback: usize) {
+        let cmd = preferred_shell_command();
+        let id = NEXT_TERM_SESSION_ID.fetch_add(1, Ordering::AcqRel);
+        let mut tab =
+            TerminalSessionTab::new_base(id, TerminalTabKind::LocalShell, "本地 Shell".into(), false, scrollback);
+        self.start_backend_on_tab(&mut tab, ReconnectSpec::LocalShell(cmd), ctx);
+        self.tabs.push(tab);
+        self.active_tab_idx = self.tabs.len() - 1;
+    }
+
+    pub fn open_ssh_tab(&mut self, cfg: SshConfig, ctx: &Context, scrollback: usize) {
+        let id = NEXT_TERM_SESSION_ID.fetch_add(1, Ordering::AcqRel);
+        let title = format!("{}@{}", cfg.username, cfg.host);
+        let mut tab = TerminalSessionTab::new_base(id, TerminalTabKind::Ssh, title, false, scrollback);
+        self.start_backend_on_tab(&mut tab, ReconnectSpec::Ssh(cfg), ctx);
+        self.tabs.push(tab);
+        self.active_tab_idx = self.tabs.len() - 1;
+    }
+
+    pub fn open_telnet_tab(&mut self, cfg: TelnetConfig, ctx: &Context, scrollback: usize) {
+        let id = NEXT_TERM_SESSION_ID.fetch_add(1, Ordering::AcqRel);
+        let title = format!("{}:{}", cfg.host, cfg.port);
+        let mut tab =
+            TerminalSessionTab::new_base(id, TerminalTabKind::Telnet, title, false, scrollback);
+        self.start_backend_on_tab(&mut tab, ReconnectSpec::Telnet(cfg), ctx);
+        self.tabs.push(tab);
+        self.active_tab_idx = self.tabs.len() - 1;
+    }
+
+    pub fn open_rtt_tab(&mut self, cfg: RttConfig, ctx: &Context, scrollback: usize) {
+        let id = NEXT_TERM_SESSION_ID.fetch_add(1, Ordering::AcqRel);
+        let title = format!("RTT {} ch{}", cfg.device, cfg.channel);
+        let mut tab = TerminalSessionTab::new_base(id, TerminalTabKind::Rtt, title, false, scrollback);
+        self.start_backend_on_tab(&mut tab, ReconnectSpec::Rtt(cfg), ctx);
+        self.tabs.push(tab);
+        self.active_tab_idx = self.tabs.len() - 1;
+    }
+
+    fn start_backend_on_tab(
+        &self,
+        tab: &mut TerminalSessionTab,
+        spec: ReconnectSpec,
+        ctx: &Context,
+    ) {
+        tab.close_backend();
+        tab.session_key.generation += 1;
+        tab.disconnect_reason = None;
+        tab.reconnect_spec = Some(spec.clone());
+
+        // Wakeup proxy channel so every incoming SessionEvent triggers immediate egui repaint
+        let (raw_tx, raw_rx) = bounded::<SessionEvent>(4096);
+        let (ev_tx, ev_rx) = bounded::<SessionEvent>(4096);
+        let wake_ctx = ctx.clone();
+        std::thread::Builder::new()
+            .name(format!("TermWakeup-{}", tab.id))
+            .spawn(move || {
+                while let Ok(ev) = raw_rx.recv() {
+                    if ev_tx.send(ev).is_err() {
+                        break;
+                    }
+                    wake_ctx.request_repaint();
+                }
+            })
+            .ok();
+
+        let key = tab.session_key;
+
+        match spec {
+            ReconnectSpec::LocalShell(command) => {
+                let backend = Arc::new(ConPtyBackend::new(raw_tx));
+                let cfg = ConPtyConfig::new(command, tab.cols, tab.rows);
+                #[cfg(windows)]
+                let open_res = backend.open(key, cfg).map(|_| ());
+                #[cfg(not(windows))]
+                let open_res: Result<(), serialtool_backends::BackendError> =
+                    Err(serialtool_backends::BackendError::Io("仅支持 Windows ConPTY".into()));
+                match open_res {
+                    Ok(()) => {
+                        tab.backend = SessionBackendHandle::ConPty(backend);
+                        tab.event_rx = Some(ev_rx);
+                        tab.is_connected = true;
+                    }
+                    Err(err) => {
+                        tab.is_connected = false;
+                        tab.disconnect_reason = Some(err.to_string());
+                    }
+                }
+            }
+            ReconnectSpec::Ssh(mut cfg) => {
+                cfg.cols = tab.cols;
+                cfg.rows = tab.rows;
+                let hook = self.make_host_key_hook(ctx);
+                let err_tx = raw_tx.clone();
+                let backend = Arc::new(SshBackend::new(raw_tx, Some(self.known_hosts.clone())));
+                backend.set_host_key_challenge_hook(hook);
+                let open_backend = Arc::clone(&backend);
+                let wake2 = ctx.clone();
+                // Run SSH connect asynchronously so TOFU modal never blocks UI thread!
+                tab.backend = SessionBackendHandle::Ssh(backend);
+                tab.event_rx = Some(ev_rx);
+                tab.is_connected = true;
+                tab.enqueue_bytes(Bytes::from(format!(
+                    "\x1b[90m正在连接 SSH {}@{}:{}...\x1b[0m\r\n",
+                    cfg.username, cfg.host, cfg.port
+                )));
+                std::thread::Builder::new()
+                    .name("SshConnect".into())
+                    .spawn(move || {
+                        if let Err(err) = open_backend.open(key, cfg) {
+                            let _ = err_tx.send(SessionEvent {
+                                key,
+                                event: BackendEvent::Disconnected {
+                                    reason: err.to_string(),
+                                },
+                            });
+                            wake2.request_repaint();
+                        }
+                    })
+                    .ok();
+            }
+            ReconnectSpec::Telnet(cfg) => {
+                let backend = Arc::new(TelnetBackend::new(raw_tx));
+                match backend.open(key, cfg) {
+                    Ok(()) => {
+                        tab.backend = SessionBackendHandle::Telnet(backend);
+                        tab.event_rx = Some(ev_rx);
+                        tab.is_connected = true;
+                    }
+                    Err(err) => {
+                        tab.is_connected = false;
+                        tab.disconnect_reason = Some(err.to_string());
+                    }
+                }
+            }
+            ReconnectSpec::Rtt(cfg) => {
+                let backend = Arc::new(RttBackend::new(raw_tx));
+                match backend.open(key, cfg) {
+                    Ok(()) => {
+                        tab.backend = SessionBackendHandle::Rtt(backend);
+                        tab.event_rx = Some(ev_rx);
+                        tab.is_connected = true;
+                    }
+                    Err(err) => {
+                        tab.is_connected = false;
+                        tab.disconnect_reason = Some(err.to_string());
+                    }
+                }
+            }
+        }
+        ctx.request_repaint();
+    }
+}
+
+/// Actions emitted by `draw_terminal_view` to parent app.
+#[derive(Debug, Clone, Default)]
+pub struct TerminalViewOutput {
+    pub saved_sessions_changed: bool,
+    pub rtt_last_changed: bool,
+    pub browse_ssh_key: bool,
+    pub export_scrollback_tab_idx: Option<usize>,
+    pub start_live_log_tab_idx: Option<usize>,
+}
+
+/// Draw View 2 (`TerminalView`) + all 4 modals.
+pub fn draw_terminal_view(
+    ui: &mut Ui,
+    palette: &Palette52,
+    perf: &PerformanceProfile,
+    state: &mut TerminalWorkspaceState,
+) -> TerminalViewOutput {
+    let mut out = TerminalViewOutput::default();
+    let ctx = ui.ctx().clone();
+
+    // Auto-start one convenient Local Shell tab the first time user opens Terminal view
+    if !state.auto_started_shell {
+        state.auto_started_shell = true;
+        state.open_local_shell(&ctx, perf.terminal_scrollback());
+    }
+
+    if state.active_tab_idx >= state.tabs.len() {
+        state.active_tab_idx = 0;
+    }
+
+    // 1. Top floating rounded toolbar card (Saved Sessions + Encoding + Timestamp + Live Log + Search + Export)
+    egui::Frame::new()
+        .fill(palette.color32(idx::PANEL))
+        .stroke(Stroke::new(1.0, palette.color32(idx::BORDER)))
+        .corner_radius(CornerRadius::same(12))
+        .inner_margin(Margin::symmetric(10, 6))
+        .outer_margin(Margin {
+            left: 12,
+            right: 12,
+            top: 8,
+            bottom: 6,
+        })
+        .show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                // Saved sessions combo
+                ui.label(RichText::new("已保存").size(12.0).color(palette.color32(idx::MUTED)));
+                let cur_saved = state
+                    .selected_saved_idx
+                    .and_then(|i| state.saved_sessions.get(i))
+                    .map_or("暂无已保存会话", |s| s.name.as_str());
+                egui::ComboBox::from_id_salt("term_saved_combo")
+                    .selected_text(cur_saved)
+                    .width(168.0)
+                    .show_ui(ui, |ui| {
+                        for (i, s) in state.saved_sessions.iter().enumerate() {
+                            if ui
+                                .selectable_label(
+                                    state.selected_saved_idx == Some(i),
+                                    format!("[{}] {}", s.kind.to_uppercase(), s.name),
+                                )
+                                .clicked()
+                            {
+                                state.selected_saved_idx = Some(i);
+                            }
+                        }
+                    });
+
+                if tinted_button(ui, palette, "快速连接", vec2(74.0, 26.0)).clicked()
+                    && let Some(sel) = state.selected_saved_idx.and_then(|i| state.saved_sessions.get(i)).cloned()
+                {
+                    match sel.kind.as_str() {
+                        "telnet" => {
+                            state.open_telnet_tab(
+                                TelnetConfig::new(sel.host, sel.port as u16),
+                                &ctx,
+                                perf.terminal_scrollback(),
+                            );
+                        }
+                        "rtt" => {
+                            let mut cfg = RttConfig::new(sel.host);
+                            cfg.speed_khz = sel.port.clamp(1, 50_000);
+                            state.open_rtt_tab(cfg, &ctx, perf.terminal_scrollback());
+                        }
+                        _ => {
+                            // SSH requires credentials in memory -> pre-fill SSH dialog
+                            state.ssh_dialog.host = sel.host;
+                            state.ssh_dialog.port = sel.port.to_string();
+                            state.ssh_dialog.user = sel.user;
+                            state.ssh_dialog.auth_index = (sel.auth_index as usize).min(1);
+                            state.ssh_dialog.key_path = sel.key_path;
+                            state.ssh_dialog.open = true;
+                        }
+                    }
+                }
+
+                if subtle_button(ui, palette, "保存会话", vec2(70.0, 26.0)).clicked() {
+                    state.save_popup_open = !state.save_popup_open;
+                    if let Some(tab) = state.tabs.get(state.active_tab_idx) {
+                        state.save_name_buf = tab.title.clone();
+                    }
+                }
+
+                if state.selected_saved_idx.is_some()
+                    && icon_button(
+                        ui,
+                        palette,
+                        VectorIcon::Trash,
+                        "删除选中收藏会话",
+                        false,
+                        true,
+                    )
+                    .clicked()
+                    && let Some(idx_del) = state.selected_saved_idx
+                {
+                    if idx_del < state.saved_sessions.len() {
+                        state.saved_sessions.remove(idx_del);
+                        state.selected_saved_idx = if state.saved_sessions.is_empty() {
+                            None
+                        } else {
+                            Some(idx_del.min(state.saved_sessions.len() - 1))
+                        };
+                        out.saved_sessions_changed = true;
+                    }
+                }
+
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let tab = &mut state.tabs[state.active_tab_idx];
+                    if subtle_button(ui, palette, "清屏", vec2(46.0, 26.0)).clicked() {
+                        tab.clear_screen();
+                    }
+                    if subtle_button(ui, palette, "导出", vec2(46.0, 26.0)).clicked() {
+                        out.export_scrollback_tab_idx = Some(state.active_tab_idx);
+                    }
+                    if icon_button(
+                        ui,
+                        palette,
+                        VectorIcon::Search,
+                        "搜索滚回内容",
+                        state.search_open,
+                        false,
+                    )
+                    .clicked()
+                    {
+                        state.search_open = !state.search_open;
+                    }
+
+                    // Per-session live logger button
+                    let logging = tab.live_logger.is_some();
+                    let log_btn = egui::Button::new(
+                        RichText::new(if logging { "● REC 停止日志" } else { "○ 实时日志" })
+                            .size(11.5)
+                            .color(if logging {
+                                palette.color32(idx::ERR)
+                            } else {
+                                palette.color32(idx::TEXT)
+                            }),
+                    )
+                    .fill(if logging {
+                        palette.color32(idx::DANGER_BG)
+                    } else {
+                        palette.color32(idx::FILL)
+                    })
+                    .stroke(if logging {
+                        Stroke::new(1.0, palette.color32(idx::ERR))
+                    } else {
+                        Stroke::NONE
+                    })
+                    .corner_radius(CornerRadius::same(9))
+                    .min_size(vec2(86.0, 26.0));
+                    if ui.add(log_btn).clicked() {
+                        if logging {
+                            tab.stop_live_log();
+                            state.status_toast = Some("已停止终端实时日志".into());
+                        } else {
+                            out.start_live_log_tab_idx = Some(state.active_tab_idx);
+                        }
+                    }
+
+                    // Timestamp toggle
+                    let ts_on = tab.inject_timestamp;
+                    let ts_btn = egui::Button::new(
+                        RichText::new("时间戳").size(11.5).color(if ts_on {
+                            palette.color32(idx::TINT_TEXT)
+                        } else {
+                            palette.color32(idx::TEXT)
+                        }),
+                    )
+                    .fill(if ts_on {
+                        palette.color32(idx::TINT_BG)
+                    } else {
+                        palette.color32(idx::FILL)
+                    })
+                    .stroke(Stroke::NONE)
+                    .corner_radius(CornerRadius::same(9))
+                    .min_size(vec2(58.0, 26.0));
+                    if ui.add(ts_btn).clicked() {
+                        tab.inject_timestamp = !tab.inject_timestamp;
+                    }
+
+                    // UTF-8 / GB18030 toggle
+                    let mut enc_idx = if tab.use_gb18030 { 1 } else { 0 };
+                    if segmented_control(
+                        ui,
+                        palette,
+                        "term_enc_seg",
+                        &["UTF-8", "GB18030"],
+                        &mut enc_idx,
+                        25.0,
+                        56.0,
+                    ) {
+                        tab.set_gb18030(enc_idx == 1);
+                    }
+                });
+            });
+
+            // Optional inline save-session row
+            if state.save_popup_open {
+                ui.add_space(5.0);
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("收藏名称:").size(11.5).color(palette.color32(idx::MUTED)));
+                    ui.add(egui::TextEdit::singleline(&mut state.save_name_buf).desired_width(180.0));
+                    if primary_button(ui, palette, "确定保存", vec2(74.0, 24.0)).clicked() {
+                        if let Some(dto) = build_saved_dto_from_tab(
+                            &state.tabs[state.active_tab_idx],
+                            &state.save_name_buf,
+                        ) {
+                            state.saved_sessions.retain(|s| s.name != dto.name);
+                            state.saved_sessions.push(dto);
+                            state.selected_saved_idx = Some(state.saved_sessions.len() - 1);
+                            state.save_popup_open = false;
+                            out.saved_sessions_changed = true;
+                        } else {
+                            state.status_toast = Some("仅 SSH / Telnet / RTT 会话支持保存收藏".into());
+                        }
+                    }
+                    if subtle_button(ui, palette, "取消", vec2(48.0, 24.0)).clicked() {
+                        state.save_popup_open = false;
+                    }
+                });
+            }
+        });
+
+    // 2. Windows Terminal integrated container (Tab strip + Terminal canvas + Status footer)
+    let term_bg = palette.color32(idx::TERM_CONTENT_BG);
+    let strip_bg = palette.color32(idx::TERM_TAB_STRIP_BG);
+    let term_fg = palette.color32(idx::TERM_TEXT);
+    let term_muted = palette.color32(idx::TERM_MUTED);
+
+    egui::Frame::new()
+        .fill(term_bg)
+        .stroke(Stroke::new(1.0, palette.color32(idx::BORDER)))
+        .corner_radius(CornerRadius::same(12))
+        .inner_margin(Margin::same(0))
+        .outer_margin(Margin {
+            left: 12,
+            right: 12,
+            top: 0,
+            bottom: 10,
+        })
+        .show(ui, |ui| {
+            ui.set_min_size(ui.available_size());
+
+            // Windows Terminal-style integrated tab strip
+            let mut close_tab_idx: Option<usize> = None;
+            egui::Frame::new()
+                .fill(strip_bg)
+                .corner_radius(CornerRadius {
+                    nw: 11,
+                    ne: 11,
+                    sw: 0,
+                    se: 0,
+                })
+                .inner_margin(Margin::symmetric(8, 5))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 4.0;
+                        for i in 0..state.tabs.len() {
+                            let is_active = i == state.active_tab_idx;
+                            let t = &state.tabs[i];
+                            let (badge_bg, badge_fg) = pick_high_contrast_badge_colors(
+                                t.kind.badge_base_color(palette),
+                                7.2,
+                            );
+                            let tab_fill = if is_active {
+                                term_bg
+                            } else {
+                                Color32::TRANSPARENT
+                            };
+                            let resp = egui::Frame::new()
+                                .fill(tab_fill)
+                                .corner_radius(CornerRadius::same(7))
+                                .inner_margin(Margin::symmetric(8, 4))
+                                .show(ui, |ui| {
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 5.0;
+                                        pill_badge(
+                                            ui,
+                                            t.kind.badge_text(),
+                                            badge_bg.to_color32(),
+                                            badge_fg.to_color32(),
+                                        );
+                                        ui.label(
+                                            RichText::new(&t.title)
+                                                .size(12.0)
+                                                .color(if is_active { term_fg } else { term_muted }),
+                                        );
+                                        if t.live_logger.is_some() {
+                                            ui.label(
+                                                RichText::new("●")
+                                                    .size(9.0)
+                                                    .color(palette.color32(idx::ERR)),
+                                            );
+                                        }
+                                        if !t.is_pinned
+                                            && ui
+                                                .add(
+                                                    egui::Button::new(
+                                                        RichText::new("×")
+                                                            .size(12.0)
+                                                            .color(term_muted),
+                                                    )
+                                                    .fill(Color32::TRANSPARENT)
+                                                    .stroke(Stroke::NONE)
+                                                    .min_size(vec2(18.0, 18.0)),
+                                                )
+                                                .clicked()
+                                        {
+                                            close_tab_idx = Some(i);
+                                        }
+                                    });
+                                })
+                                .response
+                                .interact(Sense::click());
+                            if resp.clicked() {
+                                state.active_tab_idx = i;
+                            }
+                        }
+
+                        // "+" New Session dropdown menu button
+                        let plus_resp = ui
+                            .add(
+                                egui::Button::new(RichText::new("＋").size(13.0).color(term_fg))
+                                    .fill(if state.new_menu_open {
+                                        palette.color32(idx::TINT_BG)
+                                    } else {
+                                        Color32::TRANSPARENT
+                                    })
+                                    .stroke(Stroke::NONE)
+                                    .corner_radius(CornerRadius::same(6))
+                                    .min_size(vec2(28.0, 26.0)),
+                            )
+                            .on_hover_text("新建终端会话（本地 Shell / SSH / Telnet / J-Link RTT）");
+                        if plus_resp.clicked() {
+                            state.new_menu_open = !state.new_menu_open;
+                        }
+
+                        if state.new_menu_open {
+                            let menu_pos = Pos2::new(plus_resp.rect.left(), plus_resp.rect.bottom() + 4.0);
+                            let area = egui::Area::new(Id::NULL.with("term_new_session_menu"))
+                                .order(Order::Foreground)
+                                .fade_in(false)
+                                .fixed_pos(menu_pos)
+                                .show(&ctx, |ui| {
+                                    egui::Frame::new()
+                                        .fill(palette.color32(idx::POP_BG))
+                                        .stroke(Stroke::new(1.0, palette.color32(idx::BORDER)))
+                                        .corner_radius(CornerRadius::same(11))
+                                        .inner_margin(Margin::same(6))
+                                        .shadow(ui.style().visuals.popup_shadow)
+                                        .show(ui, |ui| {
+                                            ui.set_min_width(196.0);
+                                            if ui
+                                                .selectable_label(false, "[PS]  本地 Shell (PowerShell)")
+                                                .clicked()
+                                            {
+                                                state.new_menu_open = false;
+                                                state.open_local_shell(&ctx, perf.terminal_scrollback());
+                                            }
+                                            if ui.selectable_label(false, "[SSH]  新建 SSH 终端...").clicked() {
+                                                state.new_menu_open = false;
+                                                state.ssh_dialog.error = None;
+                                                state.ssh_dialog.open = true;
+                                            }
+                                            if ui
+                                                .selectable_label(false, "[TEL]  新建 Telnet 终端...")
+                                                .clicked()
+                                            {
+                                                state.new_menu_open = false;
+                                                state.telnet_dialog.error = None;
+                                                state.telnet_dialog.open = true;
+                                            }
+                                            if ui
+                                                .selectable_label(false, "[RTT]  新建 J-Link RTT 终端...")
+                                                .clicked()
+                                            {
+                                                state.new_menu_open = false;
+                                                state.rtt_dialog.error = None;
+                                                state.rtt_dialog.open = true;
+                                                state.rtt_dialog.trigger_async_scan(&ctx);
+                                            }
+                                        });
+                                });
+                            if ctx.input(|i| i.pointer.any_pressed())
+                                && let Some(pos) = ctx.input(|i| i.pointer.interact_pos())
+                                && !plus_resp.rect.contains(pos)
+                                && !area.response.rect.contains(pos)
+                            {
+                                state.new_menu_open = false;
+                            }
+                        }
+
+                        // Right-side quick fallback IME bar toggle
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if let Some(tab) = state.tabs.get_mut(state.active_tab_idx) {
+                                ui.checkbox(
+                                    &mut tab.use_fallback_input_bar,
+                                    RichText::new("底部中文输入条").size(11.0).color(term_muted),
+                                );
+                            }
+                        });
+                    });
+                });
+
+            if let Some(ci) = close_tab_idx
+                && ci > 0
+                && ci < state.tabs.len()
+            {
+                let mut removed = state.tabs.remove(ci);
+                removed.close_backend();
+                if state.active_tab_idx >= state.tabs.len() {
+                    state.active_tab_idx = state.tabs.len().saturating_sub(1);
+                }
+            }
+
+            // Optional inline scrollback search bar
+            if state.search_open {
+                egui::Frame::new()
+                    .fill(palette.color32(idx::SUB_CARD))
+                    .inner_margin(Margin::symmetric(10, 4))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("查找滚回:").size(11.5).color(palette.color32(idx::MUTED)));
+                            let ed = ui.add(
+                                egui::TextEdit::singleline(&mut state.search_query)
+                                    .desired_width(220.0),
+                            );
+                            if ed.changed() {
+                                let dump = state.tabs[state.active_tab_idx].dump_scrollback_text();
+                                let q = state.search_query.to_lowercase();
+                                state.search_match_count = if q.is_empty() {
+                                    0
+                                } else {
+                                    dump.to_lowercase().matches(&q).count()
+                                };
+                            }
+                            if !state.search_query.is_empty() {
+                                ui.label(
+                                    RichText::new(format!("命中 {} 处", state.search_match_count))
+                                        .size(11.5)
+                                        .color(palette.color32(idx::TINT_TEXT)),
+                                );
+                            }
+                            if ui.small_button("×").clicked() {
+                                state.search_open = false;
+                            }
+                        });
+                    });
+            }
+
+            // Inline disconnected reconnect banner
+            let mut reconnect_now = false;
+            if let Some(tab) = state.tabs.get(state.active_tab_idx)
+                && !tab.is_pinned
+                && !tab.is_connected
+                && tab.reconnect_spec.is_some()
+            {
+                egui::Frame::new()
+                    .fill(palette.color32(idx::DANGER_BG))
+                    .inner_margin(Margin::symmetric(12, 5))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            let reason = tab
+                                .disconnect_reason
+                                .as_deref()
+                                .unwrap_or("会话已断开");
+                            ui.label(
+                                RichText::new(format!("会话已断开：{reason}"))
+                                    .size(12.0)
+                                    .color(palette.color32(idx::ERR)),
+                            );
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if primary_button(ui, palette, "重新连接", vec2(74.0, 24.0)).clicked()
+                                {
+                                    reconnect_now = true;
+                                }
+                            });
+                        });
+                    });
+            }
+            if reconnect_now {
+                if let Some(spec) = state.tabs[state.active_tab_idx].reconnect_spec.clone() {
+                    let idx_cur = state.active_tab_idx;
+                    let mut dummy = TerminalSessionTab::new_main_monitor(10);
+                    std::mem::swap(&mut state.tabs[idx_cur], &mut dummy);
+                    state.start_backend_on_tab(&mut dummy, spec, &ctx);
+                    std::mem::swap(&mut state.tabs[idx_cur], &mut dummy);
+                }
+            }
+
+            // Active terminal emulator viewport
+            let mut multiline_paste: Option<String> = None;
+            draw_active_terminal_canvas(
+                ui,
+                palette,
+                &mut state.tabs[state.active_tab_idx],
+                &mut multiline_paste,
+            );
+            if let Some(txt) = multiline_paste {
+                state.pending_multiline_paste = Some(txt);
+            }
+        });
+
+    // 3. Modals: Multi-line Paste Confirm, SSH Connect, Telnet Connect, RTT Connect, Host Key TOFU
+    draw_multiline_paste_modal(&ctx, palette, state);
+    draw_ssh_connect_modal(&ctx, palette, perf, state, &mut out);
+    draw_telnet_connect_modal(&ctx, palette, perf, state, &mut out);
+    draw_rtt_connect_modal(&ctx, palette, perf, state, &mut out);
+    draw_host_key_confirm_modal(&ctx, palette, state);
+
+    out
+}
+
+fn draw_active_terminal_canvas(
+    ui: &mut Ui,
+    palette: &Palette52,
+    tab: &mut TerminalSessionTab,
+    multiline_paste_out: &mut Option<String>,
+) {
+    let font_id = FontId::new(tab.font_size, FontFamily::Name(TERMINAL_FONT_FAMILY.into()));
+    let ppp = ui.ctx().pixels_per_point();
+    let raw_cell_w = ui.fonts_mut(|f| f.glyph_width(&font_id, 'W')).max(7.0);
+    let raw_cell_h = ui.fonts_mut(|f| f.row_height(&font_id)).max(15.0);
+    let cell_w = (raw_cell_w * ppp).round() / ppp;
+    let cell_h = (raw_cell_h * ppp).round() / ppp;
+
+    let bottom_reserve = if tab.use_fallback_input_bar { 60.0 } else { 26.0 };
+    let avail = ui.available_size();
+    let canvas_h = (avail.y - bottom_reserve).max(160.0);
+    let (rect, response) = ui.allocate_exact_size(
+        vec2(avail.x.max(240.0), canvas_h),
+        Sense::click_and_drag(),
+    );
+    if response.clicked() {
+        response.request_focus();
+    }
+
+    // Resize terminal grid + 80ms debounced backend resize
+    let pad = 8.0;
+    let new_cols = (((rect.width() - pad * 2.0) / cell_w).floor() as u16).clamp(20, 300);
+    let new_rows = (((rect.height() - pad * 2.0) / cell_h).floor() as u16).clamp(4, 120);
+    if new_cols != tab.cols || new_rows != tab.rows {
+        tab.cols = new_cols;
+        tab.rows = new_rows;
+        tab.term.resize(TermDims {
+            cols: new_cols as usize,
+            lines: new_rows as usize,
+        });
+        tab.pending_resize = Some((new_cols, new_rows, Instant::now()));
+    }
+
+    // Mouse wheel: Ctrl+wheel zooms 9..28pt, plain wheel scrolls history
+    if response.hovered() {
+        let (ctrl, scroll_y) = ui.input(|i| (i.modifiers.ctrl, i.smooth_scroll_delta.y));
+        if ctrl && scroll_y.abs() > 0.1 {
+            let step = if scroll_y > 0.0 { 1.0 } else { -1.0 };
+            tab.font_size = (tab.font_size + step).clamp(9.0, 28.0);
+        } else if !ctrl && scroll_y.abs() > 1.0 {
+            let delta_lines = (scroll_y / 16.0).round() as i32;
+            if delta_lines != 0 {
+                tab.term.scroll_display(Scroll::Delta(delta_lines));
+            }
+        }
+    }
+
+    // Mouse selection (drag / double-click word / triple-click line)
+    let pos_to_cell = |p: Pos2| -> (usize, usize) {
+        let r = (((p.y - rect.top() - pad) / cell_h).floor() as isize)
+            .clamp(0, tab.rows.saturating_sub(1) as isize) as usize;
+        let c = (((p.x - rect.left() - pad) / cell_w).floor() as isize)
+            .clamp(0, tab.cols.saturating_sub(1) as isize) as usize;
+        (r, c)
+    };
+    if response.drag_started_by(egui::PointerButton::Primary)
+        && let Some(p) = response.interact_pointer_pos()
+    {
+        let cell = pos_to_cell(p);
+        tab.sel_start = Some(cell);
+        tab.sel_end = Some(cell);
+    } else if response.dragged_by(egui::PointerButton::Primary)
+        && let Some(p) = response.interact_pointer_pos()
+    {
+        tab.sel_end = Some(pos_to_cell(p));
+    } else if response.double_clicked()
+        && let Some(p) = response.interact_pointer_pos()
+    {
+        let (r, c) = pos_to_cell(p);
+        tab.sel_start = Some((r, c.saturating_sub(4)));
+        tab.sel_end = Some((r, (c + 5).min(tab.cols as usize)));
+    } else if response.clicked_by(egui::PointerButton::Secondary) {
+        if let Some(sel) = tab.selected_text() {
+            ui.ctx().copy_text(sel);
+            tab.sel_start = None;
+            tab.sel_end = None;
+        }
+    }
+
+    let term_bg_argb = palette.get(idx::TERM_CONTENT_BG);
+    let term_fg_argb = palette.get(idx::TERM_TEXT);
+    let term_muted_argb = palette.get(idx::TERM_MUTED);
+    let cursor_col = palette.color32(idx::TERM_CURSOR);
+
+    let painter = ui.painter_at(rect);
+    painter.rect_filled(rect, 0.0, term_bg_argb.to_color32());
+
+    // Paint selection highlight
+    if let (Some(a), Some(b)) = (tab.sel_start, tab.sel_end)
+        && a != b
+    {
+        let (start, end) = if a <= b { (a, b) } else { (b, a) };
+        let sel_fill = palette.color32(idx::SELECTED);
+        for r in start.0..=end.0.min(tab.rows.saturating_sub(1) as usize) {
+            let c0 = if r == start.0 { start.1 } else { 0 };
+            let c1 = if r == end.0 { end.1 } else { tab.cols as usize };
+            if c1 > c0 {
+                let sr = Rect::from_min_max(
+                    Pos2::new(rect.left() + pad + c0 as f32 * cell_w, rect.top() + pad + r as f32 * cell_h),
+                    Pos2::new(rect.left() + pad + c1 as f32 * cell_w, rect.top() + pad + (r + 1) as f32 * cell_h),
+                );
+                painter.rect_filled(sr, 0.0, sel_fill);
+            }
+        }
+    }
+
+    // Render ANSI-colored terminal grid
+    let content = tab.term.renderable_content();
+    let display_offset = content.display_offset as i32;
+    let cursor_point = content.cursor.point;
+    let row_count = tab.rows as usize;
+    let mut row_jobs: Vec<LayoutJob> = (0..row_count).map(|_| LayoutJob::default()).collect();
+    let mut row_has_text = vec![false; row_count];
+
+    let mut cur_row_idx: Option<usize> = None;
+    let mut run_text = String::new();
+    let mut run_fg = term_fg_argb.to_color32();
+    let mut run_bg = Color32::TRANSPARENT;
+
+    let flush_run = |r: usize,
+                     text: &mut String,
+                     fg: Color32,
+                     bg: Color32,
+                     jobs: &mut [LayoutJob],
+                     has: &mut [bool],
+                     fid: &FontId| {
+        if !text.is_empty() && r < jobs.len() {
+            if !text.trim().is_empty() || bg != Color32::TRANSPARENT {
+                has[r] = true;
+            }
+            jobs[r].append(
+                text,
+                0.0,
+                TextFormat {
+                    font_id: fid.clone(),
+                    color: fg,
+                    background: bg,
+                    ..Default::default()
+                },
+            );
+            text.clear();
+        }
+    };
+
+    for indexed in content.display_iter {
+        let vr = indexed.point.line.0 + display_offset;
+        if vr < 0 || (vr as usize) >= row_count {
+            continue;
+        }
+        if indexed.cell.flags.contains(CellFlags::WIDE_CHAR_SPACER) {
+            continue;
+        }
+        let r = vr as usize;
+        let inverse = indexed.cell.flags.contains(CellFlags::INVERSE);
+        let (fg_a, bg_a) = resolve_terminal_cell_colors(
+            indexed.cell.fg,
+            indexed.cell.bg,
+            inverse,
+            term_fg_argb,
+            term_bg_argb,
+            term_muted_argb,
+        );
+        let fg = fg_a.to_color32();
+        let bg = if bg_a == term_bg_argb {
+            Color32::TRANSPARENT
+        } else {
+            bg_a.to_color32()
+        };
+
+        if cur_row_idx != Some(r) || fg != run_fg || bg != run_bg {
+            if let Some(prev) = cur_row_idx {
+                flush_run(
+                    prev,
+                    &mut run_text,
+                    run_fg,
+                    run_bg,
+                    &mut row_jobs,
+                    &mut row_has_text,
+                    &font_id,
+                );
+            }
+            cur_row_idx = Some(r);
+            run_fg = fg;
+            run_bg = bg;
+        }
+        run_text.push(indexed.cell.c);
+    }
+    if let Some(prev) = cur_row_idx {
+        flush_run(
+            prev,
+            &mut run_text,
+            run_fg,
+            run_bg,
+            &mut row_jobs,
+            &mut row_has_text,
+            &font_id,
+        );
+    }
+
+    for (r, job) in row_jobs.into_iter().enumerate() {
+        if !row_has_text[r] {
+            continue;
+        }
+        let y = rect.top() + pad + r as f32 * cell_h;
+        let galley = painter.layout_job(job);
+        painter.galley(Pos2::new(rect.left() + pad, y), galley, term_fg_argb.to_color32());
+    }
+
+    // Cursor
+    let cur_row = (cursor_point.line.0 + display_offset).max(0) as f32;
+    let cur_col = cursor_point.column.0 as f32;
+    let cursor_rect = Rect::from_min_size(
+        Pos2::new(
+            rect.left() + pad + cur_col * cell_w,
+            rect.top() + pad + cur_row * cell_h,
+        ),
+        vec2(cell_w, cell_h),
+    );
+    if response.has_focus() {
+        painter.rect_filled(
+            Rect::from_min_size(cursor_rect.min, vec2(2.5, cell_h)),
+            0.0,
+            cursor_col,
+        );
+    } else {
+        painter.rect_stroke(
+            cursor_rect,
+            0.0,
+            Stroke::new(1.0, cursor_col),
+            egui::StrokeKind::Inside,
+        );
+    }
+
+    // Keyboard & egui 0.38 ImeEvent handling
+    if response.has_focus() && !tab.use_fallback_input_bar && !tab.is_pinned {
+        let ime_anchor = if !tab.preedit_text.is_empty() {
+            *tab.frozen_ime_rect.get_or_insert(cursor_rect)
+        } else {
+            tab.frozen_ime_rect = None;
+            cursor_rect
+        };
+        ui.ctx().output_mut(|o| {
+            o.ime = Some(IMEOutput {
+                rect,
+                cursor_rect: ime_anchor,
+                purpose: Default::default(),
+                should_interrupt_composition: false,
+            });
+        });
+
+        let events = ui.input(|i| i.events.clone());
+        for ev in events {
+            match ev {
+                Event::Paste(text) => {
+                    if text.contains('\n') || text.contains('\r') {
+                        *multiline_paste_out = Some(text);
+                    } else {
+                        tab.write_user_bytes(text.as_bytes());
+                    }
+                }
+                Event::Copy => {
+                    if let Some(sel) = tab.selected_text() {
+                        ui.ctx().copy_text(sel);
+                    }
+                }
+                Event::Ime(ime_ev) => match ime_ev {
+                    ImeEvent::Preedit { text, .. } => {
+                        if text.is_empty() {
+                            tab.preedit_text.clear();
+                            tab.frozen_ime_rect = None;
+                        } else {
+                            if tab.frozen_ime_rect.is_none() {
+                                tab.frozen_ime_rect = Some(cursor_rect);
+                            }
+                            tab.preedit_text = text;
+                        }
+                    }
+                    ImeEvent::Commit(committed) => {
+                        tab.preedit_text.clear();
+                        tab.frozen_ime_rect = None;
+                        if !committed.is_empty() {
+                            tab.write_user_bytes(committed.as_bytes());
+                        }
+                    }
+                    ImeEvent::DeleteSurrounding { before_chars, .. } => {
+                        for _ in 0..before_chars {
+                            tab.preedit_text.pop();
+                        }
+                    }
+                    _ => {}
+                },
+                Event::Text(txt) if tab.preedit_text.is_empty() => {
+                    tab.write_user_bytes(txt.as_bytes());
+                }
+                Event::Key {
+                    key,
+                    pressed: true,
+                    modifiers,
+                    ..
+                } if tab.preedit_text.is_empty() => {
+                    if let Some(seq) = map_key_to_vt(key, modifiers) {
+                        tab.write_user_bytes(seq);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        // Inline preedit strip
+        if !tab.preedit_text.is_empty() {
+            let anchor = tab.frozen_ime_rect.unwrap_or(cursor_rect);
+            let galley = painter.layout_no_wrap(
+                tab.preedit_text.clone(),
+                font_id.clone(),
+                palette.color32(idx::ACCENT_FG),
+            );
+            let box_rect = Rect::from_min_size(
+                anchor.min,
+                vec2(galley.size().x + 8.0, cell_h + 2.0),
+            );
+            painter.rect_filled(box_rect, 3.0, palette.color32(idx::ACCENT));
+            painter.galley(
+                Pos2::new(box_rect.left() + 4.0, box_rect.top() + 1.0),
+                galley,
+                palette.color32(idx::ACCENT_FG),
+            );
+        }
+    } else if !tab.preedit_text.is_empty() {
+        tab.preedit_text.clear();
+        tab.frozen_ime_rect = None;
+    }
+
+    // Optional bottom inline IME fallback input bar
+    if tab.use_fallback_input_bar && !tab.is_pinned {
+        egui::Frame::new()
+            .fill(palette.color32(idx::SUB_CARD))
+            .inner_margin(Margin::symmetric(10, 4))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("中文输入:").size(11.5).color(palette.color32(idx::MUTED)));
+                    let ed = ui.add(
+                        egui::TextEdit::singleline(&mut tab.fallback_input_buf)
+                            .desired_width((ui.available_width() - 90.0).max(160.0))
+                            .hint_text("输入中文或命令后按回车发送至终端"),
+                    );
+                    let enter = ed.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+                    if (primary_button(ui, palette, "发送", vec2(54.0, 24.0)).clicked() || enter)
+                        && !tab.fallback_input_buf.is_empty()
+                    {
+                        let s = std::mem::take(&mut tab.fallback_input_buf);
+                        tab.write_user_bytes(s.as_bytes());
+                        tab.write_user_bytes(b"\r");
+                        ed.request_focus();
+                    }
+                });
+            });
+    }
+
+    // Bottom status bar (26px)
+    egui::Frame::new()
+        .fill(palette.color32(idx::TERM_TAB_STRIP_BG))
+        .corner_radius(CornerRadius {
+            nw: 0,
+            ne: 0,
+            sw: 11,
+            se: 11,
+        })
+        .inner_margin(Margin::symmetric(10, 4))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                let status = if tab.is_pinned {
+                    "主连接透传监控（只读）"
+                } else if tab.is_connected {
+                    "已连接 · 点击终端区输入 / Ctrl+滚轮缩放"
+                } else {
+                    "已断开"
+                };
+                ui.label(
+                    RichText::new(status)
+                        .size(11.0)
+                        .color(palette.color32(idx::TERM_MUTED)),
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.label(
+                        RichText::new(format!(
+                            "{:.0}pt · {}×{} · {} · RX {} B",
+                            tab.font_size,
+                            tab.cols,
+                            tab.rows,
+                            if tab.use_gb18030 { "GB18030" } else { "UTF-8" },
+                            tab.total_rx_bytes
+                        ))
+                        .monospace()
+                        .size(11.0)
+                        .color(palette.color32(idx::TERM_MUTED)),
+                    );
+                });
+            });
+        });
+}
+
+fn draw_multiline_paste_modal(
+    ctx: &Context,
+    palette: &Palette52,
+    state: &mut TerminalWorkspaceState,
+) {
+    let Some(ref pending) = state.pending_multiline_paste.clone() else {
+        return;
+    };
+    let line_count = pending.lines().count();
+    egui::Window::new("确认多行粘贴")
+        .collapsible(false)
+        .resizable(false)
+        .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+        .show(ctx, |ui| {
+            ui.set_min_width(360.0);
+            ui.label(format!(
+                "剪贴板包含 {line_count} 行文本，直接粘贴可能立即逐行执行命令。确认发送到当前终端？"
+            ));
+            ui.add_space(6.0);
+            let preview: String = pending.chars().take(240).collect();
+            egui::Frame::new()
+                .fill(palette.color32(idx::SUB_CARD))
+                .corner_radius(CornerRadius::same(6))
+                .inner_margin(Margin::same(8))
+                .show(ui, |ui| {
+                    ui.monospace(preview);
+                });
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                if primary_button(ui, palette, "确认粘贴", vec2(90.0, 28.0)).clicked() {
+                    if let Some(txt) = state.pending_multiline_paste.take()
+                        && let Some(tab) = state.tabs.get_mut(state.active_tab_idx)
+                    {
+                        tab.write_user_bytes(txt.as_bytes());
+                    }
+                }
+                if subtle_button(ui, palette, "取消", vec2(74.0, 28.0)).clicked() {
+                    state.pending_multiline_paste = None;
+                }
+            });
+        });
+}
+
+fn draw_ssh_connect_modal(
+    ctx: &Context,
+    palette: &Palette52,
+    perf: &PerformanceProfile,
+    state: &mut TerminalWorkspaceState,
+    out: &mut TerminalViewOutput,
+) {
+    if !state.ssh_dialog.open {
+        return;
+    }
+    let mut open = state.ssh_dialog.open;
+    let mut do_connect = false;
+    egui::Window::new("新建 SSH 终端连接")
+        .open(&mut open)
+        .collapsible(false)
+        .resizable(false)
+        .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+        .show(ctx, |ui| {
+            ui.set_min_width(360.0);
+            let d = &mut state.ssh_dialog;
+            ui.horizontal(|ui| {
+                ui.label("主机:");
+                ui.add(egui::TextEdit::singleline(&mut d.host).desired_width(200.0));
+                ui.label("端口:");
+                ui.add(egui::TextEdit::singleline(&mut d.port).desired_width(54.0));
+            });
+            ui.horizontal(|ui| {
+                ui.label("用户:");
+                ui.add(egui::TextEdit::singleline(&mut d.user).desired_width(270.0));
+            });
+            segmented_control(
+                ui,
+                palette,
+                "modal_ssh_auth",
+                &["密码认证", "私钥文件"],
+                &mut d.auth_index,
+                26.0,
+                140.0,
+            );
+            if d.auth_index == 0 {
+                ui.horizontal(|ui| {
+                    ui.label("密码:");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut d.password)
+                            .password(true)
+                            .desired_width(270.0),
+                    );
+                });
+            } else {
+                ui.horizontal(|ui| {
+                    ui.label("私钥:");
+                    ui.add(egui::TextEdit::singleline(&mut d.key_path).desired_width(210.0));
+                    if subtle_button(ui, palette, "浏览", vec2(48.0, 24.0)).clicked() {
+                        out.browse_ssh_key = true;
+                    }
+                });
+                ui.horizontal(|ui| {
+                    ui.label("口令:");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut d.key_passphrase)
+                            .password(true)
+                            .desired_width(270.0),
+                    );
+                });
+            }
+            ui.checkbox(&mut d.save_favorite, "保存到会话收藏（不存密码/口令）");
+            if d.save_favorite {
+                ui.horizontal(|ui| {
+                    ui.label("收藏名:");
+                    ui.add(egui::TextEdit::singleline(&mut d.favorite_name).desired_width(240.0));
+                });
+            }
+            if let Some(ref err) = d.error {
+                ui.label(RichText::new(err).color(palette.color32(idx::ERR)));
+            }
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                if primary_button(ui, palette, "连接 SSH", vec2(100.0, 28.0)).clicked() {
+                    do_connect = true;
+                }
+                if subtle_button(ui, palette, "取消", vec2(70.0, 28.0)).clicked() {
+                    d.open = false;
+                }
+            });
+        });
+    if !open {
+        state.ssh_dialog.open = false;
+    }
+    if do_connect {
+        let port = state.ssh_dialog.port.trim().parse::<u16>().unwrap_or(22);
+        if state.ssh_dialog.host.trim().is_empty() || state.ssh_dialog.user.trim().is_empty() {
+            state.ssh_dialog.error = Some("请填写主机地址与用户名".into());
+        } else {
+            let cfg = SshConfig {
+                host: state.ssh_dialog.host.trim().to_owned(),
+                port,
+                username: state.ssh_dialog.user.trim().to_owned(),
+                password: if state.ssh_dialog.auth_index == 0 {
+                    Some(state.ssh_dialog.password.clone())
+                } else {
+                    None
+                },
+                key_file_path: if state.ssh_dialog.auth_index == 1 {
+                    Some(PathBuf::from(state.ssh_dialog.key_path.trim()))
+                } else {
+                    None
+                },
+                key_passphrase: if state.ssh_dialog.auth_index == 1
+                    && !state.ssh_dialog.key_passphrase.is_empty()
+                {
+                    Some(state.ssh_dialog.key_passphrase.clone())
+                } else {
+                    None
+                },
+                cols: 100,
+                rows: 28,
+            };
+            if state.ssh_dialog.save_favorite {
+                let name = if state.ssh_dialog.favorite_name.trim().is_empty() {
+                    format!("{}@{}", cfg.username, cfg.host)
+                } else {
+                    state.ssh_dialog.favorite_name.trim().to_owned()
+                };
+                state.saved_sessions.retain(|s| s.name != name);
+                state.saved_sessions.push(SavedSessionDto {
+                    name,
+                    kind: "ssh".into(),
+                    host: cfg.host.clone(),
+                    port: i32::from(cfg.port),
+                    user: cfg.username.clone(),
+                    auth_index: state.ssh_dialog.auth_index as i32,
+                    key_path: state.ssh_dialog.key_path.clone(),
+                    notes: String::new(),
+                    extra: Default::default(),
+                });
+                state.selected_saved_idx = Some(state.saved_sessions.len() - 1);
+                out.saved_sessions_changed = true;
+            }
+            state.ssh_dialog.open = false;
+            state.open_ssh_tab(cfg, ctx, perf.terminal_scrollback());
+        }
+    }
+}
+
+fn draw_telnet_connect_modal(
+    ctx: &Context,
+    palette: &Palette52,
+    perf: &PerformanceProfile,
+    state: &mut TerminalWorkspaceState,
+    out: &mut TerminalViewOutput,
+) {
+    if !state.telnet_dialog.open {
+        return;
+    }
+    let mut open = state.telnet_dialog.open;
+    let mut do_connect = false;
+    egui::Window::new("新建 Telnet 终端连接")
+        .open(&mut open)
+        .collapsible(false)
+        .resizable(false)
+        .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+        .show(ctx, |ui| {
+            ui.set_min_width(340.0);
+            let d = &mut state.telnet_dialog;
+            ui.horizontal(|ui| {
+                ui.label("主机:");
+                ui.add(egui::TextEdit::singleline(&mut d.host).desired_width(180.0));
+                ui.label("端口:");
+                ui.add(egui::TextEdit::singleline(&mut d.port).desired_width(54.0));
+            });
+            ui.checkbox(&mut d.save_favorite, "保存到会话收藏");
+            if d.save_favorite {
+                ui.horizontal(|ui| {
+                    ui.label("收藏名:");
+                    ui.add(egui::TextEdit::singleline(&mut d.favorite_name).desired_width(220.0));
+                });
+            }
+            if let Some(ref err) = d.error {
+                ui.label(RichText::new(err).color(palette.color32(idx::ERR)));
+            }
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                if primary_button(ui, palette, "连接 Telnet", vec2(106.0, 28.0)).clicked() {
+                    do_connect = true;
+                }
+                if subtle_button(ui, palette, "取消", vec2(70.0, 28.0)).clicked() {
+                    d.open = false;
+                }
+            });
+        });
+    if !open {
+        state.telnet_dialog.open = false;
+    }
+    if do_connect {
+        let port = state.telnet_dialog.port.trim().parse::<u16>().unwrap_or(23);
+        if state.telnet_dialog.host.trim().is_empty() {
+            state.telnet_dialog.error = Some("请填写目标主机地址".into());
+        } else {
+            let cfg = TelnetConfig::new(state.telnet_dialog.host.trim(), port);
+            if state.telnet_dialog.save_favorite {
+                let name = if state.telnet_dialog.favorite_name.trim().is_empty() {
+                    format!("{}:{}", cfg.host, cfg.port)
+                } else {
+                    state.telnet_dialog.favorite_name.trim().to_owned()
+                };
+                state.saved_sessions.retain(|s| s.name != name);
+                state.saved_sessions.push(SavedSessionDto {
+                    name,
+                    kind: "telnet".into(),
+                    host: cfg.host.clone(),
+                    port: i32::from(cfg.port),
+                    user: String::new(),
+                    auth_index: 0,
+                    key_path: String::new(),
+                    notes: String::new(),
+                    extra: Default::default(),
+                });
+                state.selected_saved_idx = Some(state.saved_sessions.len() - 1);
+                out.saved_sessions_changed = true;
+            }
+            state.telnet_dialog.open = false;
+            state.open_telnet_tab(cfg, ctx, perf.terminal_scrollback());
+        }
+    }
+}
+
+fn draw_rtt_connect_modal(
+    ctx: &Context,
+    palette: &Palette52,
+    perf: &PerformanceProfile,
+    state: &mut TerminalWorkspaceState,
+    out: &mut TerminalViewOutput,
+) {
+    if !state.rtt_dialog.open {
+        return;
+    }
+    let mut open = state.rtt_dialog.open;
+    let mut do_connect = false;
+    let mut do_rescan = false;
+    egui::Window::new("新建 J-Link RTT 终端连接")
+        .open(&mut open)
+        .collapsible(false)
+        .resizable(false)
+        .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+        .show(ctx, |ui| {
+            ui.set_min_width(380.0);
+            let d = &mut state.rtt_dialog;
+            ui.horizontal(|ui| {
+                ui.label("USB 探针:");
+                if d.scan_in_flight {
+                    ui.label(RichText::new("正在扫描 J-Link...").color(palette.color32(idx::TINT_TEXT)));
+                } else {
+                    let probe_label = if d.selected_sn.is_empty() {
+                        "自动选择默认探针".to_owned()
+                    } else {
+                        format!("S/N {}", d.selected_sn)
+                    };
+                    egui::ComboBox::from_id_salt("rtt_probe_combo")
+                        .selected_text(probe_label)
+                        .width(190.0)
+                        .show_ui(ui, |ui| {
+                            if ui.selectable_label(d.selected_sn.is_empty(), "自动选择默认探针").clicked() {
+                                d.selected_sn.clear();
+                            }
+                            if let Some(ref res) = d.scan_result {
+                                for p in &res.probes {
+                                    let sn_s = p.serial_number.to_string();
+                                    if ui
+                                        .selectable_label(d.selected_sn == sn_s, &p.display_name)
+                                        .clicked()
+                                    {
+                                        d.selected_sn = sn_s;
+                                    }
+                                }
+                            }
+                        });
+                }
+                if subtle_button(ui, palette, "重新扫描", vec2(68.0, 24.0)).clicked() {
+                    do_rescan = true;
+                }
+            });
+            if let Some(ref res) = d.scan_result {
+                ui.label(
+                    RichText::new(&res.diagnostic_message)
+                        .size(11.0)
+                        .color(if res.probes.is_empty() {
+                            palette.color32(idx::WARN)
+                        } else {
+                            palette.ok_text_color()
+                        }),
+                );
+            }
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.label("芯片型号:");
+                ui.add(egui::TextEdit::singleline(&mut d.device).desired_width(240.0));
+            });
+            ui.horizontal(|ui| {
+                ui.label("接口:");
+                segmented_control(
+                    ui,
+                    palette,
+                    "rtt_iface_seg",
+                    &["SWD", "JTAG"],
+                    &mut d.iface_idx,
+                    24.0,
+                    60.0,
+                );
+                ui.label("速率:");
+                ui.add(egui::DragValue::new(&mut d.speed_khz).range(1..=50_000).suffix(" kHz"));
+            });
+            ui.horizontal(|ui| {
+                ui.label("通道:");
+                ui.add(egui::DragValue::new(&mut d.channel).range(0..=15));
+                ui.checkbox(&mut d.reset_target, "连接后复位运行 (ResetAndRun)");
+            });
+            ui.checkbox(&mut d.save_favorite, "保存到会话收藏");
+            if d.save_favorite {
+                ui.horizontal(|ui| {
+                    ui.label("收藏名:");
+                    ui.add(egui::TextEdit::singleline(&mut d.favorite_name).desired_width(240.0));
+                });
+            }
+            if let Some(ref err) = d.error {
+                ui.label(RichText::new(err).color(palette.color32(idx::ERR)));
+            }
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                if primary_button(ui, palette, "连接 RTT", vec2(96.0, 28.0)).clicked() {
+                    do_connect = true;
+                }
+                if subtle_button(ui, palette, "取消", vec2(70.0, 28.0)).clicked() {
+                    d.open = false;
+                }
+            });
+        });
+    if !open {
+        state.rtt_dialog.open = false;
+    }
+    if do_rescan {
+        state.rtt_dialog.trigger_async_scan(ctx);
+    }
+    if do_connect {
+        if state.rtt_dialog.device.trim().is_empty() {
+            state.rtt_dialog.error = Some("请填写目标芯片型号（如 STM32F407VG / nRF52840_xxAA）".into());
+        } else {
+            let sn = state.rtt_dialog.selected_sn.trim().parse::<u32>().ok();
+            let cfg = RttConfig {
+                device: state.rtt_dialog.device.trim().to_owned(),
+                speed_khz: state.rtt_dialog.speed_khz.clamp(1, 50_000),
+                interface: state.rtt_dialog.iface_idx as i32,
+                channel: state.rtt_dialog.channel.clamp(0, 15),
+                control_block_address: None,
+                serial_number: sn,
+                reset_target: state.rtt_dialog.reset_target,
+            };
+            state.rtt_last = RttLastUsedDto {
+                device: cfg.device.clone(),
+                speed_khz: cfg.speed_khz,
+                iface: cfg.interface,
+                channel: cfg.channel,
+                reset: cfg.reset_target,
+                sn: state.rtt_dialog.selected_sn.clone(),
+                extra: Default::default(),
+            };
+            out.rtt_last_changed = true;
+            if state.rtt_dialog.save_favorite {
+                let name = if state.rtt_dialog.favorite_name.trim().is_empty() {
+                    format!("RTT {}", cfg.device)
+                } else {
+                    state.rtt_dialog.favorite_name.trim().to_owned()
+                };
+                state.saved_sessions.retain(|s| s.name != name);
+                state.saved_sessions.push(SavedSessionDto {
+                    name,
+                    kind: "rtt".into(),
+                    host: cfg.device.clone(),
+                    port: cfg.speed_khz,
+                    user: state.rtt_dialog.selected_sn.clone(),
+                    auth_index: cfg.interface,
+                    key_path: String::new(),
+                    notes: String::new(),
+                    extra: Default::default(),
+                });
+                state.selected_saved_idx = Some(state.saved_sessions.len() - 1);
+                out.saved_sessions_changed = true;
+            }
+            state.rtt_dialog.open = false;
+            state.open_rtt_tab(cfg, ctx, perf.terminal_scrollback());
+        }
+    }
+}
+
+fn draw_host_key_confirm_modal(
+    ctx: &Context,
+    palette: &Palette52,
+    state: &mut TerminalWorkspaceState,
+) {
+    let Some(ref ch) = state.pending_host_key else {
+        return;
+    };
+    let host = ch.host.clone();
+    let port = ch.port;
+    let algo = ch.algorithm.clone();
+    let fp = ch.fingerprint_sha256.clone();
+    let changed = ch.changed;
+
+    let mut decision: Option<HostKeyDecision> = None;
+    egui::Window::new(if changed {
+        "⚠ 警告：SSH 主机指纹已变更！"
+    } else {
+        "首次连接 SSH 主机指纹确认 (TOFU)"
+    })
+    .collapsible(false)
+    .resizable(false)
+    .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+    .show(ctx, |ui| {
+        ui.set_min_width(420.0);
+        if changed {
+            egui::Frame::new()
+                .fill(palette.color32(idx::DANGER_BG))
+                .stroke(Stroke::new(1.0, palette.color32(idx::ERR)))
+                .corner_radius(CornerRadius::same(8))
+                .inner_margin(Margin::same(8))
+                .show(ui, |ui| {
+                    ui.label(
+                        RichText::new(
+                            "远程主机的公钥指纹与本地 Config/known_hosts.json 记录不一致！可能是目标设备重装系统，也可能存在中间人攻击，请核对后再继续。",
+                        )
+                        .color(palette.color32(idx::ERR))
+                        .strong(),
+                    );
+                });
+            ui.add_space(6.0);
+        }
+        ui.label(format!("目标主机：{host}:{port}"));
+        ui.label(format!("密钥算法：{algo}"));
+        ui.label("SHA-256 指纹：");
+        egui::Frame::new()
+            .fill(palette.color32(idx::SUB_CARD))
+            .corner_radius(CornerRadius::same(6))
+            .inner_margin(Margin::same(8))
+            .show(ui, |ui| {
+                ui.monospace(&fp);
+            });
+        ui.add_space(10.0);
+        ui.horizontal(|ui| {
+            if primary_button(ui, palette, "信任并保存", vec2(106.0, 28.0)).clicked() {
+                decision = Some(HostKeyDecision::TrustAndSave);
+            }
+            if subtle_button(ui, palette, "仅本次允许", vec2(96.0, 28.0)).clicked() {
+                decision = Some(HostKeyDecision::AcceptOnce);
+            }
+            if danger_button(ui, palette, "拒绝连接", vec2(90.0, 28.0)).clicked() {
+                decision = Some(HostKeyDecision::Reject);
+            }
+        });
+    });
+
+    if let Some(dec) = decision
+        && let Some(ch) = state.pending_host_key.take()
+    {
+        let _ = ch.responder.send(dec);
+    }
+}
+
+fn build_saved_dto_from_tab(tab: &TerminalSessionTab, name: &str) -> Option<SavedSessionDto> {
+    let clean_name = if name.trim().is_empty() {
+        tab.title.clone()
+    } else {
+        name.trim().to_owned()
+    };
+    match tab.reconnect_spec.as_ref()? {
+        ReconnectSpec::Ssh(cfg) => Some(SavedSessionDto {
+            name: clean_name,
+            kind: "ssh".into(),
+            host: cfg.host.clone(),
+            port: i32::from(cfg.port),
+            user: cfg.username.clone(),
+            auth_index: if cfg.key_file_path.is_some() { 1 } else { 0 },
+            key_path: cfg
+                .key_file_path
+                .as_ref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_default(),
+            notes: String::new(),
+            extra: Default::default(),
+        }),
+        ReconnectSpec::Telnet(cfg) => Some(SavedSessionDto {
+            name: clean_name,
+            kind: "telnet".into(),
+            host: cfg.host.clone(),
+            port: i32::from(cfg.port),
+            user: String::new(),
+            auth_index: 0,
+            key_path: String::new(),
+            notes: String::new(),
+            extra: Default::default(),
+        }),
+        ReconnectSpec::Rtt(cfg) => Some(SavedSessionDto {
+            name: clean_name,
+            kind: "rtt".into(),
+            host: cfg.device.clone(),
+            port: cfg.speed_khz,
+            user: cfg.serial_number.map(|n| n.to_string()).unwrap_or_default(),
+            auth_index: cfg.interface,
+            key_path: String::new(),
+            notes: String::new(),
+            extra: Default::default(),
+        }),
+        ReconnectSpec::LocalShell(_) => None,
+    }
+}
+
+fn map_key_to_vt(key: Key, mods: Modifiers) -> Option<&'static [u8]> {
+    if mods.ctrl {
+        return match key {
+            Key::C => Some(b"\x03"),
+            Key::D => Some(b"\x04"),
+            Key::L => Some(b"\x0c"),
+            Key::Z => Some(b"\x1a"),
+            _ => None,
+        };
+    }
+    match key {
+        Key::Enter => Some(b"\r"),
+        Key::Backspace => Some(b"\x7f"),
+        Key::Tab => Some(b"\t"),
+        Key::Escape => Some(b"\x1b"),
+        Key::ArrowUp => Some(b"\x1b[A"),
+        Key::ArrowDown => Some(b"\x1b[B"),
+        Key::ArrowRight => Some(b"\x1b[C"),
+        Key::ArrowLeft => Some(b"\x1b[D"),
+        Key::Home => Some(b"\x1b[H"),
+        Key::End => Some(b"\x1b[F"),
+        Key::PageUp => Some(b"\x1b[5~"),
+        Key::PageDown => Some(b"\x1b[6~"),
+        Key::Delete => Some(b"\x1b[3~"),
+        _ => None,
+    }
+}

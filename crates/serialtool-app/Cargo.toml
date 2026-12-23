@@ -3,7 +3,7 @@ name = "serialtool-app"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-description = "Serial Tool v1.9.0 desktop application (Spike prototype with glow/wgpu renderer comparison)"
+description = "Serial Tool v1.9.0 desktop application (egui / eframe 0.38, 1:1 v1.8.5 parity)"
 
 [features]
 default = ["glow-renderer"]
@@ -14,9 +14,11 @@ crash-test = []
 [dependencies]
 alacritty_terminal.workspace = true
 bytes.workspace = true
+chrono.workspace = true
 crossbeam-channel.workspace = true
 eframe = { workspace = true, features = ["default_fonts", "accesskit"] }
 egui.workspace = true
+png.workspace = true
 raw-window-handle.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -24,6 +26,10 @@ serialtool-backends.workspace = true
 serialtool-core.workspace = true
 serialtool-platform.workspace = true
 serialtool-ui.workspace = true
+
+[dev-dependencies]
+encoding_rs.workspace = true
+tempfile.workspace = true
 
 [target.'cfg(windows)'.build-dependencies]
 winres.workspace = true

@@ -1,8 +1,11 @@
 //! Runtime Windows system CJK & monospace font discovery via `fontdb 0.23` (zero bundled fonts).
 //!
 //! Aligned with `Lyra`'s `lyra-ui/src/fonts.rs` and SerialTool v1.8.5's validated terminal combo
-//! (`Cascadia Mono` + `SimSun` / `Microsoft YaHei UI`).
+//! (`Cascadia Mono` + `SimSun` / `Microsoft YaHei UI`), plus custom `UiFontFamily` override
+//! and deduplicated shared `Arc<FontData>` buffers to minimize working set memory.
 
+use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use egui::{FontData, FontDefinitions, FontFamily};
@@ -56,20 +59,33 @@ pub const TERMINAL_CJK_CANDIDATES: &[&str] = &["PingFang SC", "Noto Sans CJK SC"
 
 #[derive(Debug, Clone, Default)]
 pub struct LoadedFontsReport {
+    pub custom_ui_family: Option<String>,
     pub mono_family: Option<String>,
     pub ui_cjk_family: Option<String>,
     pub terminal_cjk_family: Option<String>,
+    pub total_font_bytes: usize,
     pub load_ms: f64,
 }
 
 /// Discover and register system monospace + UI CJK + terminal CJK fonts into `egui::Context`.
 pub fn load_system_fonts(ctx: &egui::Context) -> LoadedFontsReport {
+    load_system_fonts_with_custom(ctx, "")
+}
+
+/// Discover and register system fonts with an optional user `UiFontFamily` override.
+pub fn load_system_fonts_with_custom(
+    ctx: &egui::Context,
+    custom_ui_family: &str,
+) -> LoadedFontsReport {
     let start = std::time::Instant::now();
     let mut db = fontdb::Database::new();
     db.load_system_fonts();
 
-    let (defs, mut report) = build_font_definitions(&db);
-    if report.mono_family.is_some() || report.ui_cjk_family.is_some() {
+    let (defs, mut report) = build_font_definitions_with_custom(&db, custom_ui_family);
+    if report.mono_family.is_some()
+        || report.ui_cjk_family.is_some()
+        || report.custom_ui_family.is_some()
+    {
         ctx.set_fonts(defs);
     } else {
         warn!("no system CJK/monospace fonts resolved via fontdb; using egui defaults");
@@ -80,18 +96,64 @@ pub fn load_system_fonts(ctx: &egui::Context) -> LoadedFontsReport {
 
 #[must_use]
 pub fn build_font_definitions(db: &fontdb::Database) -> (FontDefinitions, LoadedFontsReport) {
+    build_font_definitions_with_custom(db, "")
+}
+
+#[must_use]
+pub fn build_font_definitions_with_custom(
+    db: &fontdb::Database,
+    custom_ui_family: &str,
+) -> (FontDefinitions, LoadedFontsReport) {
     let mut fonts = FontDefinitions::default();
     let mut report = LoadedFontsReport::default();
+    // Deduplicate identical backing files (e.g. msyh.ttc faces or repeated family requests)
+    let mut file_cache: HashMap<(PathBuf, u32), String> = HashMap::new();
+
+    let mut load_and_insert = |id: fontdb::ID, key_prefix: &str, matched: &str| -> Option<String> {
+        let (source, face_index) = db.face_source(id)?;
+        if let fontdb::Source::File(ref path) = source
+            && let Some(existing) = file_cache.get(&(path.clone(), face_index))
+        {
+            return Some(existing.clone());
+        }
+        let bytes = match source {
+            fontdb::Source::File(ref path) => std::fs::read(path).ok()?,
+            fontdb::Source::Binary(ref data) => data.as_ref().as_ref().to_vec(),
+            fontdb::Source::SharedFile(_, ref data) => data.as_ref().as_ref().to_vec(),
+        };
+        if bytes.is_empty() {
+            return None;
+        }
+        report.total_font_bytes += bytes.len();
+        let key = format!("{key_prefix}_{matched}");
+        let mut data = FontData::from_owned(bytes);
+        data.index = face_index;
+        fonts.font_data.insert(key.clone(), Arc::new(data));
+        if let fontdb::Source::File(path) = source {
+            file_cache.insert((path, face_index), key.clone());
+        }
+        Some(key)
+    };
+
+    // Optional user-configured custom UI font (UiFontFamily in ui_settings.json)
+    let custom_trim = custom_ui_family.trim();
+    if !custom_trim.is_empty()
+        && let Some((id, matched)) = find_face(db, custom_trim)
+        && let Some(key) = load_and_insert(id, "st_custom", &matched)
+    {
+        fonts
+            .families
+            .entry(FontFamily::Proportional)
+            .or_default()
+            .insert(0, key.clone());
+        report.custom_ui_family = Some(matched);
+    }
 
     let mut mono_key: Option<String> = None;
     for &cand in MONO_CANDIDATES {
         if let Some((id, matched)) = find_face(db, cand)
-            && let Some((bytes, face_index)) = read_face_bytes(db, id)
+            && let Some(key) = load_and_insert(id, "st_sys_mono", &matched)
         {
-            let key = format!("st_sys_mono_{matched}");
-            let mut data = FontData::from_owned(bytes);
-            data.index = face_index;
-            fonts.font_data.insert(key.clone(), Arc::new(data));
             fonts
                 .families
                 .entry(FontFamily::Monospace)
@@ -99,7 +161,7 @@ pub fn build_font_definitions(db: &fontdb::Database) -> (FontDefinitions, Loaded
                 .insert(0, key.clone());
             mono_key = Some(key);
             report.mono_family = Some(matched.clone());
-            debug!(family = %matched, face_index, "loaded system monospace font");
+            debug!(family = %matched, "loaded system monospace font");
             break;
         }
     }
@@ -107,12 +169,8 @@ pub fn build_font_definitions(db: &fontdb::Database) -> (FontDefinitions, Loaded
     let mut ui_cjk_key: Option<String> = None;
     for &cand in UI_CJK_CANDIDATES {
         if let Some((id, matched)) = find_face(db, cand)
-            && let Some((bytes, face_index)) = read_face_bytes(db, id)
+            && let Some(key) = load_and_insert(id, "st_sys_cjk", &matched)
         {
-            let key = format!("st_sys_cjk_{matched}");
-            let mut data = FontData::from_owned(bytes);
-            data.index = face_index;
-            fonts.font_data.insert(key.clone(), Arc::new(data));
             fonts
                 .families
                 .entry(FontFamily::Proportional)
@@ -125,7 +183,7 @@ pub fn build_font_definitions(db: &fontdb::Database) -> (FontDefinitions, Loaded
                 .push(key.clone());
             ui_cjk_key = Some(key);
             report.ui_cjk_family = Some(matched.clone());
-            debug!(family = %matched, face_index, "loaded system UI CJK font");
+            debug!(family = %matched, "loaded system UI CJK font");
             break;
         }
     }
@@ -134,17 +192,11 @@ pub fn build_font_definitions(db: &fontdb::Database) -> (FontDefinitions, Loaded
     let mut term_cjk_key: Option<String> = None;
     for &cand in TERMINAL_CJK_CANDIDATES {
         if let Some((id, matched)) = find_face(db, cand)
-            && let Some((bytes, face_index)) = read_face_bytes(db, id)
+            && let Some(key) = load_and_insert(id, "st_term_cjk", &matched)
         {
-            let key = format!("st_term_cjk_{matched}");
-            if !fonts.font_data.contains_key(&key) {
-                let mut data = FontData::from_owned(bytes);
-                data.index = face_index;
-                fonts.font_data.insert(key.clone(), Arc::new(data));
-            }
             term_cjk_key = Some(key);
             report.terminal_cjk_family = Some(matched.clone());
-            debug!(family = %matched, face_index, "loaded terminal CJK font");
+            debug!(family = %matched, "loaded terminal CJK font");
             break;
         }
     }
@@ -156,7 +208,6 @@ pub fn build_font_definitions(db: &fontdb::Database) -> (FontDefinitions, Loaded
     if let Some(tk) = term_cjk_key.or(ui_cjk_key) {
         term_chain.push(tk);
     }
-    // Keep egui's built-in monospace fallback at tail for missing box-drawing/symbols
     if let Some(existing_mono) = fonts.families.get(&FontFamily::Monospace) {
         for f in existing_mono {
             if !term_chain.contains(f) {
@@ -203,19 +254,6 @@ fn find_face(db: &fontdb::Database, candidate: &str) -> Option<(fontdb::ID, Stri
         }
     }
     best.map(|(id, _, name)| (id, name))
-}
-
-fn read_face_bytes(db: &fontdb::Database, id: fontdb::ID) -> Option<(Vec<u8>, u32)> {
-    let (source, face_index) = db.face_source(id)?;
-    let bytes = match source {
-        fontdb::Source::File(path) => std::fs::read(&path).ok()?,
-        fontdb::Source::Binary(data) => data.as_ref().as_ref().to_vec(),
-        fontdb::Source::SharedFile(_, data) => data.as_ref().as_ref().to_vec(),
-    };
-    if bytes.is_empty() {
-        return None;
-    }
-    Some((bytes, face_index))
 }
 
 #[cfg(test)]
