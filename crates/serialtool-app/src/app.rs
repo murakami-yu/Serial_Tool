@@ -160,16 +160,19 @@ const QA_STEPS: &[(&str, AppView, ActiveFlyout, usize, usize)] = &[
     ("06_palette_custom52.png", AppView::Debug, ActiveFlyout::Palette, 0, 1),
 ];
 
-/// M3 visual QA sequence: Template Studio, 3 Toolkit panels, UpdateFlyout, SupportFlyout (Logs & Feedback).
+/// Wave 2 / M3 visual QA sequence: Template Studio, Toolkit panels, UpdateFlyout, SupportFlyout, and Modals.
 /// Tuple: `(file_name, view, flyout, sub_idx, extra_flag)`
 const QA_M3_STEPS: &[(&str, AppView, ActiveFlyout, usize, usize)] = &[
     ("01_template_studio.png", AppView::Template, ActiveFlyout::None, 0, 0),
-    ("02_toolkit_checksum.png", AppView::Tools, ActiveFlyout::None, 1, 0),
-    ("03_toolkit_bit_register.png", AppView::Tools, ActiveFlyout::None, 2, 0),
-    ("04_toolkit_hardware_rgb565.png", AppView::Tools, ActiveFlyout::None, 6, 0),
-    ("05_update_flyout.png", AppView::Debug, ActiveFlyout::Update, 0, 0),
-    ("06_support_logs_flyout.png", AppView::Debug, ActiveFlyout::Support, 0, 0),
-    ("07_support_feedback_flyout.png", AppView::Debug, ActiveFlyout::Support, 1, 0),
+    ("02_toolkit_encoding.png", AppView::Tools, ActiveFlyout::None, 0, 0),
+    ("03_toolkit_checksum.png", AppView::Tools, ActiveFlyout::None, 1, 0),
+    ("04_toolkit_bit_register.png", AppView::Tools, ActiveFlyout::None, 2, 0),
+    ("05_toolkit_hardware_rgb565.png", AppView::Tools, ActiveFlyout::None, 6, 0),
+    ("06_update_flyout.png", AppView::Debug, ActiveFlyout::Update, 0, 0),
+    ("07_support_logs_flyout.png", AppView::Debug, ActiveFlyout::Support, 0, 0),
+    ("08_support_feedback_flyout.png", AppView::Debug, ActiveFlyout::Support, 1, 0),
+    ("09_ssh_modal.png", AppView::Terminal, ActiveFlyout::None, 10, 0),
+    ("10_hostkey_modal.png", AppView::Terminal, ActiveFlyout::None, 11, 0),
 ];
 
 pub struct SerialToolApp {
@@ -1300,48 +1303,51 @@ impl SerialToolApp {
         self.active_view = view;
         self.flyout_ctrl.set_active_flyout(flyout);
         if is_m3 {
+            // Reset transient QA modals when switching steps
+            self.terminal.ssh_dialog.open = false;
+            self.terminal.pending_host_key = None;
             match (view, flyout) {
                 (AppView::Template, _) => {
-                    // Select AA55 Sensor Telemetry template so subfields & colored badges shine!
-                    if self.templates.len() > 2 {
-                        self.template_studio.selected_idx = 2;
-                        self.template_studio.sync_test_input_from_template(&self.templates);
-                    }
+                    // Select template 0 (`Modbus-RTU 读响应 (03)`) matching `v185\05_template.png`!
+                    self.template_studio.selected_idx = 0;
+                    self.template_studio.sync_test_input_from_template(&self.templates);
                 }
                 (AppView::Tools, _) => {
                     self.toolkit.settings.selected_tool_index = Some(sub_a as i32);
+                }
+                (AppView::Terminal, _) => {
+                    if sub_a == 10 {
+                        self.terminal.ssh_dialog.open = true;
+                        self.terminal.ssh_dialog.host = "192.168.1.50".into();
+                        self.terminal.ssh_dialog.port = "22".into();
+                        self.terminal.ssh_dialog.user = "root".into();
+                    } else if sub_a == 11 {
+                        let (tx, _rx) = tokio::sync::oneshot::channel();
+                        self.terminal.pending_host_key = Some(
+                            serialtool_backends::SshHostKeyChallenge {
+                                key: SessionKey { id: 99, generation: 1 },
+                                host: "192.168.1.50".into(),
+                                port: 22,
+                                algorithm: "ssh-ed25519".into(),
+                                fingerprint_sha256:
+                                    "SHA256:4x7QkP8wLmN2vR9tYzB1cD3eF5gH6jK8mN0pQ2rS4tU".into(),
+                                changed: true,
+                                responder: tx,
+                            },
+                        );
+                    }
                 }
                 (_, ActiveFlyout::Support) => {
                     self.support_flyout.active_tab = sub_a;
                 }
                 (_, ActiveFlyout::Update) => {
-                    // Populate a realistic preview candidate in QA screenshot mode only
-                    if self.update_flyout.candidate.is_none() {
-                        self.update_flyout.phase = crate::update_flyout::UpdatePhase::Available;
-                        self.update_flyout.headline = "发现新版本 v1.9.1".into();
-                        self.update_flyout.sub_status =
-                            "来源：OfficialMirror · 已提供 SHA-256 校验".into();
-                        self.update_flyout.candidate =
-                            Some(serialtool_core::updating::ReleaseCandidate {
-                                version: serialtool_core::updating::AppSemVer::try_parse(Some("1.9.1"))
-                                    .expect("valid semver"),
-                                tag_name: "v1.9.1".into(),
-                                title: "Serial Tool v1.9.1 — 体验优化示例".into(),
-                                release_notes:
-                                    "• 优化高波特率串口接收区内存占用与渲染帧率\n• 增强协议模板工作室与嵌入式开发工具箱交互\n• 修复多屏 HiDPI 下浮层定位边缘问题"
-                                        .into(),
-                                is_prerelease: false,
-                                published_at: None,
-                                html_url: "https://github.com/murakami-yu/Serial_Tool/releases"
-                                    .into(),
-                                asset_name: "SerialTool.exe".into(),
-                                asset_size: 16_043_212,
-                                download_url: String::new(),
-                                sha256_hex: Some("a".repeat(64)),
-                                is_fallback_redirect: false,
-                                source_name: "OfficialMirror".into(),
-                            });
-                    }
+                    // Match `v185\09_update_flyout.png` clean up-to-date state!
+                    self.update_flyout.candidate = None;
+                    self.update_flyout.phase = crate::update_flyout::UpdatePhase::UpToDate;
+                    self.update_flyout.headline =
+                        format!("当前已是最新版本 (v{})", self.update_flyout.current_version_label);
+                    self.update_flyout.sub_status =
+                        "上次检查：刚刚 · 自动（优先镜像） · 正式版".into();
                 }
                 _ => {}
             }
@@ -1904,6 +1910,15 @@ impl eframe::App for SerialToolApp {
                                     MultiFrameParser::new(Vec::new()).expect("empty parser")
                                 });
                             self.dirty_templates_since.get_or_insert_with(Instant::now);
+                        }
+                        if tpl_out.save_and_return {
+                            self.dirty_templates_since.get_or_insert_with(Instant::now);
+                            self.flush_dirty_configs(true);
+                            self.active_view = AppView::Debug;
+                            self.sync_dwm_colors();
+                        } else if tpl_out.return_to_debug {
+                            self.active_view = AppView::Debug;
+                            self.sync_dwm_colors();
                         }
                     }
                     AppView::Tools => {

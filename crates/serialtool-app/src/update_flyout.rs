@@ -1,12 +1,5 @@
-//! Interactive `UpdateFlyout` — 1:1 port of v1.8.5 `UpdateFlyout.xaml/.cs`.
-//!
-//! Features:
-//! - Current version display (`SERIALTOOL_RELEASE_LABEL`) & recovery status banner (`--updated-from`).
-//! - 3 update sources (`自动 / 官方镜像 / GitHub`), startup auto-check, background auto-download,
-//!   and Preview channel toggle persisted to `Config/update_settings.json`.
-//! - Live async dual-source check (`UpdateServiceClient`), release notes viewer, streaming SHA-256 + PE64
-//!   verified download with real-time progress bar, skip version, and restart-to-update with explicit
-//!   active-session / active-logging interruption warning & cancel!
+//! Interactive `UpdateFlyout` — 1:1 visual & functional port of v1.8.5 `Controls/UpdateFlyout.xaml(.cs)`
+//! matching `parity_audit/v185/09_update_flyout.png`.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -14,7 +7,7 @@ use std::sync::Arc;
 use crossbeam_channel::{Receiver, Sender, bounded};
 use egui::{
     Align, CornerRadius, FontFamily, FontId, Id, Layout, Margin, Order, Pos2, Rect, RichText,
-    ScrollArea, Stroke, vec2,
+    ScrollArea, Sense, Stroke, Ui, vec2,
 };
 use serialtool_core::config::{UpdateSettingsData, UpdateSourceMode};
 use serialtool_core::updating::{AppSemVer, ReleaseCandidate};
@@ -23,13 +16,12 @@ use serialtool_platform::update_service::{
     UpdateServiceClient,
 };
 use serialtool_ui::{
-    Palette52, VectorIcon, icon_button, ios_switch, pill_badge, primary_button, segmented_control,
-    subtle_button, idx,
+    ButtonKind, IconId, Palette52, borderless_icon_btn, icon_text_button, idx, ios_switch_xs,
+    paint_icon, pill_badge, styled_combo,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UpdatePhase {
-    Idle,
     Checking,
     UpToDate,
     Available,
@@ -81,16 +73,29 @@ impl UpdateFlyoutState {
     ) -> Self {
         let (msg_tx, msg_rx) = bounded(64);
         let recovery_notice = updated_from.map(|from| {
-            format!("已从 v{from} 完成原位更新至 v{current_version_label}，首帧确认与配置保护均已通过。")
+            format!(
+                "已从 v{from} 完成原位更新至 v{current_version_label}，首帧确认与配置保护均已通过。"
+            )
         });
+        let norm = settings.normalized();
+        let src_text = match norm.source_mode {
+            UpdateSourceMode::Auto => "自动（优先镜像）",
+            UpdateSourceMode::OfficialMirror => "官方镜像",
+            UpdateSourceMode::GitHub => "GitHub",
+        };
+        let chan_text = if norm.include_prerelease {
+            "预览版"
+        } else {
+            "正式版"
+        };
         Self {
-            settings: settings.normalized(),
+            settings: norm,
             endpoints,
             staging_dir,
+            headline: format!("当前已是最新版本 (v{current_version_label})"),
+            sub_status: format!("检查源：{src_text} · {chan_text}"),
             current_version_label,
-            phase: UpdatePhase::Idle,
-            headline: "版本检查就绪".into(),
-            sub_status: "点击「检查更新」获取最新正式版或预览版".into(),
+            phase: UpdatePhase::UpToDate,
             error_message: None,
             recovery_notice,
             candidate: None,
@@ -109,7 +114,10 @@ impl UpdateFlyoutState {
 
     #[must_use]
     pub fn has_update_badge(&self) -> bool {
-        matches!(self.phase, UpdatePhase::Available | UpdatePhase::ReadyToRestart)
+        matches!(
+            self.phase,
+            UpdatePhase::Available | UpdatePhase::ReadyToRestart
+        )
     }
 
     /// Trigger an asynchronous dual-source update check.
@@ -120,11 +128,11 @@ impl UpdateFlyoutState {
         self.phase = UpdatePhase::Checking;
         self.error_message = None;
         self.restart_confirm_open = false;
-        self.headline = "正在检查更新...".into();
+        self.headline = "正在检查更新…".into();
         self.sub_status = match self.settings.source_mode {
             UpdateSourceMode::Auto => "优先检测官方高速镜像，不可用时自动回退 GitHub".into(),
-            UpdateSourceMode::OfficialMirror => "正在连接官方高速镜像...".into(),
-            UpdateSourceMode::GitHub => "正在连接 GitHub Releases API...".into(),
+            UpdateSourceMode::OfficialMirror => "正在连接官方高速镜像…".into(),
+            UpdateSourceMode::GitHub => "正在连接 GitHub Releases API…".into(),
         };
 
         let cur_ver = AppSemVer::try_parse(Some(&self.current_version_label))
@@ -168,15 +176,16 @@ impl UpdateFlyoutState {
         self.error_message = None;
         self.downloaded_bytes = 0;
         self.total_bytes = cand.asset_size;
-        self.headline = format!("正在下载 {}...", cand.tag_name);
+        self.headline = format!("正在下载 {}…", cand.tag_name);
         self.sub_status = "流式下载并单遍校验 SHA-256 与 PE64 头".into();
 
         let cur_ver = AppSemVer::try_parse(Some(&self.current_version_label))
             .unwrap_or_else(|| AppSemVer::try_parse(Some("1.9.0")).expect("valid semver"));
         let endpoints = self.endpoints.clone();
-        let dest = self
-            .staging_dir
-            .join(format!("SerialTool_{}.exe", cand.version.to_normalized_string()));
+        let dest = self.staging_dir.join(format!(
+            "SerialTool_{}.exe",
+            cand.version.to_normalized_string()
+        ));
         let tx = self.msg_tx.clone();
         let wake = ctx.clone();
 
@@ -223,10 +232,15 @@ impl UpdateFlyoutState {
                     settings_dirty = true;
                     self.used_source = outcome.used_source;
                     self.downgraded_no_auto_replace = outcome.downgraded_no_auto_replace;
+                    let chan = if self.settings.include_prerelease {
+                        "预览版"
+                    } else {
+                        "正式版"
+                    };
                     if outcome.skipped_by_cooldown {
-                        self.phase = UpdatePhase::Idle;
-                        self.headline = "30 分钟冷却期内已跳过自动检查".into();
-                        self.sub_status = "手动点击「检查更新」可立即刷新".into();
+                        self.phase = UpdatePhase::UpToDate;
+                        self.headline = format!("当前已是最新版本 (v{})", self.current_version_label);
+                        self.sub_status = format!("30 分钟冷却期内已跳过 · {chan}");
                     } else if let Some(cand) = outcome.candidate {
                         self.headline = format!("发现新版本 {}", cand.tag_name);
                         self.sub_status = if outcome.downgraded_no_auto_replace {
@@ -245,11 +259,9 @@ impl UpdateFlyoutState {
                     } else {
                         self.candidate = None;
                         self.phase = UpdatePhase::UpToDate;
-                        self.headline = "当前已是最新版本".into();
-                        self.sub_status = format!(
-                            "当前 v{} · 检查源：{}",
-                            self.current_version_label, self.used_source
-                        );
+                        self.headline = format!("当前已是最新版本 (v{})", self.current_version_label);
+                        self.sub_status =
+                            format!("上次检查：刚刚 · {} · {chan}", self.used_source);
                     }
                 }
                 UpdateWorkerMsg::CheckDone(Err(err)) => {
@@ -270,7 +282,8 @@ impl UpdateFlyoutState {
                     self.staged_outcome = Some(dl);
                     self.phase = UpdatePhase::ReadyToRestart;
                     self.headline = "新版已下载并校验通过".into();
-                    self.sub_status = "SHA-256 与 PE64 头校验完成，点击「重启更新」立即原位替换".into();
+                    self.sub_status =
+                        "SHA-256 与 PE64 头校验完成，点击「重启更新」立即原位替换".into();
                 }
                 UpdateWorkerMsg::DownloadDone(Err(err)) => {
                     self.phase = UpdatePhase::Error;
@@ -336,7 +349,7 @@ pub struct UpdateFlyoutOutput {
     pub close_requested: bool,
 }
 
-/// Draw the anchored `UpdateFlyout` below the top-right title bar.
+/// Draw the anchored 396px `UpdateFlyout` matching `09_update_flyout.png` 1:1.
 pub fn draw_update_flyout(
     ctx: &egui::Context,
     palette: &Palette52,
@@ -345,8 +358,8 @@ pub fn draw_update_flyout(
 ) -> UpdateFlyoutOutput {
     let mut out = UpdateFlyoutOutput::default();
     let screen = ctx.content_rect();
-    let w = 408.0_f32.min((screen.width() - 24.0).max(320.0));
-    let x = (screen.right() - w - 36.0).max(12.0);
+    let w = 396.0_f32.min((screen.width() - 24.0).max(320.0));
+    let x = (screen.right() - w - 128.0).max(12.0);
     let y = 46.0;
 
     let area_resp = egui::Area::new(Id::NULL.with("update_flyout_area"))
@@ -366,11 +379,19 @@ pub fn draw_update_flyout(
                 .shadow(ui.style().visuals.popup_shadow)
                 .show(ui, |ui| {
                     ui.set_width(w - 28.0);
-                    let max_h = (screen.height() - 78.0).max(360.0);
+                    let max_h = (screen.height() - 78.0).max(340.0);
                     ui.set_max_height(max_h);
 
-                    // Header
+                    // Top header: blue `IconId::Update` + `版本与在线更新` + mono `v1.9.0` pill + `×`
                     ui.horizontal(|ui| {
+                        let (ir, _) = ui.allocate_exact_size(vec2(16.0, 16.0), Sense::hover());
+                        paint_icon(
+                            ui,
+                            ir.center(),
+                            15.5,
+                            IconId::Update,
+                            palette.color32(idx::TINT_TEXT),
+                        );
                         ui.label(
                             RichText::new("版本与在线更新")
                                 .size(13.5)
@@ -384,205 +405,242 @@ pub fn draw_update_flyout(
                             palette.color32(idx::MUTED),
                         );
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if icon_button(ui, palette, VectorIcon::Close, "关闭 (Esc)", false, false)
-                                .clicked()
+                            if borderless_icon_btn(
+                                ui,
+                                palette,
+                                IconId::Xmark,
+                                26.0,
+                                12.0,
+                                "关闭 (Esc)",
+                                false,
+                                false,
+                            )
+                            .clicked()
                             {
                                 out.close_requested = true;
                             }
                         });
                     });
-                    ui.add_space(8.0);
+                    ui.add_space(10.0);
 
                     // Recovery banner if recently upgraded
                     if let Some(ref notice) = state.recovery_notice {
                         egui::Frame::new()
                             .fill(palette.color32(idx::OK_BG))
-                            .corner_radius(CornerRadius::same(8))
+                            .corner_radius(CornerRadius::same(9))
                             .inner_margin(Margin::symmetric(10, 6))
                             .show(ui, |ui| {
                                 ui.set_width(ui.available_width());
                                 ui.label(
                                     RichText::new(notice)
                                         .size(11.5)
-                                        .color(palette.color32(idx::OK)),
+                                        .color(palette.ok_text_color()),
                                 );
                             });
-                        ui.add_space(6.0);
+                        ui.add_space(8.0);
                     }
 
-                    // Main Status SubCard
-                    palette.subcard_frame().show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        let hl_col = match state.phase {
-                            UpdatePhase::Error => palette.color32(idx::ERR),
-                            UpdatePhase::ReadyToRestart | UpdatePhase::UpToDate => {
-                                palette.color32(idx::OK)
-                            }
-                            UpdatePhase::Available | UpdatePhase::Downloading => {
-                                palette.color32(idx::TINT_TEXT)
-                            }
-                            _ => palette.color32(idx::TEXT),
-                        };
-                        ui.label(RichText::new(&state.headline).size(13.0).strong().color(hl_col));
-                        ui.label(
-                            RichText::new(&state.sub_status)
-                                .size(11.5)
-                                .color(palette.color32(idx::MUTED)),
-                        );
-
-                        // Candidate details + Release notes
-                        if let Some(ref cand) = state.candidate {
-                            ui.add_space(8.0);
-                            ui.horizontal_wrapped(|ui| {
-                                pill_badge(
-                                    ui,
-                                    &format!("v{}", state.current_version_label),
-                                    palette.color32(idx::FILL),
-                                    palette.color32(idx::MUTED),
-                                );
-                                ui.label(RichText::new("→").color(palette.color32(idx::MUTED)));
-                                pill_badge(
-                                    ui,
-                                    &cand.tag_name,
-                                    palette.color32(idx::TINT_BG),
-                                    palette.color32(idx::TINT_TEXT),
-                                );
-                                if cand.is_prerelease {
-                                    pill_badge(
-                                        ui,
-                                        "Preview",
-                                        palette.color32(idx::WARN_BG),
-                                        palette.color32(idx::WARN),
-                                    );
+                    // Main Status SubCard (`09_update_flyout.png`)
+                    palette
+                        .subcard_frame()
+                        .inner_margin(Margin::symmetric(12, 10))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            let (ico, ico_col) = match state.phase {
+                                UpdatePhase::Error => (IconId::Warn, palette.color32(idx::ERR)),
+                                UpdatePhase::ReadyToRestart | UpdatePhase::UpToDate => {
+                                    (IconId::CheckCircle, palette.color32(idx::OK))
                                 }
-                                if cand.asset_size > 0 {
-                                    let mb = cand.asset_size as f64 / (1024.0 * 1024.0);
-                                    ui.label(
-                                        RichText::new(format!("{mb:.1} MB · SHA-256"))
-                                            .size(11.0)
-                                            .color(palette.color32(idx::MUTED)),
-                                    );
+                                UpdatePhase::Available
+                                | UpdatePhase::Downloading
+                                | UpdatePhase::Checking => {
+                                    (IconId::Update, palette.color32(idx::TINT_TEXT))
                                 }
-                            });
-                            if !cand.title.trim().is_empty() {
-                                ui.add_space(4.0);
-                                ui.label(RichText::new(&cand.title).size(12.0).strong());
-                            }
-                            if !cand.release_notes.trim().is_empty() {
-                                ui.add_space(4.0);
-                                egui::Frame::new()
-                                    .fill(palette.color32(idx::INPUT_BG))
-                                    .stroke(Stroke::new(0.8, palette.color32(idx::SEPARATOR)))
-                                    .corner_radius(CornerRadius::same(8))
-                                    .inner_margin(Margin::same(8))
-                                    .show(ui, |ui| {
-                                        ScrollArea::vertical()
-                                            .id_salt("update_notes_scroll")
-                                            .max_height(110.0)
-                                            .show(ui, |ui| {
-                                                ui.set_width(ui.available_width());
-                                                ui.label(
-                                                    RichText::new(&cand.release_notes)
-                                                        .size(11.5)
-                                                        .color(palette.color32(idx::TEXT)),
-                                                );
-                                            });
-                                    });
-                            }
-                        }
-
-                        // Download progress bar
-                        if state.phase == UpdatePhase::Downloading {
-                            ui.add_space(8.0);
-                            let frac = if state.total_bytes > 0 {
-                                (state.downloaded_bytes as f32 / state.total_bytes as f32)
-                                    .clamp(0.0, 1.0)
-                            } else {
-                                0.0
                             };
-                            ui.add(
-                                egui::ProgressBar::new(frac)
-                                    .desired_height(7.0)
-                                    .fill(palette.color32(idx::ACCENT)),
-                            );
-                            let dl_mb = state.downloaded_bytes as f64 / (1024.0 * 1024.0);
-                            let tot_mb = state.total_bytes as f64 / (1024.0 * 1024.0);
-                            ui.label(
-                                RichText::new(format!(
-                                    "{dl_mb:.2} / {tot_mb:.2} MB ({:.0}%)",
-                                    frac * 100.0
-                                ))
-                                .monospace()
-                                .size(11.0)
-                                .color(palette.color32(idx::MUTED)),
-                            );
-                        }
-
-                        // Error banner
-                        if let Some(ref err) = state.error_message {
-                            ui.add_space(6.0);
-                            egui::Frame::new()
-                                .fill(palette.color32(idx::DANGER_BG))
-                                .corner_radius(CornerRadius::same(8))
-                                .inner_margin(Margin::symmetric(8, 6))
-                                .show(ui, |ui| {
-                                    ui.set_width(ui.available_width());
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 8.0;
+                                let (ir, _) =
+                                    ui.allocate_exact_size(vec2(18.0, 18.0), Sense::hover());
+                                paint_icon(ui, ir.center(), 16.0, ico, ico_col);
+                                ui.vertical(|ui| {
+                                    ui.spacing_mut().item_spacing.y = 2.0;
                                     ui.label(
-                                        RichText::new(err)
-                                            .size(11.5)
-                                            .color(palette.color32(idx::ERR)),
-                                    );
-                                });
-                        }
-
-                        // Active-session interruption confirmation banner
-                        if state.restart_confirm_open {
-                            ui.add_space(8.0);
-                            egui::Frame::new()
-                                .fill(palette.color32(idx::WARN_BG))
-                                .stroke(Stroke::new(0.8, palette.color32(idx::WARN)))
-                                .corner_radius(CornerRadius::same(8))
-                                .inner_margin(Margin::same(9))
-                                .show(ui, |ui| {
-                                    ui.set_width(ui.available_width());
-                                    ui.label(
-                                        RichText::new(activity.warning_text())
-                                            .size(11.5)
+                                        RichText::new(&state.headline)
+                                            .size(12.8)
+                                            .strong()
                                             .color(palette.color32(idx::TEXT)),
                                     );
-                                    ui.add_space(6.0);
-                                    ui.horizontal(|ui| {
-                                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                            if primary_button(
-                                                ui,
-                                                palette,
-                                                "确认断开并重启",
-                                                vec2(116.0, 26.0),
-                                            )
-                                            .clicked()
-                                            {
-                                                state.restart_confirm_open = false;
-                                                out.confirm_restart_update = true;
-                                            }
-                                            if subtle_button(
-                                                ui,
-                                                palette,
-                                                "稍后手动重启",
-                                                vec2(96.0, 26.0),
-                                            )
-                                            .clicked()
-                                            {
-                                                state.restart_confirm_open = false;
-                                            }
+                                    ui.label(
+                                        RichText::new(&state.sub_status)
+                                            .size(11.3)
+                                            .color(palette.color32(idx::MUTED)),
+                                    );
+                                });
+                            });
+
+                            // Candidate details + Release notes
+                            if let Some(ref cand) = state.candidate {
+                                ui.add_space(8.0);
+                                ui.horizontal_wrapped(|ui| {
+                                    pill_badge(
+                                        ui,
+                                        &format!("v{}", state.current_version_label),
+                                        palette.color32(idx::FILL),
+                                        palette.color32(idx::MUTED),
+                                    );
+                                    ui.label(
+                                        RichText::new("→").color(palette.color32(idx::MUTED)),
+                                    );
+                                    pill_badge(
+                                        ui,
+                                        &cand.tag_name,
+                                        palette.color32(idx::TINT_BG),
+                                        palette.color32(idx::TINT_TEXT),
+                                    );
+                                    if cand.is_prerelease {
+                                        pill_badge(
+                                            ui,
+                                            "Preview",
+                                            palette.color32(idx::WARN_BG),
+                                            palette.color32(idx::WARN),
+                                        );
+                                    }
+                                    if cand.asset_size > 0 {
+                                        let mb = cand.asset_size as f64 / (1024.0 * 1024.0);
+                                        ui.label(
+                                            RichText::new(format!("{mb:.1} MB · SHA-256"))
+                                                .size(11.0)
+                                                .color(palette.color32(idx::MUTED)),
+                                        );
+                                    }
+                                });
+                                if !cand.title.trim().is_empty() {
+                                    ui.add_space(4.0);
+                                    ui.label(RichText::new(&cand.title).size(12.0).strong());
+                                }
+                                if !cand.release_notes.trim().is_empty() {
+                                    ui.add_space(5.0);
+                                    egui::Frame::new()
+                                        .fill(palette.color32(idx::INPUT_BG))
+                                        .stroke(Stroke::new(0.8, palette.color32(idx::SEPARATOR)))
+                                        .corner_radius(CornerRadius::same(8))
+                                        .inner_margin(Margin::same(8))
+                                        .show(ui, |ui| {
+                                            ScrollArea::vertical()
+                                                .id_salt("update_notes_scroll")
+                                                .max_height(104.0)
+                                                .show(ui, |ui| {
+                                                    ui.set_width(ui.available_width());
+                                                    ui.label(
+                                                        RichText::new(&cand.release_notes)
+                                                            .size(11.5)
+                                                            .color(palette.color32(idx::TEXT)),
+                                                    );
+                                                });
+                                        });
+                                }
+                            }
+
+                            // Download progress bar
+                            if state.phase == UpdatePhase::Downloading {
+                                ui.add_space(8.0);
+                                let frac = if state.total_bytes > 0 {
+                                    (state.downloaded_bytes as f32 / state.total_bytes as f32)
+                                        .clamp(0.0, 1.0)
+                                } else {
+                                    0.0
+                                };
+                                ui.add(
+                                    egui::ProgressBar::new(frac)
+                                        .desired_height(6.0)
+                                        .fill(palette.color32(idx::ACCENT)),
+                                );
+                                let dl_mb = state.downloaded_bytes as f64 / (1024.0 * 1024.0);
+                                let tot_mb = state.total_bytes as f64 / (1024.0 * 1024.0);
+                                ui.label(
+                                    RichText::new(format!(
+                                        "{dl_mb:.2} / {tot_mb:.2} MB ({:.0}%)",
+                                        frac * 100.0
+                                    ))
+                                    .monospace()
+                                    .size(11.0)
+                                    .color(palette.color32(idx::MUTED)),
+                                );
+                            }
+
+                            // Error banner
+                            if let Some(ref err) = state.error_message {
+                                ui.add_space(6.0);
+                                egui::Frame::new()
+                                    .fill(palette.color32(idx::DANGER_BG))
+                                    .corner_radius(CornerRadius::same(8))
+                                    .inner_margin(Margin::symmetric(8, 6))
+                                    .show(ui, |ui| {
+                                        ui.set_width(ui.available_width());
+                                        ui.label(
+                                            RichText::new(err)
+                                                .size(11.5)
+                                                .color(palette.color32(idx::ERR)),
+                                        );
+                                    });
+                            }
+
+                            // Active-session interruption confirmation banner
+                            if state.restart_confirm_open {
+                                ui.add_space(8.0);
+                                egui::Frame::new()
+                                    .fill(palette.color32(idx::WARN_BG))
+                                    .stroke(Stroke::new(0.8, palette.color32(idx::WARN)))
+                                    .corner_radius(CornerRadius::same(8))
+                                    .inner_margin(Margin::same(9))
+                                    .show(ui, |ui| {
+                                        ui.set_width(ui.available_width());
+                                        ui.label(
+                                            RichText::new(activity.warning_text())
+                                                .size(11.5)
+                                                .color(palette.color32(idx::TEXT)),
+                                        );
+                                        ui.add_space(6.0);
+                                        ui.horizontal(|ui| {
+                                            ui.with_layout(
+                                                Layout::right_to_left(Align::Center),
+                                                |ui| {
+                                                    ui.spacing_mut().item_spacing.x = 6.0;
+                                                    if icon_text_button(
+                                                        ui,
+                                                        palette,
+                                                        ButtonKind::Primary,
+                                                        None,
+                                                        "确认断开并重启",
+                                                        vec2(114.0, 26.0),
+                                                    )
+                                                    .clicked()
+                                                    {
+                                                        state.restart_confirm_open = false;
+                                                        out.confirm_restart_update = true;
+                                                    }
+                                                    if icon_text_button(
+                                                        ui,
+                                                        palette,
+                                                        ButtonKind::Subtle,
+                                                        None,
+                                                        "稍后手动重启",
+                                                        vec2(96.0, 26.0),
+                                                    )
+                                                    .clicked()
+                                                    {
+                                                        state.restart_confirm_open = false;
+                                                    }
+                                                },
+                                            );
                                         });
                                     });
-                                });
-                        }
-                    });
+                            }
+                        });
 
-                    ui.add_space(8.0);
+                    ui.add_space(10.0);
 
-                    // Action row
+                    // Action row: left `GitHub 页面 ↗` (+ conditional `跳过此版`) | right `检查更新` / `立即下载` / `重启更新`
                     ui.horizontal(|ui| {
                         let page_url = state
                             .candidate
@@ -590,26 +648,48 @@ pub fn draw_update_flyout(
                             .filter(|c| !c.html_url.is_empty())
                             .map(|c| c.html_url.clone())
                             .unwrap_or_else(|| format!("{DEFAULT_GITHUB_WEB_BASE}/releases"));
-                        if subtle_button(ui, palette, "GitHub 发布页", vec2(92.0, 28.0)).clicked() {
+                        if ghost_trailing_icon_btn(ui, palette, "GitHub 页面", IconId::External)
+                            .on_hover_text("在浏览器中打开 GitHub Releases 页面")
+                            .clicked()
+                        {
                             out.open_release_url = Some(page_url);
                         }
                         if let Some(ref cand) = state.candidate
-                            && matches!(state.phase, UpdatePhase::Available | UpdatePhase::ReadyToRestart)
-                            && subtle_button(ui, palette, "跳过此版", vec2(68.0, 28.0)).clicked()
+                            && matches!(
+                                state.phase,
+                                UpdatePhase::Available | UpdatePhase::ReadyToRestart
+                            )
+                            && icon_text_button(
+                                ui,
+                                palette,
+                                ButtonKind::Ghost,
+                                None,
+                                "跳过此版",
+                                vec2(60.0, 28.0),
+                            )
+                            .clicked()
                         {
                             state.settings.skipped_version = cand.version.to_normalized_string();
                             state.candidate = None;
-                            state.phase = UpdatePhase::Idle;
+                            state.phase = UpdatePhase::UpToDate;
                             state.headline = "已跳过该版本提醒".into();
                             state.sub_status = "检测到更高版本时将自动恢复提醒".into();
                             out.settings_changed = true;
                         }
 
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
                             match state.phase {
                                 UpdatePhase::ReadyToRestart => {
-                                    if primary_button(ui, palette, "重启更新", vec2(88.0, 28.0))
-                                        .clicked()
+                                    if icon_text_button(
+                                        ui,
+                                        palette,
+                                        ButtonKind::Primary,
+                                        Some(IconId::Refresh),
+                                        "重启更新",
+                                        vec2(92.0, 30.0),
+                                    )
+                                    .clicked()
                                     {
                                         if activity.has_any_activity() {
                                             state.restart_confirm_open = true;
@@ -620,28 +700,49 @@ pub fn draw_update_flyout(
                                 }
                                 UpdatePhase::Available => {
                                     if !state.downgraded_no_auto_replace {
-                                        if primary_button(ui, palette, "立即下载", vec2(88.0, 28.0))
-                                            .clicked()
+                                        if icon_text_button(
+                                            ui,
+                                            palette,
+                                            ButtonKind::Primary,
+                                            Some(IconId::Update),
+                                            "立即下载",
+                                            vec2(92.0, 30.0),
+                                        )
+                                        .clicked()
                                         {
                                             out.trigger_download = true;
                                         }
                                     }
-                                    if subtle_button(ui, palette, "重新检查", vec2(74.0, 28.0))
-                                        .clicked()
+                                    if icon_text_button(
+                                        ui,
+                                        palette,
+                                        ButtonKind::Subtle,
+                                        None,
+                                        "重新检查",
+                                        vec2(72.0, 30.0),
+                                    )
+                                    .clicked()
                                     {
                                         out.trigger_check = true;
                                     }
                                 }
                                 UpdatePhase::Checking | UpdatePhase::Downloading => {
                                     ui.label(
-                                        RichText::new("处理中...")
+                                        RichText::new("处理中…")
                                             .size(11.5)
                                             .color(palette.color32(idx::MUTED)),
                                     );
                                 }
                                 _ => {
-                                    if primary_button(ui, palette, "检查更新", vec2(88.0, 28.0))
-                                        .clicked()
+                                    if icon_text_button(
+                                        ui,
+                                        palette,
+                                        ButtonKind::Tinted,
+                                        Some(IconId::Refresh),
+                                        "检查更新",
+                                        vec2(92.0, 30.0),
+                                    )
+                                    .clicked()
                                     {
                                         out.trigger_check = true;
                                     }
@@ -652,29 +753,43 @@ pub fn draw_update_flyout(
 
                     ui.add_space(10.0);
                     ui.separator();
-                    ui.add_space(8.0);
+                    ui.add_space(9.0);
 
-                    // Update source selector & preference switches
+                    // Bottom 4 preference rows matching `09_update_flyout.png` 1:1
                     ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 0.0;
                         ui.label(
-                            RichText::new("更新源")
+                            RichText::new("更新下载源")
                                 .size(12.0)
+                                .color(palette.color32(idx::TEXT)),
+                        );
+                        ui.label(
+                            RichText::new(" · 镜像 / GitHub")
+                                .size(11.0)
                                 .color(palette.color32(idx::MUTED)),
                         );
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            let src_opts = [
+                                "自动（优先镜像）",
+                                "官方镜像 (cor2m4tes)",
+                                "GitHub Releases",
+                            ];
                             let mut src_idx = match state.settings.source_mode {
                                 UpdateSourceMode::OfficialMirror => 1,
                                 UpdateSourceMode::GitHub => 2,
                                 UpdateSourceMode::Auto => 0,
                             };
-                            if segmented_control(
+                            if styled_combo(
                                 ui,
                                 palette,
-                                "update_src_seg",
-                                &["自动", "官方镜像", "GitHub"],
+                                "update_source_combo",
+                                src_opts[src_idx],
+                                "自动（优先镜像）",
+                                &src_opts,
                                 &mut src_idx,
-                                25.0,
-                                68.0,
+                                168.0,
+                                26.0,
+                                true,
                             ) {
                                 state.settings.source_mode = match src_idx {
                                     1 => UpdateSourceMode::OfficialMirror,
@@ -686,22 +801,35 @@ pub fn draw_update_flyout(
                         });
                     });
 
-                    ui.add_space(6.0);
+                    ui.add_space(8.0);
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new("启动时自动检查更新").size(12.0));
+                        ui.label(
+                            RichText::new("启动时自动检查更新")
+                                .size(12.0)
+                                .color(palette.color32(idx::TEXT)),
+                        );
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if ios_switch(ui, palette, &mut state.settings.auto_check_on_startup)
-                                .changed()
+                            if ios_switch_xs(
+                                ui,
+                                palette,
+                                &mut state.settings.auto_check_on_startup,
+                            )
+                            .changed()
                             {
                                 out.settings_changed = true;
                             }
                         });
                     });
-                    ui.add_space(4.0);
+
+                    ui.add_space(7.0);
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new("发现新版时后台自动下载").size(12.0));
+                        ui.label(
+                            RichText::new("发现新版后台自动下载")
+                                .size(12.0)
+                                .color(palette.color32(idx::TEXT)),
+                        );
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if ios_switch(
+                            if ios_switch_xs(
                                 ui,
                                 palette,
                                 &mut state.settings.auto_download_in_background,
@@ -712,11 +840,22 @@ pub fn draw_update_flyout(
                             }
                         });
                     });
-                    ui.add_space(4.0);
+
+                    ui.add_space(7.0);
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new("接收预览版通道 (Preview)").size(12.0));
+                        ui.spacing_mut().item_spacing.x = 0.0;
+                        ui.label(
+                            RichText::new("接收预览版 (Preview)")
+                                .size(12.0)
+                                .color(palette.color32(idx::TEXT)),
+                        );
+                        ui.label(
+                            RichText::new(" · 尝鲜测试通道")
+                                .size(11.0)
+                                .color(palette.color32(idx::MUTED)),
+                        );
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if ios_switch(ui, palette, &mut state.settings.include_prerelease)
+                            if ios_switch_xs(ui, palette, &mut state.settings.include_prerelease)
                                 .changed()
                             {
                                 out.settings_changed = true;
@@ -728,4 +867,44 @@ pub fn draw_update_flyout(
 
     state.last_flyout_rect = Some(area_resp.response.rect);
     out
+}
+
+fn ghost_trailing_icon_btn(
+    ui: &mut Ui,
+    palette: &Palette52,
+    label: &str,
+    icon: IconId,
+) -> egui::Response {
+    let font_id = FontId::new(11.5, FontFamily::Proportional);
+    let fg = palette.color32(idx::MUTED);
+    let tw = ui.fonts_mut(|f| {
+        f.layout_no_wrap(label.to_owned(), font_id.clone(), fg)
+            .size()
+            .x
+    });
+    let (rect, resp) = ui.allocate_exact_size(vec2(tw + 28.0, 28.0), Sense::click());
+    if resp.hovered() {
+        ui.painter()
+            .rect_filled(rect, CornerRadius::same(7), palette.color32(idx::HOVER));
+    }
+    let col = if resp.hovered() {
+        palette.color32(idx::TEXT)
+    } else {
+        fg
+    };
+    ui.painter().text(
+        Pos2::new(rect.left() + 6.0, rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        label,
+        font_id,
+        col,
+    );
+    paint_icon(
+        ui,
+        Pos2::new(rect.right() - 10.0, rect.center().y),
+        12.0,
+        icon,
+        col,
+    );
+    resp
 }

@@ -80,7 +80,7 @@ pub fn segmented_control_icons(
     let mut changed = false;
     let trough_fill = palette.color32(idx::SEG_BG);
     let active_fill = palette.color32(idx::SEG_ACTIVE);
-    let sep_stroke = Stroke::new(0.6, palette.color32(idx::SEPARATOR));
+    let sep_stroke = Stroke::new(0.8, palette.color32(idx::CONTROL_BORDER));
     let text_col = palette.color32(idx::TEXT);
     let muted_col = palette.color32(idx::MUTED);
     let hover_col = palette.color32(idx::FILL);
@@ -132,15 +132,15 @@ pub fn segmented_control_icons(
                             let (rect, resp) =
                                 ui.allocate_exact_size(vec2(w, btn_h), Sense::click());
                             if is_sel {
-                                // Subtle 1px drop shadow under elevated active white thumb
+                                // Crisp 1.5px soft drop shadow under elevated active thumb
                                 let shadow_r = rect.translate(vec2(0.0, 1.0));
                                 ui.painter().rect_filled(
                                     shadow_r,
                                     CornerRadius::same(inner_radius as u8),
                                     Color32::from_black_alpha(if palette.is_dark_theme() {
-                                        40
+                                        56
                                     } else {
-                                        16
+                                        24
                                     }),
                                 );
                                 ui.painter().rect_filled(
@@ -151,7 +151,7 @@ pub fn segmented_control_icons(
                                 ui.painter().rect_stroke(
                                     rect,
                                     CornerRadius::same(inner_radius as u8),
-                                    Stroke::new(0.75, palette.color32(idx::BORDER)),
+                                    Stroke::new(0.85, palette.color32(idx::CONTROL_BORDER)),
                                     egui::StrokeKind::Inside,
                                 );
                             } else if resp.hovered() {

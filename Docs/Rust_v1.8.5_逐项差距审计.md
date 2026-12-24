@@ -92,3 +92,24 @@
 4. **`SupportFlyout` (`10_support_flyout.png`)**：
    - 456px 右上角浮层：`IcoFeedback` + `反馈与诊断日志` + 版本胶囊 + `IcoServer` 服务器配置图标 + `IcoXmark`；双页签分段器带图标（`提交日志` / `意见反馈`）；表单输入框带占位示例、`诊断日志范围与隐私` 圆角卡片（蓝底勾选框 + 文件数/大小右对齐 + `IcoShield 自动隐私脱敏` 开关 + 可折叠 `预览脱敏摘要 [已脱敏 N 处]`）+ 底部双操作行（`复制摘要` `打开日志目录` / `导出诊断包 (.zip)` + 蓝色主按钮 `一键提交日志`）。
 5. **4 枚连接与 HostKey 模态窗**（`SshConnectDialog` / `TelnetConnectDialog` / `RttConnectDialog` / `HostKeyConfirmWindow`）：统一升级为全量矢量图标、`Style A` 输入控件与圆角阴影对话框样式。
+
+---
+
+## 八、Wave 1 + Wave 2 闭环验收与实机截图对照记录
+
+> 更新日期：2026-12-24  
+> 所有 **Wave 1**（`G-1..G-6`, `T-1..T-3`, `D-1..D-9`, `M-1..M-4`, `C-1..C-4`, `P-1..P-4`）与 **Wave 2**（View 4 协议模板工作室、View 5 嵌入式工具箱 7 面板、`UpdateFlyout`、`SupportFlyout`、4 枚连接/HostKey 模态窗 + Wave 1 细节收口）审计项已全部闭环并通过 1:1 实机逐图核对。
+
+| 验收项 | 对应 WPF v1.8.5 基线截图 | Rust v1.9.0 实机验收截图 | 验收状态与实测结果 |
+|---|---|---|---|
+| **全局设计系统 + 58+ 矢量图标** | `Themes/DesignSystem.xaml` & `Themes/Icons.xaml` | `parity_audit/v190_wave2/` 全部 16 张 | **已闭环**：`tiny-skia` HiDPI 动态着色矢量图标（75 枚 `IconId`），零 Unicode tofu 乱码；`SegBg` 对比度与阴影强化，`Style A` 圆角输入/下拉、双尺寸 iOS 开关与圆角蓝底勾选框全量统一 |
+| **View 1 主调试视图 (`DebugView`)** | `v185/01_debug.png` & `01_debug_expanded.png` | `v190_wave2/wave1_check/01_debug_view.png` | **已闭环**：272px/54px 折叠导轨、六点拖拽把手、收发颜色快捷取色、46px 单行接收顶栏、AGY 圆形发送区、单行表格式多帧抽屉、30px 全局底栏；超长解析行改用双向滚动 `ScrollArea::both()`，彻底消除右侧静默截断 |
+| **View 2 多会话终端 (`TerminalView`)** | `v185/02_terminal.png` | `v190_wave2/wave1_check/02_terminal_view.png` | **已闭环**：圆角顶栏卡片、Windows Terminal 无缝深色标签栏 + 锁图标、未启动 PowerShell 居中引导卡、底部独立 30px 状态栏（尺寸/编码/日志） |
+| **View 3 图表视图 (`ChartView`)** | `v185/03_chart_wave.png` & `04_chart_field.png` | `v190_wave2/wave1_check/03_chart_waveform.png` & `04_chart_field_plot.png` | **已闭环**：组合缩放/导出胶囊、`使用说明` 浮层、清晰逻辑分析仪双通道时序图与 12 列完整字段曲线配置表（支持色点实时调色） |
+| **View 4 协议模板工作室 (`TemplateStudioView`)** | `v185/05_template.png` | `v190_wave2/01_template_studio.png` | **已闭环**：248px 左侧卡片列表（绿开关 + `BIN`/`ASCII` 胶囊 + 定界/校验摘要 + `+`/复制/删除矢量图标）、卡片 1 交互式彩色 3 行帧结构解剖图（点击字节块高亮并定位对应配置卡）、卡片 2 `帧边界与定界约定`、卡片 3 圆角表格式 `帧结构段链`（上/下移箭头、右对齐删除图标、内联子字段表）、卡片 4 `校验规则`（切换算法自动匹配字节序）、卡片 5 `实时报文测试台`、底部固定 54px 操作条（`返回调试` / `保存并返回`） |
+| **View 5 嵌入式工具箱 (`ToolkitView`)** | `v185/06_toolkit.png` | `v190_wave2/02_toolkit_encoding.png` ～ `05_toolkit_hardware_rgb565.png` | **已闭环**：左侧 244px `工具箱 [离线]` 卡片与 7 项 32×32 圆角矢量图标盒导航卡；工具 1 1:1 复刻 `文本 ↔ HEX 双向互转`（矢量双向箭头零乱码、50/50 并排编辑框、`解析转义` 开关、左对齐 5 行多格式快捷输出 + 行末复制图标 + `Base64 编解码` 卡）；工具 2–7 全面升级矢量图标、圆角控件与右下角 1.8s 自动消退 `已复制` 胶囊 Toast |
+| **`PaletteFlyout` 外观与 52 项调色** | `v185/07_palette_presets.png` & `08_palette_custom52.png` | `v190_wave2/wave1_check/05_palette_presets.png` & `06_palette_custom52.png` | **已闭环**：408px 浮层、macOS 三色点主题缩略图、`12\|默认\|14\|16\|其他 ∨` 字号分段器、6 类 52 项正圆色点令牌与完整 HSV/Alpha/RGB/HEX 取色器 |
+| **`UpdateFlyout` 版本与在线更新** | `v185/09_update_flyout.png` | `v190_wave2/06_update_flyout.png` | **已闭环**：396px 浮层、`IcoUpdate` 标题 + 版本胶囊、内嵌 `SubCardBorder` 状态卡（绿勾 + 标题 + 上次检查副标题）、`GitHub 页面 ↗` + 浅蓝 `检查更新`、下载源 `Style A` 下拉框与 3 行紧凑 iOS 开关 + 活跃会话重启保护横幅 |
+| **`SupportFlyout` 反馈与诊断日志** | `v185/10_support_flyout.png` | `v190_wave2/07_support_logs_flyout.png` & `08_support_feedback_flyout.png` | **已闭环**：456px 浮层、`IcoFeedback` 标题 + `IcoServer` 可折叠服务器抽屉 + 双图标分段器（`提交日志` / `意见反馈`）、圆角蓝底勾选框 + 右对齐文件数/大小、`.dmp` 默认不勾选 + 显式二次确认警示、自动隐私脱敏开关、可折叠 `预览脱敏摘要 [已脱敏 N 处]`、底栏双操作行（`复制摘要` / `打开日志目录` / `导出诊断包 (.zip)` / `一键提交日志`）与 5 类胶囊反馈表单 |
+| **4 枚连接与 HostKey 安全模态窗** | `SshConnectDialog` / `TelnetConnectDialog` / `RttConnectDialog` / `HostKeyConfirmWindow` | `v190_wave2/09_ssh_modal.png` & `10_hostkey_modal.png` | **已闭环**：统一无框圆角阴影 Sheet 模态样式 + 半透明遮罩 + 矢量图标顶栏 + 右对齐 `×`；`HostKeyConfirmModal` 指纹变更时展示醒目红色风险横幅、`复制指纹` 按钮与红色危险主按钮 `仍要信任（覆盖旧指纹）` |
+| **构建、测试与单文件打包门禁** | — | — | `cargo build --workspace --locked`、`cargo build --workspace --release --locked`、`cargo test --workspace --locked` 全部 **0 错误、0 警告、605/605 全绿**；`scripts/publish-rust.ps1` 产出无版本号单文件 `dist/v1.9.0/SerialTool.exe`（原 C# `src/`、`tests/` 完整保留未改动） |

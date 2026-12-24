@@ -3003,7 +3003,23 @@ fn draw_rx_card(
                 );
             } else {
                 let total_rows = state.rx_model.visible_rows.len();
-                let mut scroll_area = ScrollArea::vertical()
+                let viewport_w = ui.available_width().max(120.0);
+                // Estimate horizontal content width so long decoded lines scroll cleanly instead of clipping
+                let max_row_px = state
+                    .rx_model
+                    .visible_rows
+                    .iter()
+                    .map(|row| {
+                        let indent = row.continuation_indent.map_or(0, |s| s.chars().count());
+                        let units: usize = row
+                            .full_text
+                            .chars()
+                            .map(|c| if c.is_ascii() { 1 } else { 2 })
+                            .sum();
+                        (indent + units) as f32 * char_w + 32.0
+                    })
+                    .fold(viewport_w, f32::max);
+                let mut scroll_area = ScrollArea::both()
                     .id_salt("debug_rx_virtual_scroll")
                     .max_height(list_h)
                     .auto_shrink([false, false])
@@ -3017,7 +3033,7 @@ fn draw_rx_card(
                 let mut painted_rects = 0usize;
 
                 scroll_area.show_rows(ui, row_h, total_rows, |ui, row_range| {
-                    ui.set_min_width(ui.available_width());
+                    ui.set_min_width(max_row_px);
                     let cur_find = state
                         .rx_model
                         .find_matches
@@ -3027,7 +3043,7 @@ fn draw_rx_card(
                     for r_idx in row_range {
                         let row = &state.rx_model.visible_rows[r_idx];
                         let (rect, _) = ui.allocate_exact_size(
-                            vec2(ui.available_width(), row_h),
+                            vec2(max_row_px, row_h),
                             Sense::hover(),
                         );
                         let painter = ui.painter_at(rect);

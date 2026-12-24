@@ -41,9 +41,9 @@ use serialtool_core::text_decode::{StreamTextDecoder, TextEncodingMode};
 use serialtool_platform::windows::conpty::preferred_shell_command;
 use serialtool_ui::{
     ARGBColor, ButtonKind, IconId, Palette52, PerformanceProfile, TERMINAL_FONT_FAMILY,
-    borderless_icon_btn, danger_button, derive_ansi_bright_white, icon_text_button, idx,
-    paint_icon, paint_icon_stroke, pick_high_contrast_badge_colors, primary_button,
-    segmented_control, status_dot, styled_combo, subtle_button,
+    borderless_icon_btn, derive_ansi_bright_white, icon_text_button, idx, paint_icon,
+    paint_icon_stroke, pick_high_contrast_badge_colors, primary_button, rounded_checkbox,
+    status_dot, styled_combo, subtle_button,
 };
 
 const MAX_INBOX_BYTES: usize = 4 * 1024 * 1024;
@@ -2346,6 +2346,99 @@ fn draw_active_terminal_canvas(
     // (Bottom status bar is now rendered outside TermWindowCard matching 02_terminal.png!)
 }
 
+/// Shared v1.8.5 `DesignSystem.xaml` frameless sheet modal helper (dimmed backdrop + rounded shadow card + vector-icon header).
+fn show_sheet_modal(
+    ctx: &Context,
+    palette: &Palette52,
+    id_salt: &str,
+    icon: IconId,
+    icon_color: Color32,
+    title: &str,
+    width: f32,
+    closable: bool,
+    body: impl FnOnce(&mut Ui),
+) -> bool {
+    let mut closed = false;
+    let screen = ctx.content_rect();
+
+    // Subtle translucent modal backdrop scrim blocking clicks behind modal
+    egui::Area::new(Id::NULL.with(id_salt).with("scrim"))
+        .order(Order::Middle)
+        .fade_in(false)
+        .fixed_pos(screen.min)
+        .show(ctx, |ui| {
+            let (r, _) = ui.allocate_exact_size(screen.size(), Sense::click());
+            ui.painter().rect_filled(
+                r,
+                0.0,
+                Color32::from_black_alpha(if palette.is_dark_theme() { 110 } else { 64 }),
+            );
+        });
+
+    egui::Area::new(Id::NULL.with(id_salt).with("sheet"))
+        .order(Order::Foreground)
+        .fade_in(false)
+        .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+        .show(ctx, |ui| {
+            ui.style_mut().text_styles.insert(
+                egui::TextStyle::Body,
+                FontId::new(13.0, FontFamily::Proportional),
+            );
+            egui::Frame::new()
+                .fill(palette.color32(idx::POP_BG))
+                .stroke(Stroke::new(1.0, palette.color32(idx::BORDER)))
+                .corner_radius(CornerRadius::same(16))
+                .inner_margin(Margin::same(14))
+                .shadow(ui.style().visuals.popup_shadow)
+                .show(ui, |ui| {
+                    let sheet_w = width.min((screen.width() - 32.0).max(320.0));
+                    ui.set_min_width(sheet_w);
+                    ui.set_max_width(sheet_w);
+                    // Header row (locked to sheet_w so `×` is always flush top-right!)
+                    ui.allocate_ui_with_layout(
+                        vec2(sheet_w, 26.0),
+                        Layout::left_to_right(Align::Center),
+                        |ui| {
+                            ui.set_min_width(sheet_w);
+                            let (ir, _) = ui.allocate_exact_size(vec2(16.0, 16.0), Sense::hover());
+                            paint_icon(ui, ir.center(), 15.5, icon, icon_color);
+                            ui.label(
+                                RichText::new(title)
+                                    .size(13.5)
+                                    .strong()
+                                    .color(palette.color32(idx::TEXT)),
+                            );
+                            if closable {
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    if borderless_icon_btn(
+                                        ui,
+                                        palette,
+                                        IconId::Xmark,
+                                        26.0,
+                                        12.0,
+                                        "关闭 (Esc)",
+                                        false,
+                                        false,
+                                    )
+                                    .clicked()
+                                    {
+                                        closed = true;
+                                    }
+                                });
+                            }
+                        },
+                    );
+                    ui.add_space(10.0);
+                    body(ui);
+                });
+        });
+
+    if closable && ctx.input(|i| i.key_pressed(Key::Escape)) {
+        closed = true;
+    }
+    closed
+}
+
 fn draw_multiline_paste_modal(
     ctx: &Context,
     palette: &Palette52,
@@ -2355,38 +2448,82 @@ fn draw_multiline_paste_modal(
         return;
     };
     let line_count = pending.lines().count();
-    egui::Window::new("确认多行粘贴")
-        .collapsible(false)
-        .resizable(false)
-        .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
-        .show(ctx, |ui| {
-            ui.set_min_width(360.0);
-            ui.label(format!(
-                "剪贴板包含 {line_count} 行文本，直接粘贴可能立即逐行执行命令。确认发送到当前终端？"
-            ));
-            ui.add_space(6.0);
-            let preview: String = pending.chars().take(240).collect();
-            egui::Frame::new()
-                .fill(palette.color32(idx::SUB_CARD))
-                .corner_radius(CornerRadius::same(6))
-                .inner_margin(Margin::same(8))
-                .show(ui, |ui| {
-                    ui.monospace(preview);
+    let mut confirm = false;
+    let mut cancel = false;
+
+    let esc_closed = show_sheet_modal(
+        ctx,
+        palette,
+        "modal_multiline_paste",
+        IconId::Warn,
+        palette.color32(idx::WARN),
+        "确认多行粘贴",
+        420.0,
+        true,
+        |ui| {
+            palette.card_frame().inner_margin(Margin::same(14)).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.label(
+                    RichText::new(format!(
+                        "剪贴板包含 {line_count} 行文本，直接粘贴可能立即逐行执行命令。确认发送到当前终端？"
+                    ))
+                    .size(12.5)
+                    .color(palette.color32(idx::TEXT)),
+                );
+                ui.add_space(8.0);
+                let preview: String = pending.chars().take(240).collect();
+                palette.subcard_frame().inner_margin(Margin::same(9)).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.label(
+                        RichText::new(preview)
+                            .monospace()
+                            .size(11.5)
+                            .color(palette.color32(idx::MUTED)),
+                    );
                 });
-            ui.add_space(8.0);
-            ui.horizontal(|ui| {
-                if primary_button(ui, palette, "确认粘贴", vec2(90.0, 28.0)).clicked() {
-                    if let Some(txt) = state.pending_multiline_paste.take()
-                        && let Some(tab) = state.tabs.get_mut(state.active_tab_idx)
-                    {
-                        tab.write_user_bytes(txt.as_bytes());
-                    }
-                }
-                if subtle_button(ui, palette, "取消", vec2(74.0, 28.0)).clicked() {
-                    state.pending_multiline_paste = None;
-                }
             });
-        });
+            ui.add_space(12.0);
+            ui.horizontal(|ui| {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    if icon_text_button(
+                        ui,
+                        palette,
+                        ButtonKind::Primary,
+                        None,
+                        "确认粘贴",
+                        vec2(92.0, 32.0),
+                    )
+                    .clicked()
+                    {
+                        confirm = true;
+                    }
+                    if icon_text_button(
+                        ui,
+                        palette,
+                        ButtonKind::Ghost,
+                        None,
+                        "取消",
+                        vec2(74.0, 32.0),
+                    )
+                    .clicked()
+                    {
+                        cancel = true;
+                    }
+                });
+            });
+        },
+    );
+
+    if confirm {
+        if let Some(txt) = state.pending_multiline_paste.take()
+            && let Some(tab) = state.tabs.get_mut(state.active_tab_idx)
+        {
+            tab.write_user_bytes(txt.as_bytes());
+        }
+    } else if cancel || esc_closed {
+        state.pending_multiline_paste = None;
+    }
 }
 
 fn draw_ssh_connect_modal(
@@ -2399,82 +2536,210 @@ fn draw_ssh_connect_modal(
     if !state.ssh_dialog.open {
         return;
     }
-    let mut open = state.ssh_dialog.open;
     let mut do_connect = false;
-    egui::Window::new("新建 SSH 终端连接")
-        .open(&mut open)
-        .collapsible(false)
-        .resizable(false)
-        .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
-        .show(ctx, |ui| {
-            ui.set_min_width(360.0);
+    let mut do_cancel = false;
+
+    let esc_closed = show_sheet_modal(
+        ctx,
+        palette,
+        "modal_ssh_connect",
+        IconId::Globe,
+        palette.color32(idx::TINT_TEXT),
+        "新建 SSH 会话",
+        436.0,
+        true,
+        |ui| {
             let d = &mut state.ssh_dialog;
-            ui.horizontal(|ui| {
-                ui.label("主机:");
-                ui.add(egui::TextEdit::singleline(&mut d.host).desired_width(200.0));
-                ui.label("端口:");
-                ui.add(egui::TextEdit::singleline(&mut d.port).desired_width(54.0));
-            });
-            ui.horizontal(|ui| {
-                ui.label("用户:");
-                ui.add(egui::TextEdit::singleline(&mut d.user).desired_width(270.0));
-            });
-            segmented_control(
-                ui,
-                palette,
-                "modal_ssh_auth",
-                &["密码认证", "私钥文件"],
-                &mut d.auth_index,
-                26.0,
-                140.0,
-            );
-            if d.auth_index == 0 {
-                ui.horizontal(|ui| {
-                    ui.label("密码:");
-                    ui.add(
-                        egui::TextEdit::singleline(&mut d.password)
-                            .password(true)
-                            .desired_width(270.0),
-                    );
+            let lbl_w = 54.0;
+            let auth_opts = ["密码", "私钥"];
+
+            palette
+                .card_frame()
+                .inner_margin(Margin::symmetric(14, 12))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    let inner_w = ui.available_width();
+                    let field_w = (inner_w - lbl_w - 8.0).max(180.0);
+
+                    // Row 0: 名称
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        ui.add_sized(
+                            vec2(lbl_w, 30.0),
+                            egui::Label::new(
+                                RichText::new("名称").color(palette.color32(idx::MUTED)),
+                            ),
+                        );
+                        ui.add_sized(
+                            vec2(field_w, 30.0),
+                            egui::TextEdit::singleline(&mut d.favorite_name)
+                                .hint_text("留空则使用 user@host"),
+                        );
+                    });
+                    ui.add_space(6.0);
+
+                    // Row 1: 主机 + 端口
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        ui.add_sized(
+                            vec2(lbl_w, 30.0),
+                            egui::Label::new(
+                                RichText::new("主机").color(palette.color32(idx::MUTED)),
+                            ),
+                        );
+                        let host_w = (field_w - 108.0).max(120.0);
+                        ui.add_sized(
+                            vec2(host_w, 30.0),
+                            egui::TextEdit::singleline(&mut d.host)
+                                .hint_text("主机 IP 或域名"),
+                        );
+                        ui.label(RichText::new("端口").color(palette.color32(idx::MUTED)));
+                        ui.add_sized(
+                            vec2(64.0, 30.0),
+                            egui::TextEdit::singleline(&mut d.port)
+                                .align(Align2::CENTER_CENTER)
+                                .font(FontId::monospace(12.5)),
+                        );
+                    });
+                    ui.add_space(6.0);
+
+                    // Row 2: 用户名
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        ui.add_sized(
+                            vec2(lbl_w, 30.0),
+                            egui::Label::new(
+                                RichText::new("用户名").color(palette.color32(idx::MUTED)),
+                            ),
+                        );
+                        ui.add_sized(
+                            vec2(field_w, 30.0),
+                            egui::TextEdit::singleline(&mut d.user).hint_text("root"),
+                        );
+                    });
+                    ui.add_space(6.0);
+
+                    // Row 3: 认证 (`PasswordBox` / `AuthBox` styled_combo)
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        ui.add_sized(
+                            vec2(lbl_w, 30.0),
+                            egui::Label::new(
+                                RichText::new("认证").color(palette.color32(idx::MUTED)),
+                            ),
+                        );
+                        let pw_w = (field_w - 92.0).max(110.0);
+                        if d.auth_index == 0 {
+                            ui.add_sized(
+                                vec2(pw_w, 30.0),
+                                egui::TextEdit::singleline(&mut d.password)
+                                    .password(true)
+                                    .hint_text("登录密码（不落盘）"),
+                            );
+                        } else {
+                            ui.add_sized(
+                                vec2(pw_w, 30.0),
+                                egui::TextEdit::singleline(&mut d.key_passphrase)
+                                    .password(true)
+                                    .hint_text("私钥口令（无口令可留空）"),
+                            );
+                        }
+                        styled_combo(
+                            ui,
+                            palette,
+                            "modal_ssh_auth_combo",
+                            auth_opts[d.auth_index.min(1)],
+                            "密码",
+                            &auth_opts,
+                            &mut d.auth_index,
+                            84.0,
+                            30.0,
+                            true,
+                        );
+                    });
+
+                    // Row 4: 私钥路径 (only when KeyFile auth selected)
+                    if d.auth_index == 1 {
+                        ui.add_space(6.0);
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 8.0;
+                            ui.add_sized(
+                                vec2(lbl_w, 30.0),
+                                egui::Label::new(
+                                    RichText::new("私钥").color(palette.color32(idx::MUTED)),
+                                ),
+                            );
+                            let kp_w = (field_w - 68.0).max(120.0);
+                            ui.add_sized(
+                                vec2(kp_w, 30.0),
+                                egui::TextEdit::singleline(&mut d.key_path)
+                                    .hint_text("id_ed25519 / OpenSSH / PEM"),
+                            );
+                            if icon_text_button(
+                                ui,
+                                palette,
+                                ButtonKind::Tinted,
+                                None,
+                                "浏览…",
+                                vec2(60.0, 30.0),
+                            )
+                            .clicked()
+                            {
+                                out.browse_ssh_key = true;
+                            }
+                        });
+                    }
+
+                    ui.add_space(10.0);
+                    ui.horizontal(|ui| {
+                        rounded_checkbox(ui, palette, &mut d.save_favorite);
+                        ui.label(
+                            RichText::new("保存到会话列表（不含密码/口令）")
+                                .size(12.0)
+                                .color(palette.color32(idx::TEXT)),
+                        );
+                    });
                 });
-            } else {
-                ui.horizontal(|ui| {
-                    ui.label("私钥:");
-                    ui.add(egui::TextEdit::singleline(&mut d.key_path).desired_width(210.0));
-                    if subtle_button(ui, palette, "浏览", vec2(48.0, 24.0)).clicked() {
-                        out.browse_ssh_key = true;
+
+            if let Some(ref err) = d.error {
+                ui.add_space(7.0);
+                ui.label(RichText::new(err).size(12.0).color(palette.color32(idx::ERR)));
+            }
+
+            ui.add_space(12.0);
+            ui.horizontal(|ui| {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    if icon_text_button(
+                        ui,
+                        palette,
+                        ButtonKind::Primary,
+                        None,
+                        "连接",
+                        vec2(88.0, 32.0),
+                    )
+                    .clicked()
+                    {
+                        do_connect = true;
+                    }
+                    if icon_text_button(
+                        ui,
+                        palette,
+                        ButtonKind::Ghost,
+                        None,
+                        "取消",
+                        vec2(74.0, 32.0),
+                    )
+                    .clicked()
+                    {
+                        do_cancel = true;
                     }
                 });
-                ui.horizontal(|ui| {
-                    ui.label("口令:");
-                    ui.add(
-                        egui::TextEdit::singleline(&mut d.key_passphrase)
-                            .password(true)
-                            .desired_width(270.0),
-                    );
-                });
-            }
-            ui.checkbox(&mut d.save_favorite, "保存到会话收藏（不存密码/口令）");
-            if d.save_favorite {
-                ui.horizontal(|ui| {
-                    ui.label("收藏名:");
-                    ui.add(egui::TextEdit::singleline(&mut d.favorite_name).desired_width(240.0));
-                });
-            }
-            if let Some(ref err) = d.error {
-                ui.label(RichText::new(err).color(palette.color32(idx::ERR)));
-            }
-            ui.add_space(6.0);
-            ui.horizontal(|ui| {
-                if primary_button(ui, palette, "连接 SSH", vec2(100.0, 28.0)).clicked() {
-                    do_connect = true;
-                }
-                if subtle_button(ui, palette, "取消", vec2(70.0, 28.0)).clicked() {
-                    d.open = false;
-                }
             });
-        });
-    if !open {
+        },
+    );
+
+    if esc_closed || do_cancel {
         state.ssh_dialog.open = false;
     }
     if do_connect {
@@ -2543,43 +2808,117 @@ fn draw_telnet_connect_modal(
     if !state.telnet_dialog.open {
         return;
     }
-    let mut open = state.telnet_dialog.open;
     let mut do_connect = false;
-    egui::Window::new("新建 Telnet 终端连接")
-        .open(&mut open)
-        .collapsible(false)
-        .resizable(false)
-        .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
-        .show(ctx, |ui| {
-            ui.set_min_width(340.0);
+    let mut do_cancel = false;
+
+    let esc_closed = show_sheet_modal(
+        ctx,
+        palette,
+        "modal_telnet_connect",
+        IconId::Telnet,
+        palette.color32(idx::TINT_TEXT),
+        "新建 Telnet 会话",
+        388.0,
+        true,
+        |ui| {
             let d = &mut state.telnet_dialog;
-            ui.horizontal(|ui| {
-                ui.label("主机:");
-                ui.add(egui::TextEdit::singleline(&mut d.host).desired_width(180.0));
-                ui.label("端口:");
-                ui.add(egui::TextEdit::singleline(&mut d.port).desired_width(54.0));
-            });
-            ui.checkbox(&mut d.save_favorite, "保存到会话收藏");
-            if d.save_favorite {
-                ui.horizontal(|ui| {
-                    ui.label("收藏名:");
-                    ui.add(egui::TextEdit::singleline(&mut d.favorite_name).desired_width(220.0));
+            let lbl_w = 46.0;
+            palette
+                .card_frame()
+                .inner_margin(Margin::symmetric(14, 12))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    let field_w = (ui.available_width() - lbl_w - 8.0).max(160.0);
+
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        ui.add_sized(
+                            vec2(lbl_w, 30.0),
+                            egui::Label::new(
+                                RichText::new("名称").color(palette.color32(idx::MUTED)),
+                            ),
+                        );
+                        ui.add_sized(
+                            vec2(field_w, 30.0),
+                            egui::TextEdit::singleline(&mut d.favorite_name)
+                                .hint_text("留空则使用 host:port"),
+                        );
+                    });
+                    ui.add_space(6.0);
+
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        ui.add_sized(
+                            vec2(lbl_w, 30.0),
+                            egui::Label::new(
+                                RichText::new("主机").color(palette.color32(idx::MUTED)),
+                            ),
+                        );
+                        let host_w = (field_w - 108.0).max(110.0);
+                        ui.add_sized(
+                            vec2(host_w, 30.0),
+                            egui::TextEdit::singleline(&mut d.host)
+                                .hint_text("主机 IP 或域名"),
+                        );
+                        ui.label(RichText::new("端口").color(palette.color32(idx::MUTED)));
+                        ui.add_sized(
+                            vec2(64.0, 30.0),
+                            egui::TextEdit::singleline(&mut d.port)
+                                .align(Align2::CENTER_CENTER)
+                                .font(FontId::monospace(12.5)),
+                        );
+                    });
+
+                    ui.add_space(10.0);
+                    ui.horizontal(|ui| {
+                        rounded_checkbox(ui, palette, &mut d.save_favorite);
+                        ui.label(
+                            RichText::new("保存到会话列表")
+                                .size(12.0)
+                                .color(palette.color32(idx::TEXT)),
+                        );
+                    });
                 });
-            }
+
             if let Some(ref err) = d.error {
-                ui.label(RichText::new(err).color(palette.color32(idx::ERR)));
+                ui.add_space(7.0);
+                ui.label(RichText::new(err).size(12.0).color(palette.color32(idx::ERR)));
             }
-            ui.add_space(6.0);
+
+            ui.add_space(12.0);
             ui.horizontal(|ui| {
-                if primary_button(ui, palette, "连接 Telnet", vec2(106.0, 28.0)).clicked() {
-                    do_connect = true;
-                }
-                if subtle_button(ui, palette, "取消", vec2(70.0, 28.0)).clicked() {
-                    d.open = false;
-                }
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    if icon_text_button(
+                        ui,
+                        palette,
+                        ButtonKind::Primary,
+                        None,
+                        "连接",
+                        vec2(88.0, 32.0),
+                    )
+                    .clicked()
+                    {
+                        do_connect = true;
+                    }
+                    if icon_text_button(
+                        ui,
+                        palette,
+                        ButtonKind::Ghost,
+                        None,
+                        "取消",
+                        vec2(74.0, 32.0),
+                    )
+                    .clicked()
+                    {
+                        do_cancel = true;
+                    }
+                });
             });
-        });
-    if !open {
+        },
+    );
+
+    if esc_closed || do_cancel {
         state.telnet_dialog.open = false;
     }
     if do_connect {
@@ -2625,107 +2964,270 @@ fn draw_rtt_connect_modal(
     if !state.rtt_dialog.open {
         return;
     }
-    let mut open = state.rtt_dialog.open;
     let mut do_connect = false;
+    let mut do_cancel = false;
     let mut do_rescan = false;
-    egui::Window::new("新建 J-Link RTT 终端连接")
-        .open(&mut open)
-        .collapsible(false)
-        .resizable(false)
-        .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
-        .show(ctx, |ui| {
-            ui.set_min_width(380.0);
+
+    let esc_closed = show_sheet_modal(
+        ctx,
+        palette,
+        "modal_rtt_connect",
+        IconId::Cpu,
+        palette.color32(idx::TINT_TEXT),
+        "新建 RTT 会话",
+        452.0,
+        true,
+        |ui| {
             let d = &mut state.rtt_dialog;
-            ui.horizontal(|ui| {
-                ui.label("USB 探针:");
-                if d.scan_in_flight {
-                    ui.label(RichText::new("正在扫描 J-Link...").color(palette.color32(idx::TINT_TEXT)));
-                } else {
-                    let probe_label = if d.selected_sn.is_empty() {
-                        "自动选择默认探针".to_owned()
-                    } else {
-                        format!("S/N {}", d.selected_sn)
-                    };
-                    egui::ComboBox::from_id_salt("rtt_probe_combo")
-                        .selected_text(probe_label)
-                        .width(190.0)
-                        .show_ui(ui, |ui| {
-                            if ui.selectable_label(d.selected_sn.is_empty(), "自动选择默认探针").clicked() {
-                                d.selected_sn.clear();
-                            }
-                            if let Some(ref res) = d.scan_result {
-                                for p in &res.probes {
-                                    let sn_s = p.serial_number.to_string();
-                                    if ui
-                                        .selectable_label(d.selected_sn == sn_s, &p.display_name)
-                                        .clicked()
-                                    {
-                                        d.selected_sn = sn_s;
-                                    }
-                                }
+            let lbl_w = 64.0;
+            let iface_opts = ["SWD", "JTAG"];
+
+            // Top probe detection SubCard (`RttConnectDialog.xaml`)
+            palette
+                .subcard_frame()
+                .inner_margin(Margin::symmetric(10, 7))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        let (status_txt, status_col) = if d.scan_in_flight {
+                            ("正在检测 J-Link 探针…".to_owned(), palette.color32(idx::TINT_TEXT))
+                        } else if let Some(ref res) = d.scan_result {
+                            (
+                                res.diagnostic_message.clone(),
+                                if res.probes.is_empty() {
+                                    palette.color32(idx::WARN)
+                                } else {
+                                    palette.ok_text_color()
+                                },
+                            )
+                        } else {
+                            ("等待检测本机 J-Link 探针".to_owned(), palette.color32(idx::MUTED))
+                        };
+                        ui.label(RichText::new(status_txt).size(11.8).color(status_col));
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if icon_text_button(
+                                ui,
+                                palette,
+                                ButtonKind::Ghost,
+                                Some(IconId::Refresh),
+                                "重扫",
+                                vec2(58.0, 24.0),
+                            )
+                            .clicked()
+                            {
+                                do_rescan = true;
                             }
                         });
-                }
-                if subtle_button(ui, palette, "重新扫描", vec2(68.0, 24.0)).clicked() {
-                    do_rescan = true;
-                }
-            });
-            if let Some(ref res) = d.scan_result {
-                ui.label(
-                    RichText::new(&res.diagnostic_message)
-                        .size(11.0)
-                        .color(if res.probes.is_empty() {
-                            palette.color32(idx::WARN)
-                        } else {
-                            palette.ok_text_color()
-                        }),
-                );
-            }
-            ui.add_space(4.0);
-            ui.horizontal(|ui| {
-                ui.label("芯片型号:");
-                ui.add(egui::TextEdit::singleline(&mut d.device).desired_width(240.0));
-            });
-            ui.horizontal(|ui| {
-                ui.label("接口:");
-                segmented_control(
-                    ui,
-                    palette,
-                    "rtt_iface_seg",
-                    &["SWD", "JTAG"],
-                    &mut d.iface_idx,
-                    24.0,
-                    60.0,
-                );
-                ui.label("速率:");
-                ui.add(egui::DragValue::new(&mut d.speed_khz).range(1..=50_000).suffix(" kHz"));
-            });
-            ui.horizontal(|ui| {
-                ui.label("通道:");
-                ui.add(egui::DragValue::new(&mut d.channel).range(0..=15));
-                ui.checkbox(&mut d.reset_target, "连接后复位运行 (ResetAndRun)");
-            });
-            ui.checkbox(&mut d.save_favorite, "保存到会话收藏");
-            if d.save_favorite {
-                ui.horizontal(|ui| {
-                    ui.label("收藏名:");
-                    ui.add(egui::TextEdit::singleline(&mut d.favorite_name).desired_width(240.0));
+                    });
                 });
-            }
+            ui.add_space(9.0);
+
+            palette
+                .card_frame()
+                .inner_margin(Margin::symmetric(14, 12))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    let field_w = (ui.available_width() - lbl_w - 8.0).max(180.0);
+
+                    // Row 0: 名称
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        ui.add_sized(
+                            vec2(lbl_w, 30.0),
+                            egui::Label::new(
+                                RichText::new("名称").color(palette.color32(idx::MUTED)),
+                            ),
+                        );
+                        ui.add_sized(
+                            vec2(field_w, 30.0),
+                            egui::TextEdit::singleline(&mut d.favorite_name)
+                                .hint_text("留空则用 器件 · RTT通道"),
+                        );
+                    });
+                    ui.add_space(6.0);
+
+                    // Row 1: 器件 + SWD/JTAG combo
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        ui.add_sized(
+                            vec2(lbl_w, 30.0),
+                            egui::Label::new(
+                                RichText::new("器件").color(palette.color32(idx::MUTED)),
+                            ),
+                        );
+                        let dev_w = (field_w - 92.0).max(120.0);
+                        ui.add_sized(
+                            vec2(dev_w, 30.0),
+                            egui::TextEdit::singleline(&mut d.device)
+                                .font(FontId::monospace(12.5))
+                                .hint_text("如 nRF52840_xxAA / STM32F407VG"),
+                        );
+                        styled_combo(
+                            ui,
+                            palette,
+                            "modal_rtt_iface",
+                            iface_opts[d.iface_idx.min(1)],
+                            "SWD",
+                            &iface_opts,
+                            &mut d.iface_idx,
+                            84.0,
+                            30.0,
+                            true,
+                        );
+                    });
+                    ui.add_space(6.0);
+
+                    // Row 2: 探针 S/N (probe picker + manual S/N)
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        ui.add_sized(
+                            vec2(lbl_w, 30.0),
+                            egui::Label::new(
+                                RichText::new("探针 S/N").color(palette.color32(idx::MUTED)),
+                            ),
+                        );
+                        if let Some(ref res) = d.scan_result
+                            && !res.probes.is_empty()
+                        {
+                            let mut labels: Vec<String> = vec!["自动选择默认探针".into()];
+                            let mut sns: Vec<String> = vec![String::new()];
+                            for p in &res.probes {
+                                labels.push(p.display_name.clone());
+                                sns.push(p.serial_number.to_string());
+                            }
+                            let label_refs: Vec<&str> =
+                                labels.iter().map(String::as_str).collect();
+                            let mut sel_i = sns
+                                .iter()
+                                .position(|s| s == &d.selected_sn)
+                                .unwrap_or(0);
+                            if styled_combo(
+                                ui,
+                                palette,
+                                "modal_rtt_probe_combo",
+                                label_refs[sel_i],
+                                "自动选择默认探针",
+                                &label_refs,
+                                &mut sel_i,
+                                field_w,
+                                30.0,
+                                true,
+                            ) {
+                                d.selected_sn = sns[sel_i].clone();
+                            }
+                        } else {
+                            ui.add_sized(
+                                vec2(field_w, 30.0),
+                                egui::TextEdit::singleline(&mut d.selected_sn)
+                                    .font(FontId::monospace(12.5))
+                                    .hint_text("留空 = 默认 USB 探针"),
+                            );
+                        }
+                    });
+                    ui.add_space(6.0);
+
+                    // Row 3: 速度 (kHz) + 通道
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        ui.add_sized(
+                            vec2(lbl_w, 30.0),
+                            egui::Label::new(
+                                RichText::new("速度").color(palette.color32(idx::MUTED)),
+                            ),
+                        );
+                        let mut spd_s = d.speed_khz.to_string();
+                        if ui
+                            .add_sized(
+                                vec2(96.0, 30.0),
+                                egui::TextEdit::singleline(&mut spd_s)
+                                    .align(Align2::CENTER_CENTER)
+                                    .font(FontId::monospace(12.5)),
+                            )
+                            .changed()
+                            && let Ok(v) = spd_s.trim().parse::<i32>()
+                        {
+                            d.speed_khz = v.clamp(1, 50_000);
+                        }
+                        ui.label(RichText::new("kHz").color(palette.color32(idx::MUTED)));
+                        ui.add_space(8.0);
+                        ui.label(RichText::new("通道").color(palette.color32(idx::MUTED)));
+                        let ch_opts = ["0", "1", "2", "3"];
+                        let mut ch_i = (d.channel.clamp(0, 3)) as usize;
+                        if styled_combo(
+                            ui,
+                            palette,
+                            "modal_rtt_ch_combo",
+                            ch_opts[ch_i],
+                            "0",
+                            &ch_opts,
+                            &mut ch_i,
+                            64.0,
+                            30.0,
+                            false,
+                        ) {
+                            d.channel = ch_i as i32;
+                        }
+                    });
+
+                    ui.add_space(10.0);
+                    ui.horizontal(|ui| {
+                        rounded_checkbox(ui, palette, &mut d.reset_target);
+                        ui.label(
+                            RichText::new("连接后复位目标并运行（推荐：目标停机自愈）")
+                                .size(12.0)
+                                .color(palette.color32(idx::TEXT)),
+                        );
+                    });
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        rounded_checkbox(ui, palette, &mut d.save_favorite);
+                        ui.label(
+                            RichText::new("保存到会话列表")
+                                .size(12.0)
+                                .color(palette.color32(idx::TEXT)),
+                        );
+                    });
+                });
+
             if let Some(ref err) = d.error {
-                ui.label(RichText::new(err).color(palette.color32(idx::ERR)));
+                ui.add_space(7.0);
+                ui.label(RichText::new(err).size(12.0).color(palette.color32(idx::ERR)));
             }
-            ui.add_space(6.0);
+
+            ui.add_space(12.0);
             ui.horizontal(|ui| {
-                if primary_button(ui, palette, "连接 RTT", vec2(96.0, 28.0)).clicked() {
-                    do_connect = true;
-                }
-                if subtle_button(ui, palette, "取消", vec2(70.0, 28.0)).clicked() {
-                    d.open = false;
-                }
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    if icon_text_button(
+                        ui,
+                        palette,
+                        ButtonKind::Primary,
+                        None,
+                        "连接",
+                        vec2(88.0, 32.0),
+                    )
+                    .clicked()
+                    {
+                        do_connect = true;
+                    }
+                    if icon_text_button(
+                        ui,
+                        palette,
+                        ButtonKind::Ghost,
+                        None,
+                        "取消",
+                        vec2(74.0, 32.0),
+                    )
+                    .clicked()
+                    {
+                        do_cancel = true;
+                    }
+                });
             });
-        });
-    if !open {
+        },
+    );
+
+    if esc_closed || do_cancel {
         state.rtt_dialog.open = false;
     }
     if do_rescan {
@@ -2733,7 +3235,8 @@ fn draw_rtt_connect_modal(
     }
     if do_connect {
         if state.rtt_dialog.device.trim().is_empty() {
-            state.rtt_dialog.error = Some("请填写目标芯片型号（如 STM32F407VG / nRF52840_xxAA）".into());
+            state.rtt_dialog.error =
+                Some("请填写目标芯片型号（如 STM32F407VG / nRF52840_xxAA）".into());
         } else {
             let sn = state.rtt_dialog.selected_sn.trim().parse::<u32>().ok();
             let cfg = RttConfig {
@@ -2797,56 +3300,223 @@ fn draw_host_key_confirm_modal(
     let changed = ch.changed;
 
     let mut decision: Option<HostKeyDecision> = None;
-    egui::Window::new(if changed {
-        "⚠ 警告：SSH 主机指纹已变更！"
-    } else {
-        "首次连接 SSH 主机指纹确认 (TOFU)"
-    })
-    .collapsible(false)
-    .resizable(false)
-    .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
-    .show(ctx, |ui| {
-        ui.set_min_width(420.0);
+    let esc_closed = show_sheet_modal(
+        ctx,
+        palette,
+        "modal_hostkey_confirm",
+        if changed { IconId::Warn } else { IconId::Shield },
         if changed {
-            egui::Frame::new()
-                .fill(palette.color32(idx::DANGER_BG))
-                .stroke(Stroke::new(1.0, palette.color32(idx::ERR)))
-                .corner_radius(CornerRadius::same(8))
-                .inner_margin(Margin::same(8))
+            palette.color32(idx::ERR)
+        } else {
+            palette.color32(idx::TINT_TEXT)
+        },
+        "主机指纹确认",
+        500.0,
+        true,
+        |ui| {
+            palette
+                .card_frame()
+                .inner_margin(Margin::symmetric(16, 14))
                 .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
                     ui.label(
-                        RichText::new(
-                            "远程主机的公钥指纹与本地 Config/known_hosts.json 记录不一致！可能是目标设备重装系统，也可能存在中间人攻击，请核对后再继续。",
-                        )
-                        .color(palette.color32(idx::ERR))
-                        .strong(),
+                        RichText::new(if changed {
+                            "主机公钥指纹已变更 — 存在安全风险！"
+                        } else {
+                            "首次连接到该服务器"
+                        })
+                        .size(14.5)
+                        .strong()
+                        .color(if changed {
+                            palette.color32(idx::ERR)
+                        } else {
+                            palette.color32(idx::TEXT)
+                        }),
+                    );
+
+                    if changed {
+                        ui.add_space(8.0);
+                        egui::Frame::new()
+                            .fill(palette.color32(idx::DANGER_BG))
+                            .stroke(Stroke::new(1.0, palette.color32(idx::ERR)))
+                            .corner_radius(CornerRadius::same(9))
+                            .inner_margin(Margin::symmetric(10, 8))
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.horizontal(|ui| {
+                                    let (ir, _) =
+                                        ui.allocate_exact_size(vec2(16.0, 16.0), Sense::hover());
+                                    paint_icon(
+                                        ui,
+                                        ir.center(),
+                                        15.5,
+                                        IconId::Warn,
+                                        palette.color32(idx::ERR),
+                                    );
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(
+                                                "远程主机的公钥指纹与本地 Config/known_hosts.json 记录不一致！可能是目标设备重装系统，也可能存在中间人攻击，请核对后再继续。",
+                                            )
+                                            .size(12.0)
+                                            .strong()
+                                            .color(palette.color32(idx::ERR)),
+                                        )
+                                        .wrap(),
+                                    );
+                                });
+                            });
+                    }
+
+                    ui.add_space(10.0);
+                    palette
+                        .subcard_frame()
+                        .inner_margin(Margin::symmetric(11, 9))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            let lbl_w = 42.0;
+                            ui.horizontal(|ui| {
+                                ui.allocate_ui_with_layout(
+                                    vec2(lbl_w, 20.0),
+                                    Layout::left_to_right(Align::Center),
+                                    |ui| {
+                                        ui.label(
+                                            RichText::new("主机")
+                                                .color(palette.color32(idx::MUTED)),
+                                        );
+                                    },
+                                );
+                                ui.label(
+                                    RichText::new(format!("{host}:{port}"))
+                                        .strong()
+                                        .color(palette.color32(idx::TEXT)),
+                                );
+                            });
+                            ui.add_space(4.0);
+                            ui.horizontal(|ui| {
+                                ui.allocate_ui_with_layout(
+                                    vec2(lbl_w, 20.0),
+                                    Layout::left_to_right(Align::Center),
+                                    |ui| {
+                                        ui.label(
+                                            RichText::new("算法")
+                                                .color(palette.color32(idx::MUTED)),
+                                        );
+                                    },
+                                );
+                                ui.label(
+                                    RichText::new(&algo).color(palette.color32(idx::TEXT)),
+                                );
+                            });
+                            ui.add_space(4.0);
+                            ui.horizontal(|ui| {
+                                ui.allocate_ui_with_layout(
+                                    vec2(lbl_w, 20.0),
+                                    Layout::left_to_right(Align::Center),
+                                    |ui| {
+                                        ui.label(
+                                            RichText::new("指纹")
+                                                .color(palette.color32(idx::MUTED)),
+                                        );
+                                    },
+                                );
+                                let fp_w = (ui.available_width() - 96.0).max(160.0);
+                                ui.allocate_ui_with_layout(
+                                    vec2(fp_w, 22.0),
+                                    Layout::left_to_right(Align::Center),
+                                    |ui| {
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(&fp)
+                                                    .monospace()
+                                                    .size(11.0)
+                                                    .color(palette.color32(idx::TEXT)),
+                                            )
+                                            .truncate(),
+                                        );
+                                    },
+                                );
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    if icon_text_button(
+                                        ui,
+                                        palette,
+                                        ButtonKind::Ghost,
+                                        Some(IconId::Copy),
+                                        "复制指纹",
+                                        vec2(84.0, 26.0),
+                                    )
+                                    .clicked()
+                                    {
+                                        ui.ctx().copy_text(fp.clone());
+                                    }
+                                });
+                            });
+                        });
+
+                    ui.add_space(10.0);
+                    ui.label(
+                        RichText::new("接受后指纹将保存到 Config/known_hosts.json，之后连接不再询问。")
+                            .size(12.0)
+                            .color(palette.color32(idx::MUTED)),
                     );
                 });
-            ui.add_space(6.0);
-        }
-        ui.label(format!("目标主机：{host}:{port}"));
-        ui.label(format!("密钥算法：{algo}"));
-        ui.label("SHA-256 指纹：");
-        egui::Frame::new()
-            .fill(palette.color32(idx::SUB_CARD))
-            .corner_radius(CornerRadius::same(6))
-            .inner_margin(Margin::same(8))
-            .show(ui, |ui| {
-                ui.monospace(&fp);
+
+            ui.add_space(12.0);
+            ui.horizontal(|ui| {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    if icon_text_button(
+                        ui,
+                        palette,
+                        if changed {
+                            ButtonKind::Danger
+                        } else {
+                            ButtonKind::Primary
+                        },
+                        None,
+                        if changed {
+                            "仍要信任（覆盖旧指纹）"
+                        } else {
+                            "信任并连接"
+                        },
+                        vec2(if changed { 166.0 } else { 108.0 }, 32.0),
+                    )
+                    .clicked()
+                    {
+                        decision = Some(HostKeyDecision::TrustAndSave);
+                    }
+                    if icon_text_button(
+                        ui,
+                        palette,
+                        ButtonKind::Subtle,
+                        None,
+                        "仅本次允许",
+                        vec2(92.0, 32.0),
+                    )
+                    .clicked()
+                    {
+                        decision = Some(HostKeyDecision::AcceptOnce);
+                    }
+                    if icon_text_button(
+                        ui,
+                        palette,
+                        ButtonKind::Ghost,
+                        None,
+                        "拒绝",
+                        vec2(74.0, 32.0),
+                    )
+                    .clicked()
+                    {
+                        decision = Some(HostKeyDecision::Reject);
+                    }
+                });
             });
-        ui.add_space(10.0);
-        ui.horizontal(|ui| {
-            if primary_button(ui, palette, "信任并保存", vec2(106.0, 28.0)).clicked() {
-                decision = Some(HostKeyDecision::TrustAndSave);
-            }
-            if subtle_button(ui, palette, "仅本次允许", vec2(96.0, 28.0)).clicked() {
-                decision = Some(HostKeyDecision::AcceptOnce);
-            }
-            if danger_button(ui, palette, "拒绝连接", vec2(90.0, 28.0)).clicked() {
-                decision = Some(HostKeyDecision::Reject);
-            }
-        });
-    });
+        },
+    );
+
+    if esc_closed && decision.is_none() {
+        decision = Some(HostKeyDecision::Reject);
+    }
 
     if let Some(dec) = decision
         && let Some(ch) = state.pending_host_key.take()
