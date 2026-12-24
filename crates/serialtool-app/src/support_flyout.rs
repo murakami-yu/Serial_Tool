@@ -19,8 +19,9 @@ use serialtool_platform::diagnostic_client::{
     DiagnosticLogInventory, DiagnosticServiceConfig, DiagnosticSupportService, UnreadCrashSummary,
 };
 use serialtool_ui::{
-    ButtonKind, IconId, Palette52, borderless_icon_btn, icon_text_button, idx, ios_switch_xs,
-    paint_icon, pill_badge, rounded_checkbox, segmented_control_icons,
+    ButtonKind, IconId, Palette52, animate_directional_switch, animate_entrance,
+    borderless_icon_btn, icon_text_button, idx, ios_switch_xs, paint_icon, pill_badge,
+    rounded_checkbox, segmented_control_icons,
 };
 
 const FEEDBACK_CATEGORIES: &[(FeedbackCategory, &str)] = &[
@@ -430,11 +431,21 @@ pub fn draw_support_flyout(
         Some(&opts),
     );
 
+    let (ent_op, ent_y) = animate_entrance(
+        ctx,
+        Id::NULL.with("support_flyout_entrance"),
+        true,
+        -6.0,
+        0.14,
+        0.16,
+    );
+
     let area_resp = egui::Area::new(Id::NULL.with("support_flyout_area"))
         .order(Order::Foreground)
         .fade_in(false)
-        .fixed_pos(Pos2::new(x, y))
+        .fixed_pos(Pos2::new(x, y + ent_y))
         .show(ctx, |ui| {
+            ui.multiply_opacity(ent_op);
             ui.style_mut().text_styles.insert(
                 egui::TextStyle::Body,
                 FontId::new(13.0, FontFamily::Proportional),
@@ -539,6 +550,15 @@ pub fn draw_support_flyout(
                         .auto_shrink([false, true])
                         .show(ui, |ui| {
                             ui.set_width(ui.available_width());
+                            let (_tab_dx, tab_op, _) = animate_directional_switch(
+                                ui.ctx(),
+                                Id::NULL.with("support_tab_transition"),
+                                state.active_tab,
+                                20.0,
+                                0.18,
+                                0.16,
+                            );
+                            ui.multiply_opacity(tab_op);
                             if state.active_tab == 0 {
                                 draw_logs_tab(ui, palette, state, &preview_md, redact_cnt, &mut out);
                             } else {

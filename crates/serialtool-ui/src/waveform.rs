@@ -23,6 +23,10 @@ use serialtool_core::framing::{
 };
 use tiny_skia::{Color, Paint, PathBuilder, Pixmap, Stroke as SkiaStroke, Transform};
 
+use crate::anim::{
+    animate_directional_switch, animate_entrance, animations_enabled, cubic_ease_out,
+    eval_pulse_anim,
+};
 use crate::icons::{IconId, paint_icon};
 use crate::palette::{ARGBColor, Palette52, idx};
 use crate::performance::PerformanceProfile;
@@ -94,6 +98,8 @@ pub struct ChartViewState {
     pub wave_hex_mode: bool,
     pub wave_t_min: f64,
     pub wave_t_max: f64,
+    /// Smooth cubic pan transition from `(prev_t_min, prev_t_max, started_at)` toward `(wave_t_min, wave_t_max)`.
+    wave_pan_from: Option<(f64, f64, Instant)>,
     pub wave_anchor_sec: Option<f64>,
     pub wave_highlight_span: Option<(bool, f64, f64, Instant)>, // (is_rx, start, end, clicked_at)
     pub rx_edges: Vec<WaveEdge>,
@@ -151,6 +157,7 @@ impl ChartViewState {
             wave_hex_mode,
             wave_t_min: 0.0,
             wave_t_max: win_w,
+            wave_pan_from: None,
             wave_anchor_sec: None,
             wave_highlight_span: None,
             rx_edges: Vec::with_capacity(8192),
@@ -435,11 +442,19 @@ impl ChartViewState {
 
     /// Jump and center viewport on a specific decoded byte (~12 byte widths) and highlight it.
     pub fn focus_decoded_byte(&mut self, is_rx: bool, byte: &DecodedByte) {
+        let prev_min = self.wave_t_min;
+        let prev_max = self.wave_t_max;
         let byte_dur = byte.bit_sec * 10.0;
         let center = byte.start_sec + byte_dur * 0.5;
         let view_span = (byte_dur * 12.0).clamp(1e-4, 2.0);
         self.wave_t_min = (center - view_span * 0.5).max(0.0);
         self.wave_t_max = self.wave_t_min + view_span;
+        if (prev_max - prev_min) > 1e-9
+            && ((prev_min - self.wave_t_min).abs() > 1e-9
+                || (prev_max - self.wave_t_max).abs() > 1e-9)
+        {
+            self.wave_pan_from = Some((prev_min, prev_max, Instant::now()));
+        }
         self.wave_follow = false;
         self.wave_highlight_span = Some((
             is_rx,
@@ -651,11 +666,25 @@ pub fn draw_chart_view(
                 });
             ui.separator();
 
-            if state.active_tab == 0 {
-                draw_wave_tab(ui, palette, state, main_baud, &mut out);
-            } else {
-                draw_field_tab(ui, palette, state, parse_enabled, templates, &mut out);
-            }
+            let (tab_dx, tab_op, _) = animate_directional_switch(
+                ui.ctx(),
+                egui::Id::NULL.with("chart_tab_transition"),
+                state.active_tab,
+                32.0,
+                0.20,
+                0.17,
+            );
+            let content_rect = ui.available_rect_before_wrap();
+            let shifted_rect = content_rect.translate(vec2(tab_dx, 0.0));
+            ui.scope_builder(egui::UiBuilder::new().max_rect(shifted_rect), |ui| {
+                ui.set_clip_rect(content_rect);
+                ui.multiply_opacity(tab_op);
+                if state.active_tab == 0 {
+                    draw_wave_tab(ui, palette, state, main_baud, &mut out);
+                } else {
+                    draw_field_tab(ui, palette, state, parse_enabled, templates, &mut out);
+                }
+            });
         });
 
     // Floating 396px Help Popover (anchored under `使用说明` button — never squishes canvas!)
@@ -689,11 +718,14 @@ fn draw_chart_help_popover(
         || Pos2::new((screen.right() - w - 18.0).max(12.0), 102.0),
         |r| Pos2::new((r.right() - w).clamp(12.0, (screen.right() - w - 12.0).max(12.0)), r.bottom() + 6.0),
     );
-    let area = egui::Area::new(egui::Id::NULL.with("chart_help_popover"))
+    let help_id = egui::Id::NULL.with("chart_help_popover");
+    let (h_op, h_y) = animate_entrance(ctx, help_id.with("ent"), true, -6.0, 0.14, 0.16);
+    let area = egui::Area::new(help_id)
         .order(egui::Order::Foreground)
         .fade_in(false)
-        .fixed_pos(pos)
+        .fixed_pos(Pos2::new(pos.x, pos.y + h_y))
         .show(ctx, |ui| {
+            ui.multiply_opacity(h_op);
             egui::Frame::new()
                 .fill(palette.color32(idx::POP_BG))
                 .stroke(Stroke::new(1.0, palette.color32(idx::CONTROL_BORDER)))
@@ -1262,6 +1294,7 @@ fn draw_dual_uart_oscilloscope(
 
     // Drag to pan
     if response.dragged_by(egui::PointerButton::Primary) {
+        state.wave_pan_from = None;
         let span = (state.wave_t_max - state.wave_t_min).max(1e-7);
         let dt = -(f64::from(response.drag_delta().x) / f64::from(plot_rect.width().max(1.0))) * span;
         state.wave_t_min = (state.wave_t_min + dt).max(0.0);
@@ -1271,6 +1304,7 @@ fn draw_dual_uart_oscilloscope(
 
     // Double-click fits all; single click sets measurement anchor; right-click clears anchor
     if response.double_clicked() {
+        state.wave_pan_from = None;
         state.fit_wave_all();
     } else if response.clicked_by(egui::PointerButton::Primary)
         && let Some(pos) = response.interact_pointer_pos()
@@ -1287,6 +1321,7 @@ fn draw_dual_uart_oscilloscope(
     if response.hovered() {
         let scroll_y = ui.input(|i| i.smooth_scroll_delta.y);
         if scroll_y.abs() > 0.1 {
+            state.wave_pan_from = None;
             let factor = if scroll_y > 0.0 { 0.80 } else { 1.25 };
             let span = (state.wave_t_max - state.wave_t_min).max(1e-7);
             let new_span = (span * factor).clamp(1e-5, 60.0);
@@ -1357,9 +1392,28 @@ fn draw_dual_uart_oscilloscope(
         );
     }
 
+    // Smooth 220ms CubicEase EaseOut viewport pan when clicking a byte chip (0ms snap in LowPower)
+    let anim_on = animations_enabled(ui.ctx());
+    let (vis_t_min, vis_t_max) = if let Some((from_min, from_max, started_at)) = state.wave_pan_from {
+        let elapsed = started_at.elapsed().as_secs_f32();
+        if !anim_on || elapsed >= 0.22 {
+            state.wave_pan_from = None;
+            (state.wave_t_min, state.wave_t_max)
+        } else {
+            let e = f64::from(cubic_ease_out((elapsed / 0.22).clamp(0.0, 1.0)));
+            ui.ctx().request_repaint();
+            (
+                from_min + (state.wave_t_min - from_min) * e,
+                from_max + (state.wave_t_max - from_max) * e,
+            )
+        }
+    } else {
+        (state.wave_t_min, state.wave_t_max)
+    };
+
     // Time gridlines & readable X ticks
-    let t0 = state.wave_t_min;
-    let span = (state.wave_t_max - state.wave_t_min).max(1e-9);
+    let t0 = vis_t_min;
+    let span = (vis_t_max - vis_t_min).max(1e-9);
     let tick_count = ((plot_rect.width() / 110.0).floor() as usize).clamp(4, 10);
     for i in 0..=tick_count {
         let frac = i as f32 / tick_count as f32;
@@ -1413,21 +1467,48 @@ fn draw_dual_uart_oscilloscope(
 
     let plot_painter = ui.painter_at(plot_rect);
 
-    // Highlight clicked byte chip band (fades smoothly over 1.8s)
+    // Highlight clicked byte chip band (smooth bounded 1.6s pulse in Standard, static 1-shot in LowPower)
     if let Some((is_rx, s_t, e_t, clicked_at)) = state.wave_highlight_span {
         let elapsed = clicked_at.elapsed().as_secs_f32();
-        if elapsed < 2.2 {
-            let x0 = time_to_x(s_t, t0, span, plot_rect);
-            let x1 = time_to_x(e_t, t0, span, plot_rect);
-            let (yt, yb) = if is_rx { (rx_top - 14.0, rx_bot + 4.0) } else { (tx_top - 14.0, tx_bot + 4.0) };
-            let alpha = ((1.0 - elapsed / 2.2) * 90.0).clamp(18.0, 90.0) as u8;
-            let ac = palette.get(idx::ACCENT);
+        let x0 = time_to_x(s_t, t0, span, plot_rect);
+        let x1 = time_to_x(e_t, t0, span, plot_rect);
+        let (yt, yb) = if is_rx {
+            (rx_top - 14.0, rx_bot + 4.0)
+        } else {
+            (tx_top - 14.0, tx_bot + 4.0)
+        };
+        let ac = palette.get(idx::ACCENT);
+        if anim_on {
+            let (intensity, active) = eval_pulse_anim(elapsed, 1.6, true);
+            if active {
+                let alpha = (intensity * 96.0).clamp(12.0, 96.0) as u8;
+                let border_a = (intensity * 180.0).clamp(24.0, 180.0) as u8;
+                let hl_r = Rect::from_min_max(Pos2::new(x0, yt), Pos2::new(x1, yb));
+                plot_painter.rect_filled(
+                    hl_r,
+                    CornerRadius::same(4),
+                    Color32::from_rgba_unmultiplied(ac.r, ac.g, ac.b, alpha),
+                );
+                plot_painter.rect_stroke(
+                    hl_r,
+                    CornerRadius::same(4),
+                    Stroke::new(1.2, Color32::from_rgba_unmultiplied(ac.r, ac.g, ac.b, border_a)),
+                    egui::StrokeKind::Inside,
+                );
+                ui.ctx().request_repaint();
+            } else {
+                state.wave_highlight_span = None;
+            }
+        } else if elapsed < 1.2 {
             plot_painter.rect_filled(
                 Rect::from_min_max(Pos2::new(x0, yt), Pos2::new(x1, yb)),
                 CornerRadius::same(4),
-                Color32::from_rgba_unmultiplied(ac.r, ac.g, ac.b, alpha),
+                Color32::from_rgba_unmultiplied(ac.r, ac.g, ac.b, 64),
             );
-            ui.ctx().request_repaint();
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_secs_f32((1.2 - elapsed).max(0.02)));
+        } else {
+            state.wave_highlight_span = None;
         }
     }
 

@@ -6,6 +6,10 @@ use egui::{
     Pos2, Rect, RichText, ScrollArea, Sense, Shape, Stroke, Ui, vec2,
 };
 
+use crate::anim::{
+    animate_bool_cubic, animate_directional_switch, animate_entrance, animate_hover, lerp_color,
+    lerp_f32, scale_alpha,
+};
 use crate::icons::{IconId, paint_icon};
 use crate::palette::{
     ACCENT_SWATCHES, ARGBColor, PALETTE_CATEGORIES, Palette52, PalettePreset, QUICK_SWATCHES,
@@ -206,12 +210,21 @@ pub fn draw_palette_flyout(
     let flyout_w = 408.0_f32.min((screen.width() - 24.0).max(320.0));
     let anchor_x = (screen.right() - flyout_w - 104.0).max(12.0);
     let anchor_y = 46.0;
+    let (ent_op, ent_y) = animate_entrance(
+        ctx,
+        Id::NULL.with("palette_flyout_entrance"),
+        true,
+        -6.0,
+        0.14,
+        0.16,
+    );
 
     egui::Area::new(Id::NULL.with("palette_flyout_area"))
         .order(Order::Foreground)
         .fade_in(false)
-        .fixed_pos(Pos2::new(anchor_x, anchor_y))
+        .fixed_pos(Pos2::new(anchor_x, anchor_y + ent_y))
         .show(ctx, |ui| {
+            ui.multiply_opacity(ent_op);
             // Keep flyout typography locked at 13pt regardless of global UiFontSize!
             ui.style_mut().text_styles.insert(
                 egui::TextStyle::Body,
@@ -292,6 +305,15 @@ pub fn draw_palette_flyout(
                     ScrollArea::vertical()
                         .max_height((max_h - 122.0).max(200.0))
                         .show(ui, |ui| {
+                            let (_tab_dx, tab_op, _) = animate_directional_switch(
+                                ui.ctx(),
+                                Id::NULL.with("palette_tab_transition"),
+                                state.main_tab,
+                                18.0,
+                                0.18,
+                                0.16,
+                            );
+                            ui.multiply_opacity(tab_op);
                             if state.main_tab == 0 {
                                 draw_presets_tab(ui, palette, perf, state, &mut out);
                             } else {
@@ -404,17 +426,36 @@ fn draw_presets_tab(
             let is_cur = c == cur_accent;
             let (rect, resp) = ui.allocate_exact_size(vec2(step_w, 30.0), Sense::click());
             let center = rect.center();
-            if is_cur {
-                ui.painter()
-                    .circle_stroke(center, 12.5, Stroke::new(2.0, c.to_color32()));
-            } else if resp.hovered() {
+            let ring_t = animate_bool_cubic(
+                ui.ctx(),
+                Id::NULL.with(("palette_accent_ring", hex)),
+                is_cur,
+                0.18,
+                0.14,
+            );
+            let hov_t = animate_hover(
+                ui.ctx(),
+                Id::NULL.with(("palette_accent_hov", hex)),
+                !is_cur && resp.hovered(),
+            );
+            if ring_t > 0.01 {
                 ui.painter().circle_stroke(
                     center,
-                    12.0,
-                    Stroke::new(1.2, palette.color32(idx::CONTROL_BORDER)),
+                    lerp_f32(10.0, 12.5, ring_t),
+                    Stroke::new(lerp_f32(1.0, 2.0, ring_t), scale_alpha(c.to_color32(), ring_t)),
+                );
+            } else if hov_t > 0.01 {
+                ui.painter().circle_stroke(
+                    center,
+                    lerp_f32(10.5, 12.0, hov_t),
+                    Stroke::new(
+                        1.2,
+                        scale_alpha(palette.color32(idx::CONTROL_BORDER), hov_t),
+                    ),
                 );
             }
-            ui.painter().circle_filled(center, 9.0, c.to_color32());
+            ui.painter()
+                .circle_filled(center, lerp_f32(9.0, 9.4, hov_t.max(ring_t * 0.5)), c.to_color32());
             if resp.on_hover_text(format!("{name} ({hex})")).clicked() {
                 palette.apply_accent(c);
                 state.sync_from_palette(palette);
@@ -558,18 +599,30 @@ fn draw_preset_mini_card(
 ) -> bool {
     let h = 76.0;
     let (rect, resp) = ui.allocate_exact_size(vec2(width, h), Sense::click());
-    let border_col = if selected {
-        palette.color32(idx::ACCENT)
-    } else if resp.hovered() {
-        palette.color32(idx::CONTROL_BORDER)
-    } else {
-        palette.color32(idx::BORDER)
-    };
-    let card_bg = if selected {
-        palette.color32(idx::TINT_BG)
-    } else {
-        palette.color32(idx::SUB_CARD)
-    };
+    let sel_t = animate_bool_cubic(
+        ui.ctx(),
+        Id::NULL.with(("palette_preset_sel", preset.name)),
+        selected,
+        0.16,
+        0.14,
+    );
+    let hov_t = animate_hover(
+        ui.ctx(),
+        Id::NULL.with(("palette_preset_hov", preset.name)),
+        !selected && resp.hovered(),
+    );
+    let base_border = lerp_color(
+        palette.color32(idx::BORDER),
+        palette.color32(idx::CONTROL_BORDER),
+        hov_t,
+    );
+    let border_col = lerp_color(base_border, palette.color32(idx::ACCENT), sel_t);
+    let card_bg = lerp_color(
+        lerp_color(palette.color32(idx::SUB_CARD), palette.color32(idx::FILL), hov_t * 0.5),
+        palette.color32(idx::TINT_BG),
+        sel_t,
+    );
+    let border_w = lerp_f32(0.9, 1.6, sel_t);
 
     let p_bg = preset.colors[idx::MAIN_BG].to_color32();
     let p_bar = preset.colors[idx::BAR_BG].opaque().to_color32();
@@ -584,7 +637,7 @@ fn draw_preset_mini_card(
     painter.rect_stroke(
         rect,
         CornerRadius::same(11),
-        Stroke::new(if selected { 1.6 } else { 0.9 }, border_col),
+        Stroke::new(border_w, border_col),
         egui::StrokeKind::Inside,
     );
 

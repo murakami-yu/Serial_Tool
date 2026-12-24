@@ -920,3 +920,150 @@ fn m3_update_flyout_loopback_check_and_verified_download() {
         assert!(prog_hits.load(std::sync::atomic::Ordering::Relaxed) >= 1);
     });
 }
+
+// =========================================================================
+// v1.8.5 Interactive Animation Headless Integration & LowPower Tests
+// =========================================================================
+
+#[test]
+fn anim_headless_debug_sidebar_drawer_and_find_bar_settle_with_zero_idle_repaints() {
+    use crate::debug_view::{DebugViewState, draw_debug_view};
+    use serialtool_ui::{PerformanceMode, PerformanceProfile, set_animations_enabled};
+
+    let ctx = egui::Context::default();
+    let mut palette = Palette52::default();
+    let mut perf = PerformanceProfile::for_hardware(2, 8, 16 * 1024 * 1024 * 1024);
+    let templates = FrameTemplate::default_presets();
+    let mut dbg = DebugViewState::new(std::path::PathBuf::from("session_anim_test.log"));
+
+    let step = |ctx: &egui::Context,
+                time: f64,
+                pal: &mut Palette52,
+                pf: &PerformanceProfile,
+                st: &mut DebugViewState|
+     -> bool {
+        set_animations_enabled(ctx, pf.animations_enabled());
+        let mut raw = egui::RawInput::default();
+        raw.time = Some(time);
+        raw.screen_rect = Some(egui::Rect::from_min_size(
+            egui::Pos2::ZERO,
+            egui::vec2(1280.0, 820.0),
+        ));
+        let mut out = ctx.run_ui(raw, |ui| {
+            let _ = draw_debug_view(ui, pal, pf, st, &templates);
+        });
+        out.textures_delta.clear();
+        out.viewport_output
+            .values()
+            .any(|v| v.repaint_delay.is_zero())
+    };
+
+    // Mount & let egui's 3 initial layout/sizing passes stabilize
+    for i in 0..4 {
+        let _ = step(&ctx, 1.0 + i as f64 * 0.05, &mut palette, &perf, &mut dbg);
+    }
+    let rep_idle0 = step(&ctx, 1.5, &mut palette, &perf, &mut dbg);
+    assert!(!rep_idle0, "idle DebugView must have zero repaint wakeups");
+
+    // Standard mode: collapse sidebar + close right drawer + open Ctrl+F Find bar -> animates!
+    dbg.sidebar_collapsed = true;
+    dbg.show_right_drawer = false;
+    dbg.rx_model.find_open = true;
+    let rep_mid = step(&ctx, 1.55, &mut palette, &perf, &mut dbg);
+    assert!(rep_mid, "Standard mode transitions must request repaint while in flight");
+
+    // After >300ms + 2 layout-settle passes, all 3 transitions settle to exact targets with zero idle repaints
+    let _ = step(&ctx, 2.0, &mut palette, &perf, &mut dbg);
+    let _ = step(&ctx, 2.05, &mut palette, &perf, &mut dbg);
+    let rep_settled = step(&ctx, 2.10, &mut palette, &perf, &mut dbg);
+    assert!(
+        !rep_settled,
+        "after transitions finish, DebugView must settle to zero idle repaints"
+    );
+
+    // LowPower mode: toggling everything back snaps in 0ms; after egui's layout pass, zero idle repaints
+    perf.set_mode(PerformanceMode::LowPower);
+    dbg.sidebar_collapsed = false;
+    dbg.show_right_drawer = true;
+    dbg.rx_model.find_open = false;
+    let _ = step(&ctx, 2.15, &mut palette, &perf, &mut dbg);
+    let _ = step(&ctx, 2.20, &mut palette, &perf, &mut dbg);
+    let rep_lp = step(&ctx, 2.25, &mut palette, &perf, &mut dbg);
+    assert!(
+        !rep_lp,
+        "LowPower mode must snap instantly without animation repaint spin"
+    );
+}
+
+#[test]
+fn anim_headless_flyouts_and_template_pulse_respect_low_power_and_settle() {
+    use serialtool_ui::{
+        PaletteFlyoutState, PerformanceMode, PerformanceProfile, draw_palette_flyout,
+        set_animations_enabled,
+    };
+
+    let ctx = egui::Context::default();
+    let mut palette = Palette52::default();
+    let mut perf = PerformanceProfile::for_hardware(2, 8, 16 * 1024 * 1024 * 1024);
+    let mut pal_state = PaletteFlyoutState::default();
+    let mut templates = FrameTemplate::default_presets();
+    let mut tpl_state = TemplateStudioState::default();
+
+    let run_pal = |ctx: &egui::Context,
+                   time: f64,
+                   pal: &mut Palette52,
+                   pf: &mut PerformanceProfile,
+                   st: &mut PaletteFlyoutState|
+     -> bool {
+        set_animations_enabled(ctx, pf.animations_enabled());
+        let mut raw = egui::RawInput::default();
+        raw.time = Some(time);
+        raw.screen_rect = Some(egui::Rect::from_min_size(
+            egui::Pos2::ZERO,
+            egui::vec2(1280.0, 820.0),
+        ));
+        let mut out = ctx.run_ui(raw, |ui| {
+            let _ = draw_palette_flyout(ui.ctx(), pal, pf, st);
+        });
+        out.textures_delta.clear();
+        out.viewport_output
+            .values()
+            .any(|v| v.repaint_delay.is_zero())
+    };
+
+    // Standard mode: first open of PaletteFlyout plays 140ms/160ms entrance, then settles cleanly
+    let rep_open = run_pal(&ctx, 10.0, &mut palette, &mut perf, &mut pal_state);
+    assert!(rep_open, "PaletteFlyout open should animate in Standard mode");
+    let _ = run_pal(&ctx, 10.25, &mut palette, &mut perf, &mut pal_state);
+    let _ = run_pal(&ctx, 10.30, &mut palette, &mut perf, &mut pal_state);
+    let rep_done = run_pal(&ctx, 10.35, &mut palette, &mut perf, &mut pal_state);
+    assert!(!rep_done, "PaletteFlyout must settle to zero idle repaints");
+
+    // LowPower mode: TemplateStudio anatomy pulse settles with zero animation repaints
+    let tpl_ctx = egui::Context::default();
+    perf.set_mode(PerformanceMode::LowPower);
+    tpl_state.focus_pulse_seq = 1;
+    let mut rep_tpl = true;
+    for i in 0..8 {
+        let mut raw = egui::RawInput::default();
+        raw.time = Some(11.0 + i as f64 * 0.05);
+        raw.screen_rect = Some(egui::Rect::from_min_size(
+            egui::Pos2::ZERO,
+            egui::vec2(1280.0, 820.0),
+        ));
+        set_animations_enabled(&tpl_ctx, perf.animations_enabled());
+        let mut out_tpl = tpl_ctx.run_ui(raw, |ui| {
+            let _ = draw_template_studio_view(ui, &palette, &mut templates, &mut tpl_state);
+        });
+        out_tpl.textures_delta.clear();
+        rep_tpl = out_tpl
+            .viewport_output
+            .values()
+            .any(|v| v.repaint_delay.is_zero());
+    }
+    assert!(
+        !rep_tpl,
+        "TemplateStudioView in LowPower mode must not spin animation repaints (causes: {:?})",
+        tpl_ctx.repaint_causes()
+    );
+}

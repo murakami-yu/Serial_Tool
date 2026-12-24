@@ -8,6 +8,7 @@
 //!   `rounded_checkbox`, `styled_combo`, `circle_icon_btn`, `circle_send_btn`, `InlineBaudComboBox`, `QuickColorPopover`)
 //! - Intuitive v1.8.5 `ChartView` (stacked RX/TX UART 8N1 logic-analyzer oscilloscope + 12-col Field Plot + 2x PNG/CSV export).
 
+pub mod anim;
 pub mod fonts;
 pub mod icons;
 pub mod palette;
@@ -16,6 +17,14 @@ pub mod performance;
 pub mod title_bar;
 pub mod waveform;
 pub mod widgets;
+
+pub use anim::{
+    EaseKind, ScalarAnim, TOAST_ENTER_OPACITY_SEC, TOAST_ENTER_SLIDE_SEC, TOAST_EXIT_SEC,
+    TOAST_HOLD_SEC, TOAST_TOTAL_SEC, ToastAnimSample, animate_bool_cubic,
+    animate_directional_switch, animate_entrance, animate_hover, animate_pulse_seq,
+    animate_scalar, animate_segment_pill, animations_enabled, cubic_ease_out, eval_pulse_anim,
+    eval_toast_anim, lerp_color, lerp_f32, quad_ease_in, scale_alpha, set_animations_enabled,
+};
 
 pub use fonts::{
     LoadedFontsReport, TERMINAL_FONT_FAMILY, load_system_fonts, load_system_fonts_with_custom,

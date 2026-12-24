@@ -21,8 +21,10 @@ use serialtool_core::toolkit::{
     UartParityMode, UartTimingCalculator,
 };
 use serialtool_ui::{
-    ButtonKind, IconId, Palette52, borderless_icon_btn, icon_text_button, idx, ios_switch_xs,
-    paint_icon, pill_badge, rounded_checkbox, segmented_control, styled_combo,
+    ButtonKind, IconId, Palette52, animate_bool_cubic, animate_directional_switch, animate_hover,
+    animations_enabled, borderless_icon_btn, eval_toast_anim, icon_text_button, idx, ios_switch_xs,
+    lerp_color, paint_icon, pill_badge, rounded_checkbox, scale_alpha, segmented_control,
+    styled_combo,
 };
 
 const TOOL_NAV_ITEMS: &[(IconId, &str, &str)] = &[
@@ -240,16 +242,23 @@ pub fn draw_toolkit_view(
         .unwrap_or(0)
         .clamp(0, 6) as usize;
 
-    // Expire copy toast after 1.8s
-    if let Some((_, ts)) = state.copy_toast {
-        let elapsed = ts.elapsed();
-        if elapsed >= Duration::from_millis(1800) {
+    // Evaluate v1.8.5 Copy Toast curve (150ms fade/160ms slide-up -> 1.6s static hold -> 220ms fade/slide-down)
+    let toast_sample = if let Some((_, ts)) = state.copy_toast {
+        let sample = eval_toast_anim(ts.elapsed().as_secs_f32(), animations_enabled(ui.ctx()));
+        if !sample.visible {
             state.copy_toast = None;
+            None
         } else {
-            ui.ctx()
-                .request_repaint_after(Duration::from_millis(1800) - elapsed);
+            if sample.animating {
+                ui.ctx().request_repaint();
+            } else if let Some(wait_s) = sample.next_wake_sec {
+                ui.ctx().request_repaint_after(Duration::from_secs_f32(wait_s));
+            }
+            Some(sample)
         }
-    }
+    } else {
+        None
+    };
 
     // Left fixed-width 244px navigation card (`06_toolkit.png`)
     egui::Panel::left("toolkit_nav_rail")
@@ -303,20 +312,32 @@ pub fn draw_toolkit_view(
                         let card_w = ui.available_width();
                         let (rect, resp) =
                             ui.allocate_exact_size(vec2(card_w, 54.0), Sense::click());
-                        let fill = if active {
-                            palette.color32(idx::TINT_BG)
-                        } else if resp.hovered() {
-                            palette.color32(idx::HOVER)
-                        } else {
-                            Color32::TRANSPARENT
-                        };
-                        ui.painter()
-                            .rect_filled(rect, CornerRadius::same(11), fill);
-                        if active {
+                        let sel_t = animate_bool_cubic(
+                            ui.ctx(),
+                            Id::NULL.with(("tk_nav_sel", i)),
+                            active,
+                            0.16,
+                            0.14,
+                        );
+                        let hov_t = animate_hover(
+                            ui.ctx(),
+                            Id::NULL.with(("tk_nav_hov", i)),
+                            !active && resp.hovered(),
+                        );
+                        let fill = lerp_color(
+                            lerp_color(Color32::TRANSPARENT, palette.color32(idx::HOVER), hov_t),
+                            palette.color32(idx::TINT_BG),
+                            sel_t,
+                        );
+                        if fill != Color32::TRANSPARENT {
+                            ui.painter()
+                                .rect_filled(rect, CornerRadius::same(11), fill);
+                        }
+                        if sel_t > 0.01 {
                             ui.painter().rect_stroke(
                                 rect,
                                 CornerRadius::same(11),
-                                Stroke::new(1.5, palette.color32(idx::ACCENT)),
+                                Stroke::new(1.5, scale_alpha(palette.color32(idx::ACCENT), sel_t)),
                                 egui::StrokeKind::Inside,
                             );
                         }
@@ -326,27 +347,27 @@ pub fn draw_toolkit_view(
                             Pos2::new(rect.left() + 9.0, rect.center().y - 16.0),
                             vec2(32.0, 32.0),
                         );
-                        let ico_bg = if active {
-                            palette.color32(idx::PANEL)
-                        } else {
-                            palette.color32(idx::FILL)
-                        };
-                        let ico_fg = if active {
-                            palette.color32(idx::ACCENT)
-                        } else {
-                            palette.color32(idx::MUTED)
-                        };
+                        let ico_bg = lerp_color(
+                            palette.color32(idx::FILL),
+                            palette.color32(idx::PANEL),
+                            sel_t,
+                        );
+                        let ico_fg = lerp_color(
+                            palette.color32(idx::MUTED),
+                            palette.color32(idx::ACCENT),
+                            sel_t,
+                        );
                         ui.painter()
                             .rect_filled(ico_box, CornerRadius::same(9), ico_bg);
                         paint_icon(ui, ico_box.center(), 16.0, ico, ico_fg);
 
                         // Title + clipped muted 1-line subtitle (never touches right border!)
                         let text_x = ico_box.right() + 10.0;
-                        let title_col = if active {
-                            palette.color32(idx::TINT_TEXT)
-                        } else {
-                            palette.color32(idx::TEXT)
-                        };
+                        let title_col = lerp_color(
+                            palette.color32(idx::TEXT),
+                            palette.color32(idx::TINT_TEXT),
+                            sel_t,
+                        );
                         let clip_r = Rect::from_min_max(
                             Pos2::new(text_x, rect.top()),
                             Pos2::new((rect.right() - 8.0).max(text_x + 10.0), rect.bottom()),
@@ -376,7 +397,7 @@ pub fn draw_toolkit_view(
                 });
         });
 
-    // Right active tool workspace
+    // Right active tool workspace with smooth directional switch transition
     egui::CentralPanel::default()
         .frame(
             egui::Frame::new().fill(bg).inner_margin(Margin {
@@ -387,33 +408,55 @@ pub fn draw_toolkit_view(
             }),
         )
         .show(ui, |ui| {
-            ScrollArea::vertical()
-                .id_salt(("toolkit_body", selected_tool))
-                .auto_shrink([false, false])
-                .show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    match selected_tool {
-                        0 => draw_tool_encoding(ui, palette, state, &mut out),
-                        1 => draw_tool_checksum(ui, palette, state, &mut out),
-                        2 => draw_tool_bit_register(ui, palette, state, &mut out),
-                        3 => draw_tool_float_endian(ui, palette, state, &mut out),
-                        4 => draw_tool_time_ascii(ui, palette, state, &mut out),
-                        5 => draw_tool_modbus_uart(ui, palette, state, &mut out),
-                        _ => draw_tool_hardware_net(ui, palette, state, &mut out),
-                    }
-                    ui.add_space(10.0);
-                });
+            let (pane_dx, pane_op, pane_anim) = animate_directional_switch(
+                ui.ctx(),
+                Id::NULL.with("toolkit_active_pane_transition"),
+                selected_tool,
+                26.0,
+                0.20,
+                0.17,
+            );
+            let avail_r = ui.available_rect_before_wrap();
+            let draw_tool_scroll = |ui: &mut Ui, state: &mut ToolkitViewState, out: &mut ToolkitViewOutput| {
+                ScrollArea::vertical()
+                    .id_salt(("toolkit_body", selected_tool))
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        match selected_tool {
+                            0 => draw_tool_encoding(ui, palette, state, out),
+                            1 => draw_tool_checksum(ui, palette, state, out),
+                            2 => draw_tool_bit_register(ui, palette, state, out),
+                            3 => draw_tool_float_endian(ui, palette, state, out),
+                            4 => draw_tool_time_ascii(ui, palette, state, out),
+                            5 => draw_tool_modbus_uart(ui, palette, state, out),
+                            _ => draw_tool_hardware_net(ui, palette, state, out),
+                        }
+                        ui.add_space(10.0);
+                    });
+            };
+            if pane_anim {
+                ui.scope_builder(
+                    egui::UiBuilder::new().max_rect(avail_r.translate(vec2(pane_dx, 0.0))),
+                    |ui| {
+                        ui.set_clip_rect(avail_r);
+                        ui.multiply_opacity(pane_op);
+                        draw_tool_scroll(ui, state, &mut out);
+                    },
+                );
+            } else {
+                draw_tool_scroll(ui, state, &mut out);
+            }
         });
 
-    // Floating bottom-right ephemeral copy Toast matching `ToolsViewPanel.xaml`!
-    if let Some((ref toast, _)) = state.copy_toast {
-        let screen = ui.ctx().content_rect();
+    // Floating bottom-right ephemeral copy Toast matching `ToolsViewPanel.xaml` (slide-up + fade-in, hold, slide-down + fade-out)
+    if let (Some((toast, _)), Some(sample)) = (state.copy_toast.as_ref(), toast_sample) {
         egui::Area::new(Id::NULL.with("toolkit_copy_toast"))
             .order(Order::Foreground)
             .fade_in(false)
-            .anchor(Align2::RIGHT_BOTTOM, vec2(-22.0, -22.0))
+            .anchor(Align2::RIGHT_BOTTOM, vec2(-22.0, -22.0 + sample.y_offset))
             .show(ui.ctx(), |ui| {
-                let _ = screen;
+                ui.multiply_opacity(sample.opacity);
                 egui::Frame::new()
                     .fill(palette.color32(idx::POP_BG))
                     .stroke(Stroke::new(1.0, palette.color32(idx::BORDER)))

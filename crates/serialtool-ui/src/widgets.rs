@@ -13,6 +13,10 @@ use egui::{
     Response, RichText, Sense, Shape, Stroke, Ui, Vec2, vec2,
 };
 
+use crate::anim::{
+    animate_bool_cubic, animate_entrance, animate_hover, animate_segment_pill, lerp_color,
+    lerp_f32, scale_alpha,
+};
 use crate::icons::{IconId, paint_app_logo, paint_icon, paint_icon_stroke};
 use crate::palette::{
     ARGBColor, Palette52, QUICK_SWATCHES, ensure_chromatic_for_hue_pick, hsv_to_argb, idx,
@@ -115,6 +119,7 @@ pub fn segmented_control_icons(
         item_widths.iter().sum::<f32>() + spacing_x * (items.len().saturating_sub(1) as f32);
 
     ui.push_id(id_salt, |ui| {
+        let seg_id = ui.scope_id().with("seg_pill");
         egui::Frame::new()
             .fill(trough_fill)
             .stroke(sep_stroke)
@@ -126,49 +131,95 @@ pub fn segmented_control_icons(
                     egui::Layout::left_to_right(egui::Align::Center),
                     |ui| {
                         ui.spacing_mut().item_spacing.x = spacing_x;
-                        for (i, &(ico, label)) in items.iter().enumerate() {
-                            let is_sel = *selected == i;
+                        let trough_rect = ui.max_rect();
+
+                        // Pass 1: allocate all segment slots and detect clicks so the pill animates
+                        // immediately on the click frame (exact v1.8.5 SegmentedControl.cs feel).
+                        let mut slots: Vec<(Rect, Response)> = Vec::with_capacity(items.len());
+                        for (i, _) in items.iter().enumerate() {
                             let w = item_widths[i];
                             let (rect, resp) =
                                 ui.allocate_exact_size(vec2(w, btn_h), Sense::click());
-                            if is_sel {
-                                // Crisp 1.5px soft drop shadow under elevated active thumb
-                                let shadow_r = rect.translate(vec2(0.0, 1.0));
-                                ui.painter().rect_filled(
-                                    shadow_r,
+                            if resp.clicked() && *selected != i {
+                                *selected = i;
+                                changed = true;
+                            }
+                            slots.push((rect, resp));
+                        }
+
+                        // Pass 2: smooth hover fills under non-selected items
+                        let clip_painter = ui.painter().with_clip_rect(trough_rect);
+                        for (i, (rect, resp)) in slots.iter().enumerate() {
+                            let is_sel = *selected == i;
+                            let hov_t = animate_hover(
+                                ui.ctx(),
+                                seg_id.with(("seg_hov", i)),
+                                !is_sel && resp.hovered(),
+                            );
+                            if hov_t > 0.01 {
+                                clip_painter.rect_filled(
+                                    *rect,
                                     CornerRadius::same(inner_radius as u8),
-                                    Color32::from_black_alpha(if palette.is_dark_theme() {
-                                        56
-                                    } else {
-                                        24
-                                    }),
-                                );
-                                ui.painter().rect_filled(
-                                    rect,
-                                    CornerRadius::same(inner_radius as u8),
-                                    active_fill,
-                                );
-                                ui.painter().rect_stroke(
-                                    rect,
-                                    CornerRadius::same(inner_radius as u8),
-                                    Stroke::new(0.85, palette.color32(idx::CONTROL_BORDER)),
-                                    egui::StrokeKind::Inside,
-                                );
-                            } else if resp.hovered() {
-                                ui.painter().rect_filled(
-                                    rect,
-                                    CornerRadius::same(inner_radius as u8),
-                                    hover_col,
+                                    scale_alpha(hover_col, hov_t),
                                 );
                             }
+                        }
 
-                            let fg = if is_sel {
-                                text_col
-                            } else if resp.hovered() {
-                                text_col
-                            } else {
-                                muted_col
-                            };
+                        // Pass 3: v1.8.5 220ms CubicEase EaseOut sliding elevated active pill
+                        // clipped strictly inside trough bounds (`ClipToBounds`).
+                        if let Some((sel_rect, _)) = slots.get(*selected) {
+                            let rel_x = (sel_rect.left() - trough_rect.left()).max(0.0);
+                            let (anim_x, anim_w) = animate_segment_pill(
+                                ui.ctx(),
+                                seg_id,
+                                *selected,
+                                rel_x,
+                                sel_rect.width(),
+                            );
+                            let pill_left =
+                                (trough_rect.left() + anim_x).clamp(trough_rect.left(), trough_rect.right());
+                            let pill_right =
+                                (pill_left + anim_w).clamp(pill_left, trough_rect.right());
+                            let pill_rect = Rect::from_min_max(
+                                Pos2::new(pill_left, sel_rect.top()),
+                                Pos2::new(pill_right, sel_rect.bottom()),
+                            );
+                            let shadow_r = pill_rect.translate(vec2(0.0, 1.0));
+                            clip_painter.rect_filled(
+                                shadow_r,
+                                CornerRadius::same(inner_radius as u8),
+                                Color32::from_black_alpha(if palette.is_dark_theme() {
+                                    56
+                                } else {
+                                    24
+                                }),
+                            );
+                            clip_painter.rect_filled(
+                                pill_rect,
+                                CornerRadius::same(inner_radius as u8),
+                                active_fill,
+                            );
+                            clip_painter.rect_stroke(
+                                pill_rect,
+                                CornerRadius::same(inner_radius as u8),
+                                Stroke::new(0.85, palette.color32(idx::CONTROL_BORDER)),
+                                egui::StrokeKind::Inside,
+                            );
+                        }
+
+                        // Pass 4: crisp icons & labels painted on top of the sliding pill
+                        for (i, (&(ico, label), (rect, resp))) in
+                            items.iter().zip(slots.iter()).enumerate()
+                        {
+                            let is_sel = *selected == i;
+                            let fg_t = animate_bool_cubic(
+                                ui.ctx(),
+                                seg_id.with(("seg_fg", i)),
+                                is_sel || resp.hovered(),
+                                0.14,
+                                0.14,
+                            );
+                            let fg = lerp_color(muted_col, text_col, fg_t);
 
                             if let Some(icon_id) = ico {
                                 let text_w = ui.fonts_mut(|f| {
@@ -178,8 +229,15 @@ pub fn segmented_control_icons(
                                 });
                                 let content_w = icon_sz + icon_gap + text_w;
                                 let start_x = rect.center().x - content_w * 0.5;
-                                let icon_tint = if is_sel && accent_active_icon {
-                                    accent_col
+                                let icon_tint = if accent_active_icon {
+                                    let sel_t = animate_bool_cubic(
+                                        ui.ctx(),
+                                        seg_id.with(("seg_acc", i)),
+                                        is_sel,
+                                        0.16,
+                                        0.14,
+                                    );
+                                    lerp_color(fg, accent_col, sel_t)
                                 } else {
                                     fg
                                 };
@@ -205,11 +263,6 @@ pub fn segmented_control_icons(
                                     font_id.clone(),
                                     fg,
                                 );
-                            }
-
-                            if resp.clicked() && *selected != i {
-                                *selected = i;
-                                changed = true;
                             }
                         }
                     },
@@ -237,24 +290,57 @@ fn ios_switch_sized(ui: &mut Ui, palette: &Palette52, on: &mut bool, desired: Ve
         resp.mark_changed();
     }
     if ui.is_rect_visible(rect) {
-        let how_on = ui.ctx().animate_bool_responsive(resp.id, *on);
-        let bg = if *on {
-            palette.color32(idx::SW_ON)
+        // Exact v1.8.5 ToggleSwitchBehavior timings (CubicEase EaseOut, zero first-frame bounce):
+        // Std (36x20): slide 180ms on / 160ms off, track 160ms on / 150ms off
+        // Xs  (30x17): slide 160ms on / 150ms off, track 150ms on / 140ms off
+        let is_compact = desired.x <= 32.0;
+        let (slide_on, slide_off, track_on, track_off) = if is_compact {
+            (0.16, 0.15, 0.15, 0.14)
         } else {
-            palette.color32(idx::SW_OFF)
+            (0.18, 0.16, 0.16, 0.15)
         };
+        let slide_t = animate_bool_cubic(ui.ctx(), resp.id.with("sw_slide"), *on, slide_on, slide_off);
+        let track_t = animate_bool_cubic(ui.ctx(), resp.id.with("sw_track"), *on, track_on, track_off);
+        let press_t = animate_bool_cubic(
+            ui.ctx(),
+            resp.id.with("sw_press"),
+            resp.is_pointer_button_down_on(),
+            0.09,
+            0.12,
+        );
+
+        let bg = lerp_color(
+            palette.color32(idx::SW_OFF),
+            palette.color32(idx::SW_ON),
+            track_t,
+        );
         let radius = rect.height() * 0.5;
         ui.painter()
             .rect_filled(rect, CornerRadius::same(radius as u8), bg);
+
         let thumb_r = (radius - 2.0).max(5.0);
-        let thumb_x = egui::lerp((rect.left() + radius)..=(rect.right() - radius), how_on);
-        let tc = Pos2::new(thumb_x, rect.center().y);
-        ui.painter().circle_filled(
-            Pos2::new(tc.x, tc.y + 0.8),
-            thumb_r,
-            Color32::from_black_alpha(28),
+        let thumb_d = thumb_r * 2.0;
+        let extra_w = lerp_f32(0.0, if is_compact { 2.0 } else { 2.6 }, press_t);
+        let left_bound = rect.left() + 2.0;
+        let right_bound = rect.right() - 2.0 - (thumb_d + extra_w);
+        let thumb_x = lerp_f32(left_bound, right_bound.max(left_bound), slide_t);
+        let thumb_rect = Rect::from_min_size(
+            Pos2::new(thumb_x, rect.center().y - thumb_r),
+            vec2(thumb_d + extra_w, thumb_d),
         );
-        ui.painter().circle_filled(tc, thumb_r, Color32::WHITE);
+        let thumb_cr = CornerRadius::same(thumb_r.round() as u8);
+        ui.painter().rect_filled(
+            thumb_rect.translate(vec2(0.0, 0.85)),
+            thumb_cr,
+            Color32::from_black_alpha(30),
+        );
+        ui.painter().rect_filled(thumb_rect, thumb_cr, Color32::WHITE);
+        ui.painter().rect_stroke(
+            thumb_rect,
+            thumb_cr,
+            Stroke::new(0.6, Color32::from_black_alpha(22)),
+            egui::StrokeKind::Inside,
+        );
     }
     resp
 }
@@ -268,27 +354,30 @@ pub fn rounded_checkbox(ui: &mut Ui, palette: &Palette52, checked: &mut bool) ->
     }
     if ui.is_rect_visible(rect) {
         let r = CornerRadius::same(5);
-        if *checked {
-            ui.painter()
-                .rect_filled(rect, r, palette.color32(idx::ACCENT));
-            paint_icon_stroke(
-                ui,
-                rect.center(),
-                12.5,
-                IconId::Check,
-                palette.color32(idx::ACCENT_FG),
-                2.2,
-            );
-        } else {
-            ui.painter()
-                .rect_filled(rect, r, palette.color32(idx::INPUT_BG));
-            let border = if resp.hovered() {
-                palette.color32(idx::ACCENT)
-            } else {
-                palette.color32(idx::CONTROL_BORDER)
-            };
+        let check_t = animate_bool_cubic(ui.ctx(), resp.id.with("cb_chk"), *checked, 0.14, 0.12);
+        let hov_t = animate_hover(ui.ctx(), resp.id.with("cb_hov"), resp.hovered());
+
+        let unchecked_bg = lerp_color(
+            palette.color32(idx::INPUT_BG),
+            palette.color32(idx::TINT_BG),
+            hov_t,
+        );
+        let fill = lerp_color(unchecked_bg, palette.color32(idx::ACCENT), check_t);
+        let unchecked_border = lerp_color(
+            palette.color32(idx::CONTROL_BORDER),
+            palette.color32(idx::ACCENT),
+            hov_t,
+        );
+        let border = lerp_color(unchecked_border, palette.color32(idx::ACCENT), check_t);
+
+        ui.painter().rect_filled(rect, r, fill);
+        if check_t < 0.99 {
             ui.painter()
                 .rect_stroke(rect, r, Stroke::new(1.1, border), egui::StrokeKind::Inside);
+        }
+        if check_t > 0.05 {
+            let fg = scale_alpha(palette.color32(idx::ACCENT_FG), check_t);
+            paint_icon_stroke(ui, rect.center(), 12.5, IconId::Check, fg, 2.2);
         }
     }
     resp
@@ -392,21 +481,31 @@ pub fn icon_text_button(
         ),
     };
 
-    let mut bg = if resp.hovered() && enabled {
-        hover_bg
-    } else {
-        base_bg
+    let hov_t = animate_hover(ui.ctx(), resp.id.with("btn_hov"), resp.hovered() && enabled);
+    let press_t = animate_bool_cubic(
+        ui.ctx(),
+        resp.id.with("btn_prs"),
+        resp.is_pointer_button_down_on() && enabled,
+        0.07,
+        0.10,
+    );
+
+    let mut bg = match kind {
+        ButtonKind::Primary | ButtonKind::Danger => {
+            scale_alpha(base_bg, lerp_f32(1.0, 0.90, hov_t))
+        }
+        _ => lerp_color(base_bg, hover_bg, hov_t),
     };
-    let mut fg = if kind == ButtonKind::Ghost && resp.hovered() && enabled {
-        palette.color32(idx::TEXT)
+    let mut fg = if kind == ButtonKind::Ghost {
+        lerp_color(base_fg, palette.color32(idx::TEXT), hov_t)
     } else {
         base_fg
     };
     if !enabled {
         bg = Color32::from_rgba_unmultiplied(bg.r(), bg.g(), bg.b(), (u16::from(bg.a()) * 45 / 100) as u8);
         fg = Color32::from_rgba_unmultiplied(fg.r(), fg.g(), fg.b(), (u16::from(fg.a()) * 55 / 100) as u8);
-    } else if resp.is_pointer_button_down_on() {
-        bg = Color32::from_rgba_unmultiplied(bg.r(), bg.g(), bg.b(), (u16::from(bg.a()) * 84 / 100) as u8);
+    } else if press_t > 0.01 {
+        bg = scale_alpha(bg, lerp_f32(1.0, 0.84, press_t));
     }
 
     if bg != Color32::TRANSPARENT {
@@ -471,28 +570,24 @@ pub fn borderless_icon_btn(
 ) -> Response {
     let (rect, resp) = ui.allocate_exact_size(vec2(btn_size, btn_size), Sense::click());
     let enabled = ui.is_enabled();
+    let hov_t = animate_hover(ui.ctx(), resp.id.with("bico_hov"), resp.hovered() && enabled);
+    let act_t = animate_bool_cubic(ui.ctx(), resp.id.with("bico_act"), active && enabled, 0.14, 0.12);
     let bg = if !enabled {
         Color32::TRANSPARENT
-    } else if danger_hover && resp.hovered() {
-        palette.color32(idx::ERR)
-    } else if active {
-        palette.color32(idx::TINT_BG)
-    } else if resp.hovered() {
-        palette.color32(idx::FILL)
+    } else if danger_hover {
+        lerp_color(Color32::TRANSPARENT, palette.color32(idx::ERR), hov_t)
     } else {
-        Color32::TRANSPARENT
+        let base_hov = lerp_color(Color32::TRANSPARENT, palette.color32(idx::FILL), hov_t);
+        lerp_color(base_hov, palette.color32(idx::TINT_BG), act_t)
     };
     let fg = if !enabled {
         let m = palette.color32(idx::MUTED);
         Color32::from_rgba_unmultiplied(m.r(), m.g(), m.b(), 110)
-    } else if danger_hover && resp.hovered() {
-        Color32::WHITE
-    } else if active {
-        palette.color32(idx::TINT_TEXT)
-    } else if resp.hovered() {
-        palette.color32(idx::TEXT)
+    } else if danger_hover {
+        lerp_color(palette.color32(idx::MUTED), Color32::WHITE, hov_t)
     } else {
-        palette.color32(idx::MUTED)
+        let base_fg = lerp_color(palette.color32(idx::MUTED), palette.color32(idx::TEXT), hov_t);
+        lerp_color(base_fg, palette.color32(idx::TINT_TEXT), act_t)
     };
     if bg != Color32::TRANSPARENT {
         ui.painter()
@@ -517,25 +612,23 @@ pub fn circle_icon_btn(
     active: bool,
 ) -> Response {
     let (rect, resp) = ui.allocate_exact_size(vec2(diameter, diameter), Sense::click());
-    let bg = if active {
-        palette.color32(idx::TINT_BG)
-    } else if resp.hovered() {
-        palette.color32(idx::FILL)
-    } else {
-        palette.color32(idx::SUB_CARD)
-    };
-    let border = if active {
-        palette.color32(idx::ACCENT)
-    } else {
-        palette.color32(idx::CONTROL_BORDER)
-    };
-    let fg = if active {
-        palette.color32(idx::TINT_TEXT)
-    } else if resp.hovered() {
-        palette.color32(idx::TEXT)
-    } else {
-        palette.color32(idx::MUTED)
-    };
+    let hov_t = animate_hover(ui.ctx(), resp.id.with("cico_hov"), resp.hovered());
+    let act_t = animate_bool_cubic(ui.ctx(), resp.id.with("cico_act"), active, 0.14, 0.12);
+    let bg = lerp_color(
+        lerp_color(palette.color32(idx::SUB_CARD), palette.color32(idx::FILL), hov_t),
+        palette.color32(idx::TINT_BG),
+        act_t,
+    );
+    let border = lerp_color(
+        palette.color32(idx::CONTROL_BORDER),
+        palette.color32(idx::ACCENT),
+        act_t,
+    );
+    let fg = lerp_color(
+        lerp_color(palette.color32(idx::MUTED), palette.color32(idx::TEXT), hov_t),
+        palette.color32(idx::TINT_TEXT),
+        act_t,
+    );
     let r = diameter * 0.5;
     ui.painter().circle_filled(rect.center(), r, bg);
     ui.painter()
@@ -558,13 +651,19 @@ pub fn circle_send_btn(
 ) -> Response {
     let sense = if enabled { Sense::click() } else { Sense::hover() };
     let (rect, resp) = ui.allocate_exact_size(vec2(diameter, diameter), sense);
+    let hov_t = animate_hover(ui.ctx(), resp.id.with("csnd_hov"), resp.hovered() && enabled);
+    let press_t = animate_bool_cubic(
+        ui.ctx(),
+        resp.id.with("csnd_prs"),
+        resp.is_pointer_button_down_on() && enabled,
+        0.07,
+        0.10,
+    );
     let bg = if !enabled {
         palette.color32(idx::FILL)
-    } else if resp.is_pointer_button_down_on() {
-        let a = palette.color32(idx::ACCENT);
-        Color32::from_rgba_unmultiplied(a.r(), a.g(), a.b(), 215)
     } else {
-        palette.color32(idx::ACCENT)
+        let a = scale_alpha(palette.color32(idx::ACCENT), lerp_f32(1.0, 0.90, hov_t));
+        scale_alpha(a, lerp_f32(1.0, 0.84, press_t))
     };
     let fg = if enabled {
         palette.color32(idx::ACCENT_FG)
@@ -611,17 +710,19 @@ pub fn styled_combo(
 
     let desired = vec2(width.max(48.0), height.max(24.0));
     let (rect, resp) = ui.allocate_exact_size(desired, Sense::click());
-    let border_col = if is_open || resp.hovered() {
-        palette.color32(idx::ACCENT)
-    } else {
-        palette.color32(idx::CONTROL_BORDER)
-    };
+    let border_t = animate_hover(ui.ctx(), id.with("cmb_bd"), is_open || resp.hovered());
+    let open_t = animate_bool_cubic(ui.ctx(), id.with("cmb_op"), is_open, 0.15, 0.15);
+    let border_col = lerp_color(
+        palette.color32(idx::CONTROL_BORDER),
+        palette.color32(idx::ACCENT),
+        border_t,
+    );
     ui.painter()
         .rect_filled(rect, CornerRadius::same(8), palette.color32(idx::INPUT_BG));
     ui.painter().rect_stroke(
         rect,
         CornerRadius::same(8),
-        Stroke::new(if is_open { 1.35 } else { 1.0 }, border_col),
+        Stroke::new(lerp_f32(1.0, 1.35, open_t), border_col),
         egui::StrokeKind::Inside,
     );
 
@@ -679,12 +780,14 @@ pub fn styled_combo(
     }
 
     if is_open {
-        let popup_pos = Pos2::new(rect.left(), rect.bottom() + 4.0);
+        let (pop_op, pop_y) = animate_entrance(ui.ctx(), popup_id.with("ent"), true, -4.0, 0.13, 0.15);
+        let popup_pos = Pos2::new(rect.left(), rect.bottom() + 4.0 + pop_y);
         let area_resp = egui::Area::new(popup_id)
             .order(Order::Foreground)
             .fade_in(false)
             .fixed_pos(popup_pos)
             .show(ui.ctx(), |ui| {
+                ui.multiply_opacity(pop_op);
                 egui::Frame::new()
                     .fill(palette.color32(idx::POP_BG))
                     .stroke(Stroke::new(1.0, palette.color32(idx::BORDER)))
@@ -915,17 +1018,19 @@ pub fn inline_baud_combo(
     let desired = vec2(width.max(92.0), 29.0);
     let (rect, resp) = ui.allocate_exact_size(desired, Sense::click());
 
-    let border_col = if state.is_open || resp.hovered() {
-        palette.color32(idx::ACCENT)
-    } else {
-        palette.color32(idx::CONTROL_BORDER)
-    };
+    let border_t = animate_hover(ui.ctx(), popup_id.with("bd"), state.is_open || resp.hovered());
+    let open_t = animate_bool_cubic(ui.ctx(), popup_id.with("op"), state.is_open, 0.15, 0.15);
+    let border_col = lerp_color(
+        palette.color32(idx::CONTROL_BORDER),
+        palette.color32(idx::ACCENT),
+        border_t,
+    );
     ui.painter()
         .rect_filled(rect, CornerRadius::same(8), palette.color32(idx::INPUT_BG));
     ui.painter().rect_stroke(
         rect,
         CornerRadius::same(8),
-        Stroke::new(if state.is_open { 1.4 } else { 1.0 }, border_col),
+        Stroke::new(lerp_f32(1.0, 1.4, open_t), border_col),
         egui::StrokeKind::Inside,
     );
     ui.painter().text(
@@ -961,12 +1066,14 @@ pub fn inline_baud_combo(
     }
 
     if state.is_open {
-        let popup_pos = Pos2::new(rect.left(), rect.bottom() + 4.0);
+        let (pop_op, pop_y) = animate_entrance(ui.ctx(), popup_id.with("ent"), true, -5.0, 0.14, 0.15);
+        let popup_pos = Pos2::new(rect.left(), rect.bottom() + 4.0 + pop_y);
         let area_resp = egui::Area::new(popup_id)
             .order(Order::Foreground)
             .fade_in(false)
             .fixed_pos(popup_pos)
             .show(ui.ctx(), |ui| {
+                ui.multiply_opacity(pop_op);
                 egui::Frame::new()
                     .fill(palette.color32(idx::POP_BG))
                     .stroke(Stroke::new(1.0, palette.color32(idx::BORDER)))
@@ -1116,11 +1223,14 @@ pub fn draw_quick_color_popover(
     let x = state.anchor_pos.x.clamp(10.0, (screen.right() - pop_w - 10.0).max(10.0));
     let y = state.anchor_pos.y.clamp(48.0, (screen.bottom() - pop_h - 10.0).max(48.0));
 
-    let area = egui::Area::new(Id::NULL.with(id_salt))
+    let area_id = Id::NULL.with(id_salt);
+    let (pop_op, pop_y) = animate_entrance(ctx, area_id.with("ent"), true, -5.0, 0.14, 0.15);
+    let area = egui::Area::new(area_id)
         .order(Order::Foreground)
         .fade_in(false)
-        .fixed_pos(Pos2::new(x, y))
+        .fixed_pos(Pos2::new(x, y + pop_y))
         .show(ctx, |ui| {
+            ui.multiply_opacity(pop_op);
             egui::Frame::new()
                 .fill(palette.color32(idx::POP_BG))
                 .stroke(Stroke::new(1.0, palette.color32(idx::CONTROL_BORDER)))

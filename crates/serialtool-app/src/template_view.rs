@@ -23,8 +23,9 @@ use serialtool_core::framing::{
     FrameField, FrameTemplate, FrameTestResult, FrameTester, PayloadSubField,
 };
 use serialtool_ui::{
-    ButtonKind, IconId, Palette52, borderless_icon_btn, icon_text_button, idx, ios_switch,
-    ios_switch_xs, paint_icon, paint_icon_stroke, pill_badge, rounded_checkbox, segmented_control,
+    ButtonKind, IconId, Palette52, animate_bool_cubic, animate_hover, animate_pulse_seq,
+    borderless_icon_btn, icon_text_button, idx, ios_switch, ios_switch_xs, lerp_color, lerp_f32,
+    paint_icon, paint_icon_stroke, pill_badge, rounded_checkbox, scale_alpha, segmented_control,
     styled_combo,
 };
 
@@ -78,6 +79,7 @@ pub struct TemplateStudioState {
     pub status_hint: Option<String>,
     pub focused_target: AnatomyTarget,
     pub scroll_to_target: Option<AnatomyTarget>,
+    pub focus_pulse_seq: u64,
 }
 
 impl Default for TemplateStudioState {
@@ -89,6 +91,7 @@ impl Default for TemplateStudioState {
             status_hint: None,
             focused_target: AnatomyTarget::None,
             scroll_to_target: None,
+            focus_pulse_seq: 0,
         }
     }
 }
@@ -237,6 +240,12 @@ pub fn draw_template_studio_view(
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     let tpl = &mut templates[state.selected_idx];
+                    let pulse_intensity = animate_pulse_seq(
+                        ui.ctx(),
+                        egui::Id::NULL.with("tpl_anatomy_jump_pulse"),
+                        state.focus_pulse_seq,
+                        0.68,
+                    );
 
                     draw_anatomy_card(ui, palette, tpl, state);
                     ui.add_space(10.0);
@@ -244,6 +253,9 @@ pub fn draw_template_studio_view(
                     let bnd_resp = draw_boundary_card(ui, palette, tpl, state);
                     if bnd_resp.0 {
                         out.templates_changed = true;
+                    }
+                    if state.focused_target == AnatomyTarget::Boundary && pulse_intensity > 0.01 {
+                        paint_card_pulse_glow(ui, palette, bnd_resp.1, pulse_intensity);
                     }
                     if state.scroll_to_target == Some(AnatomyTarget::Boundary) {
                         ui.scroll_to_rect(bnd_resp.1, Some(Align::TOP));
@@ -255,6 +267,11 @@ pub fn draw_template_studio_view(
                     if chain_resp.0 {
                         out.templates_changed = true;
                     }
+                    if matches!(state.focused_target, AnatomyTarget::Field(_))
+                        && pulse_intensity > 0.01
+                    {
+                        paint_card_pulse_glow(ui, palette, chain_resp.1, pulse_intensity);
+                    }
                     if matches!(state.scroll_to_target, Some(AnatomyTarget::Field(_))) {
                         ui.scroll_to_rect(chain_resp.1, Some(Align::TOP));
                         state.scroll_to_target = None;
@@ -264,6 +281,9 @@ pub fn draw_template_studio_view(
                     let ck_resp = draw_checksum_card(ui, palette, tpl, state);
                     if ck_resp.0 {
                         out.templates_changed = true;
+                    }
+                    if state.focused_target == AnatomyTarget::Checksum && pulse_intensity > 0.01 {
+                        paint_card_pulse_glow(ui, palette, ck_resp.1, pulse_intensity);
                     }
                     if state.scroll_to_target == Some(AnatomyTarget::Checksum) {
                         ui.scroll_to_rect(ck_resp.1, Some(Align::TOP));
@@ -413,13 +433,27 @@ fn draw_template_list_card(
                         .show(ui, |ui| {
                             for i in 0..templates.len() {
                                 let is_sel = i == state.selected_idx;
-                                let fill = if is_sel {
-                                    palette.color32(idx::TINT_BG)
-                                } else {
-                                    Color32::TRANSPARENT
-                                };
-                                let stroke = if is_sel {
-                                    Stroke::new(1.5, palette.color32(idx::ACCENT))
+                                let sel_t = animate_bool_cubic(
+                                    ui.ctx(),
+                                    egui::Id::NULL.with(("tpl_card_sel", i)),
+                                    is_sel,
+                                    0.16,
+                                    0.14,
+                                );
+                                let hov_id = egui::Id::NULL.with(("tpl_card_hov_prev", i));
+                                let prev_hov = ui.ctx().data(|d| d.get_temp::<bool>(hov_id).unwrap_or(false));
+                                let hov_t = animate_hover(
+                                    ui.ctx(),
+                                    egui::Id::NULL.with(("tpl_card_hov", i)),
+                                    !is_sel && prev_hov,
+                                );
+                                let fill = lerp_color(
+                                    lerp_color(Color32::TRANSPARENT, palette.color32(idx::HOVER), hov_t),
+                                    palette.color32(idx::TINT_BG),
+                                    sel_t,
+                                );
+                                let stroke = if sel_t > 0.01 {
+                                    Stroke::new(1.5, scale_alpha(palette.color32(idx::ACCENT), sel_t))
                                 } else {
                                     Stroke::NONE
                                 };
@@ -540,6 +574,7 @@ fn draw_template_list_card(
                                     })
                                     .response
                                     .interact(Sense::click());
+                                ui.ctx().data_mut(|d| d.insert_temp(hov_id, resp.hovered()));
                                 if resp.clicked() {
                                     state.selected_idx = i;
                                     state.last_synced_idx = usize::MAX;
@@ -676,6 +711,7 @@ fn draw_anatomy_card(
                             ) {
                                 state.focused_target = AnatomyTarget::Boundary;
                                 state.scroll_to_target = Some(AnatomyTarget::Boundary);
+                                state.focus_pulse_seq = state.focus_pulse_seq.wrapping_add(1);
                             }
                             byte_cursor += hdr_bytes.max(1);
                         }
@@ -733,6 +769,7 @@ fn draw_anatomy_card(
                             ) {
                                 state.focused_target = AnatomyTarget::Field(fi);
                                 state.scroll_to_target = Some(AnatomyTarget::Field(fi));
+                                state.focus_pulse_seq = state.focus_pulse_seq.wrapping_add(1);
                             }
                         }
 
@@ -760,6 +797,7 @@ fn draw_anatomy_card(
                             ) {
                                 state.focused_target = AnatomyTarget::Checksum;
                                 state.scroll_to_target = Some(AnatomyTarget::Checksum);
+                                state.focus_pulse_seq = state.focus_pulse_seq.wrapping_add(1);
                             }
                         }
 
@@ -783,6 +821,7 @@ fn draw_anatomy_card(
                             ) {
                                 state.focused_target = AnatomyTarget::Boundary;
                                 state.scroll_to_target = Some(AnatomyTarget::Boundary);
+                                state.focus_pulse_seq = state.focus_pulse_seq.wrapping_add(1);
                             }
                         }
                     });
@@ -844,13 +883,12 @@ fn draw_anatomy_block(
     let block_h = 62.0;
     let (rect, resp) = ui.allocate_exact_size(vec2(block_w, block_h), Sense::click());
 
-    let stroke = if active {
-        Stroke::new(1.8, palette.color32(idx::ACCENT))
-    } else if resp.hovered() {
-        Stroke::new(1.3, palette.color32(idx::ACCENT))
-    } else {
-        Stroke::new(1.0, border)
-    };
+    let hov_t = animate_hover(ui.ctx(), resp.id.with("anat_hov"), resp.hovered());
+    let act_t = animate_bool_cubic(ui.ctx(), resp.id.with("anat_act"), active, 0.16, 0.14);
+    let accent = palette.color32(idx::ACCENT);
+    let bd_col = lerp_color(lerp_color(border, accent, hov_t), accent, act_t);
+    let bd_w = lerp_f32(lerp_f32(1.0, 1.35, hov_t), 1.85, act_t);
+    let stroke = Stroke::new(bd_w, bd_col);
     ui.painter().rect_filled(rect, CornerRadius::same(11), bg);
     ui.painter().rect_stroke(
         rect,
@@ -883,6 +921,22 @@ fn draw_anatomy_block(
         sub_col,
     );
     resp.clicked()
+}
+
+/// Subtle transient accent glow ring when clicking an anatomy block to jump to a card.
+fn paint_card_pulse_glow(ui: &Ui, palette: &Palette52, rect: egui::Rect, intensity: f32) {
+    let ac = palette.color32(idx::ACCENT);
+    ui.painter().rect_filled(
+        rect,
+        CornerRadius::same(14),
+        scale_alpha(palette.color32(idx::TINT_BG), intensity * 0.45),
+    );
+    ui.painter().rect_stroke(
+        rect.expand(1.0),
+        CornerRadius::same(14),
+        Stroke::new(lerp_f32(1.0, 2.4, intensity), scale_alpha(ac, intensity)),
+        egui::StrokeKind::Inside,
+    );
 }
 
 fn draw_boundary_card(

@@ -11,6 +11,7 @@ use egui::{
     Sense, Stroke, Ui, ViewportCommand, vec2,
 };
 
+use crate::anim::{animate_bool_cubic, animate_hover, lerp_color};
 use crate::icons::{IconId, paint_app_logo, paint_icon};
 use crate::palette::{Palette52, idx};
 use crate::widgets::{borderless_icon_btn, segmented_control_icons, status_dot};
@@ -322,21 +323,31 @@ pub fn draw_title_bar(
                     if props.active_view == AppView::Debug {
                         ui.add_space(4.0);
                         let active = props.show_right_drawer;
-                        let fg = if active {
-                            palette.color32(idx::TINT_TEXT)
-                        } else {
-                            palette.color32(idx::MUTED)
-                        };
                         let desired_w = if show_tools_text { 88.0 } else { 32.0 };
                         let (r, resp) =
                             ui.allocate_exact_size(vec2(desired_w, 30.0), Sense::click());
-                        let fill = if active {
-                            palette.color32(idx::TINT_BG)
-                        } else if resp.hovered() {
-                            palette.color32(idx::FILL)
-                        } else {
-                            Color32::TRANSPARENT
-                        };
+                        let hov_t = animate_hover(
+                            ui.ctx(),
+                            resp.id.with("tb_tools_hov"),
+                            resp.hovered(),
+                        );
+                        let act_t = animate_bool_cubic(
+                            ui.ctx(),
+                            resp.id.with("tb_tools_act"),
+                            active,
+                            0.16,
+                            0.14,
+                        );
+                        let fg = lerp_color(
+                            lerp_color(palette.color32(idx::MUTED), palette.color32(idx::TEXT), hov_t),
+                            palette.color32(idx::TINT_TEXT),
+                            act_t,
+                        );
+                        let fill = lerp_color(
+                            lerp_color(Color32::TRANSPARENT, palette.color32(idx::FILL), hov_t),
+                            palette.color32(idx::TINT_BG),
+                            act_t,
+                        );
                         if fill != Color32::TRANSPARENT {
                             ui.painter().rect_filled(r, CornerRadius::same(9), fill);
                         }

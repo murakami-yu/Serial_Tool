@@ -47,9 +47,10 @@ use serialtool_platform::{
 };
 use serialtool_ui::{
     ActiveFlyout, AppView, ChartViewState, LoadedFontsReport, Palette52, PaletteFlyoutState,
-    PerformanceProfile, TitleBarProps, WaveformViewState, draw_chart_view, draw_palette_flyout,
-    draw_title_bar, draw_waveform_canvas, export_waveform_png, format_mode, idx,
-    load_system_fonts_with_custom, load_system_fonts_with_terminal_cjk, parse_mode,
+    PerformanceProfile, TitleBarProps, WaveformViewState, animate_directional_switch,
+    draw_chart_view, draw_palette_flyout, draw_title_bar, draw_waveform_canvas,
+    export_waveform_png, format_mode, idx, load_system_fonts_with_custom,
+    load_system_fonts_with_terminal_cjk, parse_mode, set_animations_enabled,
 };
 
 #[cfg(windows)]
@@ -1783,6 +1784,9 @@ impl eframe::App for SerialToolApp {
         }
         self.frame_times_ms.push_back(dt_ms);
 
+        // Sync global animation gate from PerformanceProfile (0ms snap in LowPower or QA capture)
+        set_animations_enabled(&ctx, self.perf.animations_enabled() && self.qa_runner.is_none());
+
         // 1. Custom Frameless Title Bar
         let link_badge = self.debug.main_link_badge();
         let active_flyout = self.flyout_ctrl.active_flyout();
@@ -1842,7 +1846,7 @@ impl eframe::App for SerialToolApp {
                 load_system_fonts_with_terminal_cjk(&ctx, &self.palette.ui_font_family);
         }
 
-        // 2. Central 5-View Host (each view gets its exact dedicated background token!)
+        // 2. Central 5-View Host (each view gets its exact dedicated background token + v1.8.5 directional slide/fade!)
         let view_bg = self.palette.color32(self.active_view.bg_token_index());
         egui::CentralPanel::default()
             .frame(egui::Frame::new().fill(view_bg).inner_margin(Margin::same(0)))
@@ -1860,25 +1864,36 @@ impl eframe::App for SerialToolApp {
                     return;
                 }
 
-                match self.active_view {
+                let host_rect = ui.available_rect_before_wrap();
+                let travel = (host_rect.width() * 0.10).clamp(48.0, 128.0);
+                let (view_dx, view_op, view_animating) = animate_directional_switch(
+                    &ctx,
+                    egui::Id::NULL.with("main_five_view_transition"),
+                    self.active_view as usize,
+                    travel,
+                    0.21,
+                    0.18,
+                );
+
+                let render_active_view = |app: &mut Self, ui: &mut Ui| match app.active_view {
                     AppView::Debug => {
                         let dbg_out = draw_debug_view(
                             ui,
-                            &mut self.palette,
-                            &self.perf,
-                            &mut self.debug,
-                            &self.templates,
+                            &mut app.palette,
+                            &app.perf,
+                            &mut app.debug,
+                            &app.templates,
                         );
-                        self.handle_debug_output(&ctx, dbg_out);
+                        app.handle_debug_output(&ctx, dbg_out);
                     }
                     AppView::Terminal => {
                         let term_out = draw_terminal_view(
                             ui,
-                            &self.palette,
-                            &self.perf,
-                            &mut self.terminal,
+                            &app.palette,
+                            &app.perf,
+                            &mut app.terminal,
                         );
-                        self.handle_terminal_output(term_out);
+                        app.handle_terminal_output(term_out);
                     }
                     AppView::Chart => {
                         egui::Frame::new()
@@ -1887,46 +1902,57 @@ impl eframe::App for SerialToolApp {
                             .show(ui, |ui| {
                                 let chart_out = draw_chart_view(
                                     ui,
-                                    &self.palette,
-                                    &self.perf,
-                                    &mut self.chart,
-                                    self.debug.baud_combo.baud_value,
-                                    self.debug.parse_enabled,
-                                    &self.templates,
+                                    &app.palette,
+                                    &app.perf,
+                                    &mut app.chart,
+                                    app.debug.baud_combo.baud_value,
+                                    app.debug.parse_enabled,
+                                    &app.templates,
                                 );
-                                self.handle_chart_output(chart_out);
+                                app.handle_chart_output(chart_out);
                             });
                     }
                     AppView::Template => {
                         let tpl_out = draw_template_studio_view(
                             ui,
-                            &self.palette,
-                            &mut self.templates,
-                            &mut self.template_studio,
+                            &app.palette,
+                            &mut app.templates,
+                            &mut app.template_studio,
                         );
                         if tpl_out.templates_changed {
-                            self.frame_parser = MultiFrameParser::new(self.templates.clone())
+                            app.frame_parser = MultiFrameParser::new(app.templates.clone())
                                 .unwrap_or_else(|_| {
                                     MultiFrameParser::new(Vec::new()).expect("empty parser")
                                 });
-                            self.dirty_templates_since.get_or_insert_with(Instant::now);
+                            app.dirty_templates_since.get_or_insert_with(Instant::now);
                         }
                         if tpl_out.save_and_return {
-                            self.dirty_templates_since.get_or_insert_with(Instant::now);
-                            self.flush_dirty_configs(true);
-                            self.active_view = AppView::Debug;
-                            self.sync_dwm_colors();
+                            app.dirty_templates_since.get_or_insert_with(Instant::now);
+                            app.flush_dirty_configs(true);
+                            app.active_view = AppView::Debug;
+                            app.sync_dwm_colors();
                         } else if tpl_out.return_to_debug {
-                            self.active_view = AppView::Debug;
-                            self.sync_dwm_colors();
+                            app.active_view = AppView::Debug;
+                            app.sync_dwm_colors();
                         }
                     }
                     AppView::Tools => {
-                        let tk_out = draw_toolkit_view(ui, &self.palette, &mut self.toolkit);
+                        let tk_out = draw_toolkit_view(ui, &app.palette, &mut app.toolkit);
                         if tk_out.settings_changed {
-                            self.dirty_tools_since.get_or_insert_with(Instant::now);
+                            app.dirty_tools_since.get_or_insert_with(Instant::now);
                         }
                     }
+                };
+
+                if view_animating {
+                    let shifted_rect = host_rect.translate(egui::vec2(view_dx, 0.0));
+                    ui.scope_builder(egui::UiBuilder::new().max_rect(shifted_rect), |ui| {
+                        ui.set_clip_rect(host_rect);
+                        ui.multiply_opacity(view_op);
+                        render_active_view(self, ui);
+                    });
+                } else {
+                    render_active_view(self, ui);
                 }
             });
 

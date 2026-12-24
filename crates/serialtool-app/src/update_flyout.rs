@@ -16,8 +16,8 @@ use serialtool_platform::update_service::{
     UpdateServiceClient,
 };
 use serialtool_ui::{
-    ButtonKind, IconId, Palette52, borderless_icon_btn, icon_text_button, idx, ios_switch_xs,
-    paint_icon, pill_badge, styled_combo,
+    ButtonKind, IconId, Palette52, animate_entrance, borderless_icon_btn, icon_text_button, idx,
+    ios_switch_xs, paint_icon, pill_badge, styled_combo,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -361,12 +361,21 @@ pub fn draw_update_flyout(
     let w = 396.0_f32.min((screen.width() - 24.0).max(320.0));
     let x = (screen.right() - w - 128.0).max(12.0);
     let y = 46.0;
+    let (ent_op, ent_y) = animate_entrance(
+        ctx,
+        Id::NULL.with("update_flyout_entrance"),
+        true,
+        -6.0,
+        0.14,
+        0.16,
+    );
 
     let area_resp = egui::Area::new(Id::NULL.with("update_flyout_area"))
         .order(Order::Foreground)
         .fade_in(false)
-        .fixed_pos(Pos2::new(x, y))
+        .fixed_pos(Pos2::new(x, y + ent_y))
         .show(ctx, |ui| {
+            ui.multiply_opacity(ent_op);
             ui.style_mut().text_styles.insert(
                 egui::TextStyle::Body,
                 FontId::new(13.0, FontFamily::Proportional),

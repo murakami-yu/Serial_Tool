@@ -27,7 +27,7 @@ use crossbeam_channel::{Receiver, bounded};
 use egui::{
     Align, Align2, Color32, Context, CornerRadius, Event, FontFamily, FontId, Id, ImeEvent, Key,
     Layout, Margin, Modifiers, Order, Panel, Pos2, Rect, RichText, Sense, Stroke, TextFormat, Ui,
-    Vec2, output::IMEOutput, text::LayoutJob, vec2,
+    output::IMEOutput, text::LayoutJob, vec2,
 };
 use serialtool_backends::{
     BackendEvent, BusBackend, ConPtyBackend, ConPtyConfig, HostKeyDecision, KnownHostsStore,
@@ -1791,43 +1791,65 @@ pub fn draw_terminal_view(
                 }
             }
 
-            // Optional floating-style scrollback search bar
-            if state.search_open {
-                egui::Frame::new()
-                    .fill(palette.color32(idx::POP_BG))
-                    .inner_margin(Margin::symmetric(10, 5))
-                    .show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            let (sr, _) = ui.allocate_exact_size(vec2(14.0, 14.0), Sense::hover());
-                            paint_icon(ui, sr.center(), 13.5, IconId::Search, palette.color32(idx::MUTED));
-                            let ed = ui.add(
-                                egui::TextEdit::singleline(&mut state.search_query)
-                                    .desired_width(220.0)
-                                    .hint_text("在滚回中查找…"),
-                            );
-                            if ed.changed() {
-                                let dump = state.tabs[state.active_tab_idx].dump_scrollback_text();
-                                let q = state.search_query.to_lowercase();
-                                state.search_match_count = if q.is_empty() {
-                                    0
-                                } else {
-                                    dump.to_lowercase().matches(&q).count()
-                                };
-                            }
-                            if !state.search_query.is_empty() {
-                                ui.label(
-                                    RichText::new(format!("命中 {} 处", state.search_match_count))
-                                        .size(11.5)
-                                        .color(palette.color32(idx::TINT_TEXT)),
+            // Optional floating-style scrollback search bar with smooth slide/expand reveal
+            let search_t = serialtool_ui::animate_bool_cubic(
+                ui.ctx(),
+                Id::NULL.with("terminal_search_bar_reveal"),
+                state.search_open,
+                0.18,
+                0.15,
+            );
+            if search_t > 0.01 {
+                let target_h = 34.0;
+                let cur_h = target_h * search_t;
+                let (bar_rect, _) = ui.allocate_exact_size(
+                    vec2(ui.available_width(), cur_h),
+                    Sense::hover(),
+                );
+                let shift_y = -(1.0 - search_t) * 10.0;
+                let inner_rect = Rect::from_min_size(
+                    Pos2::new(bar_rect.left(), bar_rect.top() + shift_y),
+                    vec2(bar_rect.width(), target_h),
+                );
+                ui.scope_builder(egui::UiBuilder::new().max_rect(inner_rect), |ui| {
+                    ui.set_clip_rect(bar_rect);
+                    ui.multiply_opacity(search_t);
+                    egui::Frame::new()
+                        .fill(palette.color32(idx::POP_BG))
+                        .inner_margin(Margin::symmetric(10, 5))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                let (sr, _) = ui.allocate_exact_size(vec2(14.0, 14.0), Sense::hover());
+                                paint_icon(ui, sr.center(), 13.5, IconId::Search, palette.color32(idx::MUTED));
+                                let ed = ui.add(
+                                    egui::TextEdit::singleline(&mut state.search_query)
+                                        .desired_width(220.0)
+                                        .hint_text("在滚回中查找…"),
                                 );
-                            }
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                if borderless_icon_btn(ui, palette, IconId::Xmark, 22.0, 11.5, "关闭搜索", false, false).clicked() {
-                                    state.search_open = false;
+                                if ed.changed() {
+                                    let dump = state.tabs[state.active_tab_idx].dump_scrollback_text();
+                                    let q = state.search_query.to_lowercase();
+                                    state.search_match_count = if q.is_empty() {
+                                        0
+                                    } else {
+                                        dump.to_lowercase().matches(&q).count()
+                                    };
                                 }
+                                if !state.search_query.is_empty() {
+                                    ui.label(
+                                        RichText::new(format!("命中 {} 处", state.search_match_count))
+                                            .size(11.5)
+                                            .color(palette.color32(idx::TINT_TEXT)),
+                                    );
+                                }
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    if borderless_icon_btn(ui, palette, IconId::Xmark, 22.0, 11.5, "关闭搜索", false, false).clicked() {
+                                        state.search_open = false;
+                                    }
+                                });
                             });
                         });
-                    });
+                });
             }
 
             // Lazy-ready overlay for unstarted local shell (exact `02_terminal.png`!)
@@ -2361,6 +2383,18 @@ fn show_sheet_modal(
     let mut closed = false;
     let screen = ctx.content_rect();
 
+    let (ent_op, ent_y) = serialtool_ui::animate_entrance(
+        ctx,
+        Id::NULL.with(id_salt).with("modal_ent"),
+        true,
+        -10.0,
+        0.16,
+        0.18,
+    );
+    let scrim_alpha = ((if palette.is_dark_theme() { 110.0 } else { 64.0 }) * ent_op)
+        .round()
+        .clamp(0.0, 255.0) as u8;
+
     // Subtle translucent modal backdrop scrim blocking clicks behind modal
     egui::Area::new(Id::NULL.with(id_salt).with("scrim"))
         .order(Order::Middle)
@@ -2368,18 +2402,16 @@ fn show_sheet_modal(
         .fixed_pos(screen.min)
         .show(ctx, |ui| {
             let (r, _) = ui.allocate_exact_size(screen.size(), Sense::click());
-            ui.painter().rect_filled(
-                r,
-                0.0,
-                Color32::from_black_alpha(if palette.is_dark_theme() { 110 } else { 64 }),
-            );
+            ui.painter()
+                .rect_filled(r, 0.0, Color32::from_black_alpha(scrim_alpha));
         });
 
     egui::Area::new(Id::NULL.with(id_salt).with("sheet"))
         .order(Order::Foreground)
         .fade_in(false)
-        .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+        .anchor(Align2::CENTER_CENTER, vec2(0.0, ent_y))
         .show(ctx, |ui| {
+            ui.multiply_opacity(ent_op);
             ui.style_mut().text_styles.insert(
                 egui::TextStyle::Body,
                 FontId::new(13.0, FontFamily::Proportional),
