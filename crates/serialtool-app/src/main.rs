@@ -48,6 +48,7 @@ fn main() {
     let custom_config_dir = parse_extra_cli_flag(&raw_args, "--config-dir");
     let qa_screenshots_dir = parse_extra_cli_flag(&raw_args, "--qa-screenshots");
     let qa_m3_screenshots_dir = parse_extra_cli_flag(&raw_args, "--qa-m3-screenshots");
+    let qa_anim_screenshots_dir = parse_extra_cli_flag(&raw_args, "--qa-anim-screenshots");
     let _ = configure_crash_test_flag(&raw_args);
     let release_label = env!("SERIALTOOL_RELEASE_LABEL");
 
@@ -123,10 +124,12 @@ fn main() {
         ..Default::default()
     };
 
-    let (qa_dir, qa_m3_mode) = if let Some(m3) = qa_m3_screenshots_dir {
-        (Some(m3), true)
+    let (qa_dir, qa_m3_mode, qa_anim_mode) = if let Some(anim) = qa_anim_screenshots_dir {
+        (Some(anim), false, true)
+    } else if let Some(m3) = qa_m3_screenshots_dir {
+        (Some(m3), true, false)
     } else {
-        (qa_screenshots_dir, false)
+        (qa_screenshots_dir, false, false)
     };
 
     let launch_opts = AppLaunchOptions {
@@ -135,6 +138,7 @@ fn main() {
         migration_guard,
         qa_screenshots_dir: qa_dir,
         qa_m3_mode,
+        qa_anim_mode,
         app_log,
         crash_dir,
         ui_heartbeat,

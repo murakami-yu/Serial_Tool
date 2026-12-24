@@ -811,6 +811,36 @@ pub fn animate_spin_360(
     t * std::f32::consts::TAU
 }
 
+/// Paint a translated/clipped child UI inside `child_rect`, strictly clipped to
+/// `clip_rect.intersect(ui.clip_rect())`, with `opacity` and optional `disabled` — WITHOUT
+/// calling `advance_cursor_after_rect` on the parent `Ui`!
+///
+/// Unlike `ui.scope_builder(UiBuilder::new().max_rect(shifted), ...)`, which expands the parent's
+/// `min_rect` and moves its cursor (blowing up cards, drawers, and `ScrollArea` bounds whenever
+/// a child slides by `±dx`), `paint_clipped_child` keeps the parent container's geometry 100%
+/// invariant (`0.00px` mutation) on every animation frame, matching WPF's post-layout
+/// `RenderTransform` + `ClipToBounds`.
+pub fn paint_clipped_child<R>(
+    ui: &mut egui::Ui,
+    id_salt: impl egui::AsIdSalt,
+    clip_rect: egui::Rect,
+    child_rect: egui::Rect,
+    opacity: f32,
+    disabled: bool,
+    add_contents: impl FnOnce(&mut egui::Ui) -> R,
+) -> (R, egui::Rect) {
+    let mut builder = egui::UiBuilder::new().id_salt(id_salt).max_rect(child_rect);
+    if disabled {
+        builder = builder.disabled();
+    }
+    let mut child_ui = ui.new_child(builder);
+    child_ui.set_clip_rect(clip_rect.intersect(ui.clip_rect()));
+    child_ui.multiply_opacity(opacity.clamp(0.0, 1.0));
+    let ret = add_contents(&mut child_ui);
+    let used = child_ui.min_rect();
+    (ret, used)
+}
+
 #[derive(Debug, Clone, Copy)]
 struct TriggerAnimState {
     last_seq: u64,

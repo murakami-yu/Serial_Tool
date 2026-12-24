@@ -23,8 +23,8 @@ use serialtool_core::toolkit::{
 use serialtool_ui::{
     ButtonKind, IconId, Palette52, animate_bool_cubic, animate_dual_cross_slide, animate_hover,
     animations_enabled, borderless_icon_btn, eval_toast_anim, icon_text_button, idx, ios_switch_xs,
-    lerp_color, paint_icon, pill_badge, rounded_checkbox, scale_alpha, segmented_control,
-    styled_combo,
+    lerp_color, paint_clipped_child, paint_icon, pill_badge, rounded_checkbox, scale_alpha,
+    segmented_control, styled_combo,
 };
 
 const TOOL_NAV_ITEMS: &[(IconId, &str, &str)] = &[
@@ -408,7 +408,8 @@ pub fn draw_toolkit_view(
             }),
         )
         .show(ui, |ui| {
-            let avail_r = ui.available_rect_before_wrap();
+            let avail = ui.available_size().max(vec2(1.0, 1.0));
+            let (avail_r, _) = ui.allocate_exact_size(avail, Sense::hover());
             let travel = (avail_r.width() * 0.14).clamp(48.0, 120.0);
             let slide = animate_dual_cross_slide(
                 ui.ctx(),
@@ -440,34 +441,27 @@ pub fn draw_toolkit_view(
                             ui.add_space(10.0);
                         });
                 };
-            if slide.is_animating {
-                if let Some((out_i, out_x, out_op)) = slide.outgoing {
-                    let mut dummy_out = ToolkitViewOutput::default();
-                    ui.scope_builder(
-                        egui::UiBuilder::new()
-                            .max_rect(avail_r.translate(vec2(out_x, 0.0)))
-                            .id_salt(("toolkit_pane_out", out_i)),
-                        |ui| {
-                            ui.set_clip_rect(avail_r);
-                            ui.multiply_opacity(out_op);
-                            ui.disable();
-                            draw_tool_scroll(ui, out_i, state, &mut dummy_out);
-                        },
-                    );
-                }
-                ui.scope_builder(
-                    egui::UiBuilder::new()
-                        .max_rect(avail_r.translate(vec2(slide.in_x, 0.0)))
-                        .id_salt(("toolkit_pane_in", selected_tool)),
-                    |ui| {
-                        ui.set_clip_rect(avail_r);
-                        ui.multiply_opacity(slide.in_opacity);
-                        draw_tool_scroll(ui, selected_tool, state, &mut out);
-                    },
+            if let Some((out_i, out_x, out_op)) = slide.outgoing {
+                let mut dummy_out = ToolkitViewOutput::default();
+                let _ = paint_clipped_child(
+                    ui,
+                    ("toolkit_pane_slot", out_i),
+                    avail_r,
+                    avail_r.translate(vec2(out_x, 0.0)),
+                    out_op,
+                    true,
+                    |ui| draw_tool_scroll(ui, out_i, state, &mut dummy_out),
                 );
-            } else {
-                draw_tool_scroll(ui, selected_tool, state, &mut out);
             }
+            let _ = paint_clipped_child(
+                ui,
+                ("toolkit_pane_slot", selected_tool),
+                avail_r,
+                avail_r.translate(vec2(slide.in_x, 0.0)),
+                slide.in_opacity,
+                false,
+                |ui| draw_tool_scroll(ui, selected_tool, state, &mut out),
+            );
         });
 
     // Floating bottom-right ephemeral copy Toast matching `ToolsViewPanel.xaml` (slide-up + fade-in, hold, slide-down + fade-out)

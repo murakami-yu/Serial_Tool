@@ -25,7 +25,7 @@ use tiny_skia::{Color, Paint, PathBuilder, Pixmap, Stroke as SkiaStroke, Transfo
 
 use crate::anim::{
     animate_dual_cross_slide, animate_entrance, animations_enabled, cubic_ease_out,
-    eval_pulse_anim,
+    eval_pulse_anim, paint_clipped_child,
 };
 use crate::icons::{IconId, paint_icon};
 use crate::palette::{ARGBColor, Palette52, idx};
@@ -667,8 +667,10 @@ pub fn draw_chart_view(
             ui.separator();
 
             // Exact v1.8.5 ChartViewPanel.xaml.cs:595-667 dual-layer cross-slide
-            // (travel=clamp(W*0.22, 120, 260), out=0.65, out 230ms X / 190ms O, in 250ms X / 200ms O, CubicOut)
-            let content_rect = ui.available_rect_before_wrap();
+            // Allocate fixed container rect first; paint both panes via `paint_clipped_child`
+            // so parent frame bounds never expand by `±travel` mid-slide!
+            let avail = ui.available_size().max(vec2(1.0, 1.0));
+            let (content_rect, _) = ui.allocate_exact_size(avail, Sense::hover());
             let travel = (content_rect.width() * 0.22).clamp(120.0, 260.0);
             let slide = animate_dual_cross_slide(
                 ui.ctx(),
@@ -684,14 +686,14 @@ pub fn draw_chart_view(
             if let Some((prev_tab, out_x, out_op)) = slide.outgoing {
                 let out_rect = content_rect.translate(vec2(out_x, 0.0));
                 let mut dummy_out = ChartViewOutput::default();
-                ui.scope_builder(
-                    egui::UiBuilder::new()
-                        .max_rect(out_rect)
-                        .id_salt(("chart_tab_out", prev_tab)),
+                let _ = paint_clipped_child(
+                    ui,
+                    ("chart_tab_slot", prev_tab),
+                    content_rect,
+                    out_rect,
+                    out_op,
+                    true,
                     |ui| {
-                        ui.set_clip_rect(content_rect);
-                        ui.multiply_opacity(out_op);
-                        ui.disable();
                         if prev_tab == 0 {
                             draw_wave_tab(ui, palette, state, main_baud, &mut dummy_out);
                         } else {
@@ -701,15 +703,21 @@ pub fn draw_chart_view(
                 );
             }
             let shifted_rect = content_rect.translate(vec2(slide.in_x, 0.0));
-            ui.scope_builder(egui::UiBuilder::new().max_rect(shifted_rect), |ui| {
-                ui.set_clip_rect(content_rect);
-                ui.multiply_opacity(slide.in_opacity);
-                if state.active_tab == 0 {
-                    draw_wave_tab(ui, palette, state, main_baud, &mut out);
-                } else {
-                    draw_field_tab(ui, palette, state, parse_enabled, templates, &mut out);
-                }
-            });
+            let _ = paint_clipped_child(
+                ui,
+                ("chart_tab_slot", state.active_tab),
+                content_rect,
+                shifted_rect,
+                slide.in_opacity,
+                false,
+                |ui| {
+                    if state.active_tab == 0 {
+                        draw_wave_tab(ui, palette, state, main_baud, &mut out);
+                    } else {
+                        draw_field_tab(ui, palette, state, parse_enabled, templates, &mut out);
+                    }
+                },
+            );
         });
 
     // Floating 396px Help Popover (anchored under `使用说明` button — never squishes canvas!)

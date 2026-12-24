@@ -1489,3 +1489,151 @@ fn v185_parity_dual_cross_slide_conn_drawer_and_sidebar_stagger_settle_zero_idle
     let lp_idle = step(2.65, &mut palette, &perf, &mut dbg);
     assert!(!lp_idle, "LowPower mode must snap all sidebar/conn/drawer transitions cleanly");
 }
+
+#[test]
+fn dual_cross_slide_conn_form_zero_width_and_monotonic_height_every_frame() {
+    use crate::debug_view::{DebugViewState, draw_debug_view};
+    use serialtool_ui::{PerformanceProfile, set_animations_enabled};
+
+    let ctx = egui::Context::default();
+    let mut palette = Palette52::default();
+    let perf = PerformanceProfile::for_hardware(2, 8, 16 * 1024 * 1024 * 1024);
+    palette.apply_to_ctx_with_perf(&ctx, Some(&perf));
+    let templates = FrameTemplate::default_presets();
+    let mut dbg = DebugViewState::new(std::path::PathBuf::from("session_conn_zero_mut.log"));
+
+    let step = |time: f64, pal: &mut Palette52, st: &mut DebugViewState| -> bool {
+        set_animations_enabled(&ctx, true);
+        let mut raw = egui::RawInput::default();
+        raw.time = Some(time);
+        raw.screen_rect = Some(egui::Rect::from_min_size(
+            egui::Pos2::ZERO,
+            egui::vec2(1280.0, 820.0),
+        ));
+        let mut out = ctx.run_ui(raw, |ui| {
+            let _ = draw_debug_view(ui, pal, &perf, st, &templates);
+        });
+        out.textures_delta.clear();
+        out.viewport_output
+            .values()
+            .any(|v| v.repaint_delay.is_zero())
+    };
+
+    // Stabilize initial mount on Serial (0)
+    for i in 0..8 {
+        let _ = step(1.0 + i as f64 * 0.04, &mut palette, &mut dbg);
+    }
+    let base_rect = dbg.last_conn_card_rect;
+    assert!(base_rect.width() >= 240.0, "expected full CardConn width, got {:?}", base_rect);
+
+    // Cycle 串口 (0) -> TCP (1) -> SSH (2) -> 串口 (0) in 16ms increments:
+    // Assert 0.00px outer card width & left drift and strictly bounded smooth height on EVERY frame!
+    let mut t = 1.50;
+    for next_idx in [1usize, 2, 0] {
+        dbg.conn_type_index = next_idx;
+        for f in 0..24 {
+            t += 0.016;
+            let _ = step(t, &mut palette, &mut dbg);
+            let r = dbg.last_conn_card_rect;
+            assert!(
+                (r.width() - base_rect.width()).abs() < 0.01,
+                "CardConn width mutated on idx={next_idx} frame={f}: base={}, now={}",
+                base_rect.width(),
+                r.width()
+            );
+            assert!(
+                (r.left() - base_rect.left()).abs() < 0.01,
+                "CardConn left edge shifted on idx={next_idx} frame={f}: base={}, now={}",
+                base_rect.left(),
+                r.left()
+            );
+            assert!(
+                r.height() >= 240.0 && r.height() <= 360.0,
+                "CardConn height collapsed or exploded on idx={next_idx} frame={f}: h={}",
+                r.height()
+            );
+        }
+    }
+
+    // Settle completely -> zero idle repaints!
+    for _ in 0..8 {
+        t += 0.04;
+        let _ = step(t, &mut palette, &mut dbg);
+    }
+    let idle = step(t + 0.1, &mut palette, &mut dbg);
+    assert!(!idle, "ConnForm transitions must settle with zero idle repaints");
+}
+
+#[test]
+fn dual_cross_slide_right_drawer_zero_width_border_shift_every_frame() {
+    use crate::debug_view::{DebugViewState, draw_debug_view};
+    use serialtool_ui::{PerformanceProfile, set_animations_enabled};
+
+    let ctx = egui::Context::default();
+    let mut palette = Palette52::default();
+    let perf = PerformanceProfile::for_hardware(2, 8, 16 * 1024 * 1024 * 1024);
+    palette.apply_to_ctx_with_perf(&ctx, Some(&perf));
+    let templates = FrameTemplate::default_presets();
+    let mut dbg = DebugViewState::new(std::path::PathBuf::from("session_drawer_zero_mut.log"));
+    dbg.show_right_drawer = true;
+
+    let step = |time: f64, pal: &mut Palette52, st: &mut DebugViewState| -> bool {
+        set_animations_enabled(&ctx, true);
+        let mut raw = egui::RawInput::default();
+        raw.time = Some(time);
+        raw.screen_rect = Some(egui::Rect::from_min_size(
+            egui::Pos2::ZERO,
+            egui::vec2(1280.0, 820.0),
+        ));
+        let mut out = ctx.run_ui(raw, |ui| {
+            let _ = draw_debug_view(ui, pal, &perf, st, &templates);
+        });
+        out.textures_delta.clear();
+        out.viewport_output
+            .values()
+            .any(|v| v.repaint_delay.is_zero())
+    };
+
+    for i in 0..8 {
+        let _ = step(1.0 + i as f64 * 0.04, &mut palette, &mut dbg);
+    }
+    let base_rect = dbg.last_right_drawer_rect;
+    assert!(
+        base_rect.width() >= 320.0 && base_rect.height() >= 400.0,
+        "expected full RightDrawer rect, got {:?}",
+        base_rect
+    );
+
+    // Cycle 多帧发送 (0) -> 自动应答 (1) -> 多帧发送 (0) in 16ms increments:
+    // Assert 0.00px width, left, top, and bottom mutation on EVERY frame!
+    let mut t = 1.50;
+    for next_tab in [1usize, 0] {
+        dbg.right_drawer_tab = next_tab;
+        for f in 0..22 {
+            t += 0.016;
+            let _ = step(t, &mut palette, &mut dbg);
+            let r = dbg.last_right_drawer_rect;
+            assert!(
+                (r.width() - base_rect.width()).abs() < 0.01,
+                "RightDrawer width mutated on tab={next_tab} frame={f}: base={}, now={}",
+                base_rect.width(),
+                r.width()
+            );
+            assert!(
+                (r.left() - base_rect.left()).abs() < 0.01
+                    && (r.top() - base_rect.top()).abs() < 0.01
+                    && (r.bottom() - base_rect.bottom()).abs() < 0.01,
+                "RightDrawer borders shifted on tab={next_tab} frame={f}: base={:?}, now={:?}",
+                base_rect,
+                r
+            );
+        }
+    }
+
+    for _ in 0..8 {
+        t += 0.04;
+        let _ = step(t, &mut palette, &mut dbg);
+    }
+    let idle = step(t + 0.1, &mut palette, &mut dbg);
+    assert!(!idle, "RightDrawer tab transitions must settle with zero idle repaints");
+}

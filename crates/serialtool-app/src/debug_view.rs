@@ -40,9 +40,9 @@ use serialtool_ui::{
     animate_entrance, animate_hover, animate_scalar, animate_spin_360, animations_enabled,
     borderless_icon_btn, circle_icon_btn, circle_send_btn, cubic_ease_out,
     draw_quick_color_popover, icon_text_button, idx, inline_baud_combo, ios_switch, ios_switch_xs,
-    lerp_color, lerp_f32, paint_dashed_rounded_rect, paint_icon, paint_icon_stroke,
-    paint_rotated_refresh, paint_wavy_underline, pill_badge, quad_ease_in, rounded_checkbox,
-    scale_alpha, segmented_control, status_dot, styled_combo, tinted_button,
+    lerp_color, lerp_f32, paint_clipped_child, paint_dashed_rounded_rect, paint_icon,
+    paint_icon_stroke, paint_rotated_refresh, paint_wavy_underline, pill_badge, quad_ease_in,
+    rounded_checkbox, scale_alpha, segmented_control, status_dot, styled_combo, tinted_button,
 };
 
 pub const CONTINUATION_INDENT_TEMPLATE: &str = "[00:00:00.000] ← ";
@@ -930,6 +930,8 @@ pub struct DebugViewState {
     pub refresh_spin_seq: u64,
     pub conn_form_heights: [f32; 3],
     pub last_sidebar_card_width: f32,
+    pub last_conn_card_rect: Rect,
+    pub last_right_drawer_rect: Rect,
     pub sidebar_anim_start_sec: Option<f64>,
     pub sidebar_anim_target_collapsed: bool,
     pub sidebar_anim_initialized: bool,
@@ -1004,6 +1006,8 @@ impl DebugViewState {
             refresh_spin_seq: 0,
             conn_form_heights: [204.0, 168.0, 198.0],
             last_sidebar_card_width: 0.0,
+            last_conn_card_rect: Rect::NOTHING,
+            last_right_drawer_rect: Rect::NOTHING,
             sidebar_anim_start_sec: None,
             sidebar_anim_target_collapsed: false,
             sidebar_anim_initialized: false,
@@ -1660,16 +1664,23 @@ pub fn draw_debug_view(
                         }),
                 )
                 .show(ui, |ui| {
-                    let clip_r = ui.available_rect_before_wrap();
+                    let (clip_r, _) =
+                        ui.allocate_exact_size(ui.available_size().max(vec2(1.0, 1.0)), Sense::hover());
                     let locked_r = Rect::from_min_size(
                         Pos2::new(clip_r.left() + slide_x, clip_r.top()),
                         vec2((target_w - 12.0).max(200.0), clip_r.height().max(0.0)),
                     );
-                    ui.scope_builder(egui::UiBuilder::new().max_rect(locked_r), |ui| {
-                        ui.set_clip_rect(clip_r);
-                        ui.multiply_opacity(op);
-                        draw_right_drawer(ui, palette, state, &mut out);
-                    });
+                    let _ = paint_clipped_child(
+                        ui,
+                        "right_drawer_slide_host",
+                        clip_r,
+                        locked_r,
+                        op,
+                        false,
+                        |ui| {
+                            draw_right_drawer(ui, palette, state, &mut out);
+                        },
+                    );
                 });
         }
     }
@@ -1810,7 +1821,7 @@ fn draw_left_sidebar(
         Pos2::new(btn_x, hdr_r.center().y - btn_sz * 0.5),
         vec2(btn_sz, btn_sz),
     );
-    ui.scope_builder(egui::UiBuilder::new().max_rect(btn_r), |ui| {
+    let _ = paint_clipped_child(ui, "sidebar_toggle_btn_host", hdr_r, btn_r, 1.0, false, |ui| {
         if borderless_icon_btn(
             ui,
             palette,
@@ -1834,7 +1845,8 @@ fn draw_left_sidebar(
     });
     ui.add_space(2.0);
 
-    let body_clip_r = ui.available_rect_before_wrap();
+    let (body_clip_r, _) =
+        ui.allocate_exact_size(ui.available_size().max(vec2(1.0, 1.0)), Sense::hover());
 
     // Layer A: Expanded 5-card scrollable column (locked to constant 266px width + permanent 6px right gutter
     // matching WPF MainWindow.xaml:1022 so enabling Parse/Log NEVER changes card width or bounces borders!)
@@ -1848,12 +1860,14 @@ fn draw_left_sidebar(
         );
         let cards_interactive = !state.sidebar_collapsed && scroll_op >= 0.95 && expand_t >= 0.95;
 
-        ui.scope_builder(egui::UiBuilder::new().max_rect(scroll_host_r), |ui| {
-            ui.set_clip_rect(body_clip_r);
-            ui.multiply_opacity(scroll_op);
-            if !cards_interactive {
-                ui.disable();
-            }
+        let _ = paint_clipped_child(
+            ui,
+            "sidebar_expanded_layer",
+            body_clip_r,
+            scroll_host_r,
+            scroll_op,
+            !cards_interactive,
+            |ui| {
 
             let ptr_pos = ui.ctx().input(|i| i.pointer.interact_pos());
             let pointer_down = ui.ctx().input(|i| i.pointer.primary_down());
@@ -2031,23 +2045,29 @@ fn draw_left_sidebar(
                                 Pos2::new(slot_r.left() + slide_x, slot_r.top() + dy),
                                 vec2(avail_w, natural_h),
                             );
-                            ui.scope_builder(egui::UiBuilder::new().max_rect(inner_r), |ui| {
-                                ui.set_clip_rect(slot_r);
-                                ui.multiply_opacity(op.clamp(0.0, 1.0));
-                                let _ = draw_single_sidebar_card(
-                                    ui,
-                                    palette,
-                                    state,
-                                    templates,
-                                    out,
-                                    card_key,
-                                    avail_w,
-                                    scroll_origin.y,
-                                    parse_exp_t,
-                                    log_exp_t,
-                                    false,
-                                );
-                            });
+                            let _ = paint_clipped_child(
+                                ui,
+                                "sidebar_pins_slide_child",
+                                slot_r,
+                                inner_r,
+                                op.clamp(0.0, 1.0),
+                                false,
+                                |ui| {
+                                    let _ = draw_single_sidebar_card(
+                                        ui,
+                                        palette,
+                                        state,
+                                        templates,
+                                        out,
+                                        card_key,
+                                        avail_w,
+                                        scroll_origin.y,
+                                        parse_exp_t,
+                                        log_exp_t,
+                                        false,
+                                    );
+                                },
+                            );
                             if cur_gap > 0.1 {
                                 ui.add_space(cur_gap);
                             }
@@ -2066,21 +2086,30 @@ fn draw_left_sidebar(
                             let (base_rect, _) =
                                 ui.allocate_exact_size(vec2(avail_w, cached_h), Sense::hover());
                             let shifted = base_rect.translate(vec2(0.0, dy));
-                            ui.scope_builder(egui::UiBuilder::new().max_rect(shifted), |ui| {
-                                let _ = draw_single_sidebar_card(
-                                    ui,
-                                    palette,
-                                    state,
-                                    templates,
-                                    out,
-                                    card_key,
-                                    avail_w,
-                                    scroll_origin.y,
-                                    parse_exp_t,
-                                    log_exp_t,
-                                    false,
-                                );
-                            });
+                            let clip_y = ui.clip_rect();
+                            let _ = paint_clipped_child(
+                                ui,
+                                ("sidebar_card_shifted", card_key.as_str()),
+                                clip_y,
+                                shifted,
+                                1.0,
+                                false,
+                                |ui| {
+                                    let _ = draw_single_sidebar_card(
+                                        ui,
+                                        palette,
+                                        state,
+                                        templates,
+                                        out,
+                                        card_key,
+                                        avail_w,
+                                        scroll_origin.y,
+                                        parse_exp_t,
+                                        log_exp_t,
+                                        false,
+                                    );
+                                },
+                            );
                             ui.add_space(SIDEBAR_CARD_GAP);
                             cached_h
                         } else {
@@ -2197,12 +2226,14 @@ fn draw_left_sidebar(
             vec2(rail_w, (body_clip_r.height() - 2.0).max(0.0)),
         );
         let rail_interactive = state.sidebar_collapsed && rail_op >= 0.85;
-        ui.scope_builder(egui::UiBuilder::new().max_rect(rail_rect), |ui| {
-            ui.set_clip_rect(body_clip_r);
-            ui.multiply_opacity(rail_op);
-            if !rail_interactive {
-                ui.disable();
-            }
+        let _ = paint_clipped_child(
+            ui,
+            "sidebar_collapsed_rail_layer",
+            body_clip_r,
+            rail_rect,
+            rail_op,
+            !rail_interactive,
+            |ui| {
             palette
                 .card_frame()
                 .inner_margin(Margin::symmetric(3, 10))
@@ -2572,6 +2603,10 @@ fn draw_single_sidebar_card(
         })
         .response;
 
+    if card_key == "conn" && !is_ghost {
+        state.last_conn_card_rect = card_resp.rect;
+    }
+
     card_resp.rect.height()
 }
 
@@ -2606,13 +2641,16 @@ fn draw_collapsible_card_body(
             Pos2::new(clip_r.left(), clip_r.top() + shift_y),
             vec2(clip_r.width().max(0.0), target_h.max(320.0)),
         );
-        let measured = ui
-            .scope_builder(egui::UiBuilder::new().max_rect(inner_r), |ui| {
-                ui.set_clip_rect(clip_r);
-                ui.multiply_opacity(op.clamp(0.0, 1.0));
-                ui.scope(body).response.rect.height()
-            })
-            .inner;
+        let (_, used) = paint_clipped_child(
+            ui,
+            "collapsible_card_body_inner",
+            clip_r,
+            inner_r,
+            op.clamp(0.0, 1.0),
+            false,
+            body,
+        );
+        let measured = used.height();
         if measured > 12.0 {
             Some(measured)
         } else {
@@ -2647,9 +2685,9 @@ fn draw_conn_card_body(
     ui.add_space(8.0);
 
     // Exact v1.8.5 MainWindow.xaml.cs:1572-1668 `AnimateConnForm`:
-    // Clipped `ConnFormHost` with simultaneous outgoing + incoming horizontal cross-slide
-    // (`travel=clamp(W*0.36, 58, 110)`, `out=0.72`, out 200ms X / 165ms O, in 220ms X / 185ms O)
-    // AND smooth 220ms CubicOut host height morphing!
+    // ALWAYS allocate ONE fixed container rect `(host_w, cur_h)` and paint outgoing/incoming panes
+    // via `paint_clipped_child` with stable `("conn_form_slot", idx)` IDs — so `CardConn`'s width,
+    // border, and cursor NEVER mutate or jump on ANY frame (`0.00px` drift)!
     let host_w = ui.available_width().max(180.0);
     let travel = (host_w * 0.36).clamp(58.0, 110.0);
     let conn_idx = state.conn_type_index.min(2);
@@ -2672,71 +2710,45 @@ fn draw_conn_card_body(
         0.22,
         EaseKind::CubicOut,
     );
-    let height_morphing = (cur_h - target_h).abs() > 0.5;
+    let (clip_r, _) = ui.allocate_exact_size(vec2(host_w, cur_h.max(120.0)), Sense::hover());
 
-    if slide.is_animating || height_morphing {
-        let (clip_r, _) = ui.allocate_exact_size(vec2(host_w, cur_h.max(120.0)), Sense::hover());
-
-        // Paint outgoing form BEHIND (non-interactive) sliding out `-dir * out_travel` + fading 1 -> 0
-        if let Some((out_idx, out_x, out_op)) = slide.outgoing {
-            let out_r = Rect::from_min_size(
-                Pos2::new(clip_r.left() + out_x, clip_r.top()),
-                vec2(host_w, state.conn_form_heights[out_idx.min(2)].max(220.0)),
-            );
-            let mut dummy_out = DebugViewOutput::default();
-            ui.scope_builder(
-                egui::UiBuilder::new()
-                    .max_rect(out_r)
-                    .id_salt(("conn_form_out", out_idx)),
-                |ui| {
-                    ui.set_clip_rect(clip_r);
-                    ui.multiply_opacity(out_op);
-                    ui.disable();
-                    draw_conn_form_slot(ui, palette, state, &mut dummy_out, out_idx);
-                },
-            );
-        }
-
-        // Paint incoming form IN FRONT sliding `dir * travel -> 0` + fading 0 -> 1
-        let in_r = Rect::from_min_size(
-            Pos2::new(clip_r.left() + slide.in_x, clip_r.top()),
-            vec2(host_w, 340.0),
+    // Paint outgoing form BEHIND (non-interactive, isolated clipped child)
+    if let Some((out_idx, out_x, out_op)) = slide.outgoing {
+        let out_r = Rect::from_min_size(
+            Pos2::new(clip_r.left() + out_x, clip_r.top()),
+            vec2(host_w, state.conn_form_heights[out_idx.min(2)].max(220.0)),
         );
-        let measured = ui
-            .scope_builder(
-                egui::UiBuilder::new()
-                    .max_rect(in_r)
-                    .id_salt(("conn_form_in", conn_idx)),
-                |ui| {
-                    ui.set_clip_rect(clip_r);
-                    ui.multiply_opacity(slide.in_opacity);
-                    ui.scope(|ui| draw_conn_form_slot(ui, palette, state, out, conn_idx))
-                        .response
-                        .rect
-                        .height()
-                },
-            )
-            .inner;
-        if measured > 80.0 {
-            let clamped_h = measured.max(168.0);
-            if (state.conn_form_heights[conn_idx] - clamped_h).abs() > 1.5 {
-                state.conn_form_heights[conn_idx] = clamped_h;
-            }
-        }
-    } else {
-        let measured = ui
-            .push_id(("conn_form_in", conn_idx), |ui| {
-                ui.scope(|ui| draw_conn_form_slot(ui, palette, state, out, conn_idx))
-                    .response
-                    .rect
-                    .height()
-            })
-            .inner;
-        if measured > 80.0 {
-            let clamped_h = measured.max(168.0);
-            if (state.conn_form_heights[conn_idx] - clamped_h).abs() > 1.5 {
-                state.conn_form_heights[conn_idx] = clamped_h;
-            }
+        let mut dummy_out = DebugViewOutput::default();
+        let _ = paint_clipped_child(
+            ui,
+            ("conn_form_slot", out_idx),
+            clip_r,
+            out_r,
+            out_op,
+            true,
+            |ui| draw_conn_form_slot(ui, palette, state, &mut dummy_out, out_idx),
+        );
+    }
+
+    // Paint incoming/active form IN FRONT (same stable id_salt whether animating or settled!)
+    let in_r = Rect::from_min_size(
+        Pos2::new(clip_r.left() + slide.in_x, clip_r.top()),
+        vec2(host_w, 340.0),
+    );
+    let (_, used_in) = paint_clipped_child(
+        ui,
+        ("conn_form_slot", conn_idx),
+        clip_r,
+        in_r,
+        slide.in_opacity,
+        false,
+        |ui| draw_conn_form_slot(ui, palette, state, out, conn_idx),
+    );
+    let measured = used_in.height();
+    if measured > 80.0 {
+        let clamped_h = measured.max(168.0);
+        if (state.conn_form_heights[conn_idx] - clamped_h).abs() > 1.5 {
+            state.conn_form_heights[conn_idx] = clamped_h;
         }
     }
 
@@ -3183,58 +3195,44 @@ fn draw_conn_form_slot(
                 }
             };
 
-            if auth_slide.is_animating {
-                let auth_h = if auth_idx == 1 { 82.0 } else { 52.0 };
-                let anim_auth_h = animate_scalar(
-                    ui.ctx(),
-                    Id::NULL.with("debug_ssh_auth_h"),
-                    auth_h,
-                    0.22,
-                    EaseKind::CubicOut,
-                );
-                let (clip_r, _) = ui.allocate_exact_size(vec2(auth_w, anim_auth_h), Sense::hover());
-                if let Some((out_i, out_x, out_op)) = auth_slide.outgoing {
-                    let mut dummy_o = DebugViewOutput::default();
-                    let out_r = Rect::from_min_size(
-                        Pos2::new(clip_r.left() + out_x, clip_r.top()),
-                        vec2(auth_w, 96.0),
-                    );
-                    ui.scope_builder(
-                        egui::UiBuilder::new()
-                            .max_rect(out_r)
-                            .id_salt(("ssh_auth_out", out_i)),
-                        |ui| {
-                            ui.set_clip_rect(clip_r);
-                            ui.multiply_opacity(out_op);
-                            ui.disable();
-                            draw_auth_pane(ui, state, &mut dummy_o, out_i);
-                        },
-                    );
-                }
-                let in_r = Rect::from_min_size(
-                    Pos2::new(clip_r.left() + auth_slide.in_x, clip_r.top()),
+            let auth_h = if auth_idx == 1 { 82.0 } else { 52.0 };
+            let anim_auth_h = animate_scalar(
+                ui.ctx(),
+                Id::NULL.with("debug_ssh_auth_h"),
+                auth_h,
+                0.22,
+                EaseKind::CubicOut,
+            );
+            let (clip_r, _) = ui.allocate_exact_size(vec2(auth_w, anim_auth_h), Sense::hover());
+            if let Some((out_i, out_x, out_op)) = auth_slide.outgoing {
+                let mut dummy_o = DebugViewOutput::default();
+                let out_r = Rect::from_min_size(
+                    Pos2::new(clip_r.left() + out_x, clip_r.top()),
                     vec2(auth_w, 96.0),
                 );
-                ui.scope_builder(
-                    egui::UiBuilder::new()
-                        .max_rect(in_r)
-                        .id_salt(("ssh_auth_in", auth_idx)),
-                    |ui| {
-                        ui.set_clip_rect(clip_r);
-                        ui.multiply_opacity(auth_slide.in_opacity);
-                        draw_auth_pane(ui, state, out, auth_idx);
-                    },
+                let _ = paint_clipped_child(
+                    ui,
+                    ("ssh_auth_slot", out_i),
+                    clip_r,
+                    out_r,
+                    out_op,
+                    true,
+                    |ui| draw_auth_pane(ui, state, &mut dummy_o, out_i),
                 );
-            } else {
-                let _ = animate_scalar(
-                    ui.ctx(),
-                    Id::NULL.with("debug_ssh_auth_h"),
-                    if auth_idx == 1 { 82.0 } else { 52.0 },
-                    0.22,
-                    EaseKind::CubicOut,
-                );
-                draw_auth_pane(ui, state, out, auth_idx);
             }
+            let in_r = Rect::from_min_size(
+                Pos2::new(clip_r.left() + auth_slide.in_x, clip_r.top()),
+                vec2(auth_w, 96.0),
+            );
+            let _ = paint_clipped_child(
+                ui,
+                ("ssh_auth_slot", auth_idx),
+                clip_r,
+                in_r,
+                auth_slide.in_opacity,
+                false,
+                |ui| draw_auth_pane(ui, state, out, auth_idx),
+            );
         }
     }
 }
@@ -4050,9 +4048,14 @@ fn draw_rx_card(
                     Pos2::new(bar_rect.left(), bar_rect.top() + shift_y),
                     vec2(bar_rect.width().max(0.0), target_h),
                 );
-                ui.scope_builder(egui::UiBuilder::new().max_rect(inner_rect), |ui| {
-                    ui.set_clip_rect(bar_rect);
-                    ui.multiply_opacity(find_t);
+                let _ = paint_clipped_child(
+                    ui,
+                    "debug_rx_find_bar_inner",
+                    bar_rect,
+                    inner_rect,
+                    find_t,
+                    false,
+                    |ui| {
                     egui::Frame::new()
                         .fill(palette.color32(idx::SUB_CARD))
                         .inner_margin(Margin::symmetric(10, 5))
@@ -4649,27 +4652,33 @@ fn draw_tx_composer_card(
                                     Pos2::new(slot_r.left() + shift_x, slot_r.top()),
                                     vec2(68.0, 26.0),
                                 );
-                                ui.scope_builder(egui::UiBuilder::new().max_rect(inner_r), |ui| {
-                                    ui.set_clip_rect(slot_r);
-                                    let le_op = if !state.tx_is_hex {
-                                        le_t
-                                    } else {
-                                        1.0 - quad_ease_in(1.0 - le_t)
-                                    };
-                                    ui.multiply_opacity(le_op.clamp(0.0, 1.0));
-                                    let _ = styled_combo(
-                                        ui,
-                                        palette,
-                                        "tx_line_ending",
-                                        ENDINGS[le],
-                                        "无",
-                                        &ENDINGS,
-                                        &mut le,
-                                        68.0,
-                                        26.0,
-                                        false,
-                                    );
-                                });
+                                let le_op = if !state.tx_is_hex {
+                                    le_t
+                                } else {
+                                    1.0 - quad_ease_in(1.0 - le_t)
+                                };
+                                let _ = paint_clipped_child(
+                                    ui,
+                                    "tx_line_ending_slide_inner",
+                                    slot_r,
+                                    inner_r,
+                                    le_op.clamp(0.0, 1.0),
+                                    false,
+                                    |ui| {
+                                        let _ = styled_combo(
+                                            ui,
+                                            palette,
+                                            "tx_line_ending",
+                                            ENDINGS[le],
+                                            "无",
+                                            &ENDINGS,
+                                            &mut le,
+                                            68.0,
+                                            26.0,
+                                            false,
+                                        );
+                                    },
+                                );
                             }
                         }
 
@@ -5019,7 +5028,7 @@ fn draw_right_drawer(
     state: &mut DebugViewState,
     out: &mut DebugViewOutput,
 ) {
-    palette
+    let card_resp = palette
         .card_frame()
         .inner_margin(Margin::same(0))
         .show(ui, |ui| {
@@ -5069,8 +5078,11 @@ fn draw_right_drawer(
                 });
             ui.separator();
 
-            // Smooth dual-layer directional cross-slide between 多帧发送 (0) and 自动应答 (1) (`Image #4`)
-            let content_r = ui.available_rect_before_wrap();
+            // Smooth dual-layer directional cross-slide between 多帧发送 (0) and 自动应答 (1):
+            // Allocate ONE fixed container rect first and render both panes via `paint_clipped_child`
+            // with stable `("right_drawer_slot", idx)` IDs -> 0.00px border/width/header mutation!
+            let avail = ui.available_size().max(vec2(1.0, 1.0));
+            let (content_r, _) = ui.allocate_exact_size(avail, Sense::hover());
             let active_tab = state.right_drawer_tab.min(1);
             let travel = (content_r.width() * 0.24).clamp(60.0, 120.0);
             let tab_slide = animate_dual_cross_slide(
@@ -5084,37 +5096,32 @@ fn draw_right_drawer(
                 0.21,
                 0.18,
             );
-            if tab_slide.is_animating {
-                if let Some((out_tab, out_x, out_op)) = tab_slide.outgoing {
-                    let mut dummy_out = DebugViewOutput::default();
-                    let out_r = content_r.translate(vec2(out_x, 0.0));
-                    ui.scope_builder(
-                        egui::UiBuilder::new()
-                            .max_rect(out_r)
-                            .id_salt(("right_drawer_out", out_tab)),
-                        |ui| {
-                            ui.set_clip_rect(content_r);
-                            ui.multiply_opacity(out_op);
-                            ui.disable();
-                            draw_right_drawer_tab_body(ui, palette, state, &mut dummy_out, out_tab);
-                        },
-                    );
-                }
-                let in_r = content_r.translate(vec2(tab_slide.in_x, 0.0));
-                ui.scope_builder(
-                    egui::UiBuilder::new()
-                        .max_rect(in_r)
-                        .id_salt(("right_drawer_in", active_tab)),
-                    |ui| {
-                        ui.set_clip_rect(content_r);
-                        ui.multiply_opacity(tab_slide.in_opacity);
-                        draw_right_drawer_tab_body(ui, palette, state, out, active_tab);
-                    },
+            if let Some((out_tab, out_x, out_op)) = tab_slide.outgoing {
+                let mut dummy_out = DebugViewOutput::default();
+                let out_r = content_r.translate(vec2(out_x, 0.0));
+                let _ = paint_clipped_child(
+                    ui,
+                    ("right_drawer_slot", out_tab),
+                    content_r,
+                    out_r,
+                    out_op,
+                    true,
+                    |ui| draw_right_drawer_tab_body(ui, palette, state, &mut dummy_out, out_tab),
                 );
-            } else {
-                draw_right_drawer_tab_body(ui, palette, state, out, active_tab);
             }
-        });
+            let in_r = content_r.translate(vec2(tab_slide.in_x, 0.0));
+            let _ = paint_clipped_child(
+                ui,
+                ("right_drawer_slot", active_tab),
+                content_r,
+                in_r,
+                tab_slide.in_opacity,
+                false,
+                |ui| draw_right_drawer_tab_body(ui, palette, state, out, active_tab),
+            );
+        })
+        .response;
+    state.last_right_drawer_rect = card_resp.rect;
 }
 
 fn draw_right_drawer_tab_body(

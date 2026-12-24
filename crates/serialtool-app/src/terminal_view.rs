@@ -1811,9 +1811,14 @@ pub fn draw_terminal_view(
                     Pos2::new(bar_rect.left(), bar_rect.top() + shift_y),
                     vec2(bar_rect.width().max(0.0), target_h),
                 );
-                ui.scope_builder(egui::UiBuilder::new().max_rect(inner_rect), |ui| {
-                    ui.set_clip_rect(bar_rect);
-                    ui.multiply_opacity(search_t);
+                let _ = serialtool_ui::paint_clipped_child(
+                    ui,
+                    "term_search_bar_inner",
+                    bar_rect,
+                    inner_rect,
+                    search_t,
+                    false,
+                    |ui| {
                     egui::Frame::new()
                         .fill(palette.color32(idx::POP_BG))
                         .inner_margin(Margin::symmetric(10, 5))

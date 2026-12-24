@@ -50,7 +50,7 @@ use serialtool_ui::{
     PerformanceProfile, TitleBarProps, WaveformViewState, animate_directional_switch,
     draw_chart_view, draw_palette_flyout, draw_title_bar, draw_waveform_canvas,
     export_waveform_png, format_mode, idx, load_system_fonts_with_custom,
-    load_system_fonts_with_terminal_cjk, parse_mode, set_animations_enabled,
+    load_system_fonts_with_terminal_cjk, paint_clipped_child, parse_mode, set_animations_enabled,
 };
 
 #[cfg(windows)]
@@ -75,6 +75,7 @@ pub struct AppLaunchOptions {
     pub migration_guard: Option<MigrationGuard>,
     pub qa_screenshots_dir: Option<PathBuf>,
     pub qa_m3_mode: bool,
+    pub qa_anim_mode: bool,
     pub app_log: Option<Arc<AppLogger>>,
     pub crash_dir: PathBuf,
     pub ui_heartbeat: UiHeartbeat,
@@ -144,6 +145,7 @@ impl MainTransport {
 struct QaScreenshotRunner {
     out_dir: PathBuf,
     m3_mode: bool,
+    anim_mode: bool,
     step: usize,
     frames_in_step: usize,
     step_started: Instant,
@@ -151,6 +153,16 @@ struct QaScreenshotRunner {
     seeded: bool,
     done_rx: Option<Receiver<()>>,
 }
+
+/// Live animation mid-transition (`t ≈ 0.35`) & settled visual QA sequence (`--qa-anim-screenshots <dir>`).
+/// Tuple: `(file_name, conn_type_index, right_drawer_tab, wait_ms)`
+const QA_ANIM_STEPS: &[(&str, usize, usize, u64)] = &[
+    ("01_conn_serial_settled.png", 0, 0, 120),
+    ("02_conn_serial_to_tcp_mid.png", 1, 0, 75),
+    ("03_conn_tcp_settled.png", 1, 0, 320),
+    ("04_drawer_multi_to_reply_mid.png", 1, 1, 70),
+    ("05_drawer_reply_settled.png", 1, 1, 320),
+];
 
 const QA_STEPS: &[(&str, AppView, ActiveFlyout, usize, usize)] = &[
     ("01_debug_view.png", AppView::Debug, ActiveFlyout::None, 0, 0),
@@ -414,6 +426,7 @@ impl SerialToolApp {
         let qa_runner = opts.qa_screenshots_dir.map(|out_dir| QaScreenshotRunner {
             out_dir,
             m3_mode: opts.qa_m3_mode,
+            anim_mode: opts.qa_anim_mode,
             step: 0,
             frames_in_step: 0,
             step_started: Instant::now(),
@@ -1293,6 +1306,42 @@ impl SerialToolApp {
             qa.step_started = Instant::now();
         }
 
+        if qa.anim_mode {
+            if qa.step >= QA_ANIM_STEPS.len() {
+                ctx.send_viewport_cmd(ViewportCommand::Close);
+                return;
+            }
+            let (file_name, conn_idx, drawer_tab, wait_ms) = QA_ANIM_STEPS[qa.step];
+            let step_elapsed = qa.step_started.elapsed();
+            let waiting = qa.waiting_screenshot;
+            let out_path = qa.out_dir.join(file_name);
+            qa.frames_in_step += 1;
+            let first_frame = qa.frames_in_step == 1;
+            if first_frame {
+                self.active_view = AppView::Debug;
+                self.flyout_ctrl.set_active_flyout(ActiveFlyout::None);
+                self.debug.show_right_drawer = true;
+                self.debug.conn_type_index = conn_idx;
+                self.debug.right_drawer_tab = drawer_tab;
+            }
+            if !waiting && step_elapsed >= Duration::from_millis(wait_ms) {
+                if let Some(ref mut qa) = self.qa_runner {
+                    qa.waiting_screenshot = true;
+                    let (tx, rx) = bounded::<()>(1);
+                    qa.done_rx = Some(rx);
+                    let wake = ctx.clone();
+                    ctx.request_screenshot(move |img| {
+                        let _ = save_color_image_png(&img, &out_path);
+                        let _ = tx.send(());
+                        wake.request_repaint();
+                    });
+                }
+            } else if !waiting {
+                ctx.request_repaint();
+            }
+            return;
+        }
+
         let steps = if qa.m3_mode { QA_M3_STEPS } else { QA_STEPS };
         if qa.step >= steps.len() {
             ctx.send_viewport_cmd(ViewportCommand::Close);
@@ -1792,8 +1841,9 @@ impl eframe::App for SerialToolApp {
         }
         self.frame_times_ms.push_back(dt_ms);
 
-        // Sync global animation gate from PerformanceProfile (0ms snap in LowPower or QA capture)
-        set_animations_enabled(&ctx, self.perf.animations_enabled() && self.qa_runner.is_none());
+        // Sync global animation gate from PerformanceProfile (0ms snap in LowPower or static QA capture)
+        let static_qa = self.qa_runner.as_ref().is_some_and(|q| !q.anim_mode);
+        set_animations_enabled(&ctx, self.perf.animations_enabled() && !static_qa);
 
         // 1. Custom Frameless Title Bar
         let link_badge = self.debug.main_link_badge();
@@ -1954,12 +2004,20 @@ impl eframe::App for SerialToolApp {
                 };
 
                 if view_animating {
-                    let shifted_rect = host_rect.translate(egui::vec2(view_dx, 0.0));
-                    ui.scope_builder(egui::UiBuilder::new().max_rect(shifted_rect), |ui| {
-                        ui.set_clip_rect(host_rect);
-                        ui.multiply_opacity(view_op);
-                        render_active_view(self, ui);
-                    });
+                    let (fixed_r, _) = ui.allocate_exact_size(
+                        host_rect.size().max(egui::vec2(1.0, 1.0)),
+                        egui::Sense::hover(),
+                    );
+                    let shifted_rect = fixed_r.translate(egui::vec2(view_dx, 0.0));
+                    let _ = paint_clipped_child(
+                        ui,
+                        ("main_view_slot", self.active_view as usize),
+                        fixed_r,
+                        shifted_rect,
+                        view_op,
+                        false,
+                        |ui| render_active_view(self, ui),
+                    );
                 } else {
                     render_active_view(self, ui);
                 }
