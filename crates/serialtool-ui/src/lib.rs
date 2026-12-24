@@ -1,12 +1,15 @@
-//! Pure-Rust `egui 0.38` design system aligned with SerialTool v1.8.5 and `Lyra`:
+//! Pure-Rust `egui 0.38` design system aligned 1:1 with SerialTool v1.8.5 (`DesignSystem.xaml` + `Themes/Icons.xaml`):
+//! - Exact 58-icon single-stroke vector engine (`icons.rs`) via `tiny-skia` HiDPI cached textures
 //! - Runtime OS CJK/monospace fonts via `fontdb 0.23` (zero bundled fonts)
 //! - Full 6-preset × 6-category × 52-token real-time `Palette52` & `PaletteFlyout`
 //! - 3-tier `PerformanceProfile` (Auto / Standard / LowPower)
-//! - Custom frameless `AppTitleBar` (5 views + Win11 Snap Layouts rect reporting)
-//! - Reusable v1.8.5 widgets (`segmented_control`, `ios_switch`, `InlineBaudComboBox`, vector icons)
-//! - Intuitive v1.8.5 `ChartView` (stacked RX/TX UART 8N1 logic-analyzer oscilloscope + multi-channel field plot + 2x `tiny-skia` PNG & CSV export).
+//! - Pixel-faithful 44px frameless `AppTitleBar` (5 views with icons + Win11 Snap Layouts rect reporting)
+//! - Reusable v1.8.5 widgets (`segmented_control`, `segmented_control_icons`, `ios_switch`, `ios_switch_xs`,
+//!   `rounded_checkbox`, `styled_combo`, `circle_icon_btn`, `circle_send_btn`, `InlineBaudComboBox`, `QuickColorPopover`)
+//! - Intuitive v1.8.5 `ChartView` (stacked RX/TX UART 8N1 logic-analyzer oscilloscope + 12-col Field Plot + 2x PNG/CSV export).
 
 pub mod fonts;
+pub mod icons;
 pub mod palette;
 pub mod palette_flyout;
 pub mod performance;
@@ -18,6 +21,7 @@ pub use fonts::{
     LoadedFontsReport, TERMINAL_FONT_FAMILY, load_system_fonts, load_system_fonts_with_custom,
     load_system_fonts_with_terminal_cjk,
 };
+pub use icons::{IconId, paint_app_logo, paint_icon, paint_icon_stroke, rasterize_icon_pixmap};
 pub use palette::{
     ACCENT_SWATCHES, ARGBColor, Derived12Tokens, HighlightPalette, PALETTE_CATEGORIES, Palette52,
     PalettePreset, QUICK_SWATCHES, TOKEN_SPECS, TokenCategory, TokenSpec, blend_over,
@@ -40,8 +44,10 @@ pub use waveform::{
     format_time_sec,
 };
 pub use widgets::{
-    BAUD_PRESETS, BaudComboBoxState, MAX_BAUD_INPUT, MIN_BAUD_INPUT, VectorIcon, danger_button,
-    draw_app_s1_icon, icon_button, inline_baud_combo, ios_switch, paint_checkerboard,
-    paint_vector_icon, paint_wavy_underline, pill_badge, primary_button, segmented_control,
-    status_dot, subtle_button, tinted_button,
+    BAUD_PRESETS, BaudComboBoxState, ButtonKind, MAX_BAUD_INPUT, MIN_BAUD_INPUT,
+    QuickColorPopoverState, VectorIcon, borderless_icon_btn, circle_icon_btn, circle_send_btn,
+    danger_button, draw_app_s1_icon, draw_quick_color_popover, icon_button, icon_text_button,
+    inline_baud_combo, ios_switch, ios_switch_xs, paint_checkerboard, paint_vector_icon,
+    paint_wavy_underline, pill_badge, primary_button, rounded_checkbox, segmented_control,
+    segmented_control_icons, status_dot, styled_combo, subtle_button, tinted_button,
 };

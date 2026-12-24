@@ -17,14 +17,15 @@ use std::time::{Duration, Instant};
 use bytes::Bytes;
 use chrono::Local;
 use egui::{
-    Align, Color32, CornerRadius, FontFamily, FontId, Key, Layout, Margin, Panel, Pos2, Rect,
-    RichText, ScrollArea, Sense, Stroke, TextFormat, Ui, ViewportCommand, text::LayoutJob, vec2,
+    Align, Align2, Color32, CornerRadius, FontFamily, FontId, Id, Key, Layout, Margin, Order,
+    Panel, Pos2, Rect, RichText, ScrollArea, Sense, Stroke, TextFormat, Ui, ViewportCommand,
+    text::LayoutJob, vec2,
 };
 use serialtool_backends::LoggerStats;
 use serialtool_core::config::{
     AutoReplyDto, DEFAULT_SIDEBAR_CARDS, MAX_SEND_HISTORY, SendFrameDto, SendHistoryEntry,
 };
-use serialtool_core::framing::ParsedFrame;
+use serialtool_core::framing::{FrameTemplate, ParsedFrame};
 use serialtool_core::hex;
 use serialtool_core::rx_filter::{
     CompiledRxFilter, FilterEncoding, HexRenderSegment, ParsedFrameByteRanges, RxFilterMode,
@@ -34,9 +35,11 @@ use serialtool_core::rx_search::{RxLineMatch, RxSearchOptions, RxTextSearch};
 use serialtool_core::text_decode::{TextEncodingMode, to_display_with};
 use serialtool_platform::EnumeratedPort;
 use serialtool_ui::{
-    BaudComboBoxState, Palette52, PerformanceProfile, VectorIcon, danger_button, icon_button,
-    idx, inline_baud_combo, ios_switch, paint_wavy_underline, pill_badge, primary_button,
-    segmented_control, status_dot, subtle_button, tinted_button,
+    BaudComboBoxState, ButtonKind, IconId, Palette52, PerformanceProfile,
+    QuickColorPopoverState, borderless_icon_btn, circle_icon_btn, circle_send_btn,
+    draw_quick_color_popover, icon_text_button, idx, inline_baud_combo, ios_switch, ios_switch_xs,
+    paint_icon, paint_icon_stroke, paint_wavy_underline, pill_badge, rounded_checkbox,
+    segmented_control, status_dot, styled_combo, tinted_button,
 };
 
 pub const CONTINUATION_INDENT_TEMPLATE: &str = "[00:00:00.000] ← ";
@@ -907,6 +910,16 @@ pub struct DebugViewState {
     pub auto_reply_master_enabled: bool,
     pub auto_replies: Vec<AutoReplyDto>,
     pub auto_reply_hits: Vec<u64>,
+
+    // v1.8.5 Wave 1 parity interactive popovers, drag-reorder & live telemetry rate
+    pub filter_help_open: bool,
+    pub tx_history_open: bool,
+    pub quick_color_pop: QuickColorPopoverState,
+    pub quick_color_is_tx: bool,
+    pub selected_template_idx: usize,
+    pub connected_since: Option<Instant>,
+    pub rx_rate_bps: f64,
+    pub dragging_card_idx: Option<usize>,
 }
 
 impl DebugViewState {
@@ -962,6 +975,14 @@ impl DebugViewState {
             auto_reply_master_enabled: false,
             auto_replies: Vec::new(),
             auto_reply_hits: Vec::new(),
+            filter_help_open: false,
+            tx_history_open: false,
+            quick_color_pop: QuickColorPopoverState::default(),
+            quick_color_is_tx: true,
+            selected_template_idx: 0,
+            connected_since: None,
+            rx_rate_bps: 0.0,
+            dragging_card_idx: None,
         }
     }
 
@@ -1013,6 +1034,7 @@ pub struct DebugViewOutput {
     pub rts_dtr_changed: bool,
     pub rx_timeout_changed: bool,
     pub parse_toggled: bool,
+    pub template_enabled_toggled: Option<usize>,
     pub jump_to_templates: bool,
     pub toggle_session_log: bool,
     pub browse_log_path: bool,
@@ -1023,54 +1045,219 @@ pub struct DebugViewOutput {
     pub send_frames_changed: bool,
     pub auto_replies_changed: bool,
     pub settings_changed: bool,
+    pub palette_changed: bool,
+    pub close_right_drawer: bool,
 }
 
-/// Draw View 1 (`DebugView`) inside the main central area.
+/// Draw View 1 (`DebugView`) faithfully matching `MainWindow.xaml` (`01_debug_expanded.png` & `01_debug.png`).
 pub fn draw_debug_view(
     ui: &mut Ui,
-    palette: &Palette52,
+    palette: &mut Palette52,
     perf: &PerformanceProfile,
     state: &mut DebugViewState,
-    enabled_template_count: usize,
+    templates: &[FrameTemplate],
 ) -> DebugViewOutput {
     let mut out = DebugViewOutput::default();
     state.rx_model.rebuild_if_dirty();
 
-    // Ctrl+F shortcut toggles/focuses Find bar
-    if ui.input(|i| i.modifiers.ctrl && i.key_pressed(Key::F)) {
+    // Ctrl+F toggles Find bar
+    if ui.input(|i| i.modifiers.ctrl && !i.modifiers.shift && i.key_pressed(Key::F)) {
         state.rx_model.find_open = !state.rx_model.find_open;
     }
 
-    // 1. Left collapsible & reorderable 5-card sidebar
-    let left_w = if state.sidebar_collapsed { 42.0 } else { 268.0 };
+    // 0. Dedicated full-width 30px bottom StatusBar (`MainWindow.xaml` lines 3425-3490)
+    Panel::bottom("debug_bottom_status_bar")
+        .exact_size(30.0)
+        .frame(
+            egui::Frame::new()
+                .fill(palette.color32(idx::BAR_BG))
+                .stroke(Stroke::NONE)
+                .inner_margin(Margin::symmetric(12, 0)),
+        )
+        .show(ui, |ui| {
+            let bar_r = ui.max_rect();
+            ui.painter().line_segment(
+                [
+                    Pos2::new(bar_r.left() - 12.0, bar_r.top()),
+                    Pos2::new(bar_r.right() + 12.0, bar_r.top()),
+                ],
+                Stroke::new(1.0, palette.color32(idx::SEPARATOR)),
+            );
+            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                let dot_col = if state.is_connected {
+                    palette.color32(idx::OK)
+                } else if state.hot_hint.as_ref().is_some_and(|(_, err)| *err) {
+                    palette.color32(idx::ERR)
+                } else {
+                    palette.color32(idx::MUTED)
+                };
+                status_dot(ui, dot_col, 7.0);
+                let status_str = if let Some((ref msg, _)) = state.hot_hint {
+                    msg.clone()
+                } else if state.is_connected {
+                    format!("已连接 {}", state.main_link_badge())
+                } else {
+                    format!("发现 {} 个串口", state.ports.len())
+                };
+                ui.label(
+                    RichText::new(status_str)
+                        .size(11.5)
+                        .color(palette.color32(idx::TEXT)),
+                );
+
+                // Right side counters (flat RTL emission — zero overlap, exact order `RX ... B  TX ... B  速率 ...  帧 ok ✓ / err ✗`)
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+
+                    if let Some(since) = state.connected_since
+                        && state.is_connected
+                    {
+                        let secs = since.elapsed().as_secs();
+                        ui.label(
+                            RichText::new(format!(
+                                "{:02}:{:02}:{:02}",
+                                secs / 3600,
+                                (secs % 3600) / 60,
+                                secs % 60
+                            ))
+                            .monospace()
+                            .size(11.5)
+                            .color(palette.color32(idx::TEXT)),
+                        );
+                        ui.label(
+                            RichText::new("时长")
+                                .size(11.5)
+                                .color(palette.color32(idx::MUTED)),
+                        );
+                        ui.add_space(10.0);
+                    }
+
+                    // Frame: `帧 <ok> ✓ / <err> ✗` (emitted right-to-left)
+                    let (xm_r, _) = ui.allocate_exact_size(vec2(10.0, 12.0), Sense::hover());
+                    paint_icon_stroke(ui, xm_r.center(), 9.5, IconId::Xmark, palette.color32(idx::ERR), 2.0);
+                    ui.label(
+                        RichText::new(format!("{}", state.frame_err_count))
+                            .monospace()
+                            .size(11.5)
+                            .color(palette.color32(idx::ERR)),
+                    );
+                    ui.label(
+                        RichText::new("/")
+                            .size(11.5)
+                            .color(palette.color32(idx::MUTED)),
+                    );
+                    let (ck_r, _) = ui.allocate_exact_size(vec2(11.0, 12.0), Sense::hover());
+                    paint_icon_stroke(ui, ck_r.center(), 10.5, IconId::Check, palette.color32(idx::OK), 2.0);
+                    ui.label(
+                        RichText::new(format!("{}", state.frame_ok_count))
+                            .monospace()
+                            .size(11.5)
+                            .color(palette.color32(idx::OK)),
+                    );
+                    ui.label(
+                        RichText::new("帧")
+                            .size(11.5)
+                            .color(palette.color32(idx::MUTED)),
+                    );
+
+                    ui.add_space(12.0);
+
+                    // Rate: `速率 <rate>`
+                    let rate_str = if state.rx_rate_bps >= 1024.0 * 1024.0 {
+                        format!("{:.2} MB/s", state.rx_rate_bps / (1024.0 * 1024.0))
+                    } else if state.rx_rate_bps >= 1024.0 {
+                        format!("{:.1} KB/s", state.rx_rate_bps / 1024.0)
+                    } else {
+                        format!("{:.0} B/s", state.rx_rate_bps)
+                    };
+                    ui.label(
+                        RichText::new(rate_str)
+                            .monospace()
+                            .size(11.5)
+                            .color(palette.color32(idx::TEXT)),
+                    );
+                    ui.label(
+                        RichText::new("速率")
+                            .size(11.5)
+                            .color(palette.color32(idx::MUTED)),
+                    );
+
+                    ui.add_space(12.0);
+
+                    // TX: `TX <n> B`
+                    let tx_resp = ui
+                        .label(
+                            RichText::new(format!("{} B", state.total_tx_bytes))
+                                .monospace()
+                                .size(11.5)
+                                .color(palette.color32(idx::TEXT)),
+                        )
+                        .interact(Sense::click())
+                        .on_hover_text("双击清零收发统计计数");
+                    ui.label(
+                        RichText::new("TX")
+                            .size(11.5)
+                            .color(palette.color32(idx::MUTED)),
+                    );
+
+                    ui.add_space(12.0);
+
+                    // RX: `RX <n> B`
+                    let rx_resp = ui
+                        .label(
+                            RichText::new(format!("{} B", state.total_rx_bytes))
+                                .monospace()
+                                .size(11.5)
+                                .color(palette.color32(idx::TEXT)),
+                        )
+                        .interact(Sense::click())
+                        .on_hover_text("双击清零收发统计计数");
+                    ui.label(
+                        RichText::new("RX")
+                            .size(11.5)
+                            .color(palette.color32(idx::MUTED)),
+                    );
+
+                    if tx_resp.double_clicked() || rx_resp.double_clicked() {
+                        state.total_rx_bytes = 0;
+                        state.total_tx_bytes = 0;
+                        state.frame_ok_count = 0;
+                        state.frame_err_count = 0;
+                    }
+                });
+            });
+        });
+
+    // 1. Left collapsible & reorderable 5-card sidebar (272px expanded / 54px icon rail collapsed)
+    let left_w = if state.sidebar_collapsed { 56.0 } else { 276.0 };
     Panel::left("debug_left_sidebar")
         .exact_size(left_w)
         .frame(
             egui::Frame::new()
                 .fill(palette.color32(idx::MAIN_BG))
                 .inner_margin(Margin {
-                    left: 10,
+                    left: 8,
                     right: 4,
-                    top: 8,
+                    top: 6,
                     bottom: 8,
                 }),
         )
         .show(ui, |ui| {
-            draw_left_sidebar(ui, palette, state, enabled_template_count, &mut out);
+            draw_left_sidebar(ui, palette, state, templates, &mut out);
         });
 
-    // 2. Right collapsible drawer (Multi-Frame Send / Auto-Reply)
+    // 2. Right collapsible drawer (444px default matching `ToolsColDef` in MainWindow.xaml!)
     if state.show_right_drawer {
         Panel::right("debug_right_drawer")
             .resizable(true)
-            .default_size(316.0)
-            .size_range(280.0..=520.0)
+            .default_size(444.0)
+            .size_range(340.0..=580.0)
             .frame(
                 egui::Frame::new()
                     .fill(palette.color32(idx::MAIN_BG))
                     .inner_margin(Margin {
                         left: 4,
-                        right: 10,
+                        right: 8,
                         top: 8,
                         bottom: 8,
                     }),
@@ -1080,23 +1267,22 @@ pub fn draw_debug_view(
             });
     }
 
-    // 3. Center area: Rx high-throughput viewer + Bottom Tx composer
+    // 3. Center area: Rx high-throughput viewer + Bottom AGY Tx composer
     egui::CentralPanel::default()
         .frame(
             egui::Frame::new()
                 .fill(palette.color32(idx::MAIN_BG))
                 .inner_margin(Margin {
                     left: 4,
-                    right: if state.show_right_drawer { 4 } else { 10 },
+                    right: if state.show_right_drawer { 4 } else { 8 },
                     top: 8,
                     bottom: 8,
                 }),
         )
         .show(ui, |ui| {
-            let composer_h = 152.0_f32;
-            let rx_h = (ui.available_height() - composer_h - 8.0).max(200.0);
+            let composer_h = 168.0_f32;
+            let rx_h = (ui.available_height() - composer_h - 8.0).max(180.0);
 
-            // Upper Rx Card
             ui.allocate_ui_with_layout(
                 vec2(ui.available_width(), rx_h),
                 Layout::top_down(Align::LEFT),
@@ -1107,7 +1293,6 @@ pub fn draw_debug_view(
 
             ui.add_space(8.0);
 
-            // Lower Tx Composer Card
             ui.allocate_ui_with_layout(
                 vec2(ui.available_width(), composer_h.min(ui.available_height())),
                 Layout::top_down(Align::LEFT),
@@ -1117,6 +1302,19 @@ pub fn draw_debug_view(
             );
         });
 
+    // QuickColorPopover for TX / RX color buttons in Card 3 (`rxcfg`)
+    if let Some(picked) =
+        draw_quick_color_popover(ui.ctx(), palette, "debug_txrx_color_pop", &mut state.quick_color_pop)
+    {
+        let token_idx = if state.quick_color_is_tx {
+            idx::TX
+        } else {
+            idx::RX
+        };
+        palette.set_token(token_idx, picked.opaque());
+        out.palette_changed = true;
+    }
+
     out
 }
 
@@ -1124,63 +1322,112 @@ fn draw_left_sidebar(
     ui: &mut Ui,
     palette: &Palette52,
     state: &mut DebugViewState,
-    enabled_template_count: usize,
+    templates: &[FrameTemplate],
     out: &mut DebugViewOutput,
 ) {
     if state.sidebar_collapsed {
-        palette.card_frame().inner_margin(Margin::same(4)).show(ui, |ui| {
-            ui.set_min_height(ui.available_height());
-            ui.vertical_centered(|ui| {
-                if ui
-                    .button("»")
-                    .on_hover_text("展开左侧配置栏")
-                    .clicked()
-                {
-                    state.sidebar_collapsed = false;
-                    out.settings_changed = true;
-                }
-                ui.add_space(8.0);
-                status_dot(
-                    ui,
-                    if state.is_connected {
-                        palette.color32(idx::OK)
-                    } else {
-                        palette.color32(idx::MUTED)
-                    },
-                    9.0,
-                );
-                if state.log_active {
-                    ui.add_space(6.0);
-                    status_dot(ui, palette.color32(idx::ERR), 8.0);
-                }
-            });
+        // Exact 54px collapsed icon rail (`01_debug.png`!)
+        ui.vertical_centered(|ui| {
+            ui.add_space(2.0);
+            if borderless_icon_btn(
+                ui,
+                palette,
+                IconId::SidebarLeft,
+                32.0,
+                16.5,
+                "展开会话配置栏",
+                false,
+                false,
+            )
+            .clicked()
+            {
+                state.sidebar_collapsed = false;
+                out.settings_changed = true;
+            }
+            ui.add_space(4.0);
+            palette
+                .card_frame()
+                .inner_margin(Margin::symmetric(4, 10))
+                .show(ui, |ui| {
+                    ui.set_min_height((ui.available_height() - 2.0).max(200.0));
+                    ui.vertical_centered(|ui| {
+                        ui.spacing_mut().item_spacing.y = 10.0;
+                        let rail_items: [(IconId, &str, Option<Color32>); 5] = [
+                            (
+                                IconId::Plug,
+                                "连接",
+                                state.is_connected.then(|| palette.color32(idx::OK)),
+                            ),
+                            (IconId::Cpu, "信号线", None),
+                            (IconId::Sliders, "接收设置", None),
+                            (
+                                IconId::Layers,
+                                "帧解析",
+                                state.parse_enabled.then(|| palette.color32(idx::ACCENT)),
+                            ),
+                            (
+                                IconId::Log,
+                                "会话日志",
+                                state.log_active.then(|| palette.color32(idx::ERR)),
+                            ),
+                        ];
+                        for (ico, tip, dot) in rail_items {
+                            let resp = borderless_icon_btn(
+                                ui,
+                                palette,
+                                ico,
+                                36.0,
+                                17.5,
+                                tip,
+                                false,
+                                false,
+                            );
+                            if let Some(d_col) = dot {
+                                ui.painter().circle_filled(
+                                    Pos2::new(resp.rect.right() - 5.0, resp.rect.top() + 5.0),
+                                    3.6,
+                                    d_col,
+                                );
+                            }
+                            if resp.clicked() {
+                                state.sidebar_collapsed = false;
+                                out.settings_changed = true;
+                            }
+                        }
+                    });
+                });
         });
         return;
     }
 
-    // Sidebar header with collapse button
+    // Expanded header: `会话配置` + `IcoSidebarLeft` (matching `01_debug_expanded.png`)
     ui.horizontal(|ui| {
+        ui.add_space(4.0);
         ui.label(
-            RichText::new("连接与配置")
-                .size(12.0)
+            RichText::new("会话配置")
+                .size(12.5)
                 .strong()
-                .color(palette.color32(idx::MUTED)),
+                .color(palette.color32(idx::TEXT)),
         );
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            if ui
-                .add(
-                    egui::Button::new(RichText::new("«").size(12.0).color(palette.color32(idx::MUTED)))
-                        .fill(Color32::TRANSPARENT)
-                        .stroke(Stroke::NONE),
-                )
-                .on_hover_text("收起左侧配置栏")
-                .clicked()
+            if borderless_icon_btn(
+                ui,
+                palette,
+                IconId::SidebarLeft,
+                26.0,
+                15.0,
+                "收起左侧会话配置栏",
+                false,
+                false,
+            )
+            .clicked()
             {
                 state.sidebar_collapsed = true;
                 out.settings_changed = true;
             }
         });
     });
+    ui.add_space(2.0);
 
     ScrollArea::vertical()
         .id_salt("debug_sidebar_scroll")
@@ -1188,76 +1435,224 @@ fn draw_left_sidebar(
             let mut swap_req: Option<(usize, usize)> = None;
             let card_order = state.sidebar_card_order.clone();
             let count = card_order.len();
+            let mut card_rects: Vec<(usize, Rect)> = Vec::with_capacity(count);
 
             for (pos, card_key) in card_order.iter().enumerate() {
-                let title = match card_key.as_str() {
-                    "conn" => "连接设置",
-                    "pins" => "信号线控制",
-                    "rxcfg" => "接收设置",
-                    "parse" => "协议解析",
-                    "log" => "会话日志",
+                // Card 2 (`pins`) ONLY visible in Serial mode (ConnTypeIndex == 0), matching MainWindow.xaml!
+                if card_key == "pins" && state.conn_type_index != 0 {
+                    continue;
+                }
+                let (ico, title) = match card_key.as_str() {
+                    "conn" => (IconId::Plug, "连接"),
+                    "pins" => (IconId::Cpu, "信号线"),
+                    "rxcfg" => (IconId::Sliders, "接收设置"),
+                    "parse" => (IconId::Layers, "帧解析"),
+                    "log" => (IconId::Log, "会话日志"),
                     _ => continue,
                 };
-                palette.card_frame().show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    // Card header with micro up/down reorder buttons
-                    ui.horizontal(|ui| {
-                        ui.label(
-                            RichText::new(title)
-                                .size(12.5)
-                                .strong()
-                                .color(palette.color32(idx::TEXT)),
-                        );
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            ui.spacing_mut().item_spacing.x = 2.0;
-                            if pos + 1 < count
-                                && ui
-                                    .add(
-                                        egui::Button::new(
-                                            RichText::new("↓")
-                                                .size(10.5)
-                                                .color(palette.color32(idx::MUTED)),
-                                        )
-                                        .fill(Color32::TRANSPARENT)
-                                        .stroke(Stroke::NONE)
-                                        .min_size(vec2(18.0, 18.0)),
-                                    )
-                                    .on_hover_text("下移卡片")
-                                    .clicked()
-                            {
-                                swap_req = Some((pos, pos + 1));
-                            }
-                            if pos > 0
-                                && ui
-                                    .add(
-                                        egui::Button::new(
-                                            RichText::new("↑")
-                                                .size(10.5)
-                                                .color(palette.color32(idx::MUTED)),
-                                        )
-                                        .fill(Color32::TRANSPARENT)
-                                        .stroke(Stroke::NONE)
-                                        .min_size(vec2(18.0, 18.0)),
-                                    )
-                                    .on_hover_text("上移卡片")
-                                    .clicked()
-                            {
-                                swap_req = Some((pos, pos - 1));
-                            }
-                        });
-                    });
-                    ui.add_space(4.0);
 
-                    match card_key.as_str() {
-                        "conn" => draw_conn_card_body(ui, palette, state, out),
-                        "pins" => draw_pins_card_body(ui, palette, state, out),
-                        "rxcfg" => draw_rxcfg_card_body(ui, palette, state, out),
-                        "parse" => draw_parse_card_body(ui, palette, state, enabled_template_count, out),
-                        "log" => draw_log_card_body(ui, palette, state, out),
-                        _ => {}
+                let is_dragging = state.dragging_card_idx == Some(pos);
+                let mut frame = palette.card_frame().inner_margin(Margin::same(0));
+                if is_dragging {
+                    frame = frame.stroke(Stroke::new(1.5, palette.color32(idx::ACCENT)));
+                }
+                let card_resp = frame
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+
+                        // Exact 34px Card Header: [Left Icon + Title] [Center GripH Drag Handle] [Right Badge/Switch]
+                        let (hdr_rect, _) = ui.allocate_exact_size(
+                            vec2(ui.available_width(), 33.0),
+                            Sense::hover(),
+                        );
+
+                        // Left icon + title
+                        paint_icon(
+                            ui,
+                            Pos2::new(hdr_rect.left() + 17.0, hdr_rect.center().y),
+                            14.5,
+                            ico,
+                            palette.color32(idx::MUTED),
+                        );
+                        ui.painter().text(
+                            Pos2::new(hdr_rect.left() + 30.0, hdr_rect.center().y),
+                            Align2::LEFT_CENTER,
+                            title,
+                            FontId::new(12.5, FontFamily::Proportional),
+                            palette.color32(idx::TEXT),
+                        );
+
+                        // Center horizontal 6-dot drag grip (`IcoGripH`)
+                        let grip_rect = Rect::from_center_size(hdr_rect.center(), vec2(34.0, 22.0));
+                        let grip_resp = ui.interact(
+                            grip_rect,
+                            Id::NULL.with(("card_drag_grip", pos)),
+                            Sense::drag(),
+                        );
+                        let grip_col = if grip_resp.hovered() || is_dragging {
+                            palette.color32(idx::TEXT)
+                        } else {
+                            let m = palette.color32(idx::MUTED);
+                            Color32::from_rgba_unmultiplied(m.r(), m.g(), m.b(), 140)
+                        };
+                        paint_icon_stroke(ui, grip_rect.center(), 15.0, IconId::GripH, grip_col, 2.1);
+                        if grip_resp.drag_started() {
+                            state.dragging_card_idx = Some(pos);
+                        }
+                        if grip_resp.hovered() {
+                            ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
+                        }
+
+                        // Right header accessory (ConnPillBadge / PinStatus / Parse switch / Log switch)
+                        let right_r = Rect::from_min_max(
+                            Pos2::new(hdr_rect.center().x + 20.0, hdr_rect.top()),
+                            Pos2::new(hdr_rect.right() - 10.0, hdr_rect.bottom()),
+                        );
+                        ui.scope_builder(egui::UiBuilder::new().max_rect(right_r), |ui| {
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                match card_key.as_str() {
+                                    "conn" => {
+                                        let (bg, dot_c, fg, txt) = if state.is_connected {
+                                            (
+                                                palette.color32(idx::OK_BG),
+                                                palette.color32(idx::OK),
+                                                palette.ok_text_color(),
+                                                "已连接",
+                                            )
+                                        } else {
+                                            (
+                                                palette.color32(idx::FILL),
+                                                palette.color32(idx::MUTED),
+                                                palette.color32(idx::MUTED),
+                                                "未连接",
+                                            )
+                                        };
+                                        let pill_w = 58.0;
+                                        let (pr, _) = ui.allocate_exact_size(vec2(pill_w, 20.0), Sense::hover());
+                                        ui.painter().rect_filled(pr, CornerRadius::same(10), bg);
+                                        ui.painter().circle_filled(Pos2::new(pr.left() + 10.0, pr.center().y), 3.0, dot_c);
+                                        ui.painter().text(
+                                            Pos2::new(pr.left() + 17.5, pr.center().y),
+                                            Align2::LEFT_CENTER,
+                                            txt,
+                                            FontId::new(11.0, FontFamily::Proportional),
+                                            fg,
+                                        );
+                                    }
+                                    "pins" => {
+                                        ui.label(
+                                            RichText::new(if state.is_connected {
+                                                "实时生效"
+                                            } else {
+                                                "连接后可控"
+                                            })
+                                            .size(11.0)
+                                            .color(if state.is_connected {
+                                                palette.color32(idx::OK)
+                                            } else {
+                                                palette.color32(idx::MUTED)
+                                            }),
+                                        );
+                                    }
+                                    "parse" => {
+                                        if ios_switch(ui, palette, &mut state.parse_enabled).changed() {
+                                            out.parse_toggled = true;
+                                        }
+                                    }
+                                    "log" => {
+                                        let mut log_on = state.log_active;
+                                        if ios_switch(ui, palette, &mut log_on).changed() {
+                                            out.toggle_session_log = true;
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            });
+                        });
+
+                        // Card body (Parse & Log collapse cleanly when toggled off, matching MainWindow.xaml!)
+                        match card_key.as_str() {
+                            "conn" => {
+                                egui::Frame::new()
+                                    .inner_margin(Margin {
+                                        left: 10,
+                                        right: 10,
+                                        top: 0,
+                                        bottom: 9,
+                                    })
+                                    .show(ui, |ui| draw_conn_card_body(ui, palette, state, out));
+                            }
+                            "pins" => {
+                                egui::Frame::new()
+                                    .inner_margin(Margin {
+                                        left: 10,
+                                        right: 10,
+                                        top: 0,
+                                        bottom: 8,
+                                    })
+                                    .show(ui, |ui| draw_pins_card_body(ui, palette, state, out));
+                            }
+                            "rxcfg" => {
+                                egui::Frame::new()
+                                    .inner_margin(Margin {
+                                        left: 11,
+                                        right: 11,
+                                        top: 0,
+                                        bottom: 8,
+                                    })
+                                    .show(ui, |ui| draw_rxcfg_card_body(ui, palette, state, out));
+                            }
+                            "parse" if state.parse_enabled => {
+                                egui::Frame::new()
+                                    .inner_margin(Margin {
+                                        left: 10,
+                                        right: 10,
+                                        top: 0,
+                                        bottom: 10,
+                                    })
+                                    .show(ui, |ui| {
+                                        ui.separator();
+                                        ui.add_space(6.0);
+                                        draw_parse_card_body(ui, palette, state, templates, out);
+                                    });
+                            }
+                            "log" if state.log_active => {
+                                egui::Frame::new()
+                                    .inner_margin(Margin {
+                                        left: 10,
+                                        right: 10,
+                                        top: 0,
+                                        bottom: 10,
+                                    })
+                                    .show(ui, |ui| {
+                                        ui.separator();
+                                        ui.add_space(6.0);
+                                        draw_log_card_body(ui, palette, state, out);
+                                    });
+                            }
+                            _ => {}
+                        }
+                    })
+                    .response;
+                card_rects.push((pos, card_resp.rect));
+                ui.add_space(7.0);
+            }
+
+            // Live drag-to-reorder swap detection
+            if let Some(drag_pos) = state.dragging_card_idx {
+                if ui.input(|i| i.pointer.any_down()) {
+                    if let Some(ptr) = ui.input(|i| i.pointer.interact_pos()) {
+                        for &(target_pos, rect) in &card_rects {
+                            if target_pos != drag_pos && rect.contains(ptr) {
+                                swap_req = Some((drag_pos, target_pos));
+                                state.dragging_card_idx = Some(target_pos);
+                                break;
+                            }
+                        }
                     }
-                });
-                ui.add_space(6.0);
+                } else {
+                    state.dragging_card_idx = None;
+                }
             }
 
             if let Some((a, b)) = swap_req {
@@ -1274,14 +1669,14 @@ fn draw_conn_card_body(
     out: &mut DebugViewOutput,
 ) {
     let prev_type = state.conn_type_index;
-    let seg_w = ((ui.available_width() - 12.0) / 3.0).max(58.0);
+    let seg_w = ((ui.available_width() - 8.0) / 3.0).max(58.0);
     if segmented_control(
         ui,
         palette,
         "conn_type_seg",
         &["串口", "TCP", "SSH"],
         &mut state.conn_type_index,
-        26.0,
+        28.0,
         seg_w,
     ) && prev_type != state.conn_type_index
     {
@@ -1290,62 +1685,178 @@ fn draw_conn_card_body(
             out.live_hot_switch_endpoint = true;
         }
     }
-    ui.add_space(6.0);
+    ui.add_space(8.0);
 
     match state.conn_type_index {
         0 => {
-            // Serial Port selector + refresh
-            ui.label(RichText::new("串口设备").size(11.5).color(palette.color32(idx::MUTED)));
+            // Port dropdown + 30x30 borderless IcoRefresh
+            ui.label(RichText::new("端口").size(11.5).color(palette.color32(idx::MUTED)));
+            ui.add_space(2.0);
             ui.horizontal(|ui| {
-                let selected_label = state
+                ui.spacing_mut().item_spacing.x = 4.0;
+                let port_labels: Vec<&str> = state.ports.iter().map(|p| p.display_name.as_str()).collect();
+                let mut cur_port_idx = state
                     .ports
                     .iter()
-                    .find(|p| p.port_name.eq_ignore_ascii_case(&state.selected_port_name))
-                    .map_or_else(
-                        || {
-                            if state.selected_port_name.is_empty() {
-                                "（无可用串口）".to_owned()
-                            } else {
-                                state.selected_port_name.clone()
-                            }
-                        },
-                        |p| p.display_name.clone(),
-                    );
-                egui::ComboBox::from_id_salt("serial_port_combo")
-                    .selected_text(selected_label)
-                    .width((ui.available_width() - 34.0).max(120.0))
-                    .show_ui(ui, |ui| {
-                        for p in &state.ports {
-                            let sel = p.port_name.eq_ignore_ascii_case(&state.selected_port_name);
-                            if ui.selectable_label(sel, &p.display_name).clicked() && !sel {
-                                state.selected_port_name = p.port_name.clone();
-                                out.settings_changed = true;
-                                if state.is_connected {
-                                    out.live_switch_port = Some(p.port_name.clone());
-                                }
-                            }
-                        }
-                    });
-                if icon_button(ui, palette, VectorIcon::Refresh, "刷新串口列表", false, false)
-                    .clicked()
+                    .position(|p| p.port_name.eq_ignore_ascii_case(&state.selected_port_name))
+                    .unwrap_or(0);
+                let disp = state
+                    .ports
+                    .get(cur_port_idx)
+                    .map_or(state.selected_port_name.as_str(), |p| p.display_name.as_str());
+                let combo_w = (ui.available_width() - 34.0).max(120.0);
+                if styled_combo(
+                    ui,
+                    palette,
+                    "serial_port_combo",
+                    disp,
+                    "未检测到串口",
+                    &port_labels,
+                    &mut cur_port_idx,
+                    combo_w,
+                    30.0,
+                    true,
+                ) && let Some(p) = state.ports.get(cur_port_idx)
+                {
+                    state.selected_port_name = p.port_name.clone();
+                    out.settings_changed = true;
+                    if state.is_connected {
+                        out.live_switch_port = Some(p.port_name.clone());
+                    }
+                }
+                if borderless_icon_btn(
+                    ui,
+                    palette,
+                    IconId::Refresh,
+                    30.0,
+                    18.5,
+                    "刷新串口列表",
+                    false,
+                    false,
+                )
+                .clicked()
                 {
                     out.refresh_ports = true;
                 }
             });
 
-            ui.add_space(4.0);
+            // Full-width centered Baud ComboBox (matching 01_debug_expanded.png!)
+            ui.add_space(6.0);
+            ui.label(RichText::new("波特率").size(11.5).color(palette.color32(idx::MUTED)));
+            ui.add_space(2.0);
+            let full_w = ui.available_width();
+            if inline_baud_combo(ui, palette, "debug_main_baud", &mut state.baud_combo, full_w)
+                .is_some()
+            {
+                out.settings_changed = true;
+                if state.is_connected {
+                    out.live_reconfig_serial = true;
+                }
+            }
+
+            // 3-column Data / Stop / Parity with centered headers (1* / 1* / 1.12*, matching 01_debug_expanded.png!)
+            ui.add_space(7.0);
+            let col_gap = 6.0_f32;
+            let total_col_w = (ui.available_width() - col_gap * 2.0).max(160.0);
+            let w_data = (total_col_w / 3.12).floor();
+            let w_stop = w_data;
+            let w_parity = (total_col_w - w_data - w_stop).max(52.0);
+
             ui.horizontal(|ui| {
-                ui.label(RichText::new("波特率").size(11.5).color(palette.color32(idx::MUTED)));
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if inline_baud_combo(
+                ui.spacing_mut().item_spacing.x = col_gap;
+
+                // Col 0: 数据位
+                ui.vertical(|ui| {
+                    ui.set_width(w_data);
+                    let (lr, _) = ui.allocate_exact_size(vec2(w_data, 16.0), Sense::hover());
+                    ui.painter().text(
+                        lr.center(),
+                        Align2::CENTER_CENTER,
+                        "数据位",
+                        FontId::new(11.5, FontFamily::Proportional),
+                        palette.color32(idx::MUTED),
+                    );
+                    let db_opts = ["5", "6", "7", "8"];
+                    let mut db_idx = (state.data_bits.saturating_sub(5) as usize).min(3);
+                    if styled_combo(
                         ui,
                         palette,
-                        "debug_main_baud",
-                        &mut state.baud_combo,
-                        148.0,
-                    )
-                    .is_some()
-                    {
+                        "serial_databits",
+                        db_opts[db_idx],
+                        "8",
+                        &db_opts,
+                        &mut db_idx,
+                        w_data,
+                        28.0,
+                        false,
+                    ) {
+                        state.data_bits = 5 + db_idx as u8;
+                        out.settings_changed = true;
+                        if state.is_connected {
+                            out.live_reconfig_serial = true;
+                        }
+                    }
+                });
+
+                // Col 1: 停止位
+                ui.vertical(|ui| {
+                    ui.set_width(w_stop);
+                    let (lr, _) = ui.allocate_exact_size(vec2(w_stop, 16.0), Sense::hover());
+                    ui.painter().text(
+                        lr.center(),
+                        Align2::CENTER_CENTER,
+                        "停止位",
+                        FontId::new(11.5, FontFamily::Proportional),
+                        palette.color32(idx::MUTED),
+                    );
+                    const STOPS: [&str; 3] = ["1", "1.5", "2"];
+                    let mut st_idx = state.stop_bits_idx.min(2);
+                    if styled_combo(
+                        ui,
+                        palette,
+                        "serial_stop",
+                        STOPS[st_idx],
+                        "1",
+                        &STOPS,
+                        &mut st_idx,
+                        w_stop,
+                        28.0,
+                        false,
+                    ) {
+                        state.stop_bits_idx = st_idx;
+                        out.settings_changed = true;
+                        if state.is_connected {
+                            out.live_reconfig_serial = true;
+                        }
+                    }
+                });
+
+                // Col 2: 校验
+                ui.vertical(|ui| {
+                    ui.set_width(w_parity);
+                    let (lr, _) = ui.allocate_exact_size(vec2(w_parity, 16.0), Sense::hover());
+                    ui.painter().text(
+                        lr.center(),
+                        Align2::CENTER_CENTER,
+                        "校验",
+                        FontId::new(11.5, FontFamily::Proportional),
+                        palette.color32(idx::MUTED),
+                    );
+                    const PARITIES: [&str; 5] = ["无", "偶", "奇", "Mark", "Space"];
+                    let mut p_idx = state.parity_idx.min(4);
+                    if styled_combo(
+                        ui,
+                        palette,
+                        "serial_parity",
+                        PARITIES[p_idx],
+                        "无",
+                        &PARITIES,
+                        &mut p_idx,
+                        w_parity,
+                        28.0,
+                        false,
+                    ) {
+                        state.parity_idx = p_idx;
                         out.settings_changed = true;
                         if state.is_connected {
                             out.live_reconfig_serial = true;
@@ -1354,210 +1865,224 @@ fn draw_conn_card_body(
                 });
             });
 
-            ui.add_space(4.0);
-            // Data / Parity / Stop compact grid
+            // Auto reconnect row
+            ui.add_space(8.0);
             ui.horizontal(|ui| {
-                ui.label(RichText::new("数据").size(11.0).color(palette.color32(idx::MUTED)));
-                egui::ComboBox::from_id_salt("serial_databits")
-                    .selected_text(format!("{}", state.data_bits))
-                    .width(44.0)
-                    .show_ui(ui, |ui| {
-                        for db in [5u8, 6, 7, 8] {
-                            if ui.selectable_label(state.data_bits == db, format!("{db}")).clicked()
-                            {
-                                state.data_bits = db;
-                                out.settings_changed = true;
-                                if state.is_connected {
-                                    out.live_reconfig_serial = true;
-                                }
-                            }
-                        }
-                    });
-                ui.label(RichText::new("校验").size(11.0).color(palette.color32(idx::MUTED)));
-                const PARITIES: [&str; 5] = ["无", "偶", "奇", "Mark", "Space"];
-                egui::ComboBox::from_id_salt("serial_parity")
-                    .selected_text(PARITIES[state.parity_idx.min(4)])
-                    .width(56.0)
-                    .show_ui(ui, |ui| {
-                        for (i, &lbl) in PARITIES.iter().enumerate() {
-                            if ui.selectable_label(state.parity_idx == i, lbl).clicked() {
-                                state.parity_idx = i;
-                                out.settings_changed = true;
-                                if state.is_connected {
-                                    out.live_reconfig_serial = true;
-                                }
-                            }
-                        }
-                    });
-            });
-            ui.horizontal(|ui| {
-                ui.label(RichText::new("停止位").size(11.0).color(palette.color32(idx::MUTED)));
-                const STOPS: [&str; 3] = ["1", "1.5", "2"];
-                egui::ComboBox::from_id_salt("serial_stop")
-                    .selected_text(STOPS[state.stop_bits_idx.min(2)])
-                    .width(58.0)
-                    .show_ui(ui, |ui| {
-                        for (i, &lbl) in STOPS.iter().enumerate() {
-                            if ui.selectable_label(state.stop_bits_idx == i, lbl).clicked() {
-                                state.stop_bits_idx = i;
-                                out.settings_changed = true;
-                                if state.is_connected {
-                                    out.live_reconfig_serial = true;
-                                }
-                            }
-                        }
-                    });
+                ui.label(
+                    RichText::new("断线自动重连")
+                        .size(11.5)
+                        .color(palette.color32(idx::MUTED)),
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ios_switch_xs(ui, palette, &mut state.auto_reconnect).changed() {
+                        out.settings_changed = true;
+                    }
+                });
             });
         }
         1 => {
-            // TCP endpoint configuration
-            ui.label(RichText::new("目标地址").size(11.5).color(palette.color32(idx::MUTED)));
+            // TCP form matching MainWindow.xaml
+            ui.label(RichText::new("服务器地址").size(11.5).color(palette.color32(idx::MUTED)));
             let r1 = ui.add(
                 egui::TextEdit::singleline(&mut state.tcp_host)
                     .desired_width(ui.available_width())
+                    .font(FontId::new(12.0, FontFamily::Monospace))
                     .hint_text("127.0.0.1 / 192.168.1.100"),
             );
+            ui.add_space(6.0);
+            let half = ((ui.available_width() - 8.0) * 0.5).max(80.0);
             ui.horizontal(|ui| {
-                ui.label(RichText::new("端口").size(11.5).color(palette.color32(idx::MUTED)));
-                let r2 = ui.add(
-                    egui::TextEdit::singleline(&mut state.tcp_port)
-                        .desired_width(64.0)
-                        .font(FontId::new(12.0, FontFamily::Monospace)),
-                );
-                ui.label(RichText::new("超时ms").size(11.0).color(palette.color32(idx::MUTED)));
-                let r3 = ui.add(
-                    egui::TextEdit::singleline(&mut state.tcp_timeout_ms)
-                        .desired_width(54.0)
-                        .font(FontId::new(12.0, FontFamily::Monospace)),
-                );
-                if (r1.lost_focus() || r2.lost_focus() || r3.lost_focus())
-                    && (r1.changed() || r2.changed() || r3.changed() || ui.input(|i| i.key_pressed(Key::Enter)))
-                {
-                    out.settings_changed = true;
-                    if state.is_connected {
-                        out.live_hot_switch_endpoint = true;
+                ui.spacing_mut().item_spacing.x = 8.0;
+                ui.vertical(|ui| {
+                    ui.set_width(half);
+                    ui.label(RichText::new("端口").size(11.5).color(palette.color32(idx::MUTED)));
+                    let r2 = ui.add(
+                        egui::TextEdit::singleline(&mut state.tcp_port)
+                            .desired_width(half)
+                            .font(FontId::new(12.0, FontFamily::Monospace)),
+                    );
+                    if r2.lost_focus() && (r2.changed() || ui.input(|i| i.key_pressed(Key::Enter))) {
+                        out.settings_changed = true;
+                        if state.is_connected {
+                            out.live_hot_switch_endpoint = true;
+                        }
                     }
+                });
+                ui.vertical(|ui| {
+                    ui.set_width(half);
+                    ui.label(RichText::new("超时 (ms)").size(11.5).color(palette.color32(idx::MUTED)));
+                    let r3 = ui.add(
+                        egui::TextEdit::singleline(&mut state.tcp_timeout_ms)
+                            .desired_width(half)
+                            .font(FontId::new(12.0, FontFamily::Monospace)),
+                    );
+                    if r3.lost_focus() && (r3.changed() || ui.input(|i| i.key_pressed(Key::Enter))) {
+                        out.settings_changed = true;
+                    }
+                });
+            });
+            if r1.lost_focus() && (r1.changed() || ui.input(|i| i.key_pressed(Key::Enter))) {
+                out.settings_changed = true;
+                if state.is_connected {
+                    out.live_hot_switch_endpoint = true;
                 }
+            }
+            ui.add_space(8.0);
+            palette.subcard_frame().show(ui, |ui| {
+                ui.label(
+                    RichText::new("TCP 透传模式 · 无需波特率与流控，已连接时修改地址/端口按回车自动热切换")
+                        .size(11.0)
+                        .color(palette.color32(idx::MUTED)),
+                );
             });
         }
         _ => {
-            // SSH endpoint configuration
-            ui.label(RichText::new("主机与端口").size(11.5).color(palette.color32(idx::MUTED)));
+            // SSH form matching MainWindow.xaml
+            let total = ui.available_width();
+            let host_w = (total * 0.64).max(110.0);
+            let port_w = (total - host_w - 8.0).max(52.0);
             ui.horizontal(|ui| {
-                if ui
-                    .add(
-                        egui::TextEdit::singleline(&mut state.ssh_host)
-                            .desired_width((ui.available_width() - 62.0).max(100.0))
-                            .hint_text("192.168.1.100"),
-                    )
-                    .changed()
-                {
-                    out.settings_changed = true;
-                }
-                if ui
-                    .add(
-                        egui::TextEdit::singleline(&mut state.ssh_port)
-                            .desired_width(50.0)
-                            .font(FontId::new(12.0, FontFamily::Monospace)),
-                    )
-                    .changed()
-                {
-                    out.settings_changed = true;
-                }
-            });
-            ui.horizontal(|ui| {
-                ui.label(RichText::new("用户名").size(11.5).color(palette.color32(idx::MUTED)));
-                if ui
-                    .add(
-                        egui::TextEdit::singleline(&mut state.ssh_user)
-                            .desired_width(ui.available_width()),
-                    )
-                    .changed()
-                {
-                    out.settings_changed = true;
-                }
-            });
-            let auth_w = ((ui.available_width() - 10.0) * 0.5).max(74.0);
-            if segmented_control(
-                ui,
-                palette,
-                "ssh_auth_seg",
-                &["密码", "私钥"],
-                &mut state.ssh_auth_index,
-                24.0,
-                auth_w,
-            ) {
-                out.settings_changed = true;
-            }
-            if state.ssh_auth_index == 0 {
-                ui.add(
-                    egui::TextEdit::singleline(&mut state.ssh_password)
-                        .password(true)
-                        .hint_text("SSH 密码（仅存内存）")
-                        .desired_width(ui.available_width()),
-                );
-            } else {
-                ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                ui.vertical(|ui| {
+                    ui.set_width(host_w);
+                    ui.label(RichText::new("主机").size(11.5).color(palette.color32(idx::MUTED)));
                     if ui
                         .add(
-                            egui::TextEdit::singleline(&mut state.ssh_key_path)
-                                .hint_text("OpenSSH / PEM 私钥路径")
-                                .desired_width((ui.available_width() - 48.0).max(90.0)),
+                            egui::TextEdit::singleline(&mut state.ssh_host)
+                                .desired_width(host_w)
+                                .font(FontId::new(12.0, FontFamily::Monospace)),
                         )
                         .changed()
                     {
                         out.settings_changed = true;
                     }
-                    if subtle_button(ui, palette, "浏览", vec2(42.0, 24.0)).clicked() {
+                });
+                ui.vertical(|ui| {
+                    ui.set_width(port_w);
+                    ui.label(RichText::new("端口").size(11.5).color(palette.color32(idx::MUTED)));
+                    if ui
+                        .add(
+                            egui::TextEdit::singleline(&mut state.ssh_port)
+                                .desired_width(port_w)
+                                .font(FontId::new(12.0, FontFamily::Monospace)),
+                        )
+                        .changed()
+                    {
+                        out.settings_changed = true;
+                    }
+                });
+            });
+            ui.add_space(6.0);
+            let half = ((total - 8.0) * 0.5).max(80.0);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                ui.vertical(|ui| {
+                    ui.set_width(half);
+                    ui.label(RichText::new("用户").size(11.5).color(palette.color32(idx::MUTED)));
+                    if ui
+                        .add(
+                            egui::TextEdit::singleline(&mut state.ssh_user)
+                                .desired_width(half)
+                                .font(FontId::new(12.0, FontFamily::Monospace)),
+                        )
+                        .changed()
+                    {
+                        out.settings_changed = true;
+                    }
+                });
+                ui.vertical(|ui| {
+                    ui.set_width(half);
+                    ui.label(RichText::new("认证方式").size(11.5).color(palette.color32(idx::MUTED)));
+                    if segmented_control(
+                        ui,
+                        palette,
+                        "ssh_auth_seg",
+                        &["密码", "私钥"],
+                        &mut state.ssh_auth_index,
+                        28.0,
+                        (half - 6.0) * 0.5,
+                    ) {
+                        out.settings_changed = true;
+                    }
+                });
+            });
+            ui.add_space(6.0);
+            if state.ssh_auth_index == 0 {
+                ui.label(
+                    RichText::new("密码（仅内存，不落盘）")
+                        .size(11.5)
+                        .color(palette.color32(idx::MUTED)),
+                );
+                ui.add(
+                    egui::TextEdit::singleline(&mut state.ssh_password)
+                        .password(true)
+                        .desired_width(ui.available_width()),
+                );
+            } else {
+                ui.label(RichText::new("私钥文件").size(11.5).color(palette.color32(idx::MUTED)));
+                ui.horizontal(|ui| {
+                    if ui
+                        .add(
+                            egui::TextEdit::singleline(&mut state.ssh_key_path)
+                                .hint_text("id_ed25519…")
+                                .desired_width((ui.available_width() - 32.0).max(100.0)),
+                        )
+                        .changed()
+                    {
+                        out.settings_changed = true;
+                    }
+                    if borderless_icon_btn(
+                        ui,
+                        palette,
+                        IconId::Folder,
+                        28.0,
+                        14.5,
+                        "选择私钥文件…",
+                        false,
+                        false,
+                    )
+                    .clicked()
+                    {
                         out.browse_ssh_key = true;
                     }
                 });
+                ui.add_space(4.0);
                 ui.add(
                     egui::TextEdit::singleline(&mut state.ssh_key_passphrase)
                         .password(true)
-                        .hint_text("私钥口令（可选，仅存内存）")
+                        .hint_text("口令（可选，仅存内存）")
                         .desired_width(ui.available_width()),
                 );
             }
         }
     }
 
+    // Full-width 33px Connect / Disconnect CTA with IcoPlug / IcoPlugOff
     ui.add_space(6.0);
-    // Primary Connect / Danger Disconnect button
     let full_w = ui.available_width();
     let conn_clicked = if state.is_connected {
-        danger_button(ui, palette, "断开连接", vec2(full_w, 32.0)).clicked()
+        icon_text_button(
+            ui,
+            palette,
+            ButtonKind::Danger,
+            Some(IconId::PlugOff),
+            "断开连接",
+            vec2(full_w, 33.0),
+        )
+        .clicked()
     } else {
-        primary_button(ui, palette, "打开连接", vec2(full_w, 32.0)).clicked()
+        icon_text_button(
+            ui,
+            palette,
+            ButtonKind::Primary,
+            Some(IconId::Plug),
+            "打开连接",
+            vec2(full_w, 33.0),
+        )
+        .clicked()
     };
     if conn_clicked {
         out.toggle_connect = true;
-    }
-
-    ui.add_space(4.0);
-    ui.horizontal(|ui| {
-        ui.label(RichText::new("断线自动重连").size(11.5).color(palette.color32(idx::MUTED)));
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            if ios_switch(ui, palette, &mut state.auto_reconnect).changed() {
-                out.settings_changed = true;
-            }
-        });
-    });
-
-    if let Some((ref msg, is_err)) = state.hot_hint {
-        ui.add_space(3.0);
-        let (bg, fg) = if is_err {
-            (palette.color32(idx::DANGER_BG), palette.color32(idx::ERR))
-        } else {
-            (palette.color32(idx::OK_BG), palette.ok_text_color())
-        };
-        egui::Frame::new()
-            .fill(bg)
-            .corner_radius(CornerRadius::same(7))
-            .inner_margin(Margin::symmetric(8, 4))
-            .show(ui, |ui| {
-                ui.label(RichText::new(msg).size(11.0).color(fg));
-            });
     }
 }
 
@@ -1567,48 +2092,119 @@ fn draw_pins_card_body(
     state: &mut DebugViewState,
     out: &mut DebugViewOutput,
 ) {
-    ui.horizontal(|ui| {
-        ui.label(RichText::new("RTS").size(12.0));
-        if ios_switch(ui, palette, &mut state.rts_enabled).changed() {
-            out.rts_dtr_changed = true;
-        }
-        ui.add_space(12.0);
-        ui.label(RichText::new("DTR").size(12.0));
-        if ios_switch(ui, palette, &mut state.dtr_enabled).changed() {
-            out.rts_dtr_changed = true;
-        }
-    });
-    ui.add_space(4.0);
-    ui.horizontal(|ui| {
-        status_dot(
-            ui,
-            if state.cts_state {
-                palette.color32(idx::OK)
-            } else {
-                palette.color32(idx::MUTED)
-            },
-            8.0,
-        );
-        ui.label(
-            RichText::new(if state.cts_state { "CTS 高" } else { "CTS 低" })
-                .size(11.5)
-                .color(palette.color32(idx::MUTED)),
-        );
-        ui.add_space(14.0);
-        status_dot(
-            ui,
-            if state.dsr_state {
-                palette.color32(idx::OK)
-            } else {
-                palette.color32(idx::MUTED)
-            },
-            8.0,
-        );
-        ui.label(
-            RichText::new(if state.dsr_state { "DSR 高" } else { "DSR 低" })
-                .size(11.5)
-                .color(palette.color32(idx::MUTED)),
-        );
+    // Exact centered 5-column aligned grid (`输出 [sw] RTS [sw] DTR` / `输入 [●] CTS [●] DSR`)
+    let enabled = state.is_connected;
+    ui.add_enabled_ui(enabled, |ui| {
+        let grid_w = 196.0_f32;
+        let pad_x = ((ui.available_width() - grid_w) * 0.5).max(0.0);
+
+        // Row 1: 输出 [sw] RTS [sw] DTR
+        ui.horizontal(|ui| {
+            ui.add_space(pad_x);
+            ui.spacing_mut().item_spacing.x = 0.0;
+            let lbl_w = 34.0;
+            let sw_col = 38.0;
+            let tag_w = 42.0;
+
+            let (r, _) = ui.allocate_exact_size(vec2(lbl_w, 22.0), Sense::hover());
+            ui.painter().text(
+                Pos2::new(r.left(), r.center().y),
+                Align2::LEFT_CENTER,
+                "输出",
+                FontId::new(11.5, FontFamily::Proportional),
+                palette.color32(idx::MUTED),
+            );
+            ui.allocate_ui_with_layout(
+                vec2(sw_col, 22.0),
+                Layout::centered_and_justified(egui::Direction::LeftToRight),
+                |ui| {
+                    if ios_switch(ui, palette, &mut state.rts_enabled).changed() {
+                        out.rts_dtr_changed = true;
+                    }
+                },
+            );
+            let (r2, _) = ui.allocate_exact_size(vec2(tag_w, 22.0), Sense::hover());
+            ui.painter().text(
+                Pos2::new(r2.left() + 6.0, r2.center().y),
+                Align2::LEFT_CENTER,
+                "RTS",
+                FontId::new(12.0, FontFamily::Proportional),
+                palette.color32(idx::TEXT),
+            );
+            ui.allocate_ui_with_layout(
+                vec2(sw_col, 22.0),
+                Layout::centered_and_justified(egui::Direction::LeftToRight),
+                |ui| {
+                    if ios_switch(ui, palette, &mut state.dtr_enabled).changed() {
+                        out.rts_dtr_changed = true;
+                    }
+                },
+            );
+            let (r3, _) = ui.allocate_exact_size(vec2(38.0, 22.0), Sense::hover());
+            ui.painter().text(
+                Pos2::new(r3.left() + 6.0, r3.center().y),
+                Align2::LEFT_CENTER,
+                "DTR",
+                FontId::new(12.0, FontFamily::Proportional),
+                palette.color32(idx::TEXT),
+            );
+        });
+
+        ui.add_space(6.0);
+
+        // Row 2: 输入 [●] CTS [●] DSR (LED dots centered 0px under switches!)
+        ui.horizontal(|ui| {
+            ui.add_space(pad_x);
+            ui.spacing_mut().item_spacing.x = 0.0;
+            let lbl_w = 34.0;
+            let sw_col = 38.0;
+            let tag_w = 42.0;
+
+            let (r, _) = ui.allocate_exact_size(vec2(lbl_w, 20.0), Sense::hover());
+            ui.painter().text(
+                Pos2::new(r.left(), r.center().y),
+                Align2::LEFT_CENTER,
+                "输入",
+                FontId::new(11.5, FontFamily::Proportional),
+                palette.color32(idx::MUTED),
+            );
+            let (led1, _) = ui.allocate_exact_size(vec2(sw_col, 20.0), Sense::hover());
+            ui.painter().circle_filled(
+                led1.center(),
+                4.5,
+                if state.cts_state {
+                    palette.color32(idx::OK)
+                } else {
+                    palette.color32(idx::SW_OFF)
+                },
+            );
+            let (r2, _) = ui.allocate_exact_size(vec2(tag_w, 20.0), Sense::hover());
+            ui.painter().text(
+                Pos2::new(r2.left() + 6.0, r2.center().y),
+                Align2::LEFT_CENTER,
+                "CTS",
+                FontId::new(12.0, FontFamily::Proportional),
+                palette.color32(idx::MUTED),
+            );
+            let (led2, _) = ui.allocate_exact_size(vec2(sw_col, 20.0), Sense::hover());
+            ui.painter().circle_filled(
+                led2.center(),
+                4.5,
+                if state.dsr_state {
+                    palette.color32(idx::OK)
+                } else {
+                    palette.color32(idx::SW_OFF)
+                },
+            );
+            let (r3, _) = ui.allocate_exact_size(vec2(38.0, 20.0), Sense::hover());
+            ui.painter().text(
+                Pos2::new(r3.left() + 6.0, r3.center().y),
+                Align2::LEFT_CENTER,
+                "DSR",
+                FontId::new(12.0, FontFamily::Proportional),
+                palette.color32(idx::MUTED),
+            );
+        });
     });
 }
 
@@ -1618,71 +2214,173 @@ fn draw_rxcfg_card_body(
     state: &mut DebugViewState,
     out: &mut DebugViewOutput,
 ) {
-    let mut mode_idx = if state.rx_model.show_hex { 1 } else { 0 };
-    let seg_w = ((ui.available_width() - 10.0) * 0.5).max(74.0);
-    if segmented_control(
-        ui,
-        palette,
-        "rx_fmt_seg",
-        &["文本", "HEX"],
-        &mut mode_idx,
-        24.0,
-        seg_w,
-    ) {
-        state.rx_model.set_show_hex(mode_idx == 1);
-        out.settings_changed = true;
-    }
-    ui.add_space(4.0);
+    // Row 1: Two-column switches (`时间戳` | `跟随最新`, matching 01_debug_expanded.png!)
+    let half = ((ui.available_width() - 10.0) * 0.5).max(80.0);
     ui.horizontal(|ui| {
-        ui.label(RichText::new("编码").size(11.5).color(palette.color32(idx::MUTED)));
-        let enc_label = match state.rx_model.encoding_mode {
-            TextEncodingMode::Auto => "自动",
-            TextEncodingMode::Utf8 => "UTF-8",
-            TextEncodingMode::Gbk => "GBK",
-        };
-        egui::ComboBox::from_id_salt("rx_enc_combo")
-            .selected_text(enc_label)
-            .width(74.0)
-            .show_ui(ui, |ui| {
-                for (m, lbl) in [
-                    (TextEncodingMode::Auto, "自动"),
-                    (TextEncodingMode::Utf8, "UTF-8"),
-                    (TextEncodingMode::Gbk, "GBK"),
-                ] {
-                    if ui.selectable_label(state.rx_model.encoding_mode == m, lbl).clicked() {
-                        state.rx_model.set_encoding_mode(m);
+        ui.spacing_mut().item_spacing.x = 10.0;
+        ui.allocate_ui_with_layout(
+            vec2(half, 22.0),
+            Layout::left_to_right(Align::Center),
+            |ui| {
+                ui.label(RichText::new("时间戳").size(12.0).color(palette.color32(idx::TEXT)));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let mut ts = state.rx_model.show_timestamp;
+                    if ios_switch_xs(ui, palette, &mut ts).changed() {
+                        state.rx_model.set_show_timestamp(ts);
                         out.settings_changed = true;
                     }
-                }
-            });
-        ui.label(RichText::new("分帧").size(11.0).color(palette.color32(idx::MUTED)));
+                });
+            },
+        );
+        ui.allocate_ui_with_layout(
+            vec2(half, 22.0),
+            Layout::left_to_right(Align::Center),
+            |ui| {
+                ui.label(RichText::new("跟随最新").size(12.0).color(palette.color32(idx::TEXT)));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ios_switch_xs(ui, palette, &mut state.rx_model.auto_scroll);
+                });
+            },
+        );
+    });
+
+    let hairline = |ui: &mut Ui| {
+        let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 5.0), Sense::hover());
+        ui.painter().line_segment(
+            [Pos2::new(r.left(), r.center().y), Pos2::new(r.right(), r.center().y)],
+            Stroke::new(0.8, palette.color32(idx::SEPARATOR)),
+        );
+    };
+    hairline(ui);
+
+    // Row 2: 超时分帧 [  20  ] ms
+    let label_col = 54.0;
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 8.0;
+        let (lr, _) = ui.allocate_exact_size(vec2(label_col, 24.0), Sense::hover());
+        ui.painter().text(
+            Pos2::new(lr.left(), lr.center().y),
+            Align2::LEFT_CENTER,
+            "超时分帧",
+            FontId::new(12.0, FontFamily::Proportional),
+            palette.color32(idx::MUTED),
+        );
+        let input_w = (ui.available_width() - 26.0).max(60.0);
+        let mut t_str = state.rx_timeout_ms.to_string();
         if ui
             .add(
-                egui::DragValue::new(&mut state.rx_timeout_ms)
-                    .range(0..=5000)
-                    .suffix("ms"),
+                egui::TextEdit::singleline(&mut t_str)
+                    .desired_width(input_w)
+                    .align(Align2::CENTER_CENTER)
+                    .font(FontId::new(12.0, FontFamily::Monospace)),
             )
             .changed()
+            && let Ok(v) = t_str.trim().parse::<u32>()
         {
+            state.rx_timeout_ms = v.min(5000);
             out.rx_timeout_changed = true;
             out.settings_changed = true;
         }
+        ui.label(RichText::new("ms").size(11.5).color(palette.color32(idx::MUTED)));
     });
-    ui.add_space(3.0);
+
+    hairline(ui);
+
+    // Row 3: 文本编码 [ 自动 v ]
     ui.horizontal(|ui| {
-        ui.label(RichText::new("时间戳").size(11.5).color(palette.color32(idx::MUTED)));
-        let mut ts = state.rx_model.show_timestamp;
-        if ios_switch(ui, palette, &mut ts).changed() {
-            state.rx_model.set_show_timestamp(ts);
+        ui.spacing_mut().item_spacing.x = 8.0;
+        let (lr, _) = ui.allocate_exact_size(vec2(label_col, 24.0), Sense::hover());
+        ui.painter().text(
+            Pos2::new(lr.left(), lr.center().y),
+            Align2::LEFT_CENTER,
+            "文本编码",
+            FontId::new(12.0, FontFamily::Proportional),
+            palette.color32(idx::MUTED),
+        );
+        let enc_opts = ["自动", "UTF-8", "GBK"];
+        let mut enc_idx = match state.rx_model.encoding_mode {
+            TextEncodingMode::Auto => 0,
+            TextEncodingMode::Utf8 => 1,
+            TextEncodingMode::Gbk => 2,
+        };
+        let cw = ui.available_width().max(80.0);
+        if styled_combo(
+            ui,
+            palette,
+            "rx_enc_combo",
+            enc_opts[enc_idx],
+            "自动",
+            &enc_opts,
+            &mut enc_idx,
+            cw,
+            25.0,
+            false,
+        ) {
+            let next = match enc_idx {
+                1 => TextEncodingMode::Utf8,
+                2 => TextEncodingMode::Gbk,
+                _ => TextEncodingMode::Auto,
+            };
+            state.rx_model.set_encoding_mode(next);
             out.settings_changed = true;
         }
-        ui.add_space(6.0);
-        ui.label(RichText::new("滚底").size(11.5).color(palette.color32(idx::MUTED)));
-        ios_switch(ui, palette, &mut state.rx_model.auto_scroll);
     });
+
+    hairline(ui);
+
+    // Row 4: 收发颜色 [● TX] [● RX] (exact 01_debug_expanded.png!)
     ui.horizontal(|ui| {
-        ui.label(RichText::new("暂停显示").size(11.5).color(palette.color32(idx::MUTED)));
-        ios_switch(ui, palette, &mut state.rx_model.paused);
+        ui.spacing_mut().item_spacing.x = 8.0;
+        let (lr, _) = ui.allocate_exact_size(vec2(label_col, 26.0), Sense::hover());
+        ui.painter().text(
+            Pos2::new(lr.left(), lr.center().y),
+            Align2::LEFT_CENTER,
+            "收发颜色",
+            FontId::new(12.0, FontFamily::Proportional),
+            palette.color32(idx::MUTED),
+        );
+        let pill_w = ((ui.available_width() - 6.0) * 0.5).max(52.0);
+        ui.spacing_mut().item_spacing.x = 6.0;
+
+        for (is_tx, label, col_idx) in [(true, "TX", idx::TX), (false, "RX", idx::RX)] {
+            let (r, resp) = ui.allocate_exact_size(vec2(pill_w, 26.0), Sense::click());
+            let bg = if resp.hovered() {
+                palette.color32(idx::FILL2)
+            } else {
+                palette.color32(idx::FILL)
+            };
+            ui.painter().rect_filled(r, CornerRadius::same(13), bg);
+            let dot_c = Pos2::new(r.center().x - 13.0, r.center().y);
+            ui.painter()
+                .circle_filled(dot_c, 5.5, palette.color32(col_idx));
+            ui.painter().circle_stroke(
+                dot_c,
+                5.5,
+                Stroke::new(0.8, palette.color32(idx::CONTROL_BORDER)),
+            );
+            ui.painter().text(
+                Pos2::new(dot_c.x + 11.0, r.center().y),
+                Align2::LEFT_CENTER,
+                label,
+                FontId::new(11.5, FontFamily::Proportional),
+                palette.color32(idx::TEXT),
+            );
+            if resp
+                .on_hover_text(if is_tx {
+                    "点击调整发送行 (TX) 颜色"
+                } else {
+                    "点击调整接收行 (RX) 颜色"
+                })
+                .clicked()
+            {
+                state.quick_color_is_tx = is_tx;
+                state.quick_color_pop.open_at(
+                    if is_tx { "发送行颜色 (TX)" } else { "接收行颜色 (RX)" },
+                    Pos2::new(r.right() + 10.0, r.top() - 80.0),
+                    palette.get(col_idx),
+                );
+            }
+        }
     });
 }
 
@@ -1690,30 +2388,120 @@ fn draw_parse_card_body(
     ui: &mut Ui,
     palette: &Palette52,
     state: &mut DebugViewState,
-    enabled_template_count: usize,
+    templates: &[FrameTemplate],
     out: &mut DebugViewOutput,
 ) {
+    // Row 1: Template selector combo + 32px Tinted Edit button
+    let tpl_names: Vec<&str> = templates.iter().map(|t| t.name.as_str()).collect();
+    if state.selected_template_idx >= tpl_names.len() {
+        state.selected_template_idx = 0;
+    }
     ui.horizontal(|ui| {
-        ui.label(RichText::new("启用帧解析").size(12.0));
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            if ios_switch(ui, palette, &mut state.parse_enabled).changed() {
-                out.parse_toggled = true;
-            }
-        });
-    });
-    ui.add_space(4.0);
-    ui.horizontal(|ui| {
-        pill_badge(
+        ui.spacing_mut().item_spacing.x = 6.0;
+        let cw = (ui.available_width() - 38.0).max(100.0);
+        let disp = tpl_names.get(state.selected_template_idx).copied().unwrap_or("");
+        styled_combo(
             ui,
-            &format!("{enabled_template_count} 套已启用"),
-            palette.color32(idx::FILL),
-            palette.color32(idx::MUTED),
+            palette,
+            "parse_tpl_combo",
+            disp,
+            "无协议模板",
+            &tpl_names,
+            &mut state.selected_template_idx,
+            cw,
+            30.0,
+            true,
+        );
+        if icon_text_button(
+            ui,
+            palette,
+            ButtonKind::Tinted,
+            Some(IconId::Edit),
+            "",
+            vec2(32.0, 30.0),
+        )
+        .on_hover_text("打开协议帧模板编辑器")
+        .clicked()
+        {
+            out.jump_to_templates = true;
+        }
+    });
+
+    ui.add_space(7.0);
+    // Row 2: 并行仲裁 + [ok ✓ · err ✗] badge
+    ui.horizontal(|ui| {
+        ui.label(
+            RichText::new("并行仲裁")
+                .size(11.5)
+                .color(palette.color32(idx::MUTED)),
         );
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            if subtle_button(ui, palette, "管理模板 →", vec2(82.0, 24.0)).clicked() {
-                out.jump_to_templates = true;
-            }
+            egui::Frame::new()
+                .fill(palette.color32(idx::FILL))
+                .corner_radius(CornerRadius::same(9))
+                .inner_margin(Margin::symmetric(8, 2))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 2.0;
+                        ui.label(
+                            RichText::new(format!("{}", state.frame_ok_count))
+                                .monospace()
+                                .size(11.0)
+                                .strong()
+                                .color(palette.color32(idx::OK)),
+                        );
+                        ui.label(
+                            RichText::new(" ✓ · ")
+                                .size(11.0)
+                                .color(palette.color32(idx::MUTED)),
+                        );
+                        ui.label(
+                            RichText::new(format!("{}", state.frame_err_count))
+                                .monospace()
+                                .size(11.0)
+                                .strong()
+                                .color(palette.color32(idx::ERR)),
+                        );
+                        ui.label(
+                            RichText::new(" ✗")
+                                .size(11.0)
+                                .color(palette.color32(idx::MUTED)),
+                        );
+                    });
+                });
         });
+    });
+
+    // Clickable template arbitration chips
+    ui.add_space(5.0);
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
+        for (i, t) in templates.iter().enumerate() {
+            let btn = egui::Button::new(
+                RichText::new(&t.name)
+                    .size(11.0)
+                    .color(if t.enabled {
+                        palette.color32(idx::TINT_TEXT)
+                    } else {
+                        palette.color32(idx::MUTED)
+                    }),
+            )
+            .fill(if t.enabled {
+                palette.color32(idx::TINT_BG)
+            } else {
+                palette.color32(idx::FILL)
+            })
+            .stroke(if t.enabled {
+                Stroke::new(0.8, palette.color32(idx::ACCENT))
+            } else {
+                Stroke::NONE
+            })
+            .corner_radius(CornerRadius::same(8))
+            .min_size(vec2(0.0, 22.0));
+            if ui.add(btn).clicked() {
+                out.template_enabled_toggled = Some(i);
+            }
+        }
     });
 }
 
@@ -1723,45 +2511,52 @@ fn draw_log_card_body(
     state: &mut DebugViewState,
     out: &mut DebugViewOutput,
 ) {
-    let full_w = ui.available_width();
-    let clicked = if state.log_active {
-        danger_button(ui, palette, "■ 停止会话日志", vec2(full_w, 28.0)).clicked()
-    } else {
-        tinted_button(ui, palette, "● 开始会话日志", vec2(full_w, 28.0)).clicked()
-    };
-    if clicked {
-        out.toggle_session_log = true;
-    }
-
-    ui.add_space(4.0);
-    let fname = state
-        .log_path
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("session.log");
-    ui.label(
-        RichText::new(fname)
-            .monospace()
-            .size(11.0)
-            .color(palette.color32(idx::MUTED)),
-    )
-    .on_hover_text(state.log_path.display().to_string());
-
+    // Path pill box + two equal buttons (`更改位置` Subtle | `打开目录` Tinted)
+    palette.subcard_frame().inner_margin(Margin::symmetric(8, 5)).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        let p_str = state.log_path.display().to_string();
+        ui.label(
+            RichText::new(&p_str)
+                .monospace()
+                .size(11.0)
+                .color(palette.color32(idx::MUTED)),
+        )
+        .on_hover_text(p_str);
+    });
+    ui.add_space(7.0);
+    let half = ((ui.available_width() - 6.0) * 0.5).max(80.0);
     ui.horizontal(|ui| {
-        let half = ((ui.available_width() - 6.0) * 0.5).max(74.0);
-        if subtle_button(ui, palette, "更改位置", vec2(half, 24.0)).clicked() {
+        ui.spacing_mut().item_spacing.x = 6.0;
+        if icon_text_button(
+            ui,
+            palette,
+            ButtonKind::Subtle,
+            Some(IconId::Edit),
+            "更改位置",
+            vec2(half, 29.0),
+        )
+        .clicked()
+        {
             out.browse_log_path = true;
         }
-        if subtle_button(ui, palette, "打开目录", vec2(half, 24.0)).clicked() {
+        if icon_text_button(
+            ui,
+            palette,
+            ButtonKind::Tinted,
+            Some(IconId::Folder),
+            "打开目录",
+            vec2(half, 29.0),
+        )
+        .clicked()
+        {
             out.open_log_dir = true;
         }
     });
-
-    if state.log_active || state.log_stats.written_bytes > 0 {
-        ui.add_space(3.0);
+    if state.log_stats.written_bytes > 0 || state.log_stats.dropped_chunks > 0 {
+        ui.add_space(4.0);
         ui.label(
             RichText::new(format!(
-                "已落盘 {} 条 · {} B{}",
+                "已写入 {} 条 · {} B{}",
                 state.log_stats.written_chunks,
                 state.log_stats.written_bytes,
                 if state.log_stats.dropped_chunks > 0 {
@@ -1785,221 +2580,425 @@ fn draw_rx_card(
     palette: &Palette52,
     perf: &PerformanceProfile,
     state: &mut DebugViewState,
-    _out: &mut DebugViewOutput,
+    out: &mut DebugViewOutput,
 ) {
+    let mut help_btn_rect: Option<Rect> = None;
+
     palette
         .card_frame()
         .inner_margin(Margin::same(0))
         .show(ui, |ui| {
             ui.set_min_size(ui.available_size());
 
-            // Top Rx toolbar (Filter pill + mode + Find + Clear)
+            // Exact 46px single-row Rx header (`01_debug_expanded.png`!)
             egui::Frame::new()
                 .fill(Color32::TRANSPARENT)
-                .inner_margin(Margin::symmetric(10, 7))
+                .inner_margin(Margin::symmetric(12, 8))
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
-                        // Filter pill
-                        egui::Frame::new()
-                            .fill(palette.color32(idx::INPUT_BG))
-                            .stroke(Stroke::new(
-                                1.0,
-                                if state.rx_model.is_filtering_active() {
-                                    palette.color32(idx::ACCENT)
+                        // Left: `接收` + `0 行` pill + divider + `文本 | HEX` segmented control
+                        ui.label(
+                            RichText::new("接收")
+                                .size(13.5)
+                                .strong()
+                                .color(palette.color32(idx::TEXT)),
+                        );
+                        let filtering = state.rx_model.is_filtering_active();
+                        pill_badge(
+                            ui,
+                            &state.rx_model.line_count_text(),
+                            if filtering {
+                                palette.color32(idx::TINT_BG)
+                            } else {
+                                palette.color32(idx::FILL)
+                            },
+                            if filtering {
+                                palette.color32(idx::TINT_TEXT)
+                            } else {
+                                palette.color32(idx::MUTED)
+                            },
+                        );
+
+                        let (d1, _) = ui.allocate_exact_size(vec2(8.0, 16.0), Sense::hover());
+                        ui.painter().line_segment(
+                            [Pos2::new(d1.center().x, d1.top()), Pos2::new(d1.center().x, d1.bottom())],
+                            Stroke::new(1.0, palette.color32(idx::SEPARATOR)),
+                        );
+
+                        let mut fmt_idx = if state.rx_model.show_hex { 1 } else { 0 };
+                        if segmented_control(
+                            ui,
+                            palette,
+                            "rx_fmt_seg_top",
+                            &["文本", "HEX"],
+                            &mut fmt_idx,
+                            27.0,
+                            46.0,
+                        ) {
+                            state.rx_model.set_show_hex(fmt_idx == 1);
+                            out.settings_changed = true;
+                        }
+
+                        // Right group: Clear + Divider + Info help + Elastic 28px rounded Filter Pill
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if icon_text_button(
+                                ui,
+                                palette,
+                                ButtonKind::Ghost,
+                                Some(IconId::Trash),
+                                "清空",
+                                vec2(58.0, 28.0),
+                            )
+                            .on_hover_text("清空接收显示")
+                            .clicked()
+                            {
+                                state.rx_model.clear();
+                            }
+
+                            let (d2, _) = ui.allocate_exact_size(vec2(8.0, 16.0), Sense::hover());
+                            ui.painter().line_segment(
+                                [Pos2::new(d2.center().x, d2.top()), Pos2::new(d2.center().x, d2.bottom())],
+                                Stroke::new(1.0, palette.color32(idx::SEPARATOR)),
+                            );
+
+                            let info_resp = borderless_icon_btn(
+                                ui,
+                                palette,
+                                IconId::Info,
+                                26.0,
+                                14.5,
+                                "接收筛选与查找使用说明",
+                                state.filter_help_open,
+                                false,
+                            );
+                            help_btn_rect = Some(info_resp.rect);
+                            if info_resp.clicked() {
+                                state.filter_help_open = !state.filter_help_open;
+                            }
+
+                            // 28px rounded Fill filter pill matching `RxFilterPill` in `01_debug_expanded.png`
+                            let pill_w = (ui.available_width() - 10.0).clamp(110.0, 228.0);
+                            let active = state.rx_model.is_filtering_active();
+                            egui::Frame::new()
+                                .fill(if active {
+                                    palette.color32(idx::TINT_BG)
                                 } else {
-                                    palette.color32(idx::CONTROL_BORDER)
-                                },
-                            ))
-                            .corner_radius(CornerRadius::same(14))
-                            .inner_margin(Margin::symmetric(6, 2))
-                            .show(ui, |ui| {
-                                ui.horizontal(|ui| {
-                                    let active = state.rx_model.is_filtering_active();
-                                    let f_btn = icon_button(
-                                        ui,
-                                        palette,
-                                        VectorIcon::Filter,
-                                        "启用 / 暂停过滤",
-                                        active,
-                                        false,
-                                    );
-                                    if f_btn.clicked() {
-                                        let next = !state.rx_model.filter_enabled;
-                                        state.rx_model.set_filter_enabled(next);
-                                    }
-                                    let mut f_txt = state.rx_model.filter_text.clone();
-                                    let ed = ui.add(
-                                        egui::TextEdit::singleline(&mut f_txt)
-                                            .frame(egui::Frame::NONE)
-                                            .hint_text("过滤关键字 / HEX 字节（如 AA 55 或 OK）")
-                                            .desired_width(190.0),
-                                    );
-                                    if ed.changed() {
-                                        state.rx_model.set_filter_text(f_txt);
-                                    }
-                                    if state.rx_model.has_filter_text() {
-                                        pill_badge(
+                                    palette.color32(idx::FILL)
+                                })
+                                .stroke(if active {
+                                    Stroke::new(1.0, palette.color32(idx::ACCENT))
+                                } else {
+                                    Stroke::NONE
+                                })
+                                .corner_radius(CornerRadius::same(14))
+                                .inner_margin(Margin::symmetric(4, 2))
+                                .show(ui, |ui| {
+                                    ui.set_width(pill_w);
+                                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                                        ui.spacing_mut().item_spacing.x = 4.0;
+                                        if borderless_icon_btn(
                                             ui,
-                                            state.rx_model.filter_mode_badge(),
-                                            palette.color32(idx::FILL),
-                                            palette.color32(idx::MUTED),
+                                            palette,
+                                            IconId::Filter,
+                                            22.0,
+                                            13.0,
+                                            "启用 / 暂停过滤",
+                                            active,
+                                            false,
+                                        )
+                                        .clicked()
+                                        {
+                                            let next = !state.rx_model.filter_enabled;
+                                            state.rx_model.set_filter_enabled(next);
+                                        }
+                                        let mut f_txt = state.rx_model.filter_text.clone();
+                                        let clear_space = if state.rx_model.has_filter_text() {
+                                            24.0
+                                        } else {
+                                            4.0
+                                        };
+                                        let ed = ui.add(
+                                            egui::TextEdit::singleline(&mut f_txt)
+                                                .frame(egui::Frame::NONE)
+                                                .hint_text("过滤 HEX / 文本…")
+                                                .desired_width((pill_w - 30.0 - clear_space).max(52.0)),
                                         );
-                                        if ui.small_button("×").on_hover_text("清除过滤").clicked()
+                                        if ed.changed() {
+                                            state.rx_model.set_filter_text(f_txt);
+                                        }
+                                        if state.rx_model.has_filter_text()
+                                            && borderless_icon_btn(
+                                                ui,
+                                                palette,
+                                                IconId::XmarkCircle,
+                                                20.0,
+                                                13.0,
+                                                "清空筛选词",
+                                                false,
+                                                false,
+                                            )
+                                            .clicked()
                                         {
                                             state.rx_model.clear_filter();
                                         }
-                                    }
+                                    });
                                 });
-                            });
+                        });
+                    });
+                });
 
-                        if state.rx_model.has_filter_text() {
-                            let mut fm = state.rx_model.filter_display_mode as usize;
-                            if segmented_control(
+            ui.separator();
+
+            // Conditional Filter Status Bar (only visible when filter text is non-empty!)
+            if state.rx_model.has_filter_text() {
+                egui::Frame::new()
+                    .fill(palette.color32(idx::SUB_CARD))
+                    .inner_margin(Margin::symmetric(10, 4))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            pill_badge(
                                 ui,
-                                palette,
-                                "rx_filter_mode_seg",
-                                &["仅看匹配", "高亮全部"],
-                                &mut fm,
-                                26.0,
-                                68.0,
-                            ) {
-                                state.rx_model.set_filter_display_mode(if fm == 0 {
-                                    RxFilterDisplayMode::MatchesOnly
+                                state.rx_model.filter_mode_badge(),
+                                if state.rx_model.is_filter_paused() {
+                                    palette.color32(idx::FILL)
                                 } else {
-                                    RxFilterDisplayMode::HighlightAll
-                                });
-                            }
-                        }
-
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if subtle_button(ui, palette, "清空", vec2(48.0, 26.0)).clicked() {
-                                state.rx_model.clear();
-                            }
-                            if icon_button(
-                                ui,
-                                palette,
-                                VectorIcon::Search,
-                                "查找 (Ctrl+F)",
-                                state.rx_model.find_open,
-                                false,
-                            )
-                            .clicked()
-                            {
-                                state.rx_model.find_open = !state.rx_model.find_open;
-                            }
+                                    palette.color32(idx::TINT_BG)
+                                },
+                                if state.rx_model.is_filter_paused() {
+                                    palette.color32(idx::MUTED)
+                                } else {
+                                    palette.color32(idx::TINT_TEXT)
+                                },
+                            );
+                            ui.label(
+                                RichText::new(&state.rx_model.filter_text)
+                                    .monospace()
+                                    .size(11.5)
+                                    .color(palette.color32(idx::TEXT)),
+                            );
                             ui.label(
                                 RichText::new(state.rx_model.filter_summary_text())
                                     .size(11.5)
                                     .color(palette.color32(idx::MUTED)),
                             );
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if icon_text_button(
+                                    ui,
+                                    palette,
+                                    ButtonKind::Ghost,
+                                    None,
+                                    "清除",
+                                    vec2(40.0, 22.0),
+                                )
+                                .clicked()
+                                {
+                                    state.rx_model.clear_filter();
+                                }
+                                let pause_lbl = if state.rx_model.is_filter_paused() {
+                                    "恢复"
+                                } else {
+                                    "暂停"
+                                };
+                                if icon_text_button(
+                                    ui,
+                                    palette,
+                                    if state.rx_model.is_filter_paused() {
+                                        ButtonKind::Tinted
+                                    } else {
+                                        ButtonKind::Ghost
+                                    },
+                                    None,
+                                    pause_lbl,
+                                    vec2(40.0, 22.0),
+                                )
+                                .clicked()
+                                {
+                                    let next = !state.rx_model.filter_enabled;
+                                    state.rx_model.set_filter_enabled(next);
+                                }
+                                let mut fm = state.rx_model.filter_display_mode as usize;
+                                if segmented_control(
+                                    ui,
+                                    palette,
+                                    "rx_filter_mode_seg",
+                                    &["仅看匹配", "高亮全部"],
+                                    &mut fm,
+                                    24.0,
+                                    64.0,
+                                ) {
+                                    state.rx_model.set_filter_display_mode(if fm == 0 {
+                                        RxFilterDisplayMode::MatchesOnly
+                                    } else {
+                                        RxFilterDisplayMode::HighlightAll
+                                    });
+                                }
+                            });
                         });
                     });
+                ui.separator();
+            }
 
-                    // Collapsible Ctrl+F Find bar
-                    if state.rx_model.find_open {
-                        ui.add_space(5.0);
-                        egui::Frame::new()
-                            .fill(palette.color32(idx::SUB_CARD))
-                            .stroke(Stroke::new(1.0, palette.color32(idx::SEPARATOR)))
-                            .corner_radius(CornerRadius::same(9))
-                            .inner_margin(Margin::symmetric(8, 4))
-                            .show(ui, |ui| {
-                                ui.horizontal(|ui| {
-                                    let mut q = state.rx_model.find_text.clone();
-                                    let mut mc = state.rx_model.find_match_case;
-                                    let mut rx = state.rx_model.find_use_regex;
-                                    let sh = state.rx_model.find_smart_hex;
-                                    let ed = ui.add(
-                                        egui::TextEdit::singleline(&mut q)
-                                            .desired_width(180.0)
-                                            .hint_text("查找（支持跨 │ 智能 HEX）"),
-                                    );
-                                    let mut changed = ed.changed();
-                                    if ui
-                                        .selectable_label(mc, "Aa")
-                                        .on_hover_text("区分大小写")
-                                        .clicked()
-                                    {
-                                        mc = !mc;
-                                        changed = true;
-                                    }
-                                    if ui
-                                        .selectable_label(rx, ".*")
-                                        .on_hover_text("正则表达式")
-                                        .clicked()
-                                    {
-                                        rx = !rx;
-                                        changed = true;
-                                    }
-                                    if changed {
-                                        state.rx_model.set_find_query(q, mc, rx, sh);
-                                    }
+            // Optional floating-style Ctrl+F Find bar
+            if state.rx_model.find_open {
+                egui::Frame::new()
+                    .fill(palette.color32(idx::SUB_CARD))
+                    .inner_margin(Margin::symmetric(10, 5))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            let (sr, _) = ui.allocate_exact_size(vec2(14.0, 14.0), Sense::hover());
+                            paint_icon(ui, sr.center(), 13.5, IconId::Search, palette.color32(idx::MUTED));
+                            let mut q = state.rx_model.find_text.clone();
+                            let mut mc = state.rx_model.find_match_case;
+                            let mut rx = state.rx_model.find_use_regex;
+                            let sh = state.rx_model.find_smart_hex;
+                            let ed = ui.add(
+                                egui::TextEdit::singleline(&mut q)
+                                    .desired_width(180.0)
+                                    .hint_text("查找文本 / HEX / 正则…"),
+                            );
+                            let mut changed = ed.changed();
+                            if ui.selectable_label(mc, "Aa").on_hover_text("区分大小写").clicked() {
+                                mc = !mc;
+                                changed = true;
+                            }
+                            if ui.selectable_label(rx, ".*").on_hover_text("正则表达式").clicked() {
+                                rx = !rx;
+                                changed = true;
+                            }
+                            if changed {
+                                state.rx_model.set_find_query(q, mc, rx, sh);
+                            }
 
-                                    if let Some(err) = state.rx_model.find_error() {
-                                        ui.label(
-                                            RichText::new(err)
-                                                .size(11.0)
-                                                .color(palette.color32(idx::ERR)),
-                                        );
-                                    } else if !state.rx_model.find_text.is_empty() {
-                                        let vis_n = state.rx_model.find_matches.len();
-                                        let cur = if vis_n == 0 {
-                                            0
-                                        } else {
-                                            state.rx_model.current_find_idx + 1
-                                        };
-                                        let hid = if state.rx_model.hidden_find_count > 0 {
-                                            format!(" (+{} 隐藏)", state.rx_model.hidden_find_count)
-                                        } else {
-                                            String::new()
-                                        };
-                                        ui.label(
-                                            RichText::new(format!("{cur} / {vis_n}{hid}"))
-                                                .monospace()
-                                                .size(11.5)
-                                                .color(palette.color32(idx::MUTED)),
-                                        );
-                                    }
-
-                                    if ui.small_button("↑").on_hover_text("上一处").clicked() {
-                                        state.scroll_to_row = state.rx_model.prev_find_match();
-                                    }
-                                    if ui.small_button("↓").on_hover_text("下一处").clicked() {
-                                        state.scroll_to_row = state.rx_model.next_find_match();
-                                    }
-                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                        if ui.small_button("×").clicked() {
-                                            state.rx_model.find_open = false;
-                                        }
-                                    });
-                                });
+                            if let Some(err) = state.rx_model.find_error() {
+                                ui.label(
+                                    RichText::new(err)
+                                        .size(11.0)
+                                        .color(palette.color32(idx::ERR)),
+                                );
+                            } else if !state.rx_model.find_text.is_empty() {
+                                let vis_n = state.rx_model.find_matches.len();
+                                let cur = if vis_n == 0 {
+                                    0
+                                } else {
+                                    state.rx_model.current_find_idx + 1
+                                };
+                                ui.label(
+                                    RichText::new(format!("{cur} / {vis_n}"))
+                                        .monospace()
+                                        .size(11.5)
+                                        .color(palette.color32(idx::MUTED)),
+                                );
+                                if state.rx_model.hidden_find_count > 0
+                                    && icon_text_button(
+                                        ui,
+                                        palette,
+                                        ButtonKind::Tinted,
+                                        None,
+                                        &format!("+{} 隐藏", state.rx_model.hidden_find_count),
+                                        vec2(64.0, 22.0),
+                                    )
+                                    .clicked()
+                                {
+                                    state
+                                        .rx_model
+                                        .set_filter_display_mode(RxFilterDisplayMode::HighlightAll);
+                                }
+                            }
+                            if borderless_icon_btn(ui, palette, IconId::ChevronUp, 24.0, 12.0, "上一处", false, false).clicked() {
+                                state.scroll_to_row = state.rx_model.prev_find_match();
+                            }
+                            if borderless_icon_btn(ui, palette, IconId::ChevronDown, 24.0, 12.0, "下一处", false, false).clicked() {
+                                state.scroll_to_row = state.rx_model.next_find_match();
+                            }
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if borderless_icon_btn(ui, palette, IconId::Xmark, 24.0, 11.5, "关闭查找 (Esc)", false, false).clicked() {
+                                    state.rx_model.find_open = false;
+                                }
                             });
-                    }
-                });
+                        });
+                    });
+                ui.separator();
+            }
 
-            ui.separator();
             state.rx_model.rebuild_if_dirty();
 
-            // Virtualized Rx log rows with dual-layer highlights
-            let status_bar_h = 26.0;
-            let list_h = (ui.available_height() - status_bar_h - 1.0).max(80.0);
+            // Main Rx log area (takes 100% remaining card height — bottom status bar is now global!)
+            let list_h = ui.available_height().max(80.0);
             let font_size = palette.effective_font_size();
             let mono_font = FontId::new(font_size, FontFamily::Monospace);
             let char_w = ui.fonts_mut(|f| f.glyph_width(&mono_font, '0')).max(7.0);
-            let row_h = (font_size + 7.0).max(19.0);
+            let row_h = (font_size + 7.0).max(20.0);
 
-            if state.rx_model.is_filter_no_match() {
+            if state.rx_model.records.is_empty() {
+                // Exact v1.8.5 empty state (`01_debug_expanded.png`!)
                 ui.allocate_ui_with_layout(
                     vec2(ui.available_width(), list_h),
                     Layout::centered_and_justified(egui::Direction::TopDown),
                     |ui| {
-                        ui.label(
-                            RichText::new(format!(
-                                "没有命中过滤词「{}」的记录（可切换「高亮全部」查看上下文）",
-                                state.rx_model.filter_text
-                            ))
-                            .color(palette.color32(idx::MUTED)),
-                        );
+                        ui.vertical_centered(|ui| {
+                            ui.add_space(((list_h - 116.0) * 0.5).max(16.0));
+                            let (box_r, _) = ui.allocate_exact_size(vec2(56.0, 56.0), Sense::hover());
+                            ui.painter().rect_filled(
+                                box_r,
+                                CornerRadius::same(16),
+                                palette.color32(idx::FILL),
+                            );
+                            paint_icon_stroke(
+                                ui,
+                                box_r.center(),
+                                28.0,
+                                IconId::FolderEmpty,
+                                palette.color32(idx::MUTED),
+                                1.5,
+                            );
+                            ui.add_space(10.0);
+                            ui.label(
+                                RichText::new("暂无数据")
+                                    .size(14.0)
+                                    .strong()
+                                    .color(palette.color32(idx::TEXT)),
+                            );
+                            ui.add_space(4.0);
+                            ui.label(
+                                RichText::new("打开连接后，收发报文与热切换事件将在此实时显示")
+                                    .size(12.0)
+                                    .color(palette.color32(idx::MUTED)),
+                            );
+                        });
+                    },
+                );
+            } else if state.rx_model.is_filter_no_match() {
+                ui.allocate_ui_with_layout(
+                    vec2(ui.available_width(), list_h),
+                    Layout::centered_and_justified(egui::Direction::TopDown),
+                    |ui| {
+                        ui.vertical_centered(|ui| {
+                            ui.add_space(((list_h - 132.0) * 0.5).max(16.0));
+                            let (box_r, _) = ui.allocate_exact_size(vec2(52.0, 52.0), Sense::hover());
+                            ui.painter().rect_filled(
+                                box_r,
+                                CornerRadius::same(15),
+                                palette.color32(idx::FILL),
+                            );
+                            paint_icon(ui, box_r.center(), 24.0, IconId::Filter, palette.color32(idx::MUTED));
+                            ui.add_space(10.0);
+                            ui.label(
+                                RichText::new("无匹配筛选结果")
+                                    .size(14.0)
+                                    .strong()
+                                    .color(palette.color32(idx::TEXT)),
+                            );
+                            ui.add_space(4.0);
+                            ui.label(
+                                RichText::new(format!("当前筛选词「{}」未命中任何报文", state.rx_model.filter_text))
+                                    .size(12.0)
+                                    .color(palette.color32(idx::MUTED)),
+                            );
+                            ui.add_space(10.0);
+                            if tinted_button(ui, palette, "清除过滤", vec2(88.0, 30.0)).clicked() {
+                                state.rx_model.clear_filter();
+                            }
+                        });
                     },
                 );
             } else {
@@ -2033,7 +3032,6 @@ fn draw_rx_card(
                         );
                         let painter = ui.painter_at(rect);
 
-                        // Row-level background (HighlightAll matched row OR parsed error row)
                         if row.kind == RxLineKind::ParsedErr {
                             painter.rect_filled(rect, 0.0, palette.color32(idx::DANGER_BG));
                         } else if state.rx_model.is_filtering_active()
@@ -2042,14 +3040,18 @@ fn draw_rx_card(
                             && row.is_filter_match
                         {
                             painter.rect_filled(rect, 0.0, palette.color32(idx::FILTER_MATCH_ROW_BG));
+                            painter.rect_filled(
+                                Rect::from_min_size(rect.min, vec2(2.5, rect.height())),
+                                0.0,
+                                palette.color32(idx::ACCENT),
+                            );
                         }
 
                         let indent_chars = row
                             .continuation_indent
                             .map_or(0, |s| s.chars().count());
-                        let text_origin_x = rect.left() + 8.0 + indent_chars as f32 * char_w;
+                        let text_origin_x = rect.left() + 12.0 + indent_chars as f32 * char_w;
 
-                        // Layer 1 (under text): Cold filter keyword highlight rects
                         for sp in &row.filter_spans {
                             if painted_rects >= max_rects {
                                 break;
@@ -2067,7 +3069,6 @@ fn draw_rx_card(
                             painted_rects += 1;
                         }
 
-                        // Colored monospace text LayoutJob
                         let job = build_rx_row_layout_job(row, palette, &mono_font);
                         let galley = painter.layout_job(job);
                         painter.galley(
@@ -2076,7 +3077,6 @@ fn draw_rx_card(
                             palette.color32(idx::RX),
                         );
 
-                        // Layer 2 (over text): Warm Ctrl+F find highlight rects + current focus border
                         if !state.rx_model.find_matches.is_empty() && painted_rects < max_rects {
                             for (m_row_idx, m) in &state.rx_model.find_matches {
                                 if *m_row_idx != r_idx {
@@ -2119,72 +3119,116 @@ fn draw_rx_card(
                     }
                 });
             }
+        });
 
-            // Bottom telemetry status bar
-            ui.separator();
+    // Floating RxFilterHelpPopup matching MainWindow.xaml
+    if state.filter_help_open {
+        draw_rx_filter_help_popover(ui.ctx(), palette, state, help_btn_rect);
+    }
+}
+
+fn draw_rx_filter_help_popover(
+    ctx: &egui::Context,
+    palette: &Palette52,
+    state: &mut DebugViewState,
+    anchor: Option<Rect>,
+) {
+    let screen = ctx.content_rect();
+    let w = 396.0_f32.min((screen.width() - 24.0).max(300.0));
+    let pos = anchor.map_or_else(
+        || Pos2::new((screen.center().x - w * 0.5).max(12.0), 102.0),
+        |r| Pos2::new((r.right() - w).clamp(12.0, (screen.right() - w - 12.0).max(12.0)), r.bottom() + 6.0),
+    );
+    let area = egui::Area::new(Id::NULL.with("rx_filter_help_popover"))
+        .order(Order::Foreground)
+        .fade_in(false)
+        .fixed_pos(pos)
+        .show(ctx, |ui| {
             egui::Frame::new()
-                .fill(palette.color32(idx::SUB_CARD))
-                .corner_radius(CornerRadius {
-                    nw: 0,
-                    ne: 0,
-                    sw: 11,
-                    se: 11,
-                })
-                .inner_margin(Margin::symmetric(10, 4))
+                .fill(palette.color32(idx::POP_BG))
+                .stroke(Stroke::new(1.0, palette.color32(idx::CONTROL_BORDER)))
+                .corner_radius(CornerRadius::same(14))
+                .inner_margin(Margin::same(0))
+                .shadow(ui.style().visuals.popup_shadow)
                 .show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        status_dot(
-                            ui,
-                            if state.is_connected {
-                                palette.color32(idx::OK)
-                            } else {
-                                palette.color32(idx::MUTED)
-                            },
-                            7.0,
-                        );
-                        ui.label(
-                            RichText::new(if state.is_connected {
-                                state.main_link_badge()
-                            } else {
-                                "未连接".to_owned()
-                            })
-                            .size(11.5)
-                            .color(palette.color32(idx::TEXT)),
-                        );
-                        ui.separator();
-                        ui.label(
-                            RichText::new(format!("RX {} B", state.total_rx_bytes))
-                                .monospace()
-                                .size(11.5)
-                                .color(palette.color32(idx::RX)),
-                        );
-                        ui.label(
-                            RichText::new(format!("TX {} B", state.total_tx_bytes))
-                                .monospace()
-                                .size(11.5)
-                                .color(palette.color32(idx::TX)),
-                        );
-                        if state.parse_enabled {
-                            ui.separator();
-                            ui.label(
-                                RichText::new(format!(
-                                    "帧 通过 {} / 错 {}",
-                                    state.frame_ok_count, state.frame_err_count
-                                ))
-                                .size(11.5)
-                                .color(palette.color32(idx::MUTED)),
-                            );
-                        }
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            ui.label(
-                                RichText::new(state.rx_model.line_count_text())
-                                    .size(11.0)
-                                    .color(palette.color32(idx::MUTED)),
-                            );
+                    ui.set_width(w);
+                    egui::Frame::new().inner_margin(Margin::symmetric(12, 9)).show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            let (ir, _) = ui.allocate_exact_size(vec2(15.0, 15.0), Sense::hover());
+                            paint_icon(ui, ir.center(), 15.0, IconId::Info, palette.color32(idx::TINT_TEXT));
+                            ui.label(RichText::new("接收筛选与查找 · 说明").size(13.0).strong());
+                            pill_badge(ui, "仅影响显示", palette.color32(idx::FILL), palette.color32(idx::MUTED));
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if borderless_icon_btn(ui, palette, IconId::Xmark, 24.0, 12.0, "关闭", false, false).clicked() {
+                                    state.filter_help_open = false;
+                                }
+                            });
                         });
                     });
+                    ui.separator();
+                    egui::Frame::new().inner_margin(Margin::same(12)).show(ui, |ui| {
+                        for (i, (head, desc)) in [
+                            ("快捷筛选与快速查找 (Ctrl+F)", "键入关键词自动筛选；Ctrl+F 呼出查找条，支持 Aa 区分大小写、.* 正则与智能 HEX 字节匹配。"),
+                            ("HEX ↔ 文本跨模式精准映射", "偶数位 HEX（如 AA 55）按整字节对齐匹配；HEX 视图输入纯文本按当前编码反推对应字节并跳过时间戳。"),
+                            ("协议帧元数据与跨 │ 分隔高亮", "支持按 [模板名]、载荷摘要与跨 │ 分隔字节联合筛选。"),
+                            ("仅看匹配 / 高亮全部 双模式", "原始缓冲与会话日志始终全量保存，筛选仅作用于当前显示视图。"),
+                        ]
+                        .iter()
+                        .enumerate()
+                        {
+                            if i > 0 {
+                                ui.add_space(7.0);
+                            }
+                            ui.horizontal_top(|ui| {
+                                let (nr, _) = ui.allocate_exact_size(vec2(18.0, 18.0), Sense::hover());
+                                ui.painter().circle_filled(nr.center(), 9.0, palette.color32(idx::TINT_BG));
+                                ui.painter().text(
+                                    nr.center(),
+                                    Align2::CENTER_CENTER,
+                                    format!("{}", i + 1),
+                                    FontId::new(10.5, FontFamily::Proportional),
+                                    palette.color32(idx::TINT_TEXT),
+                                );
+                                ui.vertical(|ui| {
+                                    ui.label(RichText::new(*head).size(12.0).strong());
+                                    ui.label(RichText::new(*desc).size(11.0).color(palette.color32(idx::MUTED)));
+                                });
+                            });
+                        }
+                    });
+                    ui.separator();
+                    egui::Frame::new()
+                        .fill(palette.color32(idx::SUB_CARD))
+                        .corner_radius(CornerRadius {
+                            nw: 0,
+                            ne: 0,
+                            sw: 13,
+                            se: 13,
+                        })
+                        .inner_margin(Margin::symmetric(12, 8))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new("快捷示例：").size(11.5).color(palette.color32(idx::MUTED)));
+                                for sample in ["AA 55", "01 03", "OK", "ERROR"] {
+                                    if tinted_button(ui, palette, sample, vec2(42.0, 22.0)).clicked() {
+                                        state.rx_model.set_filter_text(sample.to_owned());
+                                        state.filter_help_open = false;
+                                    }
+                                }
+                            });
+                        });
                 });
         });
+
+    if ctx.input(|i| i.key_pressed(Key::Escape)) {
+        state.filter_help_open = false;
+    } else if ctx.input(|i| i.pointer.any_pressed())
+        && let Some(pos) = ctx.input(|i| i.pointer.interact_pos())
+        && !area.response.rect.contains(pos)
+        && !anchor.is_some_and(|r| r.contains(pos))
+    {
+        state.filter_help_open = false;
+    }
 }
 
 fn build_rx_row_layout_job(
@@ -2201,7 +3245,6 @@ fn build_rx_row_layout_job(
         RxLineKind::Rx | RxLineKind::ParsedOk => palette.color32(idx::RX),
     };
 
-    // Split timestamp/prefix in Muted color and body in semantic color (with CMD/TAIL coloring on parsed frames)
     let chars: Vec<char> = row.full_text.chars().collect();
     let prefix_end = row.prefix_len.min(chars.len());
     if prefix_end > 0 {
@@ -2296,193 +3339,389 @@ fn draw_tx_composer_card(
     state: &mut DebugViewState,
     out: &mut DebugViewOutput,
 ) {
-    palette.card_frame().show(ui, |ui| {
-        ui.set_min_size(ui.available_size());
+    let mut history_anchor: Option<Rect> = None;
 
-        // Composer toolbar
-        ui.horizontal(|ui| {
-            let mut tx_mode = if state.tx_is_hex { 1 } else { 0 };
-            if segmented_control(
-                ui,
-                palette,
-                "tx_mode_seg",
-                &["文本", "HEX"],
-                &mut tx_mode,
-                25.0,
-                50.0,
-            ) {
-                state.tx_is_hex = tx_mode == 1;
-                out.settings_changed = true;
-            }
+    palette
+        .card_frame()
+        .inner_margin(Margin::same(0))
+        .show(ui, |ui| {
+            ui.set_min_size(ui.available_size());
 
-            if !state.tx_is_hex {
-                const ENDINGS: [&str; 4] = ["无换行", "LF (\\n)", "CR (\\r)", "CRLF (\\r\\n)"];
-                egui::ComboBox::from_id_salt("tx_line_ending")
-                    .selected_text(ENDINGS[state.tx_line_ending_idx.min(3)])
-                    .width(92.0)
-                    .show_ui(ui, |ui| {
-                        for (i, &lbl) in ENDINGS.iter().enumerate() {
-                            if ui.selectable_label(state.tx_line_ending_idx == i, lbl).clicked() {
-                                state.tx_line_ending_idx = i;
+            // 40px AGY Composer Top Bar (`01_debug_expanded.png`!)
+            egui::Frame::new()
+                .fill(Color32::TRANSPARENT)
+                .inner_margin(Margin::symmetric(12, 6))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new("发送")
+                                .size(13.5)
+                                .strong()
+                                .color(palette.color32(idx::TEXT)),
+                        );
+                        let mut tx_mode = if state.tx_is_hex { 1 } else { 0 };
+                        if segmented_control(
+                            ui,
+                            palette,
+                            "tx_mode_seg",
+                            &["文本", "HEX"],
+                            &mut tx_mode,
+                            27.0,
+                            46.0,
+                        ) {
+                            state.tx_is_hex = tx_mode == 1;
+                            out.settings_changed = true;
+                        }
+
+                        if !state.tx_is_hex {
+                            const ENDINGS: [&str; 4] = ["无", "LF", "CR", "CRLF"];
+                            let mut le = state.tx_line_ending_idx.min(3);
+                            if styled_combo(
+                                ui,
+                                palette,
+                                "tx_line_ending",
+                                ENDINGS[le],
+                                "无",
+                                &ENDINGS,
+                                &mut le,
+                                68.0,
+                                26.0,
+                                false,
+                            ) {
+                                state.tx_line_ending_idx = le;
                                 out.settings_changed = true;
                             }
+                        }
+
+                        let (dv, _) = ui.allocate_exact_size(vec2(8.0, 16.0), Sense::hover());
+                        ui.painter().line_segment(
+                            [Pos2::new(dv.center().x, dv.top()), Pos2::new(dv.center().x, dv.bottom())],
+                            Stroke::new(1.0, palette.color32(idx::SEPARATOR)),
+                        );
+
+                        // Cyclic send toggle chip with IcoRepeat
+                        if icon_text_button(
+                            ui,
+                            palette,
+                            if state.tx_cyclic {
+                                ButtonKind::Tinted
+                            } else {
+                                ButtonKind::Subtle
+                            },
+                            Some(IconId::Repeat),
+                            "定时发送",
+                            vec2(82.0, 26.0),
+                        )
+                        .clicked()
+                        {
+                            state.tx_cyclic = !state.tx_cyclic;
+                            out.settings_changed = true;
+                        }
+
+                        let mut period_str = state.tx_period_ms.to_string();
+                        if ui
+                            .add(
+                                egui::TextEdit::singleline(&mut period_str)
+                                    .desired_width(58.0)
+                                    .align(Align2::CENTER_CENTER)
+                                    .font(FontId::new(12.0, FontFamily::Monospace)),
+                            )
+                            .changed()
+                            && let Ok(v) = period_str.trim().parse::<u32>()
+                        {
+                            state.tx_period_ms = v.clamp(50, 3_600_000);
+                            out.settings_changed = true;
+                        }
+                        ui.label(RichText::new("ms").size(12.0).color(palette.color32(idx::MUTED)));
+
+                        if ui.available_width() > 140.0 {
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                ui.label(
+                                    RichText::new("Enter 发送 · Shift+Enter 换行")
+                                        .size(11.5)
+                                        .color(palette.color32(idx::MUTED)),
+                                );
+                            });
                         }
                     });
-            }
-
-            // Cyclic send chip + ms
-            let cyc_btn = egui::Button::new(
-                RichText::new("定时发送")
-                    .size(11.5)
-                    .color(if state.tx_cyclic {
-                        palette.color32(idx::ACCENT_FG)
-                    } else {
-                        palette.color32(idx::MUTED)
-                    }),
-            )
-            .fill(if state.tx_cyclic {
-                palette.color32(idx::ACCENT)
-            } else {
-                palette.color32(idx::FILL)
-            })
-            .stroke(Stroke::NONE)
-            .corner_radius(CornerRadius::same(12))
-            .min_size(vec2(68.0, 24.0));
-            if ui.add(cyc_btn).clicked() {
-                state.tx_cyclic = !state.tx_cyclic;
-                out.settings_changed = true;
-            }
-            if ui
-                .add(
-                    egui::DragValue::new(&mut state.tx_period_ms)
-                        .range(10..=3_600_000)
-                        .suffix("ms"),
-                )
-                .changed()
-            {
-                out.settings_changed = true;
-            }
-
-            // History dropdown
-            egui::ComboBox::from_id_salt("tx_history_combo")
-                .selected_text(format!("历史 ({})", state.send_history.len()))
-                .width(86.0)
-                .show_ui(ui, |ui| {
-                    if state.send_history.is_empty() {
-                        ui.label(
-                            RichText::new("暂无发送历史")
-                                .size(11.5)
-                                .color(palette.color32(idx::MUTED)),
-                        );
-                    } else {
-                        for entry in &state.send_history.clone() {
-                            let tag = if entry.is_hex { "[HEX] " } else { "[TXT] " };
-                            let preview: String = entry.content.chars().take(36).collect();
-                            if ui.selectable_label(false, format!("{tag}{preview}")).clicked() {
-                                state.tx_input = entry.content.clone();
-                                state.tx_is_hex = entry.is_hex;
-                                out.settings_changed = true;
-                            }
-                        }
-                    }
                 });
 
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let diag = if state.tx_is_hex {
-                    Some(hex::diagnose(Some(&state.tx_input)))
-                } else {
-                    None
-                };
-                let hex_bad = diag.as_ref().is_some_and(|d| !d.is_valid);
-                if ui
-                    .add_enabled(
-                        !hex_bad,
-                        egui::Button::new(
-                            RichText::new("发送 (Ctrl+Enter)")
-                                .color(palette.color32(idx::ACCENT_FG))
-                                .strong(),
-                        )
-                        .fill(palette.color32(idx::ACCENT))
-                        .stroke(Stroke::NONE)
-                        .corner_radius(CornerRadius::same(9))
-                        .min_size(vec2(118.0, 26.0)),
-                    )
-                    .clicked()
-                {
-                    out.send_composer_now = true;
-                }
-                if subtle_button(ui, palette, "清空", vec2(44.0, 26.0)).clicked() {
-                    state.tx_input.clear();
-                }
-            });
+            ui.separator();
+
+            // Unified 12px rounded AGY Composer Surface (`01_debug_expanded.png`!)
+            let diag = if state.tx_is_hex {
+                Some(hex::diagnose(Some(&state.tx_input)))
+            } else {
+                None
+            };
+            let hex_invalid = diag.as_ref().is_some_and(|d| !d.is_valid);
+            let hex_incomplete = diag.as_ref().is_some_and(|d| d.has_odd_nibble);
+            let can_send = !state.tx_input.trim().is_empty() && !hex_invalid && state.is_connected;
+
+            let surface_bg = if hex_invalid {
+                palette.color32(idx::DANGER_BG)
+            } else {
+                palette.color32(idx::INPUT_BG)
+            };
+            let surface_border = if hex_invalid {
+                palette.color32(idx::ERR)
+            } else {
+                palette.color32(idx::CONTROL_BORDER)
+            };
+
+            egui::Frame::new()
+                .fill(surface_bg)
+                .stroke(Stroke::new(1.0, surface_border))
+                .corner_radius(CornerRadius::same(12))
+                .inner_margin(Margin {
+                    left: 10,
+                    right: 8,
+                    top: 6,
+                    bottom: 6,
+                })
+                .outer_margin(Margin {
+                    left: 10,
+                    right: 10,
+                    top: 8,
+                    bottom: 10,
+                })
+                .show(ui, |ui| {
+                    let mono = FontId::new(palette.effective_font_size(), FontFamily::Monospace);
+                    let hint = if state.tx_is_hex {
+                        "输入要发送的 HEX 字节（如 01 03 00 00 00 02 C4 0B）…"
+                    } else {
+                        "输入要发送的文本内容（如 AT+RST）…"
+                    };
+                    let edit_h = (ui.available_height() - 38.0).max(38.0);
+                    let output = egui::TextEdit::multiline(&mut state.tx_input)
+                        .frame(egui::Frame::NONE)
+                        .font(mono.clone())
+                        .hint_text(hint)
+                        .desired_width(ui.available_width())
+                        .desired_rows(2)
+                        .min_size(vec2(ui.available_width(), edit_h))
+                        .show(ui);
+
+                    if state.tx_is_hex && output.response.has_focus() {
+                        ui.ctx().send_viewport_cmd(ViewportCommand::IMEAllowed(false));
+                    }
+                    // Enter sends, Shift+Enter inserts newline (exact MainWindow.xaml!)
+                    if output.response.has_focus()
+                        && !hex_invalid
+                        && ui.input(|i| i.key_pressed(Key::Enter) && !i.modifiers.shift)
+                    {
+                        state.tx_input = state.tx_input.trim_end_matches(['\r', '\n']).to_owned();
+                        out.send_composer_now = true;
+                    }
+
+                    if state.tx_is_hex && output.response.changed() {
+                        let caret: usize = output
+                            .cursor_range
+                            .map_or(state.tx_input.chars().count(), |cr| cr.primary.index.into());
+                        let fmt = hex::format_input(Some(&state.tx_input), caret, false);
+                        if fmt.text != state.tx_input {
+                            state.tx_input = fmt.text;
+                        }
+                    }
+
+                    if let Some(ref d) = diag
+                        && !d.error_spans.is_empty()
+                    {
+                        let char_w = ui.fonts_mut(|f| f.glyph_width(&mono, '0')).max(7.0);
+                        let base_x = output.response.rect.left() + 2.0;
+                        let base_y = output.response.rect.top() + palette.effective_font_size() + 4.0;
+                        for sp in &d.error_spans {
+                            let x0 = (base_x + sp.start as f32 * char_w)
+                                .min(output.response.rect.right() - 4.0);
+                            let x1 = (x0 + sp.length.max(1) as f32 * char_w)
+                                .min(output.response.rect.right() - 4.0);
+                            paint_wavy_underline(
+                                ui.painter(),
+                                x0,
+                                x1,
+                                base_y,
+                                palette.color32(idx::ERR),
+                            );
+                        }
+                    }
+
+                    // Embedded bottom action strip: left byte count / diagnostic, right 3 circular 32px AGY buttons!
+                    ui.horizontal(|ui| {
+                        let (info_txt, info_col) = if let Some(ref d) = diag {
+                            if !d.is_valid {
+                                (
+                                    d.error_message
+                                        .clone()
+                                        .unwrap_or_else(|| "HEX 格式有误".into()),
+                                    if hex_incomplete {
+                                        palette.color32(idx::WARN)
+                                    } else {
+                                        palette.color32(idx::ERR)
+                                    },
+                                )
+                            } else {
+                                (format!("{} 字节", d.byte_count), palette.color32(idx::MUTED))
+                            }
+                        } else {
+                            let extra = match state.tx_line_ending_idx {
+                                1 | 2 => 1,
+                                3 => 2,
+                                _ => 0,
+                            };
+                            let n = if state.tx_input.is_empty() {
+                                0
+                            } else {
+                                state.tx_input.len() + extra
+                            };
+                            (format!("{n} 字节"), palette.color32(idx::MUTED))
+                        };
+                        ui.label(RichText::new(info_txt).size(11.5).color(info_col));
+
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.spacing_mut().item_spacing.x = 7.0;
+                            if circle_send_btn(ui, palette, 32.0, can_send, "发送 (Enter)")
+                                .clicked()
+                            {
+                                out.send_composer_now = true;
+                            }
+                            if circle_icon_btn(
+                                ui,
+                                palette,
+                                IconId::Eraser,
+                                32.0,
+                                14.5,
+                                "清空发送框",
+                                false,
+                            )
+                            .clicked()
+                            {
+                                state.tx_input.clear();
+                            }
+                            let h_resp = circle_icon_btn(
+                                ui,
+                                palette,
+                                IconId::History,
+                                32.0,
+                                14.5,
+                                "发送历史",
+                                state.tx_history_open,
+                            );
+                            history_anchor = Some(h_resp.rect);
+                            if h_resp.clicked() {
+                                state.tx_history_open = !state.tx_history_open;
+                            }
+                        });
+                    });
+                });
         });
 
-        ui.add_space(4.0);
+    // Floating TxHistoryPopup (exact MainWindow.xaml)
+    if state.tx_history_open {
+        draw_tx_history_popover(ui.ctx(), palette, state, history_anchor, out);
+    }
+}
 
-        // Multi-line Tx input with HEX auto-grouping + wavy red underline + IMEAllowed(false)
-        let diag = if state.tx_is_hex {
-            Some(hex::diagnose(Some(&state.tx_input)))
-        } else {
-            None
-        };
-        let hint = if state.tx_is_hex {
-            "输入 HEX 字节（如 AA 55 01 03，自动按 2 位分组）"
-        } else {
-            "输入待发送文本（Ctrl+Enter 快速发送）"
-        };
-        let mono = FontId::new(palette.effective_font_size(), FontFamily::Monospace);
-        let edit_h = (ui.available_height() - if diag.as_ref().is_some_and(|d| !d.is_valid) { 18.0 } else { 2.0 }).max(48.0);
+fn draw_tx_history_popover(
+    ctx: &egui::Context,
+    palette: &Palette52,
+    state: &mut DebugViewState,
+    anchor: Option<Rect>,
+    out: &mut DebugViewOutput,
+) {
+    let screen = ctx.content_rect();
+    let w = 340.0_f32;
+    let est_h = 250.0_f32;
+    let pos = anchor.map_or_else(
+        || Pos2::new((screen.center().x - w * 0.5).max(12.0), (screen.bottom() - est_h - 60.0).max(48.0)),
+        |r| {
+            Pos2::new(
+                (r.right() - w).clamp(12.0, (screen.right() - w - 12.0).max(12.0)),
+                (r.top() - est_h - 6.0).max(48.0),
+            )
+        },
+    );
+    let area = egui::Area::new(Id::NULL.with("tx_history_popover"))
+        .order(Order::Foreground)
+        .fade_in(false)
+        .fixed_pos(pos)
+        .show(ctx, |ui| {
+            egui::Frame::new()
+                .fill(palette.color32(idx::POP_BG))
+                .stroke(Stroke::new(1.0, palette.color32(idx::CONTROL_BORDER)))
+                .corner_radius(CornerRadius::same(12))
+                .inner_margin(Margin::same(0))
+                .shadow(ui.style().visuals.popup_shadow)
+                .show(ui, |ui| {
+                    ui.set_width(w);
+                    egui::Frame::new().inner_margin(Margin::symmetric(11, 7)).show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            let (ir, _) = ui.allocate_exact_size(vec2(14.0, 14.0), Sense::hover());
+                            paint_icon(ui, ir.center(), 13.5, IconId::History, palette.color32(idx::MUTED));
+                            ui.label(RichText::new("发送历史").size(12.5).strong());
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if !state.send_history.is_empty()
+                                    && icon_text_button(ui, palette, ButtonKind::Ghost, None, "清空", vec2(40.0, 22.0)).clicked()
+                                {
+                                    state.send_history.clear();
+                                    out.settings_changed = true;
+                                }
+                            });
+                        });
+                    });
+                    ui.separator();
+                    if state.send_history.is_empty() {
+                        ui.add_space(16.0);
+                        ui.centered_and_justified(|ui| {
+                            ui.label(RichText::new("暂无发送历史").size(12.0).color(palette.color32(idx::MUTED)));
+                        });
+                        ui.add_space(16.0);
+                    } else {
+                        ScrollArea::vertical().max_height(210.0).show(ui, |ui| {
+                            egui::Frame::new().inner_margin(Margin::same(5)).show(ui, |ui| {
+                                for entry in state.send_history.clone() {
+                                    let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 28.0), Sense::click());
+                                    if resp.hovered() {
+                                        ui.painter().rect_filled(r, CornerRadius::same(7), palette.color32(idx::HOVER));
+                                    }
+                                    let badge_r = Rect::from_min_size(Pos2::new(r.left() + 6.0, r.center().y - 8.0), vec2(34.0, 16.0));
+                                    ui.painter().rect_filled(badge_r, CornerRadius::same(5), palette.color32(idx::FILL));
+                                    ui.painter().text(
+                                        badge_r.center(),
+                                        Align2::CENTER_CENTER,
+                                        if entry.is_hex { "HEX" } else { "TXT" },
+                                        FontId::new(10.0, FontFamily::Monospace),
+                                        palette.color32(idx::MUTED),
+                                    );
+                                    let preview: String = entry.content.chars().take(34).collect();
+                                    ui.painter().text(
+                                        Pos2::new(badge_r.right() + 8.0, r.center().y),
+                                        Align2::LEFT_CENTER,
+                                        preview,
+                                        FontId::new(12.0, FontFamily::Monospace),
+                                        palette.color32(idx::TEXT),
+                                    );
+                                    if resp.clicked() {
+                                        state.tx_input = entry.content;
+                                        state.tx_is_hex = entry.is_hex;
+                                        state.tx_history_open = false;
+                                        out.settings_changed = true;
+                                    }
+                                }
+                            });
+                        });
+                    }
+                });
+        });
 
-        let output = egui::TextEdit::multiline(&mut state.tx_input)
-            .font(mono.clone())
-            .hint_text(hint)
-            .desired_width(ui.available_width())
-            .desired_rows(3)
-            .min_size(vec2(ui.available_width(), edit_h))
-            .show(ui);
-
-        if state.tx_is_hex && output.response.has_focus() {
-            ui.ctx().send_viewport_cmd(ViewportCommand::IMEAllowed(false));
-        }
-        if output.response.has_focus()
-            && ui.input(|i| i.modifiers.ctrl && i.key_pressed(Key::Enter))
-            && diag.as_ref().is_none_or(|d| d.is_valid)
-        {
-            out.send_composer_now = true;
-        }
-
-        // Live HEX 2-digit grouping + caret remapping
-        if state.tx_is_hex && output.response.changed() {
-            let caret: usize = output
-                .cursor_range
-                .map_or(state.tx_input.chars().count(), |cr| cr.primary.index.into());
-            let fmt = hex::format_input(Some(&state.tx_input), caret, false);
-            if fmt.text != state.tx_input {
-                state.tx_input = fmt.text;
-            }
-        }
-
-        // Paint wavy red underline over invalid/odd HEX spans
-        if let Some(ref d) = diag
-            && !d.error_spans.is_empty()
-        {
-            let char_w = ui.fonts_mut(|f| f.glyph_width(&mono, '0')).max(7.0);
-            let base_x = output.response.rect.left() + 6.0;
-            let base_y = output.response.rect.top() + palette.effective_font_size() + 6.0;
-            for sp in &d.error_spans {
-                let x0 = (base_x + sp.start as f32 * char_w).min(output.response.rect.right() - 4.0);
-                let x1 = (x0 + sp.length.max(1) as f32 * char_w).min(output.response.rect.right() - 4.0);
-                paint_wavy_underline(ui.painter(), x0, x1, base_y, palette.color32(idx::ERR));
-            }
-            if let Some(ref msg) = d.error_message {
-                ui.label(
-                    RichText::new(msg)
-                        .size(11.0)
-                        .color(palette.color32(idx::ERR)),
-                );
-            }
-        }
-    });
+    if ctx.input(|i| i.key_pressed(Key::Escape)) {
+        state.tx_history_open = false;
+    } else if ctx.input(|i| i.pointer.any_pressed())
+        && let Some(pos) = ctx.input(|i| i.pointer.interact_pos())
+        && !area.response.rect.contains(pos)
+        && !anchor.is_some_and(|r| r.contains(pos))
+    {
+        state.tx_history_open = false;
+    }
 }
 
 fn draw_right_drawer(
@@ -2491,220 +3730,418 @@ fn draw_right_drawer(
     state: &mut DebugViewState,
     out: &mut DebugViewOutput,
 ) {
-    palette.card_frame().show(ui, |ui| {
-        ui.set_min_size(ui.available_size());
-        let tab_w = ((ui.available_width() - 10.0) * 0.5).max(100.0);
-        segmented_control(
-            ui,
-            palette,
-            "right_drawer_tabs",
-            &["多帧发送", "自动应答"],
-            &mut state.right_drawer_tab,
-            28.0,
-            tab_w,
-        );
-        ui.add_space(6.0);
+    palette
+        .card_frame()
+        .inner_margin(Margin::same(0))
+        .show(ui, |ui| {
+            ui.set_min_size(ui.available_size());
 
-        if state.right_drawer_tab == 0 {
-            // Multi-Frame Send List
-            ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new(format!("共 {} 条快捷帧", state.send_frames.len()))
-                        .size(11.5)
-                        .color(palette.color32(idx::MUTED)),
-                );
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if subtle_button(ui, palette, "+ 添加帧", vec2(68.0, 24.0)).clicked() {
-                        state.send_frames.push(SendFrameDto::default());
-                        out.send_frames_changed = true;
-                    }
-                });
-            });
-            ui.add_space(4.0);
-
-            ScrollArea::vertical()
-                .id_salt("multi_frame_scroll")
+            // Exact 46px header aligned with Center Rx header (`01_debug_expanded.png`!)
+            egui::Frame::new()
+                .fill(Color32::TRANSPARENT)
+                .inner_margin(Margin::symmetric(10, 8))
                 .show(ui, |ui| {
-                    let mut remove_idx: Option<usize> = None;
-                    for i in 0..state.send_frames.len() {
-                        let f = &mut state.send_frames[i];
-                        palette.subcard_frame().show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                if ui.checkbox(&mut f.is_cyclic, "").on_hover_text("参与循环发送").changed() {
-                                    out.send_frames_changed = true;
-                                }
-                                let hex_lbl = if f.is_hex { "HEX" } else { "TXT" };
-                                if subtle_button(ui, palette, hex_lbl, vec2(38.0, 22.0)).clicked() {
-                                    f.is_hex = !f.is_hex;
-                                    out.send_frames_changed = true;
-                                }
-                                if ui
-                                    .add(
-                                        egui::TextEdit::singleline(&mut f.note)
-                                            .desired_width((ui.available_width() - 96.0).max(60.0))
-                                            .hint_text("备注"),
-                                    )
-                                    .changed()
-                                {
-                                    out.send_frames_changed = true;
-                                }
-                                if tinted_button(ui, palette, "发", vec2(32.0, 22.0)).clicked() {
-                                    out.send_multi_frame_idx = Some(i);
-                                }
-                                if icon_button(
-                                    ui,
-                                    palette,
-                                    VectorIcon::Trash,
-                                    "删除该帧",
-                                    false,
-                                    true,
-                                )
-                                .clicked()
-                                {
-                                    remove_idx = Some(i);
-                                }
-                            });
-                            ui.add_space(3.0);
-                            let bad_hex =
-                                f.is_hex && !f.content.trim().is_empty() && !hex::diagnose(Some(&f.content)).is_valid;
-                            let mut ed = egui::TextEdit::singleline(&mut f.content)
-                                .desired_width(ui.available_width())
-                                .font(FontId::new(12.0, FontFamily::Monospace))
-                                .hint_text(if f.is_hex { "AA 55 01" } else { "文本指令" });
-                            if bad_hex {
-                                ed = ed.text_color(palette.color32(idx::ERR));
+                    ui.horizontal(|ui| {
+                        segmented_control(
+                            ui,
+                            palette,
+                            "right_drawer_tabs",
+                            &["多帧发送", "自动应答"],
+                            &mut state.right_drawer_tab,
+                            27.0,
+                            72.0,
+                        );
+                        let active_replies = state.auto_replies.iter().filter(|r| r.enabled).count();
+                        if active_replies > 0 {
+                            pill_badge(
+                                ui,
+                                &active_replies.to_string(),
+                                palette.color32(idx::ACCENT),
+                                palette.color32(idx::ACCENT_FG),
+                            );
+                        }
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if borderless_icon_btn(
+                                ui,
+                                palette,
+                                IconId::Xmark,
+                                26.0,
+                                13.0,
+                                "收起发送工具面板",
+                                false,
+                                false,
+                            )
+                            .clicked()
+                            {
+                                out.close_right_drawer = true;
                             }
-                            if ui.add(ed).changed() {
+                        });
+                    });
+                });
+            ui.separator();
+
+            if state.right_drawer_tab == 0 {
+                // Exact single-row Multi-Frame Table matching `01_debug_expanded.png` 1:1!
+                let avail_w = (ui.available_width() - 16.0).max(320.0);
+                let col_idx_w = 22.0;
+                let col_hex_w = 34.0;
+                let col_period_w = 58.0;
+                let col_cyc_w = 36.0;
+                let col_send_w = 28.0;
+                let col_del_w = 24.0;
+                let spacing_total = 4.0 * 7.0;
+                let fixed_sum = col_idx_w + col_hex_w + col_period_w + col_cyc_w + col_send_w + col_del_w + spacing_total;
+                let flex = (avail_w - fixed_sum).max(120.0);
+                let col_note_w = (flex * 0.36).clamp(58.0, 96.0);
+                let col_content_w = (flex - col_note_w).max(80.0);
+
+                // Fixed table header
+                egui::Frame::new()
+                    .inner_margin(Margin {
+                        left: 8,
+                        right: 8,
+                        top: 6,
+                        bottom: 4,
+                    })
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 4.0;
+                            let hdr = |ui: &mut Ui, w: f32, txt: &str, center: bool| {
+                                let (r, _) = ui.allocate_exact_size(vec2(w, 20.0), Sense::hover());
+                                ui.painter().text(
+                                    if center { r.center() } else { Pos2::new(r.left() + 3.0, r.center().y) },
+                                    if center { Align2::CENTER_CENTER } else { Align2::LEFT_CENTER },
+                                    txt,
+                                    FontId::new(11.5, FontFamily::Proportional),
+                                    palette.color32(idx::MUTED),
+                                );
+                            };
+                            hdr(ui, col_idx_w, "#", true);
+                            hdr(ui, col_content_w, "内容", false);
+                            hdr(ui, col_note_w, "备注", true);
+                            hdr(ui, col_hex_w, "HEX", true);
+                            hdr(ui, col_period_w, "周期 ms", true);
+                            hdr(ui, col_cyc_w, "循环", true);
+                        });
+                    });
+                ui.separator();
+
+                // Rows + pinned full-width `+ 添加` button right below list
+                let list_max_h = (ui.available_height() - 48.0).max(120.0);
+                ScrollArea::vertical()
+                    .id_salt("multi_frame_scroll")
+                    .max_height(list_max_h)
+                    .show(ui, |ui| {
+                        egui::Frame::new().inner_margin(Margin::symmetric(8, 2)).show(ui, |ui| {
+                            let mut remove_idx: Option<usize> = None;
+                            for i in 0..state.send_frames.len() {
+                                let f = &mut state.send_frames[i];
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 4.0;
+
+                                    // #
+                                    let (ir, _) = ui.allocate_exact_size(vec2(col_idx_w, 28.0), Sense::hover());
+                                    ui.painter().text(
+                                        ir.center(),
+                                        Align2::CENTER_CENTER,
+                                        format!("{}", i + 1),
+                                        FontId::new(11.5, FontFamily::Proportional),
+                                        palette.color32(idx::MUTED),
+                                    );
+
+                                    // 内容
+                                    let bad_hex = f.is_hex
+                                        && !f.content.trim().is_empty()
+                                        && !hex::diagnose(Some(&f.content)).is_valid;
+                                    let mut ed = egui::TextEdit::singleline(&mut f.content)
+                                        .desired_width(col_content_w)
+                                        .font(FontId::new(11.5, FontFamily::Monospace))
+                                        .hint_text(if f.is_hex { "HEX 字节（如 AA…" } else { "文本指令…" });
+                                    if bad_hex {
+                                        ed = ed.text_color(palette.color32(idx::ERR));
+                                    }
+                                    if ui.add(ed).changed() {
+                                        out.send_frames_changed = true;
+                                    }
+
+                                    // 备注
+                                    if ui
+                                        .add(
+                                            egui::TextEdit::singleline(&mut f.note)
+                                                .desired_width(col_note_w)
+                                                .align(Align2::CENTER_CENTER)
+                                                .hint_text("备注"),
+                                        )
+                                        .changed()
+                                    {
+                                        out.send_frames_changed = true;
+                                    }
+
+                                    // HEX (blue rounded_checkbox!)
+                                    ui.allocate_ui_with_layout(
+                                        vec2(col_hex_w, 28.0),
+                                        Layout::centered_and_justified(egui::Direction::LeftToRight),
+                                        |ui| {
+                                            if rounded_checkbox(ui, palette, &mut f.is_hex).changed() {
+                                                out.send_frames_changed = true;
+                                            }
+                                        },
+                                    );
+
+                                    // 周期 ms
+                                    let mut p_str = f.period_ms.to_string();
+                                    if ui
+                                        .add(
+                                            egui::TextEdit::singleline(&mut p_str)
+                                                .desired_width(col_period_w)
+                                                .align(Align2::CENTER_CENTER)
+                                                .font(FontId::new(11.5, FontFamily::Monospace)),
+                                        )
+                                        .changed()
+                                        && let Ok(v) = p_str.trim().parse::<i32>()
+                                    {
+                                        f.period_ms = v.clamp(50, 3_600_000);
+                                        out.send_frames_changed = true;
+                                    }
+
+                                    // 循环 (`ios_switch_xs`)
+                                    ui.allocate_ui_with_layout(
+                                        vec2(col_cyc_w, 28.0),
+                                        Layout::centered_and_justified(egui::Direction::LeftToRight),
+                                        |ui| {
+                                            if ios_switch_xs(ui, palette, &mut f.is_cyclic).changed() {
+                                                out.send_frames_changed = true;
+                                            }
+                                        },
+                                    );
+
+                                    // Circular 24px blue paper-plane Send button (`AgySendButtonSm`!)
+                                    ui.allocate_ui_with_layout(
+                                        vec2(col_send_w, 28.0),
+                                        Layout::centered_and_justified(egui::Direction::LeftToRight),
+                                        |ui| {
+                                            if circle_send_btn(ui, palette, 24.0, true, "立即发送此帧").clicked() {
+                                                out.send_multi_frame_idx = Some(i);
+                                            }
+                                        },
+                                    );
+
+                                    // Row Delete icon
+                                    if borderless_icon_btn(
+                                        ui,
+                                        palette,
+                                        IconId::Trash,
+                                        col_del_w,
+                                        13.0,
+                                        "删除此行",
+                                        false,
+                                        true,
+                                    )
+                                    .clicked()
+                                    {
+                                        remove_idx = Some(i);
+                                    }
+                                });
+                                ui.add_space(2.0);
+                                ui.separator();
+                            }
+                            if let Some(ri) = remove_idx {
+                                state.send_frames.remove(ri);
                                 out.send_frames_changed = true;
                             }
                         });
-                        ui.add_space(4.0);
-                    }
-                    if let Some(ri) = remove_idx {
-                        state.send_frames.remove(ri);
-                        out.send_frames_changed = true;
-                    }
-                });
-        } else {
-            // Auto-Reply Rules
-            ui.horizontal(|ui| {
-                ui.label(RichText::new("启用自动应答").size(12.0).strong());
-                if ios_switch(ui, palette, &mut state.auto_reply_master_enabled).changed() {
-                    out.auto_replies_changed = true;
-                }
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if subtle_button(ui, palette, "+ 添加规则", vec2(74.0, 24.0)).clicked() {
-                        let idx_n = state.auto_replies.len() + 1;
-                        state.auto_replies.push(AutoReplyDto {
-                            enabled: true,
-                            name: format!("reply{idx_n}"),
-                            ..Default::default()
-                        });
-                        state.auto_reply_hits.push(0);
-                        out.auto_replies_changed = true;
-                    }
-                });
-            });
-            ui.add_space(4.0);
+                    });
 
-            ScrollArea::vertical()
-                .id_salt("auto_reply_scroll")
-                .show(ui, |ui| {
-                    let mut remove_idx: Option<usize> = None;
-                    state.auto_reply_hits.resize(state.auto_replies.len(), 0);
-                    for i in 0..state.auto_replies.len() {
-                        let r = &mut state.auto_replies[i];
-                        let hits = state.auto_reply_hits[i];
-                        palette.subcard_frame().show(ui, |ui| {
+                // Full-width `+ 添加` button right below list (`BottomAddFrameButtonStyle` in `01_debug_expanded.png`!)
+                egui::Frame::new()
+                    .inner_margin(Margin::symmetric(10, 8))
+                    .show(ui, |ui| {
+                        let full = ui.available_width();
+                        let (r, resp) = ui.allocate_exact_size(vec2(full, 32.0), Sense::click());
+                        let bg = if resp.hovered() {
+                            palette.color32(idx::FILL)
+                        } else {
+                            palette.color32(idx::SUB_CARD)
+                        };
+                        ui.painter().rect_filled(r, CornerRadius::same(9), bg);
+                        ui.painter().rect_stroke(
+                            r,
+                            CornerRadius::same(9),
+                            Stroke::new(1.0, palette.color32(idx::CONTROL_BORDER)),
+                            egui::StrokeKind::Inside,
+                        );
+                        let fg = palette.color32(idx::MUTED);
+                        paint_icon(ui, Pos2::new(r.center().x - 16.0, r.center().y), 13.0, IconId::Plus, fg);
+                        ui.painter().text(
+                            Pos2::new(r.center().x - 4.0, r.center().y),
+                            Align2::LEFT_CENTER,
+                            "添加",
+                            FontId::new(12.5, FontFamily::Proportional),
+                            fg,
+                        );
+                        if resp.on_hover_text("新增一条发送帧（循环周期 ≥ 50 ms）").clicked() {
+                            state.send_frames.push(SendFrameDto::default());
+                            out.send_frames_changed = true;
+                        }
+                    });
+            } else {
+                // Tab 1: Auto-Reply matching MainWindow.xaml
+                if !state.parse_enabled {
+                    egui::Frame::new()
+                        .fill(palette.color32(idx::WARN_BG))
+                        .stroke(Stroke::new(0.8, palette.color32(idx::WARN)))
+                        .corner_radius(CornerRadius::same(10))
+                        .inner_margin(Margin::symmetric(10, 7))
+                        .outer_margin(Margin {
+                            left: 10,
+                            right: 10,
+                            top: 8,
+                            bottom: 0,
+                        })
+                        .show(ui, |ui| {
                             ui.horizontal(|ui| {
-                                if ui.checkbox(&mut r.enabled, "").changed() {
-                                    out.auto_replies_changed = true;
-                                }
-                                if ui
-                                    .add(
-                                        egui::TextEdit::singleline(&mut r.name)
-                                            .desired_width((ui.available_width() - 108.0).max(70.0))
-                                            .hint_text("规则名"),
-                                    )
-                                    .changed()
-                                {
-                                    out.auto_replies_changed = true;
-                                }
-                                pill_badge(
-                                    ui,
-                                    &format!("命中 {hits}"),
-                                    palette.color32(idx::FILL),
-                                    palette.color32(idx::MUTED),
-                                );
-                                if icon_button(
-                                    ui,
-                                    palette,
-                                    VectorIcon::Trash,
-                                    "删除规则",
-                                    false,
-                                    true,
-                                )
-                                .clicked()
-                                {
-                                    remove_idx = Some(i);
-                                }
-                            });
-                            ui.add_space(3.0);
-                            ui.horizontal(|ui| {
-                                ui.label(RichText::new("匹配").size(11.0).color(palette.color32(idx::MUTED)));
-                                if ui
-                                    .add(
-                                        egui::TextEdit::singleline(&mut r.match_hex)
-                                            .desired_width(ui.available_width())
-                                            .font(FontId::new(11.5, FontFamily::Monospace))
-                                            .hint_text("匹配 HEX（如 AA 55）"),
-                                    )
-                                    .changed()
-                                {
-                                    out.auto_replies_changed = true;
-                                }
-                            });
-                            ui.horizontal(|ui| {
-                                ui.label(RichText::new("回复").size(11.0).color(palette.color32(idx::MUTED)));
-                                if ui
-                                    .add(
-                                        egui::TextEdit::singleline(&mut r.reply_hex)
-                                            .desired_width(ui.available_width())
-                                            .font(FontId::new(11.5, FontFamily::Monospace))
-                                            .hint_text("回复 HEX（如 55 AA 00）"),
-                                    )
-                                    .changed()
-                                {
-                                    out.auto_replies_changed = true;
-                                }
-                            });
-                            ui.horizontal(|ui| {
-                                ui.label(RichText::new("延时").size(11.0).color(palette.color32(idx::MUTED)));
-                                if ui
-                                    .add(
-                                        egui::DragValue::new(&mut r.delay_ms)
-                                            .range(0..=60_000)
-                                            .suffix("ms"),
-                                    )
-                                    .changed()
-                                {
-                                    out.auto_replies_changed = true;
-                                }
-                                if ui.checkbox(&mut r.once, "仅一次").changed() {
-                                    out.auto_replies_changed = true;
-                                }
+                                let (ir, _) = ui.allocate_exact_size(vec2(15.0, 15.0), Sense::hover());
+                                paint_icon(ui, ir.center(), 14.5, IconId::Warn, palette.color32(idx::WARN));
+                                ui.label(RichText::new("自动应答依赖「帧解析」校验后的完整帧").size(11.5));
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    if tinted_button(ui, palette, "开启帧解析", vec2(74.0, 24.0)).clicked() {
+                                        state.parse_enabled = true;
+                                        out.parse_toggled = true;
+                                    }
+                                });
                             });
                         });
-                        ui.add_space(4.0);
-                    }
-                    if let Some(ri) = remove_idx {
-                        state.auto_replies.remove(ri);
-                        if ri < state.auto_reply_hits.len() {
-                            state.auto_reply_hits.remove(ri);
+                }
+
+                egui::Frame::new().inner_margin(Margin::symmetric(10, 8)).show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        if icon_text_button(
+                            ui,
+                            palette,
+                            ButtonKind::Tinted,
+                            Some(IconId::Plus),
+                            "添加规则",
+                            vec2(80.0, 26.0),
+                        )
+                        .clicked()
+                        {
+                            let idx_n = state.auto_replies.len() + 1;
+                            state.auto_replies.push(AutoReplyDto {
+                                enabled: true,
+                                name: format!("reply{idx_n}"),
+                                ..Default::default()
+                            });
+                            state.auto_reply_hits.push(0);
+                            out.auto_replies_changed = true;
                         }
-                        out.auto_replies_changed = true;
-                    }
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if ios_switch_xs(ui, palette, &mut state.auto_reply_master_enabled).changed() {
+                                out.auto_replies_changed = true;
+                            }
+                            ui.label(RichText::new("总开关").size(11.5).color(palette.color32(idx::MUTED)));
+                        });
+                    });
                 });
-        }
-    });
+                ui.separator();
+
+                ScrollArea::vertical()
+                    .id_salt("auto_reply_scroll")
+                    .show(ui, |ui| {
+                        egui::Frame::new().inner_margin(Margin::same(10)).show(ui, |ui| {
+                            let mut remove_idx: Option<usize> = None;
+                            state.auto_reply_hits.resize(state.auto_replies.len(), 0);
+                            for i in 0..state.auto_replies.len() {
+                                let r = &mut state.auto_replies[i];
+                                let hits = state.auto_reply_hits[i];
+                                palette.subcard_frame().show(ui, |ui| {
+                                    ui.horizontal(|ui| {
+                                        if ios_switch_xs(ui, palette, &mut r.enabled).changed() {
+                                            out.auto_replies_changed = true;
+                                        }
+                                        if ui
+                                            .add(
+                                                egui::TextEdit::singleline(&mut r.name)
+                                                    .desired_width((ui.available_width() - 108.0).max(70.0))
+                                                    .hint_text("规则名"),
+                                            )
+                                            .changed()
+                                        {
+                                            out.auto_replies_changed = true;
+                                        }
+                                        pill_badge(
+                                            ui,
+                                            &format!("命中 {hits}"),
+                                            palette.color32(idx::FILL),
+                                            palette.color32(idx::MUTED),
+                                        );
+                                        if borderless_icon_btn(ui, palette, IconId::Trash, 24.0, 13.0, "删除规则", false, true).clicked() {
+                                            remove_idx = Some(i);
+                                        }
+                                    });
+                                    ui.add_space(4.0);
+                                    ui.horizontal(|ui| {
+                                        ui.label(RichText::new("匹配").size(11.5).color(palette.color32(idx::MUTED)));
+                                        if ui
+                                            .add(
+                                                egui::TextEdit::singleline(&mut r.match_hex)
+                                                    .desired_width(ui.available_width())
+                                                    .font(FontId::new(11.5, FontFamily::Monospace))
+                                                    .hint_text("匹配 HEX（如 AA 55）"),
+                                            )
+                                            .changed()
+                                        {
+                                            out.auto_replies_changed = true;
+                                        }
+                                    });
+                                    ui.horizontal(|ui| {
+                                        ui.label(RichText::new("回复").size(11.5).color(palette.color32(idx::MUTED)));
+                                        if ui
+                                            .add(
+                                                egui::TextEdit::singleline(&mut r.reply_hex)
+                                                    .desired_width(ui.available_width())
+                                                    .font(FontId::new(11.5, FontFamily::Monospace))
+                                                    .hint_text("回复 HEX（如 55 AA 00）"),
+                                            )
+                                            .changed()
+                                        {
+                                            out.auto_replies_changed = true;
+                                        }
+                                    });
+                                    ui.horizontal(|ui| {
+                                        ui.label(RichText::new("延时").size(11.5).color(palette.color32(idx::MUTED)));
+                                        let mut d_str = r.delay_ms.to_string();
+                                        if ui
+                                            .add(
+                                                egui::TextEdit::singleline(&mut d_str)
+                                                    .desired_width(54.0)
+                                                    .align(Align2::CENTER_CENTER)
+                                                    .font(FontId::new(11.5, FontFamily::Monospace)),
+                                            )
+                                            .changed()
+                                            && let Ok(v) = d_str.trim().parse::<i32>()
+                                        {
+                                            r.delay_ms = v.clamp(0, 60_000);
+                                            out.auto_replies_changed = true;
+                                        }
+                                        ui.label(RichText::new("ms").size(11.0).color(palette.color32(idx::MUTED)));
+                                        ui.add_space(8.0);
+                                        if rounded_checkbox(ui, palette, &mut r.once).changed() {
+                                            out.auto_replies_changed = true;
+                                        }
+                                        ui.label(RichText::new("仅触发一次").size(11.5).color(palette.color32(idx::MUTED)));
+                                    });
+                                });
+                                ui.add_space(5.0);
+                            }
+                            if let Some(ri) = remove_idx {
+                                state.auto_replies.remove(ri);
+                                if ri < state.auto_reply_hits.len() {
+                                    state.auto_reply_hits.remove(ri);
+                                }
+                                out.auto_replies_changed = true;
+                            }
+                        });
+                    });
+            }
+        });
 }

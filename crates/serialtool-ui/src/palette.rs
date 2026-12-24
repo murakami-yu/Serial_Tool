@@ -504,23 +504,23 @@ impl Palette52 {
         ensure_contrast_color(self.colors[idx::WARN], comp, 4.8).to_color32()
     }
 
-    /// Rounded iOS-style primary card container (`Panel` fill + 1px `Border` + 12pt radius).
+    /// Rounded iOS-style primary card container (`Panel` fill + 0.75px `Border` + 14pt radius matching `DesignSystem.xaml`).
     #[must_use]
     pub fn card_frame(&self) -> Frame {
         Frame::new()
             .fill(self.color32(idx::PANEL))
-            .stroke(Stroke::new(1.0, self.color32(idx::BORDER)))
-            .corner_radius(CornerRadius::same(12))
+            .stroke(Stroke::new(0.85, self.color32(idx::BORDER)))
+            .corner_radius(CornerRadius::same(14))
             .inner_margin(Margin::same(10))
     }
 
-    /// Rounded secondary card container (`SubCard` fill + 1px `Separator` + 9pt radius).
+    /// Rounded secondary card container (`SubCard` fill + 1px `Separator` + 10pt radius matching `SubCardBorder`).
     #[must_use]
     pub fn subcard_frame(&self) -> Frame {
         Frame::new()
             .fill(self.color32(idx::SUB_CARD))
             .stroke(Stroke::new(1.0, self.color32(idx::SEPARATOR)))
-            .corner_radius(CornerRadius::same(9))
+            .corner_radius(CornerRadius::same(10))
             .inner_margin(Margin::same(8))
     }
 
@@ -633,6 +633,7 @@ impl Palette52 {
         style.spacing.button_padding = vec2(9.0, 4.0);
         style.spacing.interact_size.y = (base_fs + 15.0).clamp(24.0, 36.0);
         style.spacing.window_margin = Margin::same(10);
+        style.spacing.scroll = egui::style::ScrollStyle::thin();
 
         let target_theme = if is_dark {
             egui::Theme::Dark

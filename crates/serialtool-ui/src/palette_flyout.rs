@@ -1,36 +1,28 @@
 //! Complete 6-preset × 8-accent × 6-category × 52-token real-time `PaletteFlyout`
-//! matching SerialTool v1.8.5 `PaletteFlyout.xaml/.cs` and Section 5.5.
-//!
-//! Features:
-//! - Fixed 13pt internal typography so changing global app font size (9..24pt) never breaks layout.
-//! - Tab 1 ("外观预设"): 6 mini-window theme preview cards, 8 accent color rings, global UI font family
-//!   & font size controls (9..24pt), and 3-tier Performance Mode (`自动 / 标准 / 省电`) with live
-//!   hardware detection readout.
-//! - Tab 2 ("精细调色"): 6 category tabs (7/14/8/8/10/5 = 52 tokens), scrollable 2-column token grid,
-//!   single-token reset, 8 quick swatches preserving current Alpha, 2D HSV SV square, Rainbow Hue bar
-//!   (with low-saturation chromatic lift), Checkerboard Alpha slider + % readout, `#RRGGBB`/`#AARRGGBB`
-//!   HEX box and R/G/B inputs preserving current Alpha.
+//! matching SerialTool v1.8.5 `PaletteFlyout.xaml/.cs` (`07_palette_presets.png` & `08_palette_custom52.png`) 1:1.
 
 use egui::{
     Align, Align2, Color32, CornerRadius, FontFamily, FontId, Id, Layout, Margin, Mesh, Order,
     Pos2, Rect, RichText, ScrollArea, Sense, Shape, Stroke, Ui, vec2,
 };
 
+use crate::icons::{IconId, paint_icon};
 use crate::palette::{
     ACCENT_SWATCHES, ARGBColor, PALETTE_CATEGORIES, Palette52, PalettePreset, QUICK_SWATCHES,
     TOKEN_SPECS, builtin_presets, ensure_chromatic_for_hue_pick, hsv_to_argb, idx, rgb_to_hsv,
 };
 use crate::performance::{PerformanceMode, PerformanceProfile};
 use crate::widgets::{
-    VectorIcon, icon_button, paint_checkerboard, pill_badge, segmented_control,
+    ButtonKind, borderless_icon_btn, icon_text_button, paint_checkerboard, pill_badge,
+    segmented_control,
 };
 
-/// Font size quick presets matching v1.8.5 `FontSeg` (`11 / 13 / 15 / 17` + custom 9..24).
+/// Exact v1.8.5 `FontSeg` quick presets (`12 | 默认 | 14 | 16 | 其他 ∨`).
 const FONT_SIZE_PRESETS: &[(&str, &str)] = &[
-    ("小 11", "11"),
-    ("默认 13", ""),
-    ("大 15", "15"),
-    ("特大 17", "17"),
+    ("12", "12"),
+    ("默认", ""),
+    ("14", "14"),
+    ("16", "16"),
 ];
 
 const CUSTOM_FONT_SIZES: &[u32] = &[
@@ -96,7 +88,6 @@ impl PaletteFlyoutState {
     pub fn sync_from_palette(&mut self, palette: &Palette52) {
         let c = palette.get(self.selected_token_idx);
         let (h, s, v) = rgb_to_hsv(c);
-        // Preserve hue when color is neutral/black if staying on the same token
         if self.last_synced_token != self.selected_token_idx || s > 0.01 {
             self.hsv_h = h;
         }
@@ -111,7 +102,6 @@ impl PaletteFlyoutState {
         self.last_synced_argb = Some(c);
     }
 
-    /// Apply a quick swatch (`#RRGGBB`) while preserving the current token's Alpha channel.
     pub fn apply_quick_swatch(&mut self, rgb_hex: &str, palette: &mut Palette52) -> bool {
         let Some(rgb) = ARGBColor::parse_hex(rgb_hex) else {
             return false;
@@ -121,13 +111,11 @@ impl PaletteFlyoutState {
         true
     }
 
-    /// Apply R/G/B edits while preserving the current token's Alpha channel.
     pub fn apply_rgb_inputs(&mut self, r: u8, g: u8, b: u8, palette: &mut Palette52) {
         let next = ARGBColor::argb(self.alpha, r, g, b);
         self.commit_color(next, palette);
     }
 
-    /// Apply a `#RRGGBB` (opaque) or `#AARRGGBB` (explicit alpha) string to the selected token.
     pub fn apply_hex_input(&mut self, raw: &str, palette: &mut Palette52) -> bool {
         let Some(c) = ARGBColor::parse_hex(raw) else {
             return false;
@@ -136,7 +124,6 @@ impl PaletteFlyoutState {
         true
     }
 
-    /// Drag hue slider to `hue_deg` (`0..360`), automatically lifting S/V on near-gray/black colors.
     pub fn apply_hue_drag(&mut self, hue_deg: f64, palette: &mut Palette52) {
         self.hsv_h = hue_deg.rem_euclid(360.0);
         ensure_chromatic_for_hue_pick(&mut self.hsv_s, &mut self.hsv_v);
@@ -144,7 +131,6 @@ impl PaletteFlyoutState {
         self.commit_color(next, palette);
     }
 
-    /// Drag saturation/value square.
     pub fn apply_sv_drag(&mut self, s: f64, v: f64, palette: &mut Palette52) {
         self.hsv_s = s.clamp(0.0, 1.0);
         self.hsv_v = v.clamp(0.0, 1.0);
@@ -152,7 +138,6 @@ impl PaletteFlyoutState {
         self.commit_color(next, palette);
     }
 
-    /// Drag alpha slider (`0..=255`).
     pub fn apply_alpha_drag(&mut self, alpha: u8, palette: &mut Palette52) {
         self.alpha = alpha;
         let cur = palette.get(self.selected_token_idx);
@@ -160,7 +145,6 @@ impl PaletteFlyoutState {
         self.commit_color(next, palette);
     }
 
-    /// Reset currently selected token to its base preset default.
     pub fn reset_selected_token(&mut self, palette: &mut Palette52) {
         palette.reset_token(self.selected_token_idx);
         self.sync_from_palette(palette);
@@ -168,7 +152,10 @@ impl PaletteFlyoutState {
 
     #[must_use]
     pub fn alpha_percent_text(&self) -> String {
-        format!("{}%", ((f64::from(self.alpha) / 255.0) * 100.0).round() as u32)
+        format!(
+            "{}%",
+            ((f64::from(self.alpha) / 255.0) * 100.0).round() as u32
+        )
     }
 
     fn commit_color(&mut self, next: ARGBColor, palette: &mut Palette52) {
@@ -200,7 +187,7 @@ pub struct PaletteFlyoutOutput {
     pub close_requested: bool,
 }
 
-/// Draw the anchored `PaletteFlyout` popup near the top-right title bar.
+/// Draw the anchored 408px `PaletteFlyout` matching `PaletteFlyout.xaml` 1:1.
 pub fn draw_palette_flyout(
     ctx: &egui::Context,
     palette: &mut Palette52,
@@ -209,14 +196,15 @@ pub fn draw_palette_flyout(
 ) -> PaletteFlyoutOutput {
     let mut out = PaletteFlyoutOutput::default();
     let cur_argb = palette.get(state.selected_token_idx);
-    if state.last_synced_token != state.selected_token_idx || state.last_synced_argb != Some(cur_argb)
+    if state.last_synced_token != state.selected_token_idx
+        || state.last_synced_argb != Some(cur_argb)
     {
         state.sync_from_palette(palette);
     }
 
     let screen = ctx.content_rect();
-    let flyout_w = 412.0_f32.min((screen.width() - 24.0).max(320.0));
-    let anchor_x = (screen.right() - flyout_w - 14.0).max(12.0);
+    let flyout_w = 408.0_f32.min((screen.width() - 24.0).max(320.0));
+    let anchor_x = (screen.right() - flyout_w - 104.0).max(12.0);
     let anchor_y = 46.0;
 
     egui::Area::new(Id::NULL.with("palette_flyout_area"))
@@ -242,11 +230,19 @@ pub fn draw_palette_flyout(
                 .shadow(ui.style().visuals.popup_shadow)
                 .show(ui, |ui| {
                     ui.set_width(flyout_w - 28.0);
-                    let max_h = (screen.height() - 78.0).max(360.0);
+                    let max_h = (screen.height() - 72.0).max(360.0);
                     ui.set_max_height(max_h);
 
-                    // Top header
+                    // Top header with exact blue IcoPalette icon
                     ui.horizontal(|ui| {
+                        let (ico_r, _) = ui.allocate_exact_size(vec2(17.0, 17.0), Sense::hover());
+                        paint_icon(
+                            ui,
+                            ico_r.center(),
+                            16.0,
+                            IconId::Palette,
+                            palette.color32(idx::TINT_TEXT),
+                        );
                         ui.label(
                             RichText::new("外观与实时配色")
                                 .size(13.5)
@@ -261,25 +257,34 @@ pub fn draw_palette_flyout(
                             palette.color32(idx::MUTED),
                         );
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if icon_button(ui, palette, VectorIcon::Close, "关闭", false, false)
-                                .clicked()
+                            if borderless_icon_btn(
+                                ui,
+                                palette,
+                                IconId::Xmark,
+                                26.0,
+                                12.5,
+                                "关闭",
+                                false,
+                                false,
+                            )
+                            .clicked()
                             {
                                 out.close_requested = true;
                             }
                         });
                     });
 
-                    ui.add_space(6.0);
+                    ui.add_space(8.0);
 
                     // Main tab switcher: 外观预设 | 精细调色
-                    let tab_w = ((ui.available_width() - 10.0) * 0.5).max(120.0);
+                    let tab_w = ((ui.available_width() - 6.0) * 0.5).max(120.0);
                     segmented_control(
                         ui,
                         palette,
                         "palette_main_tab",
                         &["外观预设", "精细调色"],
                         &mut state.main_tab,
-                        28.0,
+                        31.0,
                         tab_w,
                     );
                     ui.add_space(10.0);
@@ -294,7 +299,7 @@ pub fn draw_palette_flyout(
                             }
                         });
 
-                    // Footer divider + actions
+                    // Footer divider + exact v1.8.5 actions (`所有更改实时生效` | `IcoFolder 打开日志目录` `恢复默认`)
                     ui.add_space(8.0);
                     ui.separator();
                     ui.add_space(4.0);
@@ -305,17 +310,15 @@ pub fn draw_palette_flyout(
                                 .color(palette.color32(idx::MUTED)),
                         );
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if ui
-                                .add(
-                                    egui::Button::new(
-                                        RichText::new("恢复默认")
-                                            .size(11.5)
-                                            .color(palette.color32(idx::MUTED)),
-                                    )
-                                    .fill(Color32::TRANSPARENT)
-                                    .stroke(Stroke::NONE),
-                                )
-                                .clicked()
+                            if icon_text_button(
+                                ui,
+                                palette,
+                                ButtonKind::Ghost,
+                                None,
+                                "恢复默认",
+                                vec2(58.0, 24.0),
+                            )
+                            .clicked()
                             {
                                 palette.reset_current_theme();
                                 palette.ui_font_size.clear();
@@ -324,17 +327,15 @@ pub fn draw_palette_flyout(
                                 out.palette_changed = true;
                                 out.font_family_changed = true;
                             }
-                            if ui
-                                .add(
-                                    egui::Button::new(
-                                        RichText::new("打开日志目录")
-                                            .size(11.5)
-                                            .color(palette.color32(idx::MUTED)),
-                                    )
-                                    .fill(Color32::TRANSPARENT)
-                                    .stroke(Stroke::NONE),
-                                )
-                                .clicked()
+                            if icon_text_button(
+                                ui,
+                                palette,
+                                ButtonKind::Ghost,
+                                Some(IconId::Folder),
+                                "打开日志目录",
+                                vec2(88.0, 24.0),
+                            )
+                            .clicked()
                             {
                                 out.open_logs_dir = true;
                             }
@@ -357,21 +358,21 @@ fn draw_presets_tab(
     state: &mut PaletteFlyoutState,
     out: &mut PaletteFlyoutOutput,
 ) {
-    // 1. 6 Theme Preset Mini-Window Cards (3x2 grid)
+    // 1. 6 Theme Preset Mini-Window Cards (3x2 grid with macOS traffic-light dots + 推荐/新 badges)
     ui.label(
         RichText::new("主题风格")
             .size(11.5)
             .strong()
             .color(palette.color32(idx::MUTED)),
     );
-    ui.add_space(4.0);
+    ui.add_space(5.0);
 
     let presets = builtin_presets();
     let matched_name = palette.match_preset();
-    let card_w = ((ui.available_width() - 12.0) / 3.0).max(96.0);
+    let card_w = ((ui.available_width() - 14.0) / 3.0).max(96.0);
     for row in 0..2 {
         ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 6.0;
+            ui.spacing_mut().item_spacing.x = 7.0;
             for col in 0..3 {
                 let p = &presets[row * 3 + col];
                 let selected = matched_name == Some(p.name);
@@ -382,7 +383,7 @@ fn draw_presets_tab(
                 }
             }
         });
-        ui.add_space(6.0);
+        ui.add_space(7.0);
     }
 
     // 2. 8 Accent Color Rings
@@ -401,19 +402,19 @@ fn draw_presets_tab(
         for &(name, hex) in ACCENT_SWATCHES {
             let c = ARGBColor::parse_hex(hex).unwrap_or(ARGBColor::rgb(0, 122, 255));
             let is_cur = c == cur_accent;
-            let (rect, resp) = ui.allocate_exact_size(vec2(step_w, 28.0), Sense::click());
+            let (rect, resp) = ui.allocate_exact_size(vec2(step_w, 30.0), Sense::click());
             let center = rect.center();
             if is_cur {
                 ui.painter()
-                    .circle_stroke(center, 11.5, Stroke::new(2.0, c.to_color32()));
+                    .circle_stroke(center, 12.5, Stroke::new(2.0, c.to_color32()));
             } else if resp.hovered() {
                 ui.painter().circle_stroke(
                     center,
-                    11.0,
+                    12.0,
                     Stroke::new(1.2, palette.color32(idx::CONTROL_BORDER)),
                 );
             }
-            ui.painter().circle_filled(center, 8.5, c.to_color32());
+            ui.painter().circle_filled(center, 9.0, c.to_color32());
             if resp.on_hover_text(format!("{name} ({hex})")).clicked() {
                 palette.apply_accent(c);
                 state.sync_from_palette(palette);
@@ -422,8 +423,8 @@ fn draw_presets_tab(
         }
     });
 
-    // 3. Global UI Font Size (Presets + 9..24pt selector) & Font Family
-    ui.add_space(8.0);
+    // 3. Global UI Font Size (`12 | 默认 | 14 | 16 | 其他 ∨`, matching 07_palette_presets.png)
+    ui.add_space(10.0);
     ui.horizontal(|ui| {
         ui.label(
             RichText::new("界面字号")
@@ -450,15 +451,15 @@ fn draw_presets_tab(
         .iter()
         .position(|(_, v)| *v == palette.ui_font_size.trim())
         .unwrap_or(4);
-    let fs_labels = ["小 11", "默认 13", "大 15", "特大 17", "其他 v"];
-    let seg_item_w = ((ui.available_width() - 16.0) / 5.0).max(52.0);
+    let fs_labels = ["12", "默认", "14", "16", "其他 ∨"];
+    let seg_item_w = ((ui.available_width() - 12.0) / 5.0).max(52.0);
     if segmented_control(
         ui,
         palette,
         "palette_font_seg",
         &fs_labels,
         &mut fs_sel,
-        26.0,
+        28.0,
         seg_item_w,
     ) {
         if fs_sel < 4 {
@@ -470,61 +471,44 @@ fn draw_presets_tab(
         }
     }
     if state.custom_font_size_open {
-        ui.add_space(4.0);
-        ui.horizontal_wrapped(|ui| {
-            for &sz in CUSTOM_FONT_SIZES {
-                let s_str = sz.to_string();
-                let active = palette.effective_font_size().round() as u32 == sz;
-                let btn = egui::Button::new(
-                    RichText::new(format!("{sz}")).size(11.0).color(if active {
-                        palette.color32(idx::ACCENT_FG)
-                    } else {
-                        palette.color32(idx::TEXT)
-                    }),
-                )
-                .fill(if active {
-                    palette.color32(idx::ACCENT)
-                } else {
-                    palette.color32(idx::FILL)
-                })
-                .stroke(Stroke::NONE)
-                .corner_radius(CornerRadius::same(6))
-                .min_size(vec2(30.0, 22.0));
-                if ui.add(btn).clicked() {
-                    palette.ui_font_size = if sz == 13 { String::new() } else { s_str };
-                    out.palette_changed = true;
-                }
-            }
-        });
+        ui.add_space(5.0);
+        egui::Frame::new()
+            .fill(palette.color32(idx::SUB_CARD))
+            .stroke(Stroke::new(1.0, palette.color32(idx::SEPARATOR)))
+            .corner_radius(CornerRadius::same(9))
+            .inner_margin(Margin::same(6))
+            .show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
+                    for &sz in CUSTOM_FONT_SIZES {
+                        let s_str = sz.to_string();
+                        let active = palette.effective_font_size().round() as u32 == sz;
+                        let btn = egui::Button::new(
+                            RichText::new(format!("{sz}")).size(11.0).color(if active {
+                                palette.color32(idx::ACCENT_FG)
+                            } else {
+                                palette.color32(idx::TEXT)
+                            }),
+                        )
+                        .fill(if active {
+                            palette.color32(idx::ACCENT)
+                        } else {
+                            palette.color32(idx::FILL)
+                        })
+                        .stroke(Stroke::NONE)
+                        .corner_radius(CornerRadius::same(6))
+                        .min_size(vec2(30.0, 22.0));
+                        if ui.add(btn).clicked() {
+                            palette.ui_font_size = if sz == 13 { String::new() } else { s_str };
+                            state.custom_font_size_open = false;
+                            out.palette_changed = true;
+                        }
+                    }
+                });
+            });
     }
 
-    // Optional UI Font Family
-    ui.add_space(6.0);
-    ui.horizontal(|ui| {
-        ui.label(
-            RichText::new("界面字体")
-                .size(11.5)
-                .strong()
-                .color(palette.color32(idx::MUTED)),
-        );
-        let prev = palette.ui_font_family.clone();
-        let ed = ui.add(
-            egui::TextEdit::singleline(&mut palette.ui_font_family)
-                .hint_text("默认（跟随系统：微软雅黑 / Segoe UI）")
-                .desired_width(ui.available_width() - 48.0),
-        );
-        if ed.lost_focus() && palette.ui_font_family != prev {
-            out.font_family_changed = true;
-            out.palette_changed = true;
-        }
-        if !palette.ui_font_family.is_empty() && ui.small_button("默认").clicked() {
-            palette.ui_font_family.clear();
-            out.font_family_changed = true;
-            out.palette_changed = true;
-        }
-    });
-
-    // 4. Performance Mode (自动 / 标准 / 省电)
+    // 4. Performance Mode (`自动 | 标准 | 省电`)
     ui.add_space(10.0);
     ui.horizontal(|ui| {
         ui.label(
@@ -543,14 +527,14 @@ fn draw_presets_tab(
     });
     ui.add_space(4.0);
     let mut perf_idx = perf.mode() as usize;
-    let p_item_w = ((ui.available_width() - 12.0) / 3.0).max(80.0);
+    let p_item_w = ((ui.available_width() - 8.0) / 3.0).max(80.0);
     if segmented_control(
         ui,
         palette,
         "palette_perf_seg",
         &["自动", "标准", "省电"],
         &mut perf_idx,
-        26.0,
+        28.0,
         p_item_w,
     ) {
         let next = match perf_idx {
@@ -572,7 +556,7 @@ fn draw_preset_mini_card(
     width: f32,
     selected: bool,
 ) -> bool {
-    let h = 68.0;
+    let h = 76.0;
     let (rect, resp) = ui.allocate_exact_size(vec2(width, h), Sense::click());
     let border_col = if selected {
         palette.color32(idx::ACCENT)
@@ -581,72 +565,174 @@ fn draw_preset_mini_card(
     } else {
         palette.color32(idx::BORDER)
     };
+    let card_bg = if selected {
+        palette.color32(idx::TINT_BG)
+    } else {
+        palette.color32(idx::SUB_CARD)
+    };
+
     let p_bg = preset.colors[idx::MAIN_BG].to_color32();
     let p_bar = preset.colors[idx::BAR_BG].opaque().to_color32();
     let p_panel = preset.colors[idx::PANEL].to_color32();
     let p_accent = preset.colors[idx::ACCENT].to_color32();
-    let p_text = preset.colors[idx::TEXT].to_color32();
+    let p_border = preset.colors[idx::BORDER].to_color32();
+    let p_muted = preset.colors[idx::MUTED].to_color32();
+    let muted_bar = Color32::from_rgba_unmultiplied(p_muted.r(), p_muted.g(), p_muted.b(), 95);
 
     let painter = ui.painter();
-    painter.rect_filled(rect, CornerRadius::same(10), palette.color32(idx::SUB_CARD));
+    painter.rect_filled(rect, CornerRadius::same(11), card_bg);
     painter.rect_stroke(
         rect,
-        CornerRadius::same(10),
-        Stroke::new(if selected { 1.8 } else { 1.0 }, border_col),
+        CornerRadius::same(11),
+        Stroke::new(if selected { 1.6 } else { 0.9 }, border_col),
         egui::StrokeKind::Inside,
     );
 
-    // Mini window preview box
+    // Mini window preview box (46px high matching PaletteFlyout.xaml.cs!)
     let prev_rect = Rect::from_min_max(
-        Pos2::new(rect.left() + 5.0, rect.top() + 5.0),
-        Pos2::new(rect.right() - 5.0, rect.bottom() - 23.0),
+        Pos2::new(rect.left() + 6.0, rect.top() + 6.0),
+        Pos2::new(rect.right() - 6.0, rect.top() + 51.0),
     );
-    painter.rect_filled(prev_rect, CornerRadius::same(6), p_bg);
-    // Mini titlebar
-    let bar_r = Rect::from_min_max(
-        prev_rect.min,
-        Pos2::new(prev_rect.right(), prev_rect.top() + 9.0),
-    );
-    painter.rect_filled(bar_r, CornerRadius::same(4), p_bar);
-    // Mini sidebar + main panel
-    let side_r = Rect::from_min_max(
-        Pos2::new(prev_rect.left() + 3.0, bar_r.bottom() + 3.0),
-        Pos2::new(prev_rect.left() + prev_rect.width() * 0.32, prev_rect.bottom() - 3.0),
-    );
-    painter.rect_filled(side_r, CornerRadius::same(3), p_panel);
-    let body_r = Rect::from_min_max(
-        Pos2::new(side_r.right() + 3.0, bar_r.bottom() + 3.0),
-        Pos2::new(prev_rect.right() - 3.0, prev_rect.bottom() - 3.0),
-    );
-    painter.rect_filled(body_r, CornerRadius::same(3), p_panel);
-    // Mini accent pill & text line
-    let pill_r = Rect::from_min_size(
-        Pos2::new(body_r.left() + 4.0, body_r.top() + 4.0),
-        vec2((body_r.width() * 0.45).max(12.0), 5.0),
-    );
-    painter.rect_filled(pill_r, CornerRadius::same(2), p_accent);
-    let line_r = Rect::from_min_size(
-        Pos2::new(body_r.left() + 4.0, pill_r.bottom() + 4.0),
-        vec2((body_r.width() * 0.72).max(16.0), 3.0),
-    );
-    painter.rect_filled(
-        line_r,
-        CornerRadius::same(1),
-        Color32::from_rgba_unmultiplied(p_text.r(), p_text.g(), p_text.b(), 120),
+    painter.rect_filled(prev_rect, CornerRadius::same(7), p_bg);
+    painter.rect_stroke(
+        prev_rect,
+        CornerRadius::same(7),
+        Stroke::new(0.75, p_border),
+        egui::StrokeKind::Inside,
     );
 
-    // Preset name footer
-    painter.text(
-        Pos2::new(rect.center().x, rect.bottom() - 11.5),
-        Align2::CENTER_CENTER,
-        preset.name,
-        FontId::new(11.5, FontFamily::Proportional),
-        if selected {
-            palette.color32(idx::TINT_TEXT)
-        } else {
-            palette.color32(idx::TEXT)
-        },
+    // Mini 11px titlebar strip with macOS red / yellow / green dots
+    let bar_r = Rect::from_min_max(
+        Pos2::new(prev_rect.left() + 0.5, prev_rect.top() + 0.5),
+        Pos2::new(prev_rect.right() - 0.5, prev_rect.top() + 11.0),
     );
+    painter.rect_filled(
+        bar_r,
+        CornerRadius {
+            nw: 6,
+            ne: 6,
+            sw: 0,
+            se: 0,
+        },
+        p_bar,
+    );
+    let dot_y = bar_r.center().y;
+    painter.circle_filled(
+        Pos2::new(bar_r.left() + 6.0, dot_y),
+        1.8,
+        Color32::from_rgb(255, 95, 86),
+    );
+    painter.circle_filled(
+        Pos2::new(bar_r.left() + 11.5, dot_y),
+        1.8,
+        Color32::from_rgb(255, 189, 46),
+    );
+    painter.circle_filled(
+        Pos2::new(bar_r.left() + 17.0, dot_y),
+        1.8,
+        Color32::from_rgb(39, 201, 63),
+    );
+
+    // Mini sidebar card + main card
+    let side_r = Rect::from_min_max(
+        Pos2::new(prev_rect.left() + 4.0, bar_r.bottom() + 4.0),
+        Pos2::new(prev_rect.left() + 28.0, prev_rect.bottom() - 4.0),
+    );
+    painter.rect_filled(side_r, CornerRadius::same(3), p_panel);
+    painter.rect_filled(
+        Rect::from_min_size(Pos2::new(side_r.left() + 3.0, side_r.top() + 4.0), vec2(15.0, 3.0)),
+        CornerRadius::same(1),
+        p_accent,
+    );
+    painter.rect_filled(
+        Rect::from_min_size(Pos2::new(side_r.left() + 3.0, side_r.top() + 10.0), vec2(12.0, 2.5)),
+        CornerRadius::same(1),
+        muted_bar,
+    );
+    painter.rect_filled(
+        Rect::from_min_size(Pos2::new(side_r.left() + 3.0, side_r.top() + 15.0), vec2(14.0, 2.5)),
+        CornerRadius::same(1),
+        muted_bar,
+    );
+
+    let body_r = Rect::from_min_max(
+        Pos2::new(side_r.right() + 3.5, bar_r.bottom() + 4.0),
+        Pos2::new(prev_rect.right() - 4.0, prev_rect.bottom() - 4.0),
+    );
+    painter.rect_filled(body_r, CornerRadius::same(3), p_panel);
+    painter.rect_filled(
+        Rect::from_min_size(
+            Pos2::new(body_r.left() + 4.0, body_r.top() + 4.0),
+            vec2((body_r.width() * 0.45).max(16.0), 3.0),
+        ),
+        CornerRadius::same(1),
+        p_accent,
+    );
+    painter.rect_filled(
+        Rect::from_min_size(
+            Pos2::new(body_r.left() + 4.0, body_r.top() + 10.0),
+            vec2((body_r.width() - 12.0).max(16.0), 2.5),
+        ),
+        CornerRadius::same(1),
+        muted_bar,
+    );
+    painter.rect_filled(
+        Rect::from_min_size(
+            Pos2::new(body_r.left() + 4.0, body_r.top() + 15.0),
+            vec2((body_r.width() - 20.0).max(14.0), 2.5),
+        ),
+        CornerRadius::same(1),
+        muted_bar,
+    );
+
+    // Preset name + optional badge (`推荐` / `新`) centered in bottom footer
+    let badge = match preset.name {
+        "iOS 浅色" => Some("推荐"),
+        "iOS 深色" => Some("新"),
+        _ => None,
+    };
+    let name_font = FontId::new(11.5, FontFamily::Proportional);
+    let badge_font = FontId::new(9.5, FontFamily::Proportional);
+    let name_col = palette.color32(idx::TEXT);
+    let name_w = ui.fonts_mut(|f| {
+        f.layout_no_wrap(preset.name.to_owned(), name_font.clone(), name_col)
+            .size()
+            .x
+    });
+    let footer_y = rect.bottom() - 12.5;
+    if let Some(b_txt) = badge {
+        let bw = ui.fonts_mut(|f| {
+            f.layout_no_wrap(b_txt.to_owned(), badge_font.clone(), name_col)
+                .size()
+                .x
+        }) + 8.0;
+        let total_w = name_w + 4.0 + bw;
+        let start_x = rect.center().x - total_w * 0.5;
+        painter.text(
+            Pos2::new(start_x, footer_y),
+            Align2::LEFT_CENTER,
+            preset.name,
+            name_font,
+            name_col,
+        );
+        let br = Rect::from_center_size(Pos2::new(start_x + name_w + 4.0 + bw * 0.5, footer_y), vec2(bw, 14.0));
+        painter.rect_filled(br, CornerRadius::same(4), palette.color32(idx::TINT_BG));
+        painter.text(
+            br.center(),
+            Align2::CENTER_CENTER,
+            b_txt,
+            badge_font,
+            palette.color32(idx::TINT_TEXT),
+        );
+    } else {
+        painter.text(
+            Pos2::new(rect.center().x, footer_y),
+            Align2::CENTER_CENTER,
+            preset.name,
+            name_font,
+            name_col,
+        );
+    }
 
     resp.clicked()
 }
@@ -659,7 +745,7 @@ fn draw_custom_52_tab(
 ) {
     // 1. 6-category segmented selector
     let cat_labels: [&str; 6] = ["视图", "控件", "文字", "高亮", "数据", "终端"];
-    let cat_item_w = ((ui.available_width() - 18.0) / 6.0).max(46.0);
+    let cat_item_w = ((ui.available_width() - 14.0) / 6.0).max(46.0);
     let prev_cat = state.category_idx;
     if segmented_control(
         ui,
@@ -667,7 +753,7 @@ fn draw_custom_52_tab(
         "palette_cat_seg",
         &cat_labels,
         &mut state.category_idx,
-        25.0,
+        26.0,
         cat_item_w,
     ) && prev_cat != state.category_idx
     {
@@ -677,15 +763,15 @@ fn draw_custom_52_tab(
         }
     }
 
-    ui.add_space(6.0);
+    ui.add_space(7.0);
 
-    // 2. Scrollable 2-column token chips for active category
+    // 2. Scrollable 2-column token chips with circular color dots (matching 08_palette_custom52.png!)
     let active_cat = PALETTE_CATEGORIES[state.category_idx];
     let items: Vec<_> = TOKEN_SPECS
         .iter()
         .filter(|t| t.category == active_cat)
         .collect();
-    let chip_w = ((ui.available_width() - 14.0) * 0.5).max(120.0);
+    let chip_w = ((ui.available_width() - 10.0) * 0.5).max(120.0);
 
     ScrollArea::vertical()
         .id_salt("palette_token_chips_scroll")
@@ -698,7 +784,7 @@ fn draw_custom_52_tab(
                         let sel = state.selected_token_idx == spec.index;
                         let col = palette.get(spec.index);
                         let (rect, resp) =
-                            ui.allocate_exact_size(vec2(chip_w, 27.0), Sense::click());
+                            ui.allocate_exact_size(vec2(chip_w, 29.0), Sense::click());
                         let bg = if sel {
                             palette.color32(idx::TINT_BG)
                         } else if resp.hovered() {
@@ -711,29 +797,25 @@ fn draw_custom_52_tab(
                         } else {
                             palette.color32(idx::SEPARATOR)
                         };
-                        ui.painter().rect_filled(rect, CornerRadius::same(7), bg);
+                        ui.painter().rect_filled(rect, CornerRadius::same(9), bg);
                         ui.painter().rect_stroke(
                             rect,
-                            CornerRadius::same(7),
-                            Stroke::new(if sel { 1.3 } else { 0.8 }, border),
+                            CornerRadius::same(9),
+                            Stroke::new(if sel { 1.35 } else { 0.85 }, border),
                             egui::StrokeKind::Inside,
                         );
-                        // Checkerboard + swatch circle
-                        let sw = Rect::from_center_size(
-                            Pos2::new(rect.left() + 13.0, rect.center().y),
-                            vec2(14.0, 14.0),
-                        );
-                        paint_checkerboard(ui.painter(), sw, 4.0);
+                        // Circular swatch dot
+                        let dot_c = Pos2::new(rect.left() + 14.0, rect.center().y);
                         ui.painter()
-                            .rect_filled(sw, CornerRadius::same(4), col.to_color32());
-                        ui.painter().rect_stroke(
-                            sw,
-                            CornerRadius::same(4),
-                            Stroke::new(0.8, palette.color32(idx::CONTROL_BORDER)),
-                            egui::StrokeKind::Inside,
+                            .circle_filled(dot_c, 6.2, Color32::from_gray(225));
+                        ui.painter().circle_filled(dot_c, 6.2, col.to_color32());
+                        ui.painter().circle_stroke(
+                            dot_c,
+                            6.2,
+                            Stroke::new(0.8, Color32::from_rgba_unmultiplied(128, 128, 128, 80)),
                         );
                         ui.painter().text(
-                            Pos2::new(sw.right() + 7.0, rect.center().y),
+                            Pos2::new(dot_c.x + 12.0, rect.center().y),
                             Align2::LEFT_CENTER,
                             spec.label,
                             FontId::new(12.0, FontFamily::Proportional),
@@ -744,32 +826,32 @@ fn draw_custom_52_tab(
                             },
                         );
                         if resp
-                            .on_hover_text(format!("{} ({})\n{}", spec.label, spec.json_key, spec.tooltip))
+                            .on_hover_text(format!("{}\n{}", spec.label, spec.tooltip))
                             .clicked()
                         {
                             state.select_token(spec.index, palette);
                         }
                     }
                 });
-                ui.add_space(4.0);
+                ui.add_space(5.0);
             }
         });
 
     ui.add_space(6.0);
 
-    // 3. Active token header + single-token reset
+    // 3. Active token header (circular preview dot + bold label + ghost 单项默认)
     let spec = &TOKEN_SPECS[state.selected_token_idx];
     let cur = palette.get(state.selected_token_idx);
     ui.horizontal(|ui| {
-        let (dot_r, _) = ui.allocate_exact_size(vec2(16.0, 16.0), Sense::hover());
-        paint_checkerboard(ui.painter(), dot_r, 4.0);
+        let (dot_r, _) = ui.allocate_exact_size(vec2(15.0, 15.0), Sense::hover());
         ui.painter()
-            .rect_filled(dot_r, CornerRadius::same(4), cur.to_color32());
-        ui.painter().rect_stroke(
-            dot_r,
-            CornerRadius::same(4),
-            Stroke::new(0.9, palette.color32(idx::CONTROL_BORDER)),
-            egui::StrokeKind::Inside,
+            .circle_filled(dot_r.center(), 7.0, Color32::from_gray(225));
+        ui.painter()
+            .circle_filled(dot_r.center(), 7.0, cur.to_color32());
+        ui.painter().circle_stroke(
+            dot_r.center(),
+            7.0,
+            Stroke::new(0.8, Color32::from_rgba_unmultiplied(128, 128, 128, 85)),
         );
         ui.label(
             RichText::new(spec.label)
@@ -777,25 +859,16 @@ fn draw_custom_52_tab(
                 .strong()
                 .color(palette.color32(idx::TEXT)),
         );
-        ui.label(
-            RichText::new(spec.json_key)
-                .size(10.5)
-                .monospace()
-                .color(palette.color32(idx::MUTED)),
-        );
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            if ui
-                .add(
-                    egui::Button::new(
-                        RichText::new("单项默认")
-                            .size(11.5)
-                            .color(palette.color32(idx::MUTED)),
-                    )
-                    .fill(palette.color32(idx::FILL))
-                    .stroke(Stroke::NONE)
-                    .corner_radius(CornerRadius::same(6)),
-                )
-                .clicked()
+            if icon_text_button(
+                ui,
+                palette,
+                ButtonKind::Ghost,
+                None,
+                "单项默认",
+                vec2(58.0, 22.0),
+            )
+            .clicked()
             {
                 state.reset_selected_token(palette);
                 out.palette_changed = true;
@@ -803,7 +876,7 @@ fn draw_custom_52_tab(
         });
     });
 
-    ui.add_space(6.0);
+    ui.add_space(5.0);
 
     // 4. 8 Quick Swatches (preserve current Alpha!)
     ui.horizontal(|ui| {
@@ -819,13 +892,15 @@ fn draw_custom_52_tab(
                     Stroke::new(1.3, palette.color32(idx::ACCENT)),
                 );
             }
-            ui.painter().circle_filled(rect.center(), 8.0, c.to_color32());
+            ui.painter().circle_filled(rect.center(), 8.5, c.to_color32());
             ui.painter().circle_stroke(
                 rect.center(),
-                8.0,
-                Stroke::new(0.7, palette.color32(idx::CONTROL_BORDER)),
+                8.5,
+                Stroke::new(0.7, Color32::from_rgba_unmultiplied(128, 128, 128, 70)),
             );
-            if resp.on_hover_text(format!("{name} ({hex}) · 保留当前透明度")).clicked()
+            if resp
+                .on_hover_text(format!("{name} ({hex}) · 保留当前透明度"))
+                .clicked()
                 && state.apply_quick_swatch(hex, palette)
             {
                 out.palette_changed = true;
@@ -833,24 +908,32 @@ fn draw_custom_52_tab(
         }
     });
 
-    ui.add_space(6.0);
+    ui.add_space(7.0);
 
     // 5. 2D HSV Saturation-Value Square
-    let sv_size = vec2(ui.available_width().max(200.0), 108.0);
+    let sv_size = vec2(ui.available_width().max(200.0), 114.0);
     let (sv_rect, sv_resp) = ui.allocate_exact_size(sv_size, Sense::click_and_drag());
-    paint_sv_square(ui.painter(), sv_rect, state.hsv_h, state.hsv_s, state.hsv_v, palette.color32(idx::CONTROL_BORDER));
+    paint_sv_square(
+        ui.painter(),
+        sv_rect,
+        state.hsv_h,
+        state.hsv_s,
+        state.hsv_v,
+        palette.color32(idx::CONTROL_BORDER),
+    );
     if (sv_resp.clicked() || sv_resp.dragged())
         && let Some(pos) = sv_resp.interact_pointer_pos()
     {
         let s = f64::from(((pos.x - sv_rect.left()) / sv_rect.width().max(1.0)).clamp(0.0, 1.0));
-        let v = f64::from((1.0 - (pos.y - sv_rect.top()) / sv_rect.height().max(1.0)).clamp(0.0, 1.0));
+        let v =
+            f64::from((1.0 - (pos.y - sv_rect.top()) / sv_rect.height().max(1.0)).clamp(0.0, 1.0));
         state.apply_sv_drag(s, v, palette);
         out.palette_changed = true;
     }
 
-    ui.add_space(6.0);
+    ui.add_space(7.0);
 
-    // 6. Rainbow Hue Bar (with chromatic lift on low-saturation colors!)
+    // 6. Rainbow Hue Bar
     let hue_size = vec2(ui.available_width().max(200.0), 16.0);
     let (hue_rect, hue_resp) = ui.allocate_exact_size(hue_size, Sense::click_and_drag());
     paint_hue_bar(ui.painter(), hue_rect, state.hsv_h);
@@ -891,14 +974,20 @@ fn draw_custom_52_tab(
         );
     });
 
-    ui.add_space(6.0);
+    ui.add_space(7.0);
 
-    // 8. HEX (#RRGGBB / #AARRGGBB) + R / G / B inputs
+    // 8. HEX (#RRGGBB / #AARRGGBB) + R / G / B centered inputs with centered sublabels
+    let total_w = ui.available_width();
+    let hex_w = (total_w * 0.37).max(112.0);
+    let rgb_w = ((total_w - hex_w - 18.0) / 3.0).max(52.0);
     ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
         ui.vertical(|ui| {
+            ui.set_width(hex_w);
             let ed = ui.add(
                 egui::TextEdit::singleline(&mut state.hex_buf)
-                    .desired_width(114.0)
+                    .desired_width(hex_w)
+                    .align(Align2::CENTER_CENTER)
                     .char_limit(9)
                     .font(FontId::new(11.5, FontFamily::Monospace)),
             );
@@ -908,7 +997,13 @@ fn draw_custom_52_tab(
                     out.palette_changed = true;
                 }
             }
-            ui.label(RichText::new("HEX").size(10.0).color(palette.color32(idx::MUTED)));
+            ui.centered_and_justified(|ui| {
+                ui.label(
+                    RichText::new("HEX")
+                        .size(10.0)
+                        .color(palette.color32(idx::MUTED)),
+                );
+            });
         });
 
         let mut rgb_changed = false;
@@ -918,20 +1013,24 @@ fn draw_custom_52_tab(
             ("B", &mut state.b_buf),
         ] {
             ui.vertical(|ui| {
+                ui.set_width(rgb_w);
                 let ed = ui.add(
                     egui::TextEdit::singleline(buf)
-                        .desired_width(54.0)
+                        .desired_width(rgb_w)
+                        .align(Align2::CENTER_CENTER)
                         .char_limit(3)
                         .font(FontId::new(11.5, FontFamily::Monospace)),
                 );
                 if ed.changed() {
                     rgb_changed = true;
                 }
-                ui.label(
-                    RichText::new(label)
-                        .size(10.0)
-                        .color(palette.color32(idx::MUTED)),
-                );
+                ui.centered_and_justified(|ui| {
+                    ui.label(
+                        RichText::new(label)
+                            .size(10.0)
+                            .color(palette.color32(idx::MUTED)),
+                    );
+                });
             });
         }
         if rgb_changed
@@ -982,21 +1081,20 @@ fn paint_sv_square(
     painter.add(Shape::mesh(mesh));
     painter.rect_stroke(
         rect,
-        CornerRadius::same(6),
-        Stroke::new(1.0, border),
+        CornerRadius::same(8),
+        Stroke::new(0.9, border),
         egui::StrokeKind::Inside,
     );
 
-    // Thumb circle
     let tx = egui::lerp(rect.left()..=rect.right(), sat as f32);
     let ty = egui::lerp(rect.top()..=rect.bottom(), (1.0 - val) as f32);
     let thumb_col = hsv_to_argb(hue, sat, val, 255).to_color32();
-    painter.circle_filled(Pos2::new(tx, ty), 6.5, thumb_col);
-    painter.circle_stroke(Pos2::new(tx, ty), 6.5, Stroke::new(2.0, Color32::WHITE));
+    painter.circle_filled(Pos2::new(tx, ty), 6.8, thumb_col);
+    painter.circle_stroke(Pos2::new(tx, ty), 6.8, Stroke::new(2.2, Color32::WHITE));
     painter.circle_stroke(
         Pos2::new(tx, ty),
-        7.8,
-        Stroke::new(1.0, Color32::from_black_alpha(110)),
+        8.2,
+        Stroke::new(1.0, Color32::from_black_alpha(105)),
     );
 }
 
@@ -1021,12 +1119,16 @@ fn paint_hue_bar(painter: &egui::Painter, rect: Rect, hue: f64) {
         (hue.rem_euclid(360.0) / 360.0) as f32,
     );
     let thumb_col = hsv_to_argb(hue, 1.0, 1.0, 255).to_color32();
-    painter.circle_filled(Pos2::new(tx, rect.center().y), 6.5, thumb_col);
-    painter.circle_stroke(Pos2::new(tx, rect.center().y), 6.5, Stroke::new(2.0, Color32::WHITE));
+    painter.circle_filled(Pos2::new(tx, rect.center().y), 6.8, thumb_col);
     painter.circle_stroke(
         Pos2::new(tx, rect.center().y),
-        7.8,
-        Stroke::new(1.0, Color32::from_black_alpha(110)),
+        6.8,
+        Stroke::new(2.2, Color32::WHITE),
+    );
+    painter.circle_stroke(
+        Pos2::new(tx, rect.center().y),
+        8.2,
+        Stroke::new(1.0, Color32::from_black_alpha(105)),
     );
 }
 
@@ -1052,15 +1154,24 @@ fn paint_alpha_bar(
     mesh.add_triangle(0, 1, 3);
     mesh.add_triangle(0, 3, 2);
     painter.add(Shape::mesh(mesh));
-    painter.rect_stroke(bar, CornerRadius::same(5), Stroke::new(0.8, border), egui::StrokeKind::Inside);
+    painter.rect_stroke(
+        bar,
+        CornerRadius::same(6),
+        Stroke::new(0.8, border),
+        egui::StrokeKind::Inside,
+    );
 
     let tx = egui::lerp(bar.left()..=bar.right(), f32::from(alpha) / 255.0);
     let cur = ARGBColor::argb(alpha, opaque_rgb.r, opaque_rgb.g, opaque_rgb.b).to_color32();
-    painter.circle_filled(Pos2::new(tx, bar.center().y), 6.5, cur);
-    painter.circle_stroke(Pos2::new(tx, bar.center().y), 6.5, Stroke::new(2.0, Color32::WHITE));
+    painter.circle_filled(Pos2::new(tx, bar.center().y), 6.8, cur);
     painter.circle_stroke(
         Pos2::new(tx, bar.center().y),
-        7.8,
-        Stroke::new(1.0, Color32::from_black_alpha(110)),
+        6.8,
+        Stroke::new(2.2, Color32::WHITE),
+    );
+    painter.circle_stroke(
+        Pos2::new(tx, bar.center().y),
+        8.2,
+        Stroke::new(1.0, Color32::from_black_alpha(105)),
     );
 }

@@ -25,9 +25,9 @@ use bytes::Bytes;
 use chrono::Local;
 use crossbeam_channel::{Receiver, bounded};
 use egui::{
-    Align, Color32, Context, CornerRadius, Event, FontFamily, FontId, Id, ImeEvent, Key, Layout,
-    Margin, Modifiers, Order, Pos2, Rect, RichText, Sense, Stroke, TextFormat, Ui, Vec2,
-    output::IMEOutput, text::LayoutJob, vec2,
+    Align, Align2, Color32, Context, CornerRadius, Event, FontFamily, FontId, Id, ImeEvent, Key,
+    Layout, Margin, Modifiers, Order, Panel, Pos2, Rect, RichText, Sense, Stroke, TextFormat, Ui,
+    Vec2, output::IMEOutput, text::LayoutJob, vec2,
 };
 use serialtool_backends::{
     BackendEvent, BusBackend, ConPtyBackend, ConPtyConfig, HostKeyDecision, KnownHostsStore,
@@ -40,9 +40,10 @@ use serialtool_core::framing::TerminalFrameBreakTracker;
 use serialtool_core::text_decode::{StreamTextDecoder, TextEncodingMode};
 use serialtool_platform::windows::conpty::preferred_shell_command;
 use serialtool_ui::{
-    ARGBColor, Palette52, PerformanceProfile, TERMINAL_FONT_FAMILY, VectorIcon, danger_button,
-    derive_ansi_bright_white, icon_button, idx, pick_high_contrast_badge_colors, pill_badge,
-    primary_button, segmented_control, subtle_button, tinted_button,
+    ARGBColor, ButtonKind, IconId, Palette52, PerformanceProfile, TERMINAL_FONT_FAMILY,
+    borderless_icon_btn, danger_button, derive_ansi_bright_white, icon_text_button, idx,
+    paint_icon, paint_icon_stroke, pick_high_contrast_badge_colors, primary_button,
+    segmented_control, status_dot, styled_combo, subtle_button,
 };
 
 const MAX_INBOX_BYTES: usize = 4 * 1024 * 1024;
@@ -207,7 +208,7 @@ impl TerminalTabKind {
     pub fn badge_base_color(self, palette: &Palette52) -> ARGBColor {
         match self {
             Self::MainMonitor => palette.get(idx::ACCENT),
-            Self::LocalShell => palette.get(idx::OK),
+            Self::LocalShell => palette.get(idx::ACCENT),
             Self::Ssh => palette.get(idx::CMD),
             Self::Telnet => palette.get(idx::WARN),
             Self::Rtt => palette.get(idx::AUTO),
@@ -277,6 +278,7 @@ pub struct TerminalSessionTab {
     pub is_pinned: bool,
     pub session_key: SessionKey,
     pub is_connected: bool,
+    pub is_pending_start: bool,
     pub disconnect_reason: Option<String>,
     pub reconnect_spec: Option<ReconnectSpec>,
 
@@ -327,7 +329,7 @@ impl TerminalSessionTab {
         Self::new_base(
             1,
             TerminalTabKind::MainMonitor,
-            "主连接透传".to_owned(),
+            "主连接 (未连接)".to_owned(),
             true,
             scrollback,
         )
@@ -357,6 +359,7 @@ impl TerminalSessionTab {
             is_pinned,
             session_key: SessionKey { id, generation: 1 },
             is_connected: is_pinned,
+            is_pending_start: false,
             disconnect_reason: None,
             reconnect_spec: None,
             term: alacritty_terminal::Term::new(cfg, &dims, DummyListener),
@@ -531,6 +534,7 @@ impl TerminalSessionTab {
             .try_write(self.session_key, Bytes::copy_from_slice(bytes));
     }
 
+    #[allow(dead_code)]
     pub fn clear_screen(&mut self) {
         self.parser.advance(&mut self.term, b"\x1b[2J\x1b[H");
         self.sel_start = None;
@@ -910,7 +914,7 @@ impl TerminalWorkspaceState {
             main_tab.title = if connected && !label.is_empty() {
                 format!("主连接 ({label})")
             } else {
-                "主连接透传".to_owned()
+                "主连接 (未连接)".to_owned()
             };
         }
     }
@@ -927,12 +931,52 @@ impl TerminalWorkspaceState {
         }
     }
 
-    pub fn open_local_shell(&mut self, ctx: &Context, scrollback: usize) {
+    /// Create a lazy-ready default PowerShell tab matching v1.8.5 (`02_terminal.png`, zero background process until user starts it!).
+    pub fn ensure_ready_local_shell(&mut self, scrollback: usize) {
+        if self.tabs.len() > 1 {
+            return;
+        }
         let cmd = preferred_shell_command();
+        let title = if cmd.to_ascii_lowercase().contains("pwsh") {
+            "PowerShell 7".to_owned()
+        } else {
+            "PowerShell 5".to_owned()
+        };
         let id = NEXT_TERM_SESSION_ID.fetch_add(1, Ordering::AcqRel);
         let mut tab =
-            TerminalSessionTab::new_base(id, TerminalTabKind::LocalShell, "本地 Shell".into(), false, scrollback);
+            TerminalSessionTab::new_base(id, TerminalTabKind::LocalShell, title, false, scrollback);
+        tab.is_connected = false;
+        tab.is_pending_start = true;
+        tab.reconnect_spec = Some(ReconnectSpec::LocalShell(cmd));
+        self.tabs.push(tab);
+        self.active_tab_idx = self.tabs.len() - 1;
+    }
+
+    pub fn open_local_shell(&mut self, ctx: &Context, scrollback: usize) {
+        let cmd = preferred_shell_command();
+        let title = if cmd.to_ascii_lowercase().contains("pwsh") {
+            "PowerShell 7".to_owned()
+        } else {
+            "PowerShell 5".to_owned()
+        };
+        let id = NEXT_TERM_SESSION_ID.fetch_add(1, Ordering::AcqRel);
+        let mut tab =
+            TerminalSessionTab::new_base(id, TerminalTabKind::LocalShell, title, false, scrollback);
         self.start_backend_on_tab(&mut tab, ReconnectSpec::LocalShell(cmd), ctx);
+        self.tabs.push(tab);
+        self.active_tab_idx = self.tabs.len() - 1;
+    }
+
+    pub fn open_cmd_shell(&mut self, ctx: &Context, scrollback: usize) {
+        let id = NEXT_TERM_SESSION_ID.fetch_add(1, Ordering::AcqRel);
+        let mut tab = TerminalSessionTab::new_base(
+            id,
+            TerminalTabKind::LocalShell,
+            "cmd".to_owned(),
+            false,
+            scrollback,
+        );
+        self.start_backend_on_tab(&mut tab, ReconnectSpec::LocalShell("cmd.exe".to_owned()), ctx);
         self.tabs.push(tab);
         self.active_tab_idx = self.tabs.len() - 1;
     }
@@ -972,6 +1016,7 @@ impl TerminalWorkspaceState {
         ctx: &Context,
     ) {
         tab.close_backend();
+        tab.is_pending_start = false;
         tab.session_key.generation += 1;
         tab.disconnect_reason = None;
         tab.reconnect_spec = Some(spec.clone());
@@ -1090,7 +1135,7 @@ pub struct TerminalViewOutput {
     pub start_live_log_tab_idx: Option<usize>,
 }
 
-/// Draw View 2 (`TerminalView`) + all 4 modals.
+/// Draw View 2 (`TerminalView`) faithfully matching `TerminalViewPanel.xaml` (`02_terminal.png`).
 pub fn draw_terminal_view(
     ui: &mut Ui,
     palette: &Palette52,
@@ -1100,101 +1145,240 @@ pub fn draw_terminal_view(
     let mut out = TerminalViewOutput::default();
     let ctx = ui.ctx().clone();
 
-    // Auto-start one convenient Local Shell tab the first time user opens Terminal view
+    // Ensure lazy-ready PowerShell tab exists matching v1.8.5 (`02_terminal.png`: zero extra process until started!)
     if !state.auto_started_shell {
         state.auto_started_shell = true;
-        state.open_local_shell(&ctx, perf.terminal_scrollback());
+        state.ensure_ready_local_shell(perf.terminal_scrollback());
     }
 
     if state.active_tab_idx >= state.tabs.len() {
         state.active_tab_idx = 0;
     }
 
-    // 1. Top floating rounded toolbar card (Saved Sessions + Encoding + Timestamp + Live Log + Search + Export)
+    // 0. Dedicated external 30px bottom terminal status bar (sits directly on `TerminalBg` matching `02_terminal.png`!)
+    Panel::bottom("terminal_external_status_bar")
+        .exact_size(30.0)
+        .frame(
+            egui::Frame::new()
+                .fill(palette.color32(idx::TERMINAL_BG))
+                .inner_margin(Margin::symmetric(14, 0)),
+        )
+        .show(ui, |ui| {
+            let tab = &mut state.tabs[state.active_tab_idx];
+            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                let (dot_col, status_str) = if tab.is_pinned {
+                    (
+                        if tab.is_connected {
+                            palette.color32(idx::OK)
+                        } else {
+                            palette.color32(idx::MUTED)
+                        },
+                        if tab.is_connected {
+                            format!("{} · 只读透传监控", tab.title)
+                        } else {
+                            "主连接未连接 · 在「调试」视图打开串口/TCP/SSH 后实时透传".to_owned()
+                        },
+                    )
+                } else if tab.is_pending_start {
+                    (
+                        palette.color32(idx::MUTED),
+                        format!("本地 {} 已就绪 · 按任意键或点击启动", tab.title),
+                    )
+                } else if tab.is_connected {
+                    (
+                        palette.color32(idx::OK),
+                        format!("{} · 已连接", tab.title),
+                    )
+                } else {
+                    (
+                        palette.color32(idx::ERR),
+                        tab.disconnect_reason
+                            .clone()
+                            .unwrap_or_else(|| "会话已断开".to_owned()),
+                    )
+                };
+                status_dot(ui, dot_col, 8.0);
+                ui.label(
+                    RichText::new(status_str)
+                        .size(11.5)
+                        .color(palette.color32(idx::TEXT)),
+                );
+
+                // Right: 尺寸 C×R   编码 [UTF-8 / GBK clickable]   日志 [关 / filename]
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    let log_lbl = tab
+                        .live_log_path
+                        .as_ref()
+                        .filter(|_| tab.live_logger.is_some())
+                        .and_then(|p| p.file_name())
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("关");
+                    ui.label(
+                        RichText::new(log_lbl)
+                            .size(11.5)
+                            .strong()
+                            .color(if tab.live_logger.is_some() {
+                                palette.color32(idx::ERR)
+                            } else {
+                                palette.color32(idx::TEXT)
+                            }),
+                    );
+                    ui.label(RichText::new("日志").size(11.5).color(palette.color32(idx::MUTED)));
+
+                    ui.add_space(10.0);
+                    let enc_lbl = if tab.use_gb18030 { "GBK" } else { "UTF-8" };
+                    if icon_text_button(
+                        ui,
+                        palette,
+                        ButtonKind::Ghost,
+                        None,
+                        enc_lbl,
+                        vec2(46.0, 22.0),
+                    )
+                    .on_hover_text("点击切换当前会话字符编码（UTF-8 / GBK）")
+                    .clicked()
+                    {
+                        let next = !tab.use_gb18030;
+                        tab.set_gb18030(next);
+                    }
+                    ui.label(RichText::new("编码").size(11.5).color(palette.color32(idx::MUTED)));
+
+                    ui.add_space(10.0);
+                    ui.label(
+                        RichText::new(format!("{}×{}", tab.cols, tab.rows))
+                            .monospace()
+                            .size(11.5)
+                            .strong()
+                            .color(palette.color32(idx::TEXT)),
+                    );
+                    ui.label(RichText::new("尺寸").size(11.5).color(palette.color32(idx::MUTED)));
+                });
+            });
+        });
+
+    // 1. Top floating rounded toolbar card (`TermToolbarCard` in `02_terminal.png`)
     egui::Frame::new()
         .fill(palette.color32(idx::PANEL))
-        .stroke(Stroke::new(1.0, palette.color32(idx::BORDER)))
-        .corner_radius(CornerRadius::same(12))
-        .inner_margin(Margin::symmetric(10, 6))
+        .stroke(Stroke::new(0.85, palette.color32(idx::BORDER)))
+        .corner_radius(CornerRadius::same(14))
+        .inner_margin(Margin::symmetric(10, 7))
         .outer_margin(Margin {
             left: 12,
             right: 12,
             top: 8,
-            bottom: 6,
+            bottom: 8,
         })
         .show(ui, |ui| {
-            ui.horizontal_wrapped(|ui| {
-                // Saved sessions combo
-                ui.label(RichText::new("已保存").size(12.0).color(palette.color32(idx::MUTED)));
-                let cur_saved = state
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                // Left: 已保存 + wide styled_combo + IcoPlug 快速连接 + IcoSave 保存会话 + IcoTrash
+                ui.label(
+                    RichText::new("已保存")
+                        .size(12.0)
+                        .color(palette.color32(idx::MUTED)),
+                );
+                let saved_labels: Vec<String> = state
+                    .saved_sessions
+                    .iter()
+                    .map(|s| s.name.clone())
+                    .collect();
+                let saved_refs: Vec<&str> = saved_labels.iter().map(String::as_str).collect();
+                let mut sel_i = state.selected_saved_idx.unwrap_or(0);
+                let disp = state
                     .selected_saved_idx
                     .and_then(|i| state.saved_sessions.get(i))
-                    .map_or("暂无已保存会话", |s| s.name.as_str());
-                egui::ComboBox::from_id_salt("term_saved_combo")
-                    .selected_text(cur_saved)
-                    .width(168.0)
-                    .show_ui(ui, |ui| {
-                        for (i, s) in state.saved_sessions.iter().enumerate() {
-                            if ui
-                                .selectable_label(
-                                    state.selected_saved_idx == Some(i),
-                                    format!("[{}] {}", s.kind.to_uppercase(), s.name),
-                                )
-                                .clicked()
-                            {
-                                state.selected_saved_idx = Some(i);
-                            }
-                        }
-                    });
-
-                if tinted_button(ui, palette, "快速连接", vec2(74.0, 26.0)).clicked()
-                    && let Some(sel) = state.selected_saved_idx.and_then(|i| state.saved_sessions.get(i)).cloned()
+                    .map_or("", |s| s.name.as_str());
+                if styled_combo(
+                    ui,
+                    palette,
+                    "term_saved_combo",
+                    disp,
+                    "暂无已保存会话",
+                    &saved_refs,
+                    &mut sel_i,
+                    224.0,
+                    30.0,
+                    true,
+                ) && sel_i < state.saved_sessions.len()
                 {
-                    match sel.kind.as_str() {
-                        "telnet" => {
-                            state.open_telnet_tab(
-                                TelnetConfig::new(sel.host, sel.port as u16),
-                                &ctx,
-                                perf.terminal_scrollback(),
-                            );
-                        }
-                        "rtt" => {
-                            let mut cfg = RttConfig::new(sel.host);
-                            cfg.speed_khz = sel.port.clamp(1, 50_000);
-                            state.open_rtt_tab(cfg, &ctx, perf.terminal_scrollback());
-                        }
-                        _ => {
-                            // SSH requires credentials in memory -> pre-fill SSH dialog
-                            state.ssh_dialog.host = sel.host;
-                            state.ssh_dialog.port = sel.port.to_string();
-                            state.ssh_dialog.user = sel.user;
-                            state.ssh_dialog.auth_index = (sel.auth_index as usize).min(1);
-                            state.ssh_dialog.key_path = sel.key_path;
-                            state.ssh_dialog.open = true;
-                        }
-                    }
+                    state.selected_saved_idx = Some(sel_i);
                 }
 
-                if subtle_button(ui, palette, "保存会话", vec2(70.0, 26.0)).clicked() {
+                let has_saved = state
+                    .selected_saved_idx
+                    .is_some_and(|i| i < state.saved_sessions.len());
+                ui.add_enabled_ui(has_saved, |ui| {
+                    if icon_text_button(
+                        ui,
+                        palette,
+                        ButtonKind::Tinted,
+                        Some(IconId::Plug),
+                        "快速连接",
+                        vec2(84.0, 30.0),
+                    )
+                    .clicked()
+                        && let Some(sel) = state
+                            .selected_saved_idx
+                            .and_then(|i| state.saved_sessions.get(i))
+                            .cloned()
+                    {
+                        match sel.kind.as_str() {
+                            "telnet" => {
+                                state.open_telnet_tab(
+                                    TelnetConfig::new(sel.host, sel.port as u16),
+                                    &ctx,
+                                    perf.terminal_scrollback(),
+                                );
+                            }
+                            "rtt" => {
+                                let mut cfg = RttConfig::new(sel.host);
+                                cfg.speed_khz = sel.port.clamp(1, 50_000);
+                                state.open_rtt_tab(cfg, &ctx, perf.terminal_scrollback());
+                            }
+                            _ => {
+                                state.ssh_dialog.host = sel.host;
+                                state.ssh_dialog.port = sel.port.to_string();
+                                state.ssh_dialog.user = sel.user;
+                                state.ssh_dialog.auth_index = (sel.auth_index as usize).min(1);
+                                state.ssh_dialog.key_path = sel.key_path;
+                                state.ssh_dialog.open = true;
+                            }
+                        }
+                    }
+                });
+
+                if icon_text_button(
+                    ui,
+                    palette,
+                    ButtonKind::Subtle,
+                    Some(IconId::Save),
+                    "保存会话",
+                    vec2(84.0, 30.0),
+                )
+                .clicked()
+                {
                     state.save_popup_open = !state.save_popup_open;
                     if let Some(tab) = state.tabs.get(state.active_tab_idx) {
                         state.save_name_buf = tab.title.clone();
                     }
                 }
 
-                if state.selected_saved_idx.is_some()
-                    && icon_button(
+                ui.add_enabled_ui(has_saved, |ui| {
+                    if borderless_icon_btn(
                         ui,
                         palette,
-                        VectorIcon::Trash,
-                        "删除选中收藏会话",
+                        IconId::Trash,
+                        30.0,
+                        14.0,
+                        "删除选中的已保存会话",
                         false,
                         true,
                     )
                     .clicked()
-                    && let Some(idx_del) = state.selected_saved_idx
-                {
-                    if idx_del < state.saved_sessions.len() {
+                        && let Some(idx_del) = state.selected_saved_idx
+                        && idx_del < state.saved_sessions.len()
+                    {
                         state.saved_sessions.remove(idx_del);
                         state.selected_saved_idx = if state.saved_sessions.is_empty() {
                             None
@@ -1203,53 +1387,95 @@ pub fn draw_terminal_view(
                         };
                         out.saved_sessions_changed = true;
                     }
-                }
+                });
 
+                // Right: Search (30x30 Subtle) + `● 日志` + `IcoClock 时间戳` + `IcoExport 导出` (exact `02_terminal.png`!)
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
                     let tab = &mut state.tabs[state.active_tab_idx];
-                    if subtle_button(ui, palette, "清屏", vec2(46.0, 26.0)).clicked() {
-                        tab.clear_screen();
-                    }
-                    if subtle_button(ui, palette, "导出", vec2(46.0, 26.0)).clicked() {
-                        out.export_scrollback_tab_idx = Some(state.active_tab_idx);
-                    }
-                    if icon_button(
+                    if icon_text_button(
                         ui,
                         palette,
-                        VectorIcon::Search,
-                        "搜索滚回内容",
-                        state.search_open,
-                        false,
+                        ButtonKind::Subtle,
+                        Some(IconId::Export),
+                        "导出",
+                        vec2(66.0, 30.0),
                     )
+                    .on_hover_text("将当前标签全部内容（含滚回）另存为 txt")
                     .clicked()
                     {
-                        state.search_open = !state.search_open;
+                        out.export_scrollback_tab_idx = Some(state.active_tab_idx);
                     }
 
-                    // Per-session live logger button
-                    let logging = tab.live_logger.is_some();
-                    let log_btn = egui::Button::new(
-                        RichText::new(if logging { "● REC 停止日志" } else { "○ 实时日志" })
-                            .size(11.5)
-                            .color(if logging {
-                                palette.color32(idx::ERR)
-                            } else {
-                                palette.color32(idx::TEXT)
-                            }),
+                    if icon_text_button(
+                        ui,
+                        palette,
+                        if tab.inject_timestamp {
+                            ButtonKind::Tinted
+                        } else {
+                            ButtonKind::Subtle
+                        },
+                        Some(IconId::Clock),
+                        "时间戳",
+                        vec2(78.0, 30.0),
                     )
-                    .fill(if logging {
+                    .on_hover_text("开启/关闭当前标签每行行首 [HH:mm:ss.fff] 时间戳")
+                    .clicked()
+                    {
+                        tab.inject_timestamp = !tab.inject_timestamp;
+                    }
+
+                    // `● 日志` button with red REC halo when active
+                    let logging = tab.live_logger.is_some();
+                    let (lr, l_resp) = ui.allocate_exact_size(vec2(64.0, 30.0), Sense::click());
+                    let l_bg = if logging {
                         palette.color32(idx::DANGER_BG)
+                    } else if l_resp.hovered() {
+                        palette.color32(idx::FILL2)
                     } else {
                         palette.color32(idx::FILL)
-                    })
-                    .stroke(if logging {
-                        Stroke::new(1.0, palette.color32(idx::ERR))
+                    };
+                    ui.painter().rect_filled(lr, CornerRadius::same(9), l_bg);
+                    if logging {
+                        ui.painter().rect_stroke(
+                            lr,
+                            CornerRadius::same(9),
+                            Stroke::new(1.0, palette.color32(idx::ERR)),
+                            egui::StrokeKind::Inside,
+                        );
+                    }
+                    let dot_c = Pos2::new(lr.left() + 16.0, lr.center().y);
+                    if logging {
+                        let e = palette.color32(idx::ERR);
+                        ui.painter().circle_filled(
+                            dot_c,
+                            6.5,
+                            Color32::from_rgba_unmultiplied(e.r(), e.g(), e.b(), 60),
+                        );
+                        ui.painter().circle_filled(dot_c, 3.5, e);
                     } else {
-                        Stroke::NONE
-                    })
-                    .corner_radius(CornerRadius::same(9))
-                    .min_size(vec2(86.0, 26.0));
-                    if ui.add(log_btn).clicked() {
+                        let m = palette.color32(idx::MUTED);
+                        ui.painter().circle_filled(
+                            dot_c,
+                            3.5,
+                            Color32::from_rgba_unmultiplied(m.r(), m.g(), m.b(), 150),
+                        );
+                    }
+                    ui.painter().text(
+                        Pos2::new(dot_c.x + 10.0, lr.center().y),
+                        Align2::LEFT_CENTER,
+                        "日志",
+                        FontId::new(12.0, FontFamily::Proportional),
+                        if logging {
+                            palette.color32(idx::ERR)
+                        } else {
+                            palette.color32(idx::TEXT)
+                        },
+                    );
+                    if l_resp
+                        .on_hover_text("实时日志：数据持续落盘到 Logs/terminal/")
+                        .clicked()
+                    {
                         if logging {
                             tab.stop_live_log();
                             state.status_toast = Some("已停止终端实时日志".into());
@@ -1258,50 +1484,44 @@ pub fn draw_terminal_view(
                         }
                     }
 
-                    // Timestamp toggle
-                    let ts_on = tab.inject_timestamp;
-                    let ts_btn = egui::Button::new(
-                        RichText::new("时间戳").size(11.5).color(if ts_on {
-                            palette.color32(idx::TINT_TEXT)
-                        } else {
-                            palette.color32(idx::TEXT)
-                        }),
-                    )
-                    .fill(if ts_on {
+                    // 30x30 rounded Search button
+                    let (sr, s_resp) = ui.allocate_exact_size(vec2(30.0, 30.0), Sense::click());
+                    let s_bg = if state.search_open {
                         palette.color32(idx::TINT_BG)
+                    } else if s_resp.hovered() {
+                        palette.color32(idx::FILL2)
                     } else {
                         palette.color32(idx::FILL)
-                    })
-                    .stroke(Stroke::NONE)
-                    .corner_radius(CornerRadius::same(9))
-                    .min_size(vec2(58.0, 26.0));
-                    if ui.add(ts_btn).clicked() {
-                        tab.inject_timestamp = !tab.inject_timestamp;
-                    }
-
-                    // UTF-8 / GB18030 toggle
-                    let mut enc_idx = if tab.use_gb18030 { 1 } else { 0 };
-                    if segmented_control(
+                    };
+                    ui.painter().rect_filled(sr, CornerRadius::same(9), s_bg);
+                    paint_icon(
                         ui,
-                        palette,
-                        "term_enc_seg",
-                        &["UTF-8", "GB18030"],
-                        &mut enc_idx,
-                        25.0,
-                        56.0,
-                    ) {
-                        tab.set_gb18030(enc_idx == 1);
+                        sr.center(),
+                        14.0,
+                        IconId::Search,
+                        if state.search_open {
+                            palette.color32(idx::TINT_TEXT)
+                        } else {
+                            palette.color32(idx::MUTED)
+                        },
+                    );
+                    if s_resp.on_hover_text("在滚回缓冲中查找 (Ctrl+F)").clicked() {
+                        state.search_open = !state.search_open;
                     }
                 });
             });
 
             // Optional inline save-session row
             if state.save_popup_open {
-                ui.add_space(5.0);
+                ui.add_space(6.0);
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("收藏名称:").size(11.5).color(palette.color32(idx::MUTED)));
-                    ui.add(egui::TextEdit::singleline(&mut state.save_name_buf).desired_width(180.0));
-                    if primary_button(ui, palette, "确定保存", vec2(74.0, 24.0)).clicked() {
+                    ui.label(
+                        RichText::new("收藏名称:")
+                            .size(11.5)
+                            .color(palette.color32(idx::MUTED)),
+                    );
+                    ui.add(egui::TextEdit::singleline(&mut state.save_name_buf).desired_width(200.0));
+                    if primary_button(ui, palette, "确定保存", vec2(74.0, 26.0)).clicked() {
                         if let Some(dto) = build_saved_dto_from_tab(
                             &state.tabs[state.active_tab_idx],
                             &state.save_name_buf,
@@ -1315,14 +1535,14 @@ pub fn draw_terminal_view(
                             state.status_toast = Some("仅 SSH / Telnet / RTT 会话支持保存收藏".into());
                         }
                     }
-                    if subtle_button(ui, palette, "取消", vec2(48.0, 24.0)).clicked() {
+                    if subtle_button(ui, palette, "取消", vec2(52.0, 26.0)).clicked() {
                         state.save_popup_open = false;
                     }
                 });
             }
         });
 
-    // 2. Windows Terminal integrated container (Tab strip + Terminal canvas + Status footer)
+    // 2. Windows Terminal integrated container (Tab strip seamlessly merged with canvas!)
     let term_bg = palette.color32(idx::TERM_CONTENT_BG);
     let strip_bg = palette.color32(idx::TERM_TAB_STRIP_BG);
     let term_fg = palette.color32(idx::TERM_TEXT);
@@ -1337,12 +1557,12 @@ pub fn draw_terminal_view(
             left: 12,
             right: 12,
             top: 0,
-            bottom: 10,
+            bottom: 0,
         })
         .show(ui, |ui| {
             ui.set_min_size(ui.available_size());
 
-            // Windows Terminal-style integrated tab strip
+            // Windows Terminal-style integrated tab strip (38px tall, active tab flush to bottom zero-seam!)
             let mut close_tab_idx: Option<usize> = None;
             egui::Frame::new()
                 .fill(strip_bg)
@@ -1352,17 +1572,31 @@ pub fn draw_terminal_view(
                     sw: 0,
                     se: 0,
                 })
-                .inner_margin(Margin::symmetric(8, 5))
+                .inner_margin(Margin {
+                    left: 10,
+                    right: 10,
+                    top: 6,
+                    bottom: 0,
+                })
                 .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
                     ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 4.0;
+                        ui.spacing_mut().item_spacing.x = 2.0;
                         for i in 0..state.tabs.len() {
                             let is_active = i == state.active_tab_idx;
                             let t = &state.tabs[i];
-                            let (badge_bg, badge_fg) = pick_high_contrast_badge_colors(
-                                t.kind.badge_base_color(palette),
-                                7.2,
-                            );
+                            let (badge_bg, badge_fg) = if t.kind == TerminalTabKind::MainMonitor {
+                                (
+                                    ARGBColor::rgb(0x3A, 0x3D, 0x45),
+                                    ARGBColor::rgb(0xD8, 0xDC, 0xE6),
+                                )
+                            } else {
+                                pick_high_contrast_badge_colors(
+                                    t.kind.badge_base_color(palette),
+                                    7.2,
+                                )
+                            };
+
                             let tab_fill = if is_active {
                                 term_bg
                             } else {
@@ -1370,44 +1604,65 @@ pub fn draw_terminal_view(
                             };
                             let resp = egui::Frame::new()
                                 .fill(tab_fill)
-                                .corner_radius(CornerRadius::same(7))
-                                .inner_margin(Margin::symmetric(8, 4))
+                                .corner_radius(CornerRadius {
+                                    nw: 8,
+                                    ne: 8,
+                                    sw: 0,
+                                    se: 0,
+                                })
+                                .inner_margin(Margin {
+                                    left: 10,
+                                    right: if t.is_pinned { 10 } else { 7 },
+                                    top: 7,
+                                    bottom: 7,
+                                })
                                 .show(ui, |ui| {
                                     ui.horizontal(|ui| {
-                                        ui.spacing_mut().item_spacing.x = 5.0;
-                                        pill_badge(
-                                            ui,
-                                            t.kind.badge_text(),
-                                            badge_bg.to_color32(),
-                                            badge_fg.to_color32(),
-                                        );
+                                        ui.spacing_mut().item_spacing.x = 6.0;
+                                        egui::Frame::new()
+                                            .fill(badge_bg.to_color32())
+                                            .corner_radius(CornerRadius::same(4))
+                                            .inner_margin(Margin::symmetric(5, 1))
+                                            .show(ui, |ui| {
+                                                ui.label(
+                                                    RichText::new(t.kind.badge_text())
+                                                        .size(9.5)
+                                                        .strong()
+                                                        .color(badge_fg.to_color32()),
+                                                );
+                                            });
                                         ui.label(
                                             RichText::new(&t.title)
                                                 .size(12.0)
+                                                .strong()
                                                 .color(if is_active { term_fg } else { term_muted }),
                                         );
                                         if t.live_logger.is_some() {
-                                            ui.label(
-                                                RichText::new("●")
-                                                    .size(9.0)
-                                                    .color(palette.color32(idx::ERR)),
-                                            );
+                                            status_dot(ui, palette.color32(idx::ERR), 6.0);
                                         }
-                                        if !t.is_pinned
-                                            && ui
-                                                .add(
-                                                    egui::Button::new(
-                                                        RichText::new("×")
-                                                            .size(12.0)
-                                                            .color(term_muted),
-                                                    )
-                                                    .fill(Color32::TRANSPARENT)
-                                                    .stroke(Stroke::NONE)
-                                                    .min_size(vec2(18.0, 18.0)),
-                                                )
-                                                .clicked()
-                                        {
-                                            close_tab_idx = Some(i);
+                                        if t.is_pinned {
+                                            let (lr, _) = ui.allocate_exact_size(vec2(13.0, 13.0), Sense::hover());
+                                            paint_icon(ui, lr.center(), 11.5, IconId::Lock, term_muted);
+                                        } else {
+                                            let (xr, x_resp) =
+                                                ui.allocate_exact_size(vec2(18.0, 18.0), Sense::click());
+                                            if x_resp.hovered() {
+                                                ui.painter().rect_filled(
+                                                    xr,
+                                                    CornerRadius::same(4),
+                                                    Color32::from_white_alpha(24),
+                                                );
+                                            }
+                                            paint_icon(
+                                                ui,
+                                                xr.center(),
+                                                10.0,
+                                                IconId::Xmark,
+                                                if x_resp.hovered() { term_fg } else { term_muted },
+                                            );
+                                            if x_resp.clicked() {
+                                                close_tab_idx = Some(i);
+                                            }
                                         }
                                     });
                                 })
@@ -1418,26 +1673,35 @@ pub fn draw_terminal_view(
                             }
                         }
 
-                        // "+" New Session dropdown menu button
-                        let plus_resp = ui
-                            .add(
-                                egui::Button::new(RichText::new("＋").size(13.0).color(term_fg))
-                                    .fill(if state.new_menu_open {
-                                        palette.color32(idx::TINT_BG)
-                                    } else {
-                                        Color32::TRANSPARENT
-                                    })
-                                    .stroke(Stroke::NONE)
-                                    .corner_radius(CornerRadius::same(6))
-                                    .min_size(vec2(28.0, 26.0)),
-                            )
-                            .on_hover_text("新建终端会话（本地 Shell / SSH / Telnet / J-Link RTT）");
-                        if plus_resp.clicked() {
+                        // Thin divider + crisp `+` New Session button (`02_terminal.png`)
+                        let (div_r, _) = ui.allocate_exact_size(vec2(10.0, 26.0), Sense::hover());
+                        ui.painter().line_segment(
+                            [
+                                Pos2::new(div_r.center().x, div_r.center().y - 7.0),
+                                Pos2::new(div_r.center().x, div_r.center().y + 7.0),
+                            ],
+                            Stroke::new(1.0, Color32::from_white_alpha(38)),
+                        );
+
+                        let (pr, plus_resp) =
+                            ui.allocate_exact_size(vec2(26.0, 26.0), Sense::click());
+                        if state.new_menu_open || plus_resp.hovered() {
+                            ui.painter().rect_filled(
+                                pr,
+                                CornerRadius::same(6),
+                                Color32::from_white_alpha(26),
+                            );
+                        }
+                        paint_icon(ui, pr.center(), 13.0, IconId::Plus, term_fg);
+                        if plus_resp
+                            .on_hover_text("新建会话（SSH / Telnet / 本地终端 / RTT）")
+                            .clicked()
+                        {
                             state.new_menu_open = !state.new_menu_open;
                         }
 
                         if state.new_menu_open {
-                            let menu_pos = Pos2::new(plus_resp.rect.left(), plus_resp.rect.bottom() + 4.0);
+                            let menu_pos = Pos2::new(pr.left(), pr.bottom() + 6.0);
                             let area = egui::Area::new(Id::NULL.with("term_new_session_menu"))
                                 .order(Order::Foreground)
                                 .fade_in(false)
@@ -1445,61 +1709,74 @@ pub fn draw_terminal_view(
                                 .show(&ctx, |ui| {
                                     egui::Frame::new()
                                         .fill(palette.color32(idx::POP_BG))
-                                        .stroke(Stroke::new(1.0, palette.color32(idx::BORDER)))
-                                        .corner_radius(CornerRadius::same(11))
-                                        .inner_margin(Margin::same(6))
+                                        .stroke(Stroke::new(1.0, palette.color32(idx::CONTROL_BORDER)))
+                                        .corner_radius(CornerRadius::same(12))
+                                        .inner_margin(Margin::same(5))
                                         .shadow(ui.style().visuals.popup_shadow)
                                         .show(ui, |ui| {
-                                            ui.set_min_width(196.0);
-                                            if ui
-                                                .selectable_label(false, "[PS]  本地 Shell (PowerShell)")
-                                                .clicked()
-                                            {
-                                                state.new_menu_open = false;
-                                                state.open_local_shell(&ctx, perf.terminal_scrollback());
-                                            }
-                                            if ui.selectable_label(false, "[SSH]  新建 SSH 终端...").clicked() {
-                                                state.new_menu_open = false;
-                                                state.ssh_dialog.error = None;
-                                                state.ssh_dialog.open = true;
-                                            }
-                                            if ui
-                                                .selectable_label(false, "[TEL]  新建 Telnet 终端...")
-                                                .clicked()
-                                            {
-                                                state.new_menu_open = false;
-                                                state.telnet_dialog.error = None;
-                                                state.telnet_dialog.open = true;
-                                            }
-                                            if ui
-                                                .selectable_label(false, "[RTT]  新建 J-Link RTT 终端...")
-                                                .clicked()
-                                            {
-                                                state.new_menu_open = false;
-                                                state.rtt_dialog.error = None;
-                                                state.rtt_dialog.open = true;
-                                                state.rtt_dialog.trigger_async_scan(&ctx);
+                                            ui.set_width(296.0);
+                                            let menu_items: [(IconId, &str, &str); 5] = [
+                                                (IconId::Globe, "SSH 远程会话", "密码 / 私钥 · Host key TOFU · resize 跟随"),
+                                                (IconId::Telnet, "Telnet", "RFC 854 IAC 协商，自动接受服务器回显"),
+                                                (IconId::Terminal, "本地 PowerShell", "ConPTY · 自动优先 PowerShell 7 / Windows PowerShell"),
+                                                (IconId::Terminal, "本地命令提示符 (cmd)", "ConPTY · 经典 Windows cmd.exe"),
+                                                (IconId::Cpu, "RTT（J-Link）", "SEGGER Real-Time Transfer · 同时仅一个连接"),
+                                            ];
+                                            for (mi, (ico, title, sub)) in menu_items.iter().enumerate() {
+                                                let (mr, mresp) = ui.allocate_exact_size(vec2(286.0, 44.0), Sense::click());
+                                                if mresp.hovered() {
+                                                    ui.painter().rect_filled(mr, CornerRadius::same(8), palette.color32(idx::HOVER));
+                                                }
+                                                let box_r = Rect::from_min_size(Pos2::new(mr.left() + 8.0, mr.center().y - 14.0), vec2(28.0, 28.0));
+                                                ui.painter().rect_filled(box_r, CornerRadius::same(7), palette.color32(idx::FILL));
+                                                paint_icon(ui, box_r.center(), 15.0, *ico, palette.color32(idx::TEXT));
+                                                ui.painter().text(
+                                                    Pos2::new(box_r.right() + 10.0, mr.top() + 14.0),
+                                                    Align2::LEFT_CENTER,
+                                                    *title,
+                                                    FontId::new(12.5, FontFamily::Proportional),
+                                                    palette.color32(idx::TEXT),
+                                                );
+                                                ui.painter().text(
+                                                    Pos2::new(box_r.right() + 10.0, mr.bottom() - 12.0),
+                                                    Align2::LEFT_CENTER,
+                                                    *sub,
+                                                    FontId::new(11.0, FontFamily::Proportional),
+                                                    palette.color32(idx::MUTED),
+                                                );
+                                                if mresp.clicked() {
+                                                    state.new_menu_open = false;
+                                                    match mi {
+                                                        0 => {
+                                                            state.ssh_dialog.error = None;
+                                                            state.ssh_dialog.open = true;
+                                                        }
+                                                        1 => {
+                                                            state.telnet_dialog.error = None;
+                                                            state.telnet_dialog.open = true;
+                                                        }
+                                                        2 => state.open_local_shell(&ctx, perf.terminal_scrollback()),
+                                                        3 => state.open_cmd_shell(&ctx, perf.terminal_scrollback()),
+                                                        _ => {
+                                                            state.rtt_dialog.error = None;
+                                                            state.rtt_dialog.open = true;
+                                                            state.rtt_dialog.trigger_async_scan(&ctx);
+                                                        }
+                                                    }
+                                                }
                                             }
                                         });
                                 });
-                            if ctx.input(|i| i.pointer.any_pressed())
+                            if ctx.input(|i| i.key_pressed(Key::Escape)) {
+                                state.new_menu_open = false;
+                            } else if ctx.input(|i| i.pointer.any_pressed())
                                 && let Some(pos) = ctx.input(|i| i.pointer.interact_pos())
-                                && !plus_resp.rect.contains(pos)
+                                && !pr.contains(pos)
                                 && !area.response.rect.contains(pos)
                             {
                                 state.new_menu_open = false;
                             }
                         }
-
-                        // Right-side quick fallback IME bar toggle
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if let Some(tab) = state.tabs.get_mut(state.active_tab_idx) {
-                                ui.checkbox(
-                                    &mut tab.use_fallback_input_bar,
-                                    RichText::new("底部中文输入条").size(11.0).color(term_muted),
-                                );
-                            }
-                        });
                     });
                 });
 
@@ -1514,17 +1791,19 @@ pub fn draw_terminal_view(
                 }
             }
 
-            // Optional inline scrollback search bar
+            // Optional floating-style scrollback search bar
             if state.search_open {
                 egui::Frame::new()
-                    .fill(palette.color32(idx::SUB_CARD))
-                    .inner_margin(Margin::symmetric(10, 4))
+                    .fill(palette.color32(idx::POP_BG))
+                    .inner_margin(Margin::symmetric(10, 5))
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
-                            ui.label(RichText::new("查找滚回:").size(11.5).color(palette.color32(idx::MUTED)));
+                            let (sr, _) = ui.allocate_exact_size(vec2(14.0, 14.0), Sense::hover());
+                            paint_icon(ui, sr.center(), 13.5, IconId::Search, palette.color32(idx::MUTED));
                             let ed = ui.add(
                                 egui::TextEdit::singleline(&mut state.search_query)
-                                    .desired_width(220.0),
+                                    .desired_width(220.0)
+                                    .hint_text("在滚回中查找…"),
                             );
                             if ed.changed() {
                                 let dump = state.tabs[state.active_tab_idx].dump_scrollback_text();
@@ -1542,17 +1821,104 @@ pub fn draw_terminal_view(
                                         .color(palette.color32(idx::TINT_TEXT)),
                                 );
                             }
-                            if ui.small_button("×").clicked() {
-                                state.search_open = false;
-                            }
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if borderless_icon_btn(ui, palette, IconId::Xmark, 22.0, 11.5, "关闭搜索", false, false).clicked() {
+                                    state.search_open = false;
+                                }
+                            });
                         });
                     });
             }
 
-            // Inline disconnected reconnect banner
+            // Lazy-ready overlay for unstarted local shell (exact `02_terminal.png`!)
+            let mut start_pending_now = false;
+            if let Some(tab) = state.tabs.get(state.active_tab_idx)
+                && tab.is_pending_start
+            {
+                let avail_h = ui.available_height().max(200.0);
+                let title_copy = tab.title.clone();
+                let cmd_hint = match tab.reconnect_spec {
+                    Some(ReconnectSpec::LocalShell(ref c)) => c.clone(),
+                    _ => "powershell.exe -NoLogo".to_owned(),
+                };
+                ui.allocate_ui_with_layout(
+                    vec2(ui.available_width(), avail_h),
+                    Layout::centered_and_justified(egui::Direction::TopDown),
+                    |ui| {
+                        ui.vertical_centered(|ui| {
+                            ui.add_space(((avail_h - 170.0) * 0.5).max(20.0));
+                            let (br, _) = ui.allocate_exact_size(vec2(48.0, 48.0), Sense::hover());
+                            ui.painter().rect_filled(
+                                br,
+                                CornerRadius::same(12),
+                                Color32::from_rgb(0x28, 0x2C, 0x34),
+                            );
+                            paint_icon_stroke(
+                                ui,
+                                br.center(),
+                                24.0,
+                                IconId::Terminal,
+                                palette.color32(idx::ACCENT),
+                                1.75,
+                            );
+                            ui.add_space(12.0);
+                            ui.label(
+                                RichText::new(format!("本地 {title_copy} 终端已就绪"))
+                                    .size(14.0)
+                                    .strong()
+                                    .color(term_fg),
+                            );
+                            ui.add_space(6.0);
+                            ui.label(
+                                RichText::new(format!("按任意键或点击「启动终端」立即开启 ({cmd_hint})"))
+                                    .size(12.0)
+                                    .color(term_muted),
+                            );
+                            ui.label(
+                                RichText::new("未启动前不派生后台进程，保持零额外内存占用。")
+                                    .size(11.5)
+                                    .color(term_muted),
+                            );
+                            ui.add_space(14.0);
+                            if icon_text_button(
+                                ui,
+                                palette,
+                                ButtonKind::Primary,
+                                None,
+                                "启动终端",
+                                vec2(96.0, 32.0),
+                            )
+                            .clicked()
+                            {
+                                start_pending_now = true;
+                            }
+                        });
+                    },
+                );
+                if ui.input(|i| {
+                    i.events
+                        .iter()
+                        .any(|e| matches!(e, Event::Key { pressed: true, key: Key::Enter | Key::Space, .. }))
+                }) {
+                    start_pending_now = true;
+                }
+            }
+
+            if start_pending_now {
+                if let Some(spec) = state.tabs[state.active_tab_idx].reconnect_spec.clone() {
+                    let idx_cur = state.active_tab_idx;
+                    let mut dummy = TerminalSessionTab::new_main_monitor(10);
+                    std::mem::swap(&mut state.tabs[idx_cur], &mut dummy);
+                    state.start_backend_on_tab(&mut dummy, spec, &ctx);
+                    std::mem::swap(&mut state.tabs[idx_cur], &mut dummy);
+                }
+            }
+
+            // Inline disconnected reconnect banner (only when NOT pending start)
             let mut reconnect_now = false;
             if let Some(tab) = state.tabs.get(state.active_tab_idx)
                 && !tab.is_pinned
+                && !tab.is_pending_start
                 && !tab.is_connected
                 && tab.reconnect_spec.is_some()
             {
@@ -1589,16 +1955,18 @@ pub fn draw_terminal_view(
                 }
             }
 
-            // Active terminal emulator viewport
-            let mut multiline_paste: Option<String> = None;
-            draw_active_terminal_canvas(
-                ui,
-                palette,
-                &mut state.tabs[state.active_tab_idx],
-                &mut multiline_paste,
-            );
-            if let Some(txt) = multiline_paste {
-                state.pending_multiline_paste = Some(txt);
+            // Active terminal emulator viewport (when not showing pending-start overlay)
+            if !state.tabs[state.active_tab_idx].is_pending_start {
+                let mut multiline_paste: Option<String> = None;
+                draw_active_terminal_canvas(
+                    ui,
+                    palette,
+                    &mut state.tabs[state.active_tab_idx],
+                    &mut multiline_paste,
+                );
+                if let Some(txt) = multiline_paste {
+                    state.pending_multiline_paste = Some(txt);
+                }
             }
         });
 
@@ -1625,7 +1993,7 @@ fn draw_active_terminal_canvas(
     let cell_w = (raw_cell_w * ppp).round() / ppp;
     let cell_h = (raw_cell_h * ppp).round() / ppp;
 
-    let bottom_reserve = if tab.use_fallback_input_bar { 60.0 } else { 26.0 };
+    let bottom_reserve = if tab.use_fallback_input_bar { 36.0 } else { 0.0 };
     let avail = ui.available_size();
     let canvas_h = (avail.y - bottom_reserve).max(160.0);
     let (rect, response) = ui.allocate_exact_size(
@@ -1975,47 +2343,7 @@ fn draw_active_terminal_canvas(
             });
     }
 
-    // Bottom status bar (26px)
-    egui::Frame::new()
-        .fill(palette.color32(idx::TERM_TAB_STRIP_BG))
-        .corner_radius(CornerRadius {
-            nw: 0,
-            ne: 0,
-            sw: 11,
-            se: 11,
-        })
-        .inner_margin(Margin::symmetric(10, 4))
-        .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                let status = if tab.is_pinned {
-                    "主连接透传监控（只读）"
-                } else if tab.is_connected {
-                    "已连接 · 点击终端区输入 / Ctrl+滚轮缩放"
-                } else {
-                    "已断开"
-                };
-                ui.label(
-                    RichText::new(status)
-                        .size(11.0)
-                        .color(palette.color32(idx::TERM_MUTED)),
-                );
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.label(
-                        RichText::new(format!(
-                            "{:.0}pt · {}×{} · {} · RX {} B",
-                            tab.font_size,
-                            tab.cols,
-                            tab.rows,
-                            if tab.use_gb18030 { "GB18030" } else { "UTF-8" },
-                            tab.total_rx_bytes
-                        ))
-                        .monospace()
-                        .size(11.0)
-                        .color(palette.color32(idx::TERM_MUTED)),
-                    );
-                });
-            });
-        });
+    // (Bottom status bar is now rendered outside TermWindowCard matching 02_terminal.png!)
 }
 
 fn draw_multiline_paste_modal(

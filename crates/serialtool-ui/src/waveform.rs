@@ -23,11 +23,13 @@ use serialtool_core::framing::{
 };
 use tiny_skia::{Color, Paint, PathBuilder, Pixmap, Stroke as SkiaStroke, Transform};
 
+use crate::icons::{IconId, paint_icon};
 use crate::palette::{ARGBColor, Palette52, idx};
 use crate::performance::PerformanceProfile;
 use crate::widgets::{
-    BaudComboBoxState, VectorIcon, icon_button, inline_baud_combo, pill_badge, primary_button,
-    segmented_control, subtle_button, tinted_button,
+    BaudComboBoxState, ButtonKind, QuickColorPopoverState, borderless_icon_btn,
+    draw_quick_color_popover, icon_text_button, inline_baud_combo, ios_switch_xs, pill_badge,
+    rounded_checkbox, segmented_control, styled_combo, subtle_button,
 };
 
 const WAVE_WINDOW_OPTIONS: &[(&str, f64)] = &[
@@ -114,6 +116,9 @@ pub struct ChartViewState {
     pub field_plots: Vec<FieldPlotDto>,
     pub field_series: Vec<Vec<(f64, f64)>>,
     pub field_plots_dirty: bool,
+    pub selected_plot_idx: Option<usize>,
+    pub curve_color_pop: QuickColorPopoverState,
+    pub color_pop_plot_idx: Option<usize>,
     pub last_status_msg: Option<String>,
 }
 
@@ -166,6 +171,9 @@ impl ChartViewState {
             field_plots: Vec::new(),
             field_series: Vec::new(),
             field_plots_dirty: false,
+            selected_plot_idx: None,
+            curve_color_pop: QuickColorPopoverState::default(),
+            color_pop_plot_idx: None,
             last_status_msg: None,
         }
     }
@@ -581,18 +589,19 @@ pub fn draw_chart_view(
     }
 
     // Outer card matching ChartViewPanel.xaml (`Margin=12`, `CardBorder`)
+    let mut help_anchor: Option<Rect> = None;
     egui::Frame::new()
         .fill(palette.color32(idx::PANEL))
-        .stroke(Stroke::new(1.0, palette.color32(idx::BORDER)))
+        .stroke(Stroke::new(0.85, palette.color32(idx::BORDER)))
         .corner_radius(CornerRadius::same(14))
         .inner_margin(Margin::same(0))
         .show(ui, |ui| {
             ui.set_min_size(ui.available_size());
 
-            // 1. Card top bar (44px): left segmented [时序图 | 字段曲线], right [使用说明]
+            // 1. Card top bar (46px): left segmented [时序图 | 字段曲线], right [ⓘ 使用说明]
             egui::Frame::new()
                 .fill(Color32::TRANSPARENT)
-                .inner_margin(Margin::symmetric(12, 7))
+                .inner_margin(Margin::symmetric(12, 8))
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
                         segmented_control(
@@ -605,22 +614,27 @@ pub fn draw_chart_view(
                             84.0,
                         );
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if icon_button(
+                            let help_resp = icon_text_button(
                                 ui,
                                 palette,
-                                VectorIcon::Info,
-                                "图表使用说明",
-                                state.show_help,
-                                false,
+                                if state.show_help {
+                                    ButtonKind::Tinted
+                                } else {
+                                    ButtonKind::Ghost
+                                },
+                                Some(IconId::Info),
+                                "使用说明",
+                                vec2(84.0, 28.0),
                             )
-                            .clicked()
-                            {
+                            .on_hover_text("查看当前图表使用说明");
+                            help_anchor = Some(help_resp.rect);
+                            if help_resp.clicked() {
                                 state.show_help = !state.show_help;
                             }
                             if state.rx_edges.is_empty()
                                 && state.tx_edges.is_empty()
                                 && state.active_tab == 0
-                                && subtle_button(ui, palette, "加载示例波形", vec2(96.0, 26.0))
+                                && subtle_button(ui, palette, "示例波形", vec2(74.0, 26.0))
                                     .clicked()
                             {
                                 state.seed_demo_data();
@@ -637,22 +651,6 @@ pub fn draw_chart_view(
                 });
             ui.separator();
 
-            if state.show_help {
-                egui::Frame::new()
-                    .fill(palette.color32(idx::SUB_CARD))
-                    .inner_margin(Margin::symmetric(12, 7))
-                    .show(ui, |ui| {
-                        ui.label(
-                            RichText::new(
-                                "操作提示：滚轮在鼠标位置缩放 · 左键拖动平移 · 单击波形设置红色测距锚点(显示 Δt / 频率 / Δy) · 右键或双击清除锚点/适应全部 · 点击底部 RX/TX 字节胶囊可快速居中定位并高亮该字节。",
-                            )
-                            .size(11.5)
-                            .color(palette.color32(idx::MUTED)),
-                        );
-                    });
-                ui.separator();
-            }
-
             if state.active_tab == 0 {
                 draw_wave_tab(ui, palette, state, main_baud, &mut out);
             } else {
@@ -660,7 +658,225 @@ pub fn draw_chart_view(
             }
         });
 
+    // Floating 396px Help Popover (anchored under `使用说明` button — never squishes canvas!)
+    if state.show_help {
+        draw_chart_help_popover(ui.ctx(), palette, state, help_anchor);
+    }
+
+    // Curve swatch QuickColorPopover
+    if let Some(picked) =
+        draw_quick_color_popover(ui.ctx(), palette, "chart_curve_color_pop", &mut state.curve_color_pop)
+        && let Some(pi) = state.color_pop_plot_idx
+        && let Some(p) = state.field_plots.get_mut(pi)
+    {
+        p.color_hex = Some(picked.opaque().to_hex());
+        state.field_plots_dirty = true;
+        out.field_plots_changed = true;
+    }
+
     out
+}
+
+fn draw_chart_help_popover(
+    ctx: &egui::Context,
+    palette: &Palette52,
+    state: &mut ChartViewState,
+    anchor: Option<Rect>,
+) {
+    let screen = ctx.content_rect();
+    let w = 396.0_f32.min((screen.width() - 24.0).max(300.0));
+    let pos = anchor.map_or_else(
+        || Pos2::new((screen.right() - w - 18.0).max(12.0), 102.0),
+        |r| Pos2::new((r.right() - w).clamp(12.0, (screen.right() - w - 12.0).max(12.0)), r.bottom() + 6.0),
+    );
+    let area = egui::Area::new(egui::Id::NULL.with("chart_help_popover"))
+        .order(egui::Order::Foreground)
+        .fade_in(false)
+        .fixed_pos(pos)
+        .show(ctx, |ui| {
+            egui::Frame::new()
+                .fill(palette.color32(idx::POP_BG))
+                .stroke(Stroke::new(1.0, palette.color32(idx::CONTROL_BORDER)))
+                .corner_radius(CornerRadius::same(14))
+                .inner_margin(Margin::same(0))
+                .shadow(ui.style().visuals.popup_shadow)
+                .show(ui, |ui| {
+                    ui.set_width(w);
+                    egui::Frame::new()
+                        .inner_margin(Margin::symmetric(12, 9))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                let (ir, _) = ui.allocate_exact_size(vec2(15.0, 15.0), Sense::hover());
+                                paint_icon(ui, ir.center(), 15.0, IconId::Info, palette.color32(idx::TINT_TEXT));
+                                let (title, tag) = if state.active_tab == 0 {
+                                    ("时序图 · 使用说明", "UART 波形")
+                                } else {
+                                    ("字段曲线 · 使用说明", "多通道曲线")
+                                };
+                                ui.label(RichText::new(title).size(13.0).strong().color(palette.color32(idx::TEXT)));
+                                pill_badge(ui, tag, palette.color32(idx::FILL), palette.color32(idx::MUTED));
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    if borderless_icon_btn(ui, palette, IconId::Xmark, 24.0, 12.0, "关闭", false, false).clicked() {
+                                        state.show_help = false;
+                                    }
+                                });
+                            });
+                        });
+                    ui.separator();
+                    let items: [(&str, &str); 4] = if state.active_tab == 0 {
+                        [
+                            ("缩放与平移", "滚轮以鼠标为中心缩放时间轴，左键拖动平移，双击或点击「适应全部」全览波形。"),
+                            ("游标测距 (Δt / 频率)", "单击波形任意位置放置蓝色测距锚点，悬停移动即可读取 Δt、1/Δt 频率与位宽；右键清除锚点。"),
+                            ("手动重解码波特率", "可任意修改解码波特率并点击「重新解析」，验证非标波特率或帧错 (FE) 高亮定位。"),
+                            ("字节快速定位与导出", "点击底部 RX / TX 字节胶囊自动居中放大对应波形；支持一键导出 UTF-8 BOM CSV 与 2× 高清 PNG。"),
+                        ]
+                    } else {
+                        [
+                            ("依赖协议帧解析", "字段曲线仅从开启「帧解析」且校验通过的完整协议帧中提取物理量，确保曲线纯净无毛刺。"),
+                            ("一键从模板导入", "点击「从模板导入」自动把当前启用协议模板中的载荷子字段批量转换为曲线规则。"),
+                            ("12 列精细解析配置", "支持按模板、命令 HEX、偏移、字节宽度、大小端、有符号/IEEE-754 浮点、缩放系数与单位独立配置每条曲线。"),
+                            ("游标读数与 Δy 对比", "悬停自动吸附最近采样点显示实时值；单击设锚点后额外显示 Δt 与 Δy 差值，支持 CSV / PNG 导出。"),
+                        ]
+                    };
+                    egui::Frame::new()
+                        .inner_margin(Margin::same(13))
+                        .show(ui, |ui| {
+                            for (i, (head, body)) in items.iter().enumerate() {
+                                if i > 0 {
+                                    ui.add_space(8.0);
+                                }
+                                ui.horizontal_top(|ui| {
+                                    let (nr, _) = ui.allocate_exact_size(vec2(19.0, 19.0), Sense::hover());
+                                    ui.painter().circle_filled(nr.center(), 9.5, palette.color32(idx::TINT_BG));
+                                    ui.painter().text(
+                                        nr.center(),
+                                        Align2::CENTER_CENTER,
+                                        format!("{}", i + 1),
+                                        FontId::new(11.0, FontFamily::Proportional),
+                                        palette.color32(idx::TINT_TEXT),
+                                    );
+                                    ui.vertical(|ui| {
+                                        ui.label(RichText::new(*head).size(12.5).strong().color(palette.color32(idx::TEXT)));
+                                        ui.label(RichText::new(*body).size(11.5).color(palette.color32(idx::MUTED)));
+                                    });
+                                });
+                            }
+                        });
+                });
+        });
+
+    if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+        state.show_help = false;
+    } else if ctx.input(|i| i.pointer.any_pressed())
+        && let Some(pos) = ctx.input(|i| i.pointer.interact_pos())
+        && !area.response.rect.contains(pos)
+        && !anchor.is_some_and(|r| r.contains(pos))
+    {
+        state.show_help = false;
+    }
+}
+
+fn draw_follow_chip(ui: &mut Ui, palette: &Palette52, active: &mut bool) -> bool {
+    let desired = vec2(88.0, 28.0);
+    let (rect, resp) = ui.allocate_exact_size(desired, Sense::click());
+    let bg = if *active {
+        palette.color32(idx::TINT_BG)
+    } else if resp.hovered() {
+        palette.color32(idx::FILL2)
+    } else {
+        palette.color32(idx::FILL)
+    };
+    let fg = if *active {
+        palette.color32(idx::TINT_TEXT)
+    } else {
+        palette.color32(idx::TEXT)
+    };
+    let border = if *active {
+        palette.color32(idx::ACCENT)
+    } else {
+        Color32::TRANSPARENT
+    };
+    ui.painter().rect_filled(rect, CornerRadius::same(14), bg);
+    if border != Color32::TRANSPARENT {
+        ui.painter().rect_stroke(rect, CornerRadius::same(14), Stroke::new(1.0, border), egui::StrokeKind::Inside);
+    }
+    paint_icon(ui, Pos2::new(rect.left() + 17.0, rect.center().y), 13.0, IconId::Follow, fg);
+    ui.painter().text(
+        Pos2::new(rect.left() + 28.0, rect.center().y),
+        Align2::LEFT_CENTER,
+        "跟随最新",
+        FontId::new(12.0, FontFamily::Proportional),
+        fg,
+    );
+    if resp.clicked() {
+        *active = !*active;
+        return true;
+    }
+    false
+}
+
+fn draw_zoom_capsule(
+    ui: &mut Ui,
+    palette: &Palette52,
+    on_out: &mut bool,
+    on_in: &mut bool,
+    on_fit: &mut bool,
+) {
+    egui::Frame::new()
+        .fill(palette.color32(idx::SEG_BG))
+        .stroke(Stroke::new(0.6, palette.color32(idx::SEPARATOR)))
+        .corner_radius(CornerRadius::same(9))
+        .inner_margin(Margin::same(2))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 2.0;
+                if borderless_icon_btn(ui, palette, IconId::ZoomOut, 24.0, 13.5, "缩小", false, false).clicked() {
+                    *on_out = true;
+                }
+                if borderless_icon_btn(ui, palette, IconId::ZoomIn, 24.0, 13.5, "放大", false, false).clicked() {
+                    *on_in = true;
+                }
+                if icon_text_button(ui, palette, ButtonKind::Ghost, Some(IconId::Fit), "适应全部", vec2(68.0, 24.0))
+                    .on_hover_text("显示全部数据（同双击画布）")
+                    .clicked()
+                {
+                    *on_fit = true;
+                }
+            });
+        });
+}
+
+fn draw_export_capsule(ui: &mut Ui, palette: &Palette52, on_csv: &mut bool, on_png: &mut bool) {
+    egui::Frame::new()
+        .fill(palette.color32(idx::SEG_BG))
+        .stroke(Stroke::new(0.6, palette.color32(idx::SEPARATOR)))
+        .corner_radius(CornerRadius::same(9))
+        .inner_margin(Margin::same(2))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 2.0;
+                if icon_text_button(ui, palette, ButtonKind::Ghost, Some(IconId::Export), "CSV", vec2(52.0, 24.0))
+                    .on_hover_text("导出为 UTF-8 BOM CSV 文件")
+                    .clicked()
+                {
+                    *on_csv = true;
+                }
+                if icon_text_button(ui, palette, ButtonKind::Ghost, None, "PNG", vec2(40.0, 24.0))
+                    .on_hover_text("导出当前画布为高清 PNG 图片")
+                    .clicked()
+                {
+                    *on_png = true;
+                }
+            });
+        });
+}
+
+fn draw_toolbar_divider(ui: &mut Ui, palette: &Palette52) {
+    let (r, _) = ui.allocate_exact_size(vec2(8.0, 18.0), Sense::hover());
+    ui.painter().line_segment(
+        [Pos2::new(r.center().x, r.top()), Pos2::new(r.center().x, r.bottom())],
+        Stroke::new(1.0, palette.color32(idx::SEPARATOR)),
+    );
 }
 
 fn draw_wave_tab(
@@ -670,109 +886,78 @@ fn draw_wave_tab(
     main_baud: u32,
     out: &mut ChartViewOutput,
 ) {
-    // Toolbar row
+    // Toolbar row matching 03_chart_wave.png 1:1
     egui::Frame::new()
         .fill(Color32::TRANSPARENT)
-        .inner_margin(Margin::symmetric(12, 7))
+        .inner_margin(Margin::symmetric(12, 8))
         .show(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
-                // Follow toggle chip
-                let follow_btn = egui::Button::new(
-                    RichText::new(if state.wave_follow {
-                        "● 跟随最新"
-                    } else {
-                        "○ 跟随最新"
-                    })
-                    .size(12.0)
-                    .color(if state.wave_follow {
-                        palette.color32(idx::TINT_TEXT)
-                    } else {
-                        palette.color32(idx::TEXT)
-                    }),
-                )
-                .fill(if state.wave_follow {
-                    palette.color32(idx::TINT_BG)
-                } else {
-                    palette.color32(idx::FILL)
-                })
-                .stroke(if state.wave_follow {
-                    Stroke::new(1.0, palette.color32(idx::ACCENT))
-                } else {
-                    Stroke::NONE
-                })
-                .corner_radius(CornerRadius::same(13))
-                .min_size(vec2(86.0, 26.0));
-                if ui.add(follow_btn).clicked() {
-                    state.wave_follow = !state.wave_follow;
+                ui.spacing_mut().item_spacing = vec2(6.0, 4.0);
+                if draw_follow_chip(ui, palette, &mut state.wave_follow) {
                     out.settings_changed = true;
                 }
 
-                // Window duration selector
-                let cur_win_label = WAVE_WINDOW_OPTIONS
+                // Window duration selector (`styled_combo` matching v1.8.5!)
+                let mut cur_win_idx = WAVE_WINDOW_OPTIONS
                     .iter()
-                    .find(|(_, s)| (*s - state.wave_window_sec).abs() < 1e-4)
-                    .map_or("100 ms", |(l, _)| *l);
-                egui::ComboBox::from_id_salt("wave_win_combo")
-                    .selected_text(cur_win_label)
-                    .width(74.0)
-                    .show_ui(ui, |ui| {
-                        for &(label, sec) in WAVE_WINDOW_OPTIONS {
-                            if ui
-                                .selectable_label((state.wave_window_sec - sec).abs() < 1e-4, label)
-                                .clicked()
-                            {
-                                state.wave_window_sec = sec;
-                                let center = (state.wave_t_min + state.wave_t_max) * 0.5;
-                                if state.wave_follow {
-                                    let latest = state.latest_wave_time();
-                                    state.wave_t_max = latest + sec * 0.06;
-                                    state.wave_t_min = (state.wave_t_max - sec).max(0.0);
-                                } else {
-                                    state.wave_t_min = (center - sec * 0.5).max(0.0);
-                                    state.wave_t_max = state.wave_t_min + sec;
-                                }
-                                out.settings_changed = true;
-                            }
-                        }
-                    });
+                    .position(|(_, s)| (*s - state.wave_window_sec).abs() < 1e-4)
+                    .unwrap_or(2);
+                let win_labels: Vec<&str> = WAVE_WINDOW_OPTIONS.iter().map(|(l, _)| *l).collect();
+                if styled_combo(
+                    ui,
+                    palette,
+                    "wave_win_combo",
+                    win_labels[cur_win_idx],
+                    "100 ms",
+                    &win_labels,
+                    &mut cur_win_idx,
+                    82.0,
+                    28.0,
+                    false,
+                ) {
+                    let sec = WAVE_WINDOW_OPTIONS[cur_win_idx].1;
+                    state.wave_window_sec = sec;
+                    let center = (state.wave_t_min + state.wave_t_max) * 0.5;
+                    if state.wave_follow {
+                        let latest = state.latest_wave_time();
+                        state.wave_t_max = latest + sec * 0.06;
+                        state.wave_t_min = (state.wave_t_max - sec).max(0.0);
+                    } else {
+                        state.wave_t_min = (center - sec * 0.5).max(0.0);
+                        state.wave_t_max = state.wave_t_min + sec;
+                    }
+                    out.settings_changed = true;
+                }
 
-                // Zoom capsule
-                if subtle_button(ui, palette, "－", vec2(26.0, 26.0))
-                    .on_hover_text("缩小时间轴")
-                    .clicked()
-                {
+                let (mut z_out, mut z_in, mut z_fit) = (false, false, false);
+                draw_zoom_capsule(ui, palette, &mut z_out, &mut z_in, &mut z_fit);
+                if z_out {
                     let c = (state.wave_t_min + state.wave_t_max) * 0.5;
                     let ns = ((state.wave_t_max - state.wave_t_min) * 1.5).clamp(1e-5, 60.0);
                     state.wave_t_min = (c - ns * 0.5).max(0.0);
                     state.wave_t_max = state.wave_t_min + ns;
                     state.wave_follow = false;
                 }
-                if subtle_button(ui, palette, "＋", vec2(26.0, 26.0))
-                    .on_hover_text("放大时间轴")
-                    .clicked()
-                {
+                if z_in {
                     let c = (state.wave_t_min + state.wave_t_max) * 0.5;
                     let ns = ((state.wave_t_max - state.wave_t_min) * 0.65).clamp(1e-5, 60.0);
                     state.wave_t_min = (c - ns * 0.5).max(0.0);
                     state.wave_t_max = state.wave_t_min + ns;
                     state.wave_follow = false;
                 }
-                if subtle_button(ui, palette, "适应全部", vec2(66.0, 26.0)).clicked() {
+                if z_fit {
                     state.fit_wave_all();
                 }
-                if subtle_button(ui, palette, "清数据", vec2(54.0, 26.0)).clicked() {
+
+                if icon_text_button(ui, palette, ButtonKind::Subtle, Some(IconId::Eraser), "清数据", vec2(68.0, 28.0))
+                    .clicked()
+                {
                     state.clear_data();
                 }
-                if subtle_button(ui, palette, "CSV", vec2(42.0, 26.0)).clicked() {
-                    out.export_csv_requested = true;
-                }
-                if subtle_button(ui, palette, "PNG", vec2(42.0, 26.0)).clicked() {
-                    out.export_png_requested = true;
-                }
+                draw_export_capsule(ui, palette, &mut out.export_csv_requested, &mut out.export_png_requested);
 
-                ui.separator();
+                draw_toolbar_divider(ui, palette);
 
-                // Decode baud rate combo + redecode + sync
                 ui.label(
                     RichText::new("解码波特率")
                         .size(12.0)
@@ -783,13 +968,15 @@ fn draw_wave_tab(
                     palette,
                     "chart_decode_baud",
                     &mut state.wave_baud_combo,
-                    98.0,
+                    108.0,
                 ) {
                     state.wave_decode_baud = new_baud as i32;
                     state.redecode_wave();
                     out.settings_changed = true;
                 }
-                if tinted_button(ui, palette, "重新解析", vec2(66.0, 26.0)).clicked() {
+                if icon_text_button(ui, palette, ButtonKind::Tinted, Some(IconId::Refresh), "重新解析", vec2(78.0, 28.0))
+                    .clicked()
+                {
                     state.redecode_wave();
                 }
                 if state.wave_decode_baud != main_baud as i32
@@ -797,7 +984,7 @@ fn draw_wave_tab(
                         ui,
                         palette,
                         &format!("同步 {main_baud}"),
-                        vec2(84.0, 26.0),
+                        vec2(84.0, 28.0),
                     )
                     .clicked()
                 {
@@ -807,7 +994,7 @@ fn draw_wave_tab(
                     out.settings_changed = true;
                 }
 
-                ui.separator();
+                draw_toolbar_divider(ui, palette);
 
                 // Channel legends (RX / TX / FE)
                 draw_legend_chip(ui, palette.color32(idx::WAVE_RX), "RX", palette.color32(idx::MUTED));
@@ -822,6 +1009,20 @@ fn draw_wave_tab(
                         palette.color32(idx::ERR),
                     );
                 }
+
+                // Right-aligned live viewport readout matching `03_chart_wave.png`
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let span = (state.wave_t_max - state.wave_t_min).max(1e-7);
+                    ui.label(
+                        RichText::new(format!(
+                            "解码 {} bps · 视窗 {}",
+                            state.wave_decode_baud,
+                            format_time_sec(span)
+                        ))
+                        .size(11.5)
+                        .color(palette.color32(idx::MUTED)),
+                    );
+                });
             });
         });
     ui.separator();
@@ -1051,9 +1252,9 @@ fn draw_dual_uart_oscilloscope(
     let (outer_rect, response) = ui.allocate_exact_size(desired, Sense::click_and_drag());
 
     let axis_left = 48.0;
-    let axis_bottom = 24.0;
+    let axis_bottom = 34.0;
     let pad_top = 12.0;
-    let pad_right = 24.0;
+    let pad_right = 20.0;
     let plot_rect = Rect::from_min_max(
         Pos2::new(outer_rect.left() + axis_left, outer_rect.top() + pad_top),
         Pos2::new(outer_rect.right() - pad_right, outer_rect.bottom() - axis_bottom),
@@ -1184,12 +1385,19 @@ fn draw_dual_uart_oscilloscope(
         );
     }
 
-    // Plot border
+    // Plot border + bottom `Time (s)` axis title matching 03_chart_wave.png
     painter.rect_stroke(
         plot_rect,
         0.0,
-        Stroke::new(1.0, grid_col),
+        Stroke::new(1.0, palette.color32(idx::CONTROL_BORDER)),
         egui::StrokeKind::Inside,
+    );
+    painter.text(
+        Pos2::new(plot_rect.center().x, outer_rect.bottom() - 5.0),
+        Align2::CENTER_BOTTOM,
+        "Time (s)",
+        FontId::new(10.5, FontFamily::Proportional),
+        muted_col,
     );
 
     if state.rx_edges.is_empty() && state.tx_edges.is_empty() {
@@ -1528,23 +1736,39 @@ fn draw_field_tab(
     templates: &[FrameTemplate],
     out: &mut ChartViewOutput,
 ) {
-    // Amber warning banner when frame parser is disabled
+    // Amber warning banner when frame parser is disabled (exact 04_chart_field.png!)
     if !parse_enabled {
         egui::Frame::new()
             .fill(palette.color32(idx::WARN_BG))
-            .stroke(Stroke::new(0.8, palette.color32(idx::WARN)))
-            .corner_radius(CornerRadius::same(9))
-            .inner_margin(Margin::symmetric(10, 6))
-            .outer_margin(Margin::symmetric(12, 6))
+            .stroke(Stroke::new(0.85, palette.color32(idx::WARN)))
+            .corner_radius(CornerRadius::same(10))
+            .inner_margin(Margin::symmetric(10, 7))
+            .outer_margin(Margin {
+                left: 12,
+                right: 12,
+                top: 8,
+                bottom: 0,
+            })
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
+                    let (ir, _) = ui.allocate_exact_size(vec2(15.0, 15.0), Sense::hover());
+                    paint_icon(ui, ir.center(), 14.5, IconId::Warn, palette.color32(idx::WARN));
                     ui.label(
-                        RichText::new("[提示] 字段曲线依赖「帧解析」校验后的完整帧")
+                        RichText::new("字段曲线依赖「帧解析」校验后的完整帧")
                             .size(12.0)
                             .color(palette.color32(idx::TEXT)),
                     );
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if primary_button(ui, palette, "开启帧解析", vec2(78.0, 24.0)).clicked() {
+                        if icon_text_button(
+                            ui,
+                            palette,
+                            ButtonKind::Tinted,
+                            None,
+                            "开启帧解析",
+                            vec2(78.0, 24.0),
+                        )
+                        .clicked()
+                        {
                             out.enable_parse_requested = true;
                         }
                     });
@@ -1552,282 +1776,517 @@ fn draw_field_tab(
             });
     }
 
-    // Field toolbar
+    // Field toolbar matching 04_chart_field.png 1:1
     egui::Frame::new()
         .fill(Color32::TRANSPARENT)
-        .inner_margin(Margin::symmetric(12, 7))
+        .inner_margin(Margin::symmetric(12, 8))
         .show(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
-                let follow_btn = egui::Button::new(
-                    RichText::new(if state.field_follow {
-                        "● 跟随最新"
-                    } else {
-                        "○ 跟随最新"
-                    })
-                    .size(12.0)
-                    .color(if state.field_follow {
-                        palette.color32(idx::TINT_TEXT)
-                    } else {
-                        palette.color32(idx::TEXT)
-                    }),
-                )
-                .fill(if state.field_follow {
-                    palette.color32(idx::TINT_BG)
-                } else {
-                    palette.color32(idx::FILL)
-                })
-                .stroke(if state.field_follow {
-                    Stroke::new(1.0, palette.color32(idx::ACCENT))
-                } else {
-                    Stroke::NONE
-                })
-                .corner_radius(CornerRadius::same(13))
-                .min_size(vec2(86.0, 26.0));
-                if ui.add(follow_btn).clicked() {
-                    state.field_follow = !state.field_follow;
+                ui.spacing_mut().item_spacing = vec2(6.0, 4.0);
+                if draw_follow_chip(ui, palette, &mut state.field_follow) {
                     out.settings_changed = true;
                 }
 
-                let cur_win = FIELD_WINDOW_OPTIONS
+                let mut cur_win_idx = FIELD_WINDOW_OPTIONS
                     .iter()
-                    .find(|(_, s)| (*s - state.field_window_sec).abs() < 0.5)
-                    .map_or("60 s", |(l, _)| *l);
-                egui::ComboBox::from_id_salt("field_win_combo")
-                    .selected_text(cur_win)
-                    .width(74.0)
-                    .show_ui(ui, |ui| {
-                        for &(label, sec) in FIELD_WINDOW_OPTIONS {
-                            if ui
-                                .selectable_label((state.field_window_sec - sec).abs() < 0.5, label)
-                                .clicked()
-                            {
-                                state.field_window_sec = sec;
-                                state.field_t_min = (state.field_t_max - sec).max(0.0);
-                                out.settings_changed = true;
-                            }
-                        }
-                    });
+                    .position(|(_, s)| (*s - state.field_window_sec).abs() < 0.5)
+                    .unwrap_or(2);
+                let win_labels: Vec<&str> = FIELD_WINDOW_OPTIONS.iter().map(|(l, _)| *l).collect();
+                if styled_combo(
+                    ui,
+                    palette,
+                    "field_win_combo",
+                    win_labels[cur_win_idx],
+                    "60 s",
+                    &win_labels,
+                    &mut cur_win_idx,
+                    80.0,
+                    28.0,
+                    false,
+                ) {
+                    let sec = FIELD_WINDOW_OPTIONS[cur_win_idx].1;
+                    state.field_window_sec = sec;
+                    state.field_t_min = (state.field_t_max - sec).max(0.0);
+                    out.settings_changed = true;
+                }
 
-                if subtle_button(ui, palette, "－", vec2(26.0, 26.0)).clicked() {
+                let (mut z_out, mut z_in, mut z_fit) = (false, false, false);
+                draw_zoom_capsule(ui, palette, &mut z_out, &mut z_in, &mut z_fit);
+                if z_out {
                     let c = (state.field_t_min + state.field_t_max) * 0.5;
                     let ns = ((state.field_t_max - state.field_t_min) * 1.5).clamp(0.5, 3600.0);
                     state.field_t_min = (c - ns * 0.5).max(0.0);
                     state.field_t_max = state.field_t_min + ns;
                     state.field_follow = false;
                 }
-                if subtle_button(ui, palette, "＋", vec2(26.0, 26.0)).clicked() {
+                if z_in {
                     let c = (state.field_t_min + state.field_t_max) * 0.5;
                     let ns = ((state.field_t_max - state.field_t_min) * 0.65).clamp(0.5, 3600.0);
                     state.field_t_min = (c - ns * 0.5).max(0.0);
                     state.field_t_max = state.field_t_min + ns;
                     state.field_follow = false;
                 }
-                if subtle_button(ui, palette, "适应全部", vec2(66.0, 26.0)).clicked() {
+                if z_fit {
                     state.fit_field_all();
                 }
-                if subtle_button(ui, palette, "清数据", vec2(54.0, 26.0)).clicked() {
-                    for s in &mut state.field_series {
-                        s.clear();
-                    }
-                    state.field_anchor_sec = None;
-                }
-                if subtle_button(ui, palette, "CSV", vec2(42.0, 26.0)).clicked() {
-                    out.export_csv_requested = true;
-                }
-                if subtle_button(ui, palette, "PNG", vec2(42.0, 26.0)).clicked() {
-                    out.export_png_requested = true;
-                }
-                ui.separator();
-                if tinted_button(ui, palette, "从模板导入", vec2(84.0, 26.0)).clicked() {
-                    let n = state.import_plots_from_templates(templates);
-                    state.last_status_msg = Some(if n > 0 {
-                        format!("已从协议模板导入 {n} 条字段曲线")
+
+                draw_export_capsule(ui, palette, &mut out.export_csv_requested, &mut out.export_png_requested);
+
+                let span_s = (state.field_t_max - state.field_t_min).max(0.1);
+                ui.label(
+                    RichText::new(format!("视窗 {span_s:.1} s"))
+                        .size(11.5)
+                        .color(palette.color32(idx::MUTED)),
+                );
+                draw_toolbar_divider(ui, palette);
+
+                // Enabled curve legends
+                for p in state.field_plots.iter().filter(|p| p.enabled).take(5) {
+                    let c = p
+                        .color_hex
+                        .as_deref()
+                        .and_then(ARGBColor::parse_hex)
+                        .unwrap_or(ARGBColor::rgb(0, 122, 255))
+                        .to_color32();
+                    let lbl = if p.unit.is_empty() {
+                        p.name.clone()
                     } else {
-                        "无新增可导入字段".into()
-                    });
-                    if n > 0 {
-                        out.field_plots_changed = true;
-                    }
+                        format!("{} ({})", p.name, p.unit)
+                    };
+                    draw_legend_chip(ui, c, &lbl, palette.color32(idx::MUTED));
                 }
-                if subtle_button(ui, palette, "+ 添加曲线", vec2(80.0, 26.0)).clicked() {
-                    let color_hex = DEFAULT_PLOT_PALETTE
-                        [state.field_plots.len() % DEFAULT_PLOT_PALETTE.len()]
-                    .to_owned();
-                    let n = state.field_plots.len() + 1;
-                    state.field_plots.push(FieldPlotDto {
-                        enabled: true,
-                        name: format!("通道 {n}"),
-                        template: String::new(),
-                        command_hex: String::new(),
-                        offset: 0,
-                        width: 2,
-                        big_endian: true,
-                        signed: false,
-                        scale: 1.0,
-                        unit: String::new(),
-                        color_hex: Some(color_hex),
-                        is_float: false,
-                        extra: Default::default(),
-                    });
-                    state.field_series.push(Vec::new());
-                    state.field_plots_dirty = true;
-                    out.field_plots_changed = true;
-                }
+
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.label(
+                        RichText::new("仅从解析成功的帧采样 · 滚轮缩放 · 拖动平移 · 双击适应")
+                            .size(11.5)
+                            .color(palette.color32(idx::MUTED)),
+                    );
+                });
             });
         });
     ui.separator();
 
     // Multi-series plot canvas
-    let table_h = 148.0;
-    let canvas_h = (ui.available_height() - table_h).max(180.0);
+    let bottom_h = 186.0;
+    let canvas_h = (ui.available_height() - bottom_h).max(160.0);
     draw_field_plot_canvas(ui, palette, state, canvas_h);
 
-    // Bottom curve config list (142px)
+    // 曲线配置 38px sub-toolbar matching 04_chart_field.png 1:1
     ui.separator();
     egui::Frame::new()
-        .fill(palette.color32(idx::SUB_CARD))
+        .fill(Color32::TRANSPARENT)
+        .inner_margin(Margin::symmetric(12, 6))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new("曲线配置")
+                        .size(13.0)
+                        .strong()
+                        .color(palette.color32(idx::TEXT)),
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    if icon_text_button(ui, palette, ButtonKind::Ghost, None, "清配置", vec2(54.0, 26.0))
+                        .on_hover_text("清空全部曲线配置规则")
+                        .clicked()
+                    {
+                        state.field_plots.clear();
+                        state.field_series.clear();
+                        state.selected_plot_idx = None;
+                        state.field_plots_dirty = true;
+                        out.field_plots_changed = true;
+                    }
+                    if icon_text_button(ui, palette, ButtonKind::Pill, None, "清数据", vec2(58.0, 26.0))
+                        .clicked()
+                    {
+                        for s in &mut state.field_series {
+                            s.clear();
+                        }
+                        state.field_anchor_sec = None;
+                    }
+                    let has_sel = state
+                        .selected_plot_idx
+                        .is_some_and(|idx_s| idx_s < state.field_plots.len());
+                    ui.add_enabled_ui(has_sel, |ui| {
+                        if icon_text_button(ui, palette, ButtonKind::Pill, None, "删除选中", vec2(70.0, 26.0))
+                            .clicked()
+                            && let Some(ri) = state.selected_plot_idx.take()
+                            && ri < state.field_plots.len()
+                        {
+                            state.field_plots.remove(ri);
+                            if ri < state.field_series.len() {
+                                state.field_series.remove(ri);
+                            }
+                            state.field_plots_dirty = true;
+                            out.field_plots_changed = true;
+                        }
+                    });
+                    if icon_text_button(
+                        ui,
+                        palette,
+                        ButtonKind::Pill,
+                        Some(IconId::Template),
+                        "从模板导入",
+                        vec2(96.0, 26.0),
+                    )
+                    .clicked()
+                    {
+                        let n = state.import_plots_from_templates(templates);
+                        state.last_status_msg = Some(if n > 0 {
+                            format!("已从协议模板导入 {n} 条字段曲线")
+                        } else {
+                            "无新增可导入字段".into()
+                        });
+                        if n > 0 {
+                            out.field_plots_changed = true;
+                        }
+                    }
+                    if icon_text_button(
+                        ui,
+                        palette,
+                        ButtonKind::Tinted,
+                        Some(IconId::Plus),
+                        "添加",
+                        vec2(62.0, 26.0),
+                    )
+                    .clicked()
+                    {
+                        let color_hex = DEFAULT_PLOT_PALETTE
+                            [state.field_plots.len() % DEFAULT_PLOT_PALETTE.len()]
+                        .to_owned();
+                        let n = state.field_plots.len() + 1;
+                        state.field_plots.push(FieldPlotDto {
+                            enabled: true,
+                            name: format!("curve{n}"),
+                            template: String::new(),
+                            command_hex: String::new(),
+                            offset: 0,
+                            width: 2,
+                            big_endian: true,
+                            signed: false,
+                            scale: 1.0,
+                            unit: String::new(),
+                            color_hex: Some(color_hex),
+                            is_float: false,
+                            extra: Default::default(),
+                        });
+                        state.field_series.push(Vec::new());
+                        state.selected_plot_idx = Some(state.field_plots.len() - 1);
+                        state.field_plots_dirty = true;
+                        out.field_plots_changed = true;
+                    }
+                });
+            });
+        });
+    ui.separator();
+
+    // Complete 12-column Field Plot table matching 04_chart_field.png 1:1
+    egui::Frame::new()
+        .fill(palette.color32(idx::PANEL))
         .corner_radius(CornerRadius {
             nw: 0,
             ne: 0,
             sw: 13,
             se: 13,
         })
-        .inner_margin(Margin::symmetric(12, 6))
+        .inner_margin(Margin::symmetric(10, 4))
         .show(ui, |ui| {
+            let total_w = ui.available_width().max(760.0);
+            let fixed_w = 46.0 + 34.0 + 74.0 + 54.0 + 62.0 + 42.0 + 42.0 + 42.0 + 66.0 + 58.0 + 66.0;
+            let flex_w = (total_w - fixed_w).max(200.0);
+            let name_w = (flex_w * 0.45).max(92.0);
+            let tpl_w = (flex_w * 0.55).max(108.0);
+
+            // Header row
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                let hdr = |ui: &mut Ui, w: f32, lbl: &str, center: bool| {
+                    let (r, _) = ui.allocate_exact_size(vec2(w, 22.0), Sense::hover());
+                    ui.painter().text(
+                        if center { r.center() } else { Pos2::new(r.left() + 4.0, r.center().y) },
+                        if center { Align2::CENTER_CENTER } else { Align2::LEFT_CENTER },
+                        lbl,
+                        FontId::new(11.5, FontFamily::Proportional),
+                        palette.color32(idx::MUTED),
+                    );
+                };
+                hdr(ui, 46.0, "启用", true);
+                hdr(ui, 34.0, "色", true);
+                hdr(ui, name_w, "名称", false);
+                hdr(ui, tpl_w, "模板", false);
+                hdr(ui, 74.0, "命令 HEX", true);
+                hdr(ui, 54.0, "偏移", true);
+                hdr(ui, 62.0, "宽度", true);
+                hdr(ui, 42.0, "大端", true);
+                hdr(ui, 42.0, "符号", true);
+                hdr(ui, 42.0, "浮点", true);
+                hdr(ui, 66.0, "缩放", true);
+                hdr(ui, 58.0, "单位", true);
+            });
+            ui.separator();
+
             ScrollArea::vertical()
                 .id_salt("field_plot_list_scroll")
-                .max_height(132.0)
+                .max_height(112.0)
                 .show(ui, |ui| {
                     if state.field_plots.is_empty() {
-                        ui.label(
-                            RichText::new("暂无字段曲线。点击「从模板导入」或「+ 添加曲线」配置待绘图的协议字段。")
-                                .size(12.0)
-                                .color(palette.color32(idx::MUTED)),
-                        );
+                        ui.add_space(16.0);
+                        ui.centered_and_justified(|ui| {
+                            ui.label(
+                                RichText::new("暂无字段曲线 · 点击上方「+ 添加」或「从模板导入」")
+                                    .size(12.0)
+                                    .color(palette.color32(idx::MUTED)),
+                            );
+                        });
                         return;
                     }
-                    let mut remove_idx: Option<usize> = None;
-                    for i in 0..state.field_plots.len() {
-                        let p = &mut state.field_plots[i];
-                        let latest_val = state
-                            .field_series
-                            .get(i)
-                            .and_then(|s| s.last())
-                            .map(|(_, v)| *v);
-                        ui.horizontal(|ui| {
-                            if ui.checkbox(&mut p.enabled, "").changed() {
-                                state.field_plots_dirty = true;
-                                out.field_plots_changed = true;
-                            }
-                            let cur_col = p
-                                .color_hex
-                                .as_deref()
-                                .and_then(ARGBColor::parse_hex)
-                                .unwrap_or(ARGBColor::rgb(0, 122, 255));
-                            let (sw_r, sw_resp) =
-                                ui.allocate_exact_size(vec2(18.0, 18.0), Sense::click());
-                            ui.painter().circle_filled(sw_r.center(), 7.0, cur_col.to_color32());
-                            ui.painter().circle_stroke(
-                                sw_r.center(),
-                                7.0,
-                                Stroke::new(1.0, palette.color32(idx::CONTROL_BORDER)),
-                            );
-                            if sw_resp.on_hover_text("点击切换曲线颜色").clicked() {
-                                let cur_hex = p.color_hex.as_deref().unwrap_or("");
-                                let next_idx = DEFAULT_PLOT_PALETTE
-                                    .iter()
-                                    .position(|h| h.eq_ignore_ascii_case(cur_hex))
-                                    .map_or(0, |k| (k + 1) % DEFAULT_PLOT_PALETTE.len());
-                                p.color_hex = Some(DEFAULT_PLOT_PALETTE[next_idx].to_owned());
-                                state.field_plots_dirty = true;
-                                out.field_plots_changed = true;
-                            }
-
-                            if ui
-                                .add(
-                                    egui::TextEdit::singleline(&mut p.name)
-                                        .desired_width(88.0)
-                                        .hint_text("名称"),
-                                )
-                                .changed()
-                            {
-                                state.field_plots_dirty = true;
-                                out.field_plots_changed = true;
-                            }
-                            if ui
-                                .add(
-                                    egui::TextEdit::singleline(&mut p.template)
-                                        .desired_width(110.0)
-                                        .hint_text("任意模板"),
-                                )
-                                .changed()
-                            {
-                                state.field_plots_dirty = true;
-                                out.field_plots_changed = true;
-                            }
-                            if ui
-                                .add(
-                                    egui::TextEdit::singleline(&mut p.command_hex)
-                                        .desired_width(48.0)
-                                        .hint_text("CMD"),
-                                )
-                                .changed()
-                            {
-                                state.field_plots_dirty = true;
-                                out.field_plots_changed = true;
-                            }
-                            ui.label(RichText::new("偏").size(11.0).color(palette.color32(idx::MUTED)));
-                            if ui
-                                .add(egui::DragValue::new(&mut p.offset).range(0..=512))
-                                .changed()
-                            {
-                                state.field_plots_dirty = true;
-                                out.field_plots_changed = true;
-                            }
-                            if ui
-                                .add(
-                                    egui::TextEdit::singleline(&mut p.unit)
-                                        .desired_width(44.0)
-                                        .hint_text("单位"),
-                                )
-                                .changed()
-                            {
-                                state.field_plots_dirty = true;
-                                out.field_plots_changed = true;
-                            }
-                            let val_txt = latest_val.map_or_else(
-                                || "—".to_owned(),
-                                |v| format!("{v:.3} {}", p.unit),
-                            );
-                            ui.label(
-                                RichText::new(val_txt)
-                                    .monospace()
-                                    .size(11.5)
-                                    .color(cur_col.to_color32()),
-                            );
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                if icon_button(
-                                    ui,
-                                    palette,
-                                    VectorIcon::Trash,
-                                    "删除曲线",
-                                    false,
-                                    true,
-                                )
-                                .clicked()
-                                {
-                                    remove_idx = Some(i);
-                                }
-                            });
-                        });
+                    let tpl_names: Vec<String> = templates.iter().map(|t| t.name.clone()).collect();
+                    let mut tpl_opts: Vec<&str> = Vec::with_capacity(tpl_names.len() + 1);
+                    tpl_opts.push("任意模板");
+                    for n in &tpl_names {
+                        tpl_opts.push(n.as_str());
                     }
-                    if let Some(ri) = remove_idx {
-                        state.field_plots.remove(ri);
-                        if ri < state.field_series.len() {
-                            state.field_series.remove(ri);
+
+                    for i in 0..state.field_plots.len() {
+                        let is_sel = state.selected_plot_idx == Some(i);
+                        let p = &mut state.field_plots[i];
+                        let row_bg = if is_sel {
+                            palette.color32(idx::HOVER)
+                        } else {
+                            Color32::TRANSPARENT
+                        };
+                        let row_frame = egui::Frame::new()
+                            .fill(row_bg)
+                            .corner_radius(CornerRadius::same(7))
+                            .inner_margin(Margin::symmetric(0, 3))
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 6.0;
+
+                                    // 1. 启用 (ios_switch_xs)
+                                    ui.allocate_ui_with_layout(
+                                        vec2(46.0, 26.0),
+                                        Layout::centered_and_justified(egui::Direction::LeftToRight),
+                                        |ui| {
+                                            if ios_switch_xs(ui, palette, &mut p.enabled).changed() {
+                                                state.field_plots_dirty = true;
+                                                out.field_plots_changed = true;
+                                            }
+                                        },
+                                    );
+
+                                    // 2. 色 (clickable swatch opening QuickColorPopover)
+                                    let cur_col = p
+                                        .color_hex
+                                        .as_deref()
+                                        .and_then(ARGBColor::parse_hex)
+                                        .unwrap_or(ARGBColor::rgb(0, 122, 255));
+                                    let (sw_r, sw_resp) = ui.allocate_exact_size(vec2(34.0, 26.0), Sense::click());
+                                    ui.painter().circle_filled(sw_r.center(), 6.5, cur_col.to_color32());
+                                    ui.painter().circle_stroke(
+                                        sw_r.center(),
+                                        6.5,
+                                        Stroke::new(0.9, palette.color32(idx::CONTROL_BORDER)),
+                                    );
+                                    if sw_resp.on_hover_text("点击自定义曲线颜色").clicked() {
+                                        state.color_pop_plot_idx = Some(i);
+                                        state.curve_color_pop.open_at(
+                                            format!("曲线颜色 · {}", p.name),
+                                            Pos2::new(sw_r.right() + 8.0, sw_r.top() - 120.0),
+                                            cur_col,
+                                        );
+                                    }
+
+                                    // 3. 名称
+                                    if ui
+                                        .add(
+                                            egui::TextEdit::singleline(&mut p.name)
+                                                .desired_width(name_w)
+                                                .align(Align2::CENTER_CENTER)
+                                                .hint_text("curve"),
+                                        )
+                                        .changed()
+                                    {
+                                        state.field_plots_dirty = true;
+                                        out.field_plots_changed = true;
+                                    }
+
+                                    // 4. 模板 (dropdown with 任意模板 + all templates)
+                                    let mut sel_tpl = if p.template.trim().is_empty() {
+                                        0
+                                    } else {
+                                        tpl_names
+                                            .iter()
+                                            .position(|n| n == &p.template)
+                                            .map_or(0, |k| k + 1)
+                                    };
+                                    let disp_tpl = if p.template.trim().is_empty() {
+                                        ""
+                                    } else {
+                                        p.template.as_str()
+                                    };
+                                    if styled_combo(
+                                        ui,
+                                        palette,
+                                        ("field_tpl_combo", i),
+                                        disp_tpl,
+                                        "任意模板",
+                                        &tpl_opts,
+                                        &mut sel_tpl,
+                                        tpl_w,
+                                        26.0,
+                                        true,
+                                    ) {
+                                        p.template = if sel_tpl == 0 {
+                                            String::new()
+                                        } else {
+                                            tpl_names[sel_tpl - 1].clone()
+                                        };
+                                        state.field_plots_dirty = true;
+                                        out.field_plots_changed = true;
+                                    }
+
+                                    // 5. 命令 HEX
+                                    if ui
+                                        .add(
+                                            egui::TextEdit::singleline(&mut p.command_hex)
+                                                .desired_width(74.0)
+                                                .align(Align2::CENTER_CENTER)
+                                                .font(FontId::new(12.0, FontFamily::Monospace))
+                                                .hint_text("全部"),
+                                        )
+                                        .changed()
+                                    {
+                                        state.field_plots_dirty = true;
+                                        out.field_plots_changed = true;
+                                    }
+
+                                    // 6. 偏移
+                                    let mut off_str = p.offset.to_string();
+                                    if ui
+                                        .add(
+                                            egui::TextEdit::singleline(&mut off_str)
+                                                .desired_width(54.0)
+                                                .align(Align2::CENTER_CENTER)
+                                                .font(FontId::new(12.0, FontFamily::Monospace)),
+                                        )
+                                        .changed()
+                                        && let Ok(v) = off_str.trim().parse::<i32>()
+                                    {
+                                        p.offset = v.clamp(0, 512);
+                                        state.field_plots_dirty = true;
+                                        out.field_plots_changed = true;
+                                    }
+
+                                    // 7. 宽度 (1 / 2 / 4 combo)
+                                    let width_opts = ["1", "2", "4"];
+                                    let mut w_idx = match p.width {
+                                        1 => 0,
+                                        4 => 2,
+                                        _ => 1,
+                                    };
+                                    if styled_combo(
+                                        ui,
+                                        palette,
+                                        ("field_width_combo", i),
+                                        width_opts[w_idx],
+                                        "2",
+                                        &width_opts,
+                                        &mut w_idx,
+                                        62.0,
+                                        26.0,
+                                        false,
+                                    ) {
+                                        p.width = match w_idx {
+                                            0 => 1,
+                                            2 => 4,
+                                            _ => 2,
+                                        };
+                                        if p.width != 4 {
+                                            p.is_float = false;
+                                        }
+                                        state.field_plots_dirty = true;
+                                        out.field_plots_changed = true;
+                                    }
+
+                                    // 8. 大端
+                                    ui.allocate_ui_with_layout(
+                                        vec2(42.0, 26.0),
+                                        Layout::centered_and_justified(egui::Direction::LeftToRight),
+                                        |ui| {
+                                            if rounded_checkbox(ui, palette, &mut p.big_endian).changed() {
+                                                state.field_plots_dirty = true;
+                                                out.field_plots_changed = true;
+                                            }
+                                        },
+                                    );
+
+                                    // 9. 符号 (disabled when is_float)
+                                    ui.allocate_ui_with_layout(
+                                        vec2(42.0, 26.0),
+                                        Layout::centered_and_justified(egui::Direction::LeftToRight),
+                                        |ui| {
+                                            ui.add_enabled_ui(!p.is_float, |ui| {
+                                                if rounded_checkbox(ui, palette, &mut p.signed).changed() {
+                                                    state.field_plots_dirty = true;
+                                                    out.field_plots_changed = true;
+                                                }
+                                            });
+                                        },
+                                    );
+
+                                    // 10. 浮点 (auto-sets width = 4)
+                                    ui.allocate_ui_with_layout(
+                                        vec2(42.0, 26.0),
+                                        Layout::centered_and_justified(egui::Direction::LeftToRight),
+                                        |ui| {
+                                            if rounded_checkbox(ui, palette, &mut p.is_float).changed() {
+                                                if p.is_float {
+                                                    p.width = 4;
+                                                }
+                                                state.field_plots_dirty = true;
+                                                out.field_plots_changed = true;
+                                            }
+                                        },
+                                    );
+
+                                    // 11. 缩放
+                                    let mut scale_str = format!("{}", p.scale);
+                                    if ui
+                                        .add(
+                                            egui::TextEdit::singleline(&mut scale_str)
+                                                .desired_width(66.0)
+                                                .align(Align2::CENTER_CENTER)
+                                                .font(FontId::new(12.0, FontFamily::Monospace)),
+                                        )
+                                        .changed()
+                                        && let Ok(v) = scale_str.trim().parse::<f64>()
+                                        && v.is_finite()
+                                    {
+                                        p.scale = v;
+                                        state.field_plots_dirty = true;
+                                        out.field_plots_changed = true;
+                                    }
+
+                                    // 12. 单位
+                                    if ui
+                                        .add(
+                                            egui::TextEdit::singleline(&mut p.unit)
+                                                .desired_width(58.0)
+                                                .align(Align2::CENTER_CENTER),
+                                        )
+                                        .changed()
+                                    {
+                                        state.field_plots_dirty = true;
+                                        out.field_plots_changed = true;
+                                    }
+                                });
+                            })
+                            .response;
+                        if row_frame.interact(Sense::click()).clicked() {
+                            state.selected_plot_idx = Some(i);
                         }
-                        state.field_plots_dirty = true;
-                        out.field_plots_changed = true;
                     }
                 });
         });
@@ -1843,7 +2302,7 @@ fn draw_field_plot_canvas(
     let (outer_rect, response) = ui.allocate_exact_size(desired, Sense::click_and_drag());
     let plot_rect = Rect::from_min_max(
         Pos2::new(outer_rect.left() + 56.0, outer_rect.top() + 12.0),
-        Pos2::new(outer_rect.right() - 16.0, outer_rect.bottom() - 24.0),
+        Pos2::new(outer_rect.right() - 16.0, outer_rect.bottom() - 34.0),
     );
 
     // Drag pan / wheel zoom / anchor click
@@ -1959,7 +2418,19 @@ fn draw_field_plot_canvas(
             muted_col,
         );
     }
-    painter.rect_stroke(plot_rect, 0.0, Stroke::new(1.0, grid_col), egui::StrokeKind::Inside);
+    painter.rect_stroke(
+        plot_rect,
+        0.0,
+        Stroke::new(1.0, palette.color32(idx::CONTROL_BORDER)),
+        egui::StrokeKind::Inside,
+    );
+    painter.text(
+        Pos2::new(plot_rect.center().x, outer_rect.bottom() - 5.0),
+        Align2::CENTER_BOTTOM,
+        "Time (s)",
+        FontId::new(10.5, FontFamily::Proportional),
+        muted_col,
+    );
 
     let plot_painter = ui.painter_at(plot_rect);
     let mut any_points = false;

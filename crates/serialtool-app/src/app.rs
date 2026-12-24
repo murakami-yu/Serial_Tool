@@ -839,6 +839,7 @@ impl SerialToolApp {
                 self.main_transport = transport;
                 self.ui_notice_rx = Some(notice_rx);
                 self.debug.is_connected = true;
+                self.debug.connected_since = Some(Instant::now());
                 let badge = self.debug.main_link_badge();
                 self.debug.hot_hint = Some((format!("已连接：{badge}"), false));
                 self.terminal.set_main_monitor_connected(true, &badge);
@@ -872,6 +873,8 @@ impl SerialToolApp {
         self.ui_notice_rx = None;
         if self.debug.is_connected {
             self.debug.is_connected = false;
+            self.debug.connected_since = None;
+            self.debug.rx_rate_bps = 0.0;
             self.terminal.set_main_monitor_connected(false, "");
             self.debug.rx_model.push_record(
                 RxLineKind::System,
@@ -1853,13 +1856,12 @@ impl eframe::App for SerialToolApp {
 
                 match self.active_view {
                     AppView::Debug => {
-                        let enabled_tpls = self.templates.iter().filter(|t| t.enabled).count();
                         let dbg_out = draw_debug_view(
                             ui,
-                            &self.palette,
+                            &mut self.palette,
                             &self.perf,
                             &mut self.debug,
-                            enabled_tpls,
+                            &self.templates,
                         );
                         self.handle_debug_output(&ctx, dbg_out);
                     }
@@ -2073,6 +2075,23 @@ impl SerialToolApp {
         if out.parse_toggled && self.debug.parse_enabled {
             self.frame_parser = MultiFrameParser::new(self.templates.clone())
                 .unwrap_or_else(|_| MultiFrameParser::new(Vec::new()).expect("empty parser"));
+        }
+        if let Some(ti) = out.template_enabled_toggled
+            && let Some(t) = self.templates.get_mut(ti)
+        {
+            t.enabled = !t.enabled;
+            self.frame_parser = MultiFrameParser::new(self.templates.clone())
+                .unwrap_or_else(|_| MultiFrameParser::new(Vec::new()).expect("empty parser"));
+            self.dirty_templates_since.get_or_insert_with(Instant::now);
+        }
+        if out.close_right_drawer {
+            self.debug.show_right_drawer = false;
+            self.mark_ui_dirty();
+        }
+        if out.palette_changed {
+            self.palette.apply_to_ctx_with_perf(ctx, Some(&self.perf));
+            self.sync_dwm_colors();
+            self.mark_ui_dirty();
         }
         if out.jump_to_templates {
             self.active_view = AppView::Template;

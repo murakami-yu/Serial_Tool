@@ -199,15 +199,18 @@ fn build_font_definitions_inner(
     }
 
     let mut ui_cjk_key: Option<String> = None;
+    let has_custom_ui = report.custom_ui_family.is_some();
     for &cand in UI_CJK_CANDIDATES {
         if let Some((id, matched)) = find_face(db, cand)
             && let Some(key) = load_and_insert(id, "st_sys_cjk", &matched)
         {
-            fonts
-                .families
-                .entry(FontFamily::Proportional)
-                .or_default()
-                .push(key.clone());
+            // Place Microsoft YaHei UI ahead of egui's Ubuntu-Light so Latin + CJK match WPF v1.8.5!
+            let prop = fonts.families.entry(FontFamily::Proportional).or_default();
+            if has_custom_ui && !prop.is_empty() {
+                prop.insert(1, key.clone());
+            } else {
+                prop.insert(0, key.clone());
+            }
             fonts
                 .families
                 .entry(FontFamily::Monospace)

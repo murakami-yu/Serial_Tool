@@ -1,20 +1,19 @@
-//! Custom frameless v1.8.5 `AppTitleBar` with:
-//! - Left: S1 dual-flow vector icon + `Serial Tool` + `v1.9.0` subtitle (auto-hides subtitle on narrow widths)
-//! - Center: 5-view segmented pill switcher (`调试 / 终端 / 图表 / 模板 / 工具`, `Alt+1..5`)
-//! - Right: Cross-view connection/REC badge, `发送工具` drawer toggle (in Debug view),
-//!   Feedback / Update / Palette buttons + Min / Max / Close buttons
-//! - Non-overlapping empty-area window drag (`ViewportCommand::StartDrag`) & exact maximize button
-//!   physical rect reporting for Windows 11 Snap Layouts (`HTMAXBUTTON`).
+//! Custom frameless 44px `AppTitleBar` faithfully matching `src/SerialTool.App/Controls/AppTitleBar.xaml`:
+//! - Left: Exact `IcoAppS1` + `IcoAppS1Arrows` 23×23 logo + `Serial Tool` (13.5 SemiBold) + `通用串口调试工具 · v1.9.0` (11.5 Muted)
+//! - Center: 5-view `WinSwitcher` segmented control WITH exact `Icons.xaml` icons (`IcoDebug`, `IcoTerminal`,
+//!   `IcoWaveform`, `IcoTemplate`, `IcoTools`) + 2-char labels (active icon tinted `Accent` blue!)
+//! - Right: Cross-view connection/REC pill OR `发送工具` tinted toggle (`IcoSidebarRight` + bg activity dot),
+//!   Feedback (`IcoFeedback`), Update (`IcoUpdate`), Palette (`IcoPalette`) 30×30 icon buttons, thin vertical
+//!   divider, and crisp 28×28 Min / Max / Close vector buttons + Win11 Snap Layouts `HTMAXBUTTON` rect reporting.
 
 use egui::{
     Align, Color32, CornerRadius, FontFamily, FontId, Layout, Margin, Panel, Pos2, Rect, RichText,
     Sense, Stroke, Ui, ViewportCommand, vec2,
 };
 
+use crate::icons::{IconId, paint_app_logo, paint_icon};
 use crate::palette::{Palette52, idx};
-use crate::widgets::{
-    VectorIcon, draw_app_s1_icon, icon_button, paint_vector_icon, segmented_control, status_dot,
-};
+use crate::widgets::{borderless_icon_btn, segmented_control_icons, status_dot};
 
 /// Five primary views of Serial Tool v1.9.0 (`Alt+1..5`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -36,6 +35,14 @@ impl AppView {
     ];
 
     pub const LABELS: [&'static str; 5] = ["调试", "终端", "图表", "模板", "工具"];
+
+    pub const NAV_ITEMS: [(Option<IconId>, &'static str); 5] = [
+        (Some(IconId::Debug), "调试"),
+        (Some(IconId::Terminal), "终端"),
+        (Some(IconId::Waveform), "图表"),
+        (Some(IconId::Template), "模板"),
+        (Some(IconId::Tools), "工具"),
+    ];
 
     #[must_use]
     pub const fn from_index(idx: usize) -> Self {
@@ -100,14 +107,14 @@ pub struct TitleBarOutput {
     pub max_button_client_rect_px: Option<[i32; 4]>,
 }
 
-/// Render the v1.8.5-faithful custom frameless title bar (`height = 42pt`).
+/// Render the v1.8.5-faithful custom frameless title bar (`height = 44pt`).
 pub fn draw_title_bar(
     ui: &mut Ui,
     palette: &Palette52,
     props: &TitleBarProps<'_>,
 ) -> TitleBarOutput {
     let mut out = TitleBarOutput::default();
-    let bar_h = 42.0;
+    let bar_h = 44.0;
     let ctx = ui.ctx().clone();
 
     Panel::top("serialtool_title_bar")
@@ -130,27 +137,31 @@ pub fn draw_title_bar(
             );
 
             // Track interactive bounding rects so drag NEVER fires over any button/tab!
-            let mut interactive_rects: Vec<Rect> = Vec::with_capacity(8);
+            let mut interactive_rects: Vec<Rect> = Vec::with_capacity(10);
 
             let avail_w = full_rect.width();
-            let show_subtitle = avail_w >= 1060.0;
-            let show_tools_text = avail_w >= 980.0;
+            let show_subtitle = avail_w >= 1040.0;
+            let show_tools_text = avail_w >= 960.0;
 
-            // 1) Left brand stack
+            // 1) Left brand stack (`IcoAppS1` + `IcoAppS1Arrows` 23×23 + title + subtitle)
             let left_rect = Rect::from_min_max(
                 full_rect.min,
-                Pos2::new((full_rect.left() + 300.0).min(full_rect.center().x - 165.0), full_rect.bottom()),
+                Pos2::new(
+                    (full_rect.left() + 340.0).min(full_rect.center().x - 210.0),
+                    full_rect.bottom(),
+                ),
             );
             ui.scope_builder(egui::UiBuilder::new().max_rect(left_rect), |ui| {
                 ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                    let (icon_rect, _) = ui.allocate_exact_size(vec2(22.0, 22.0), Sense::hover());
-                    draw_app_s1_icon(
-                        ui.painter(),
-                        icon_rect,
+                    let (icon_rect, _) = ui.allocate_exact_size(vec2(23.0, 23.0), Sense::hover());
+                    paint_app_logo(
+                        ui,
+                        icon_rect.center(),
+                        23.0,
                         palette.color32(idx::TEXT),
                         palette.color32(idx::ACCENT),
                     );
-                    ui.add_space(4.0);
+                    ui.add_space(6.0);
                     ui.label(
                         RichText::new("Serial Tool")
                             .font(FontId::new(13.5, FontFamily::Proportional))
@@ -158,7 +169,7 @@ pub fn draw_title_bar(
                             .color(palette.color32(idx::TEXT)),
                     );
                     if show_subtitle {
-                        ui.add_space(4.0);
+                        ui.add_space(6.0);
                         ui.label(
                             RichText::new(format!("通用串口调试工具 · v{}", props.version_str))
                                 .size(11.5)
@@ -170,7 +181,7 @@ pub fn draw_title_bar(
 
             // 2) Right commands stack (measured right-to-left)
             let right_area_rect = Rect::from_min_max(
-                Pos2::new(full_rect.center().x + 150.0, full_rect.top()),
+                Pos2::new(full_rect.center().x + 200.0, full_rect.top()),
                 full_rect.max,
             );
             ui.scope_builder(egui::UiBuilder::new().max_rect(right_area_rect), |ui| {
@@ -178,20 +189,36 @@ pub fn draw_title_bar(
                     ui.spacing_mut().item_spacing.x = 3.0;
 
                     // Window control buttons (Rightmost: Close, Max/Restore, Min)
-                    let close_resp =
-                        icon_button(ui, palette, VectorIcon::Close, "关闭", false, true);
+                    let close_resp = borderless_icon_btn(
+                        ui,
+                        palette,
+                        IconId::Xmark,
+                        28.0,
+                        12.5,
+                        "关闭",
+                        false,
+                        true,
+                    );
                     interactive_rects.push(close_resp.rect);
                     if close_resp.clicked() {
                         out.close = true;
                     }
 
                     let max_icon = if props.is_maximized {
-                        VectorIcon::Restore
+                        IconId::WinRestore
                     } else {
-                        VectorIcon::Maximize
+                        IconId::WinMax
                     };
-                    let max_resp =
-                        icon_button(ui, palette, max_icon, "最大化 / 还原", false, false);
+                    let max_resp = borderless_icon_btn(
+                        ui,
+                        palette,
+                        max_icon,
+                        28.0,
+                        12.5,
+                        "最大化 / 还原",
+                        false,
+                        false,
+                    );
                     interactive_rects.push(max_resp.rect);
                     let ppp = ctx.pixels_per_point();
                     out.max_button_client_rect_px = Some([
@@ -204,15 +231,23 @@ pub fn draw_title_bar(
                         out.toggle_maximize = true;
                     }
 
-                    let min_resp =
-                        icon_button(ui, palette, VectorIcon::Minimize, "最小化", false, false);
+                    let min_resp = borderless_icon_btn(
+                        ui,
+                        palette,
+                        IconId::WinMin,
+                        28.0,
+                        12.5,
+                        "最小化",
+                        false,
+                        false,
+                    );
                     interactive_rects.push(min_resp.rect);
                     if min_resp.clicked() {
                         out.minimize = true;
                     }
 
-                    // Thin vertical divider
-                    let (div_rect, _) = ui.allocate_exact_size(vec2(9.0, 18.0), Sense::hover());
+                    // Thin vertical divider matching AppTitleBar.xaml
+                    let (div_rect, _) = ui.allocate_exact_size(vec2(10.0, 18.0), Sense::hover());
                     ui.painter().line_segment(
                         [
                             Pos2::new(div_rect.center().x, div_rect.top() + 1.0),
@@ -221,11 +256,13 @@ pub fn draw_title_bar(
                         Stroke::new(1.0, palette.color32(idx::SEPARATOR)),
                     );
 
-                    // Palette button
-                    let pal_resp = icon_button(
+                    // Palette button (30×30)
+                    let pal_resp = borderless_icon_btn(
                         ui,
                         palette,
-                        VectorIcon::Palette,
+                        IconId::Palette,
+                        30.0,
+                        15.5,
                         "外观与实时配色",
                         props.active_flyout == ActiveFlyout::Palette,
                         false,
@@ -235,11 +272,13 @@ pub fn draw_title_bar(
                         out.toggle_flyout = Some(ActiveFlyout::Palette);
                     }
 
-                    // Update button (+ blue dot if update available)
-                    let upd_resp = icon_button(
+                    // Update button (30×30 + blue dot if update available)
+                    let upd_resp = borderless_icon_btn(
                         ui,
                         palette,
-                        VectorIcon::Update,
+                        IconId::Update,
+                        30.0,
+                        15.5,
                         "版本与在线更新",
                         props.active_flyout == ActiveFlyout::Update,
                         false,
@@ -256,11 +295,13 @@ pub fn draw_title_bar(
                         out.toggle_flyout = Some(ActiveFlyout::Update);
                     }
 
-                    // Feedback / Support button (+ warn dot if unread crash)
-                    let fb_resp = icon_button(
+                    // Feedback / Support button (30×30 + warn dot if unread crash)
+                    let fb_resp = borderless_icon_btn(
                         ui,
                         palette,
-                        VectorIcon::Feedback,
+                        IconId::Feedback,
+                        30.0,
+                        15.0,
                         "反馈与诊断日志",
                         props.active_flyout == ActiveFlyout::Support,
                         false,
@@ -279,49 +320,48 @@ pub fn draw_title_bar(
 
                     // Debug view: right drawer toggle ("发送工具")
                     if props.active_view == AppView::Debug {
-                        ui.add_space(3.0);
+                        ui.add_space(4.0);
                         let active = props.show_right_drawer;
-                        let bg = if active {
-                            palette.color32(idx::TINT_BG)
-                        } else {
-                            Color32::TRANSPARENT
-                        };
                         let fg = if active {
                             palette.color32(idx::TINT_TEXT)
                         } else {
                             palette.color32(idx::MUTED)
                         };
-                        let desired_w = if show_tools_text { 86.0 } else { 30.0 };
+                        let desired_w = if show_tools_text { 88.0 } else { 32.0 };
                         let (r, resp) =
-                            ui.allocate_exact_size(vec2(desired_w, 28.0), Sense::click());
+                            ui.allocate_exact_size(vec2(desired_w, 30.0), Sense::click());
                         let fill = if active {
-                            bg
+                            palette.color32(idx::TINT_BG)
                         } else if resp.hovered() {
                             palette.color32(idx::FILL)
                         } else {
                             Color32::TRANSPARENT
                         };
                         if fill != Color32::TRANSPARENT {
-                            ui.painter().rect_filled(r, CornerRadius::same(8), fill);
+                            ui.painter().rect_filled(r, CornerRadius::same(9), fill);
                         }
-                        let icon_r = Rect::from_min_size(
-                            Pos2::new(r.left() + 6.0, r.center().y - 9.0),
-                            vec2(18.0, 18.0),
-                        );
-                        paint_vector_icon(ui.painter(), icon_r, VectorIcon::SidebarRight, fg);
                         if show_tools_text {
+                            paint_icon(
+                                ui,
+                                Pos2::new(r.left() + 17.0, r.center().y),
+                                15.0,
+                                IconId::SidebarRight,
+                                fg,
+                            );
                             ui.painter().text(
-                                Pos2::new(icon_r.right() + 4.0, r.center().y),
+                                Pos2::new(r.left() + 29.0, r.center().y),
                                 egui::Align2::LEFT_CENTER,
                                 "发送工具",
                                 FontId::new(12.0, FontFamily::Proportional),
                                 fg,
                             );
+                        } else {
+                            paint_icon(ui, r.center(), 15.0, IconId::SidebarRight, fg);
                         }
                         if !active && props.has_bg_activity {
                             ui.painter().circle_filled(
-                                Pos2::new(r.right() - 3.0, r.top() + 3.0),
-                                4.0,
+                                Pos2::new(r.right() - 4.0, r.top() + 4.0),
+                                3.8,
                                 palette.color32(idx::ACCENT),
                             );
                         }
@@ -333,7 +373,7 @@ pub fn draw_title_bar(
                             out.toggle_right_drawer = true;
                         }
                     } else if props.is_connected || props.is_logging {
-                        // Cross-view active connection / REC pill (clicking jumps back to Debug view)
+                        // Cross-view active connection / REC pill
                         ui.add_space(4.0);
                         let resp = draw_cross_view_pill(ui, palette, props);
                         interactive_rects.push(resp.rect);
@@ -344,22 +384,24 @@ pub fn draw_title_bar(
                 });
             });
 
-            // 3) Center 5-view segmented pill switcher
-            let seg_w = 344.0_f32;
+            // 3) Center 5-view segmented pill switcher WITH exact icons (`WinSwitcher` in AppTitleBar.xaml!)
+            let seg_w = 396.0_f32;
             let center_x = full_rect.center().x;
-            let seg_rect = Rect::from_center_size(Pos2::new(center_x, full_rect.center().y), vec2(seg_w, 30.0));
+            let seg_rect =
+                Rect::from_center_size(Pos2::new(center_x, full_rect.center().y), vec2(seg_w, 32.0));
             interactive_rects.push(seg_rect);
             ui.scope_builder(egui::UiBuilder::new().max_rect(seg_rect), |ui| {
                 ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                     let mut idx_sel = props.active_view as usize;
-                    if segmented_control(
+                    if segmented_control_icons(
                         ui,
                         palette,
                         "main_view_switcher",
-                        &AppView::LABELS,
+                        &AppView::NAV_ITEMS,
                         &mut idx_sel,
-                        30.0,
-                        64.0,
+                        31.0,
+                        75.0,
+                        true,
                     ) {
                         out.next_view = Some(AppView::from_index(idx_sel));
                     }
@@ -388,7 +430,11 @@ pub fn draw_title_bar(
     out
 }
 
-fn draw_cross_view_pill(ui: &mut Ui, palette: &Palette52, props: &TitleBarProps<'_>) -> egui::Response {
+fn draw_cross_view_pill(
+    ui: &mut Ui,
+    palette: &Palette52,
+    props: &TitleBarProps<'_>,
+) -> egui::Response {
     let mut text = String::new();
     if props.is_connected && !props.main_link_badge.is_empty() {
         text.push_str(props.main_link_badge);
