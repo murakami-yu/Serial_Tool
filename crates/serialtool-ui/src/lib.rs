@@ -56,7 +56,8 @@ pub use widgets::{
     BAUD_PRESETS, BaudComboBoxState, ButtonKind, MAX_BAUD_INPUT, MIN_BAUD_INPUT,
     QuickColorPopoverState, VectorIcon, borderless_icon_btn, circle_icon_btn, circle_send_btn,
     danger_button, draw_app_s1_icon, draw_quick_color_popover, icon_button, icon_text_button,
-    inline_baud_combo, ios_switch, ios_switch_xs, paint_checkerboard, paint_vector_icon,
-    paint_wavy_underline, pill_badge, primary_button, rounded_checkbox, segmented_control,
-    segmented_control_icons, status_dot, styled_combo, subtle_button, tinted_button,
+    inline_baud_combo, ios_switch, ios_switch_xs, paint_checkerboard, paint_dashed_rounded_rect,
+    paint_vector_icon, paint_wavy_underline, pill_badge, primary_button, rounded_checkbox,
+    segmented_control, segmented_control_icons, status_dot, styled_combo, subtle_button,
+    tinted_button,
 };

@@ -273,9 +273,9 @@ pub fn segmented_control_icons(
     changed
 }
 
-/// iOS-style toggle switch (`ToggleSwitchStyle`: 36×20, `SwOn` / `SwOff` + white thumb with subtle shadow).
+/// iOS-style toggle switch (`ToggleSwitchStyle`: 38×22, `SwOn` / `SwOff` + white thumb with subtle shadow).
 pub fn ios_switch(ui: &mut Ui, palette: &Palette52, on: &mut bool) -> Response {
-    ios_switch_sized(ui, palette, on, vec2(36.0, 20.0))
+    ios_switch_sized(ui, palette, on, vec2(38.0, 22.0))
 }
 
 /// Compact iOS-style toggle switch (`ToggleSwitchXsStyle`: 30×17, used in sidebar rows, Multi-Frame cyclic, Field Plot).
@@ -284,14 +284,16 @@ pub fn ios_switch_xs(ui: &mut Ui, palette: &Palette52, on: &mut bool) -> Respons
 }
 
 fn ios_switch_sized(ui: &mut Ui, palette: &Palette52, on: &mut bool, desired: Vec2) -> Response {
-    let (rect, mut resp) = ui.allocate_exact_size(desired, Sense::click());
-    if resp.clicked() {
+    let enabled = ui.is_enabled();
+    let sense = if enabled { Sense::click() } else { Sense::hover() };
+    let (rect, mut resp) = ui.allocate_exact_size(desired, sense);
+    if enabled && resp.clicked() {
         *on = !*on;
         resp.mark_changed();
     }
     if ui.is_rect_visible(rect) {
         // Exact v1.8.5 ToggleSwitchBehavior timings (CubicEase EaseOut, zero first-frame bounce):
-        // Std (36x20): slide 180ms on / 160ms off, track 160ms on / 150ms off
+        // Std (38x22): slide 180ms on / 160ms off, track 160ms on / 150ms off
         // Xs  (30x17): slide 160ms on / 150ms off, track 150ms on / 140ms off
         let is_compact = desired.x <= 32.0;
         let (slide_on, slide_off, track_on, track_off) = if is_compact {
@@ -304,19 +306,23 @@ fn ios_switch_sized(ui: &mut Ui, palette: &Palette52, on: &mut bool, desired: Ve
         let press_t = animate_bool_cubic(
             ui.ctx(),
             resp.id.with("sw_press"),
-            resp.is_pointer_button_down_on(),
+            enabled && resp.is_pointer_button_down_on(),
             0.09,
             0.12,
         );
+        let alpha_mul = if enabled { 1.0 } else { 0.55 };
 
-        let bg = lerp_color(
-            palette.color32(idx::SW_OFF),
-            palette.color32(idx::SW_ON),
-            track_t,
+        let bg = scale_alpha(
+            lerp_color(
+                palette.color32(idx::SW_OFF),
+                palette.color32(idx::SW_ON),
+                track_t,
+            ),
+            alpha_mul,
         );
         let radius = rect.height() * 0.5;
         ui.painter()
-            .rect_filled(rect, CornerRadius::same(radius as u8), bg);
+            .rect_filled(rect, CornerRadius::same(radius.round() as u8), bg);
 
         let thumb_r = (radius - 2.0).max(5.0);
         let thumb_d = thumb_r * 2.0;
@@ -332,13 +338,14 @@ fn ios_switch_sized(ui: &mut Ui, palette: &Palette52, on: &mut bool, desired: Ve
         ui.painter().rect_filled(
             thumb_rect.translate(vec2(0.0, 0.85)),
             thumb_cr,
-            Color32::from_black_alpha(30),
+            scale_alpha(Color32::from_black_alpha(30), alpha_mul),
         );
-        ui.painter().rect_filled(thumb_rect, thumb_cr, Color32::WHITE);
+        ui.painter()
+            .rect_filled(thumb_rect, thumb_cr, scale_alpha(Color32::WHITE, alpha_mul));
         ui.painter().rect_stroke(
             thumb_rect,
             thumb_cr,
-            Stroke::new(0.6, Color32::from_black_alpha(22)),
+            Stroke::new(0.6, scale_alpha(Color32::from_black_alpha(22), alpha_mul)),
             egui::StrokeKind::Inside,
         );
     }
@@ -1597,6 +1604,90 @@ pub fn paint_wavy_underline(painter: &egui::Painter, x0: f32, x1: f32, y: f32, c
     }
     if pts.len() >= 2 {
         painter.add(Shape::line(pts, Stroke::new(1.3, color)));
+    }
+}
+
+/// Draw a crisp dashed rounded rectangle outline matching WPF `StrokeDashArray="4 3"` (used by `CardDropSlot`).
+pub fn paint_dashed_rounded_rect(
+    painter: &egui::Painter,
+    rect: Rect,
+    radius: f32,
+    stroke: Stroke,
+    dash_len: f32,
+    gap_len: f32,
+) {
+    if rect.width() <= 2.0 || rect.height() <= 2.0 {
+        return;
+    }
+    let r = radius
+        .clamp(0.0, (rect.width() * 0.5).min(rect.height() * 0.5));
+    let arc_steps = 6usize;
+    let mut poly: Vec<Pos2> = Vec::with_capacity(arc_steps * 4 + 5);
+
+    // 4 rounded corners clockwise starting at top-left arc
+    let corners = [
+        (Pos2::new(rect.left() + r, rect.top() + r), std::f32::consts::PI, std::f32::consts::FRAC_PI_2 * 3.0),
+        (Pos2::new(rect.right() - r, rect.top() + r), std::f32::consts::FRAC_PI_2 * 3.0, std::f32::consts::TAU),
+        (Pos2::new(rect.right() - r, rect.bottom() - r), 0.0, std::f32::consts::FRAC_PI_2),
+        (Pos2::new(rect.left() + r, rect.bottom() - r), std::f32::consts::FRAC_PI_2, std::f32::consts::PI),
+    ];
+    for (center, a0, a1) in corners {
+        for s in 0..=arc_steps {
+            let t = s as f32 / arc_steps as f32;
+            let a = a0 + (a1 - a0) * t;
+            poly.push(Pos2::new(center.x + r * a.cos(), center.y + r * a.sin()));
+        }
+    }
+    if let Some(&first) = poly.first() {
+        poly.push(first);
+    }
+
+    let dash = dash_len.max(2.0);
+    let gap = gap_len.max(1.5);
+    let period = dash + gap;
+    let mut dist = 0.0_f32;
+    let mut cur_seg: Vec<Pos2> = Vec::new();
+    let mut drawing = true;
+
+    for pair in poly.windows(2) {
+        let p0 = pair[0];
+        let p1 = pair[1];
+        let seg_len = p0.distance(p1);
+        if seg_len < 1e-4 {
+            continue;
+        }
+        let mut walked = 0.0_f32;
+        while walked < seg_len {
+            let phase = dist % period;
+            let in_dash = phase < dash;
+            let remain_in_phase = if in_dash { dash - phase } else { period - phase };
+            let step = (seg_len - walked).min(remain_in_phase);
+            let t0 = walked / seg_len;
+            let t1 = (walked + step) / seg_len;
+            let q0 = p0.lerp(p1, t0);
+            let q1 = p0.lerp(p1, t1);
+
+            if in_dash {
+                if !drawing || cur_seg.is_empty() {
+                    cur_seg.clear();
+                    cur_seg.push(q0);
+                }
+                cur_seg.push(q1);
+                drawing = true;
+            } else if drawing && cur_seg.len() >= 2 {
+                painter.add(Shape::line(std::mem::take(&mut cur_seg), stroke));
+                drawing = false;
+            } else {
+                cur_seg.clear();
+                drawing = false;
+            }
+
+            walked += step;
+            dist += step;
+        }
+    }
+    if cur_seg.len() >= 2 {
+        painter.add(Shape::line(cur_seg, stroke));
     }
 }
 

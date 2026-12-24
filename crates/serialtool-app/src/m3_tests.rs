@@ -958,8 +958,8 @@ fn anim_headless_debug_sidebar_drawer_and_find_bar_settle_with_zero_idle_repaint
             .any(|v| v.repaint_delay.is_zero())
     };
 
-    // Mount & let egui's 3 initial layout/sizing passes stabilize
-    for i in 0..4 {
+    // Mount & let egui's initial layout/ScrollArea scrollbar fade-in stabilize (ScrollArea animate_bool steps by stable_dt)
+    for i in 0..8 {
         let _ = step(&ctx, 1.0 + i as f64 * 0.05, &mut palette, &perf, &mut dbg);
     }
     let rep_idle0 = step(&ctx, 1.5, &mut palette, &perf, &mut dbg);
@@ -1102,4 +1102,166 @@ fn anim_headless_minimized_zero_viewport_during_active_transitions_never_panics(
         });
         out.textures_delta.clear();
     }
+}
+
+#[test]
+fn sidebar_card_drag_realtime_neighbor_displacement_and_drop_settle() {
+    use crate::debug_view::{DragCardMetric, SIDEBAR_CARD_GAP, SidebarCardDragState};
+
+    let metrics = vec![
+        DragCardMetric { key: "conn".into(), base_top: 0.0, actual_h: 256.0, slot_h: 256.0 + SIDEBAR_CARD_GAP },
+        DragCardMetric { key: "pins".into(), base_top: 263.0, actual_h: 98.0, slot_h: 98.0 + SIDEBAR_CARD_GAP },
+        DragCardMetric { key: "rxcfg".into(), base_top: 368.0, actual_h: 176.0, slot_h: 176.0 + SIDEBAR_CARD_GAP },
+        DragCardMetric { key: "parse".into(), base_top: 551.0, actual_h: 38.0, slot_h: 38.0 + SIDEBAR_CARD_GAP },
+        DragCardMetric { key: "log".into(), base_top: 596.0, actual_h: 38.0, slot_h: 38.0 + SIDEBAR_CARD_GAP },
+    ];
+    let mut order: Vec<String> = metrics.iter().map(|m| m.key.clone()).collect();
+    let mut drag = SidebarCardDragState::default();
+
+    // Press header of "pins" at y=280 (grab_offset_y = 17)
+    drag.begin_press("pins", 280.0, 263.0);
+    // Below 5px threshold -> not dragging yet
+    drag.update_drag(283.0, &metrics, 1.0, true);
+    assert!(!drag.is_dragging);
+
+    // Drag down so bottom edge crosses rxcfg midpoint (368 + 88 = 456):
+    // drag_top = 410 - 17 = 393, drag_bottom = 393 + 98 = 491 > 456!
+    drag.update_drag(410.0, &metrics, 1.05, true);
+    assert!(drag.is_dragging);
+    assert_eq!(drag.target_vis_idx, 2);
+
+    // 100ms into the 200ms CubicOut neighbor glide -> rxcfg smoothly moves upward toward -105.0
+    let (rxcfg_mid, rxcfg_anim) = drag.sample_card_offset("rxcfg", 1.15, true);
+    assert!(rxcfg_anim, "displaced neighbor must animate in Standard mode");
+    assert!(
+        rxcfg_mid < -80.0 && rxcfg_mid > -105.0,
+        "expected cubic ease-out mid displacement for rxcfg, got {rxcfg_mid}"
+    );
+    let (slot_mid, slot_anim) = drag.drop_slot_y.sample(1.15, true);
+    assert!(slot_anim);
+    assert!(slot_mid > 263.0 && slot_mid < 446.0);
+
+    // At +210ms neighbor displacement & drop-slot settle cleanly with zero repaints
+    let (rxcfg_done, rxcfg_still) = drag.sample_card_offset("rxcfg", 1.26, true);
+    assert!((rxcfg_done - (-105.0)).abs() < 0.01);
+    assert!(!rxcfg_still);
+
+    // Release mouse -> order commits & 150ms CubicOut drop-settle glides "pins" into its final slot
+    let changed = drag.finish_drop(&mut order, 1.30, true);
+    assert!(changed);
+    assert_eq!(order, vec!["conn", "rxcfg", "pins", "parse", "log"]);
+    assert!(!drag.is_dragging);
+    assert!(drag.is_animating(), "drop-settle must animate into final slot");
+
+    let (settle_mid, s_anim) = drag.sample_card_offset("pins", 1.375, true);
+    assert!(s_anim);
+    assert!(settle_mid.abs() < (393.0 - 446.0_f32).abs());
+
+    // After 150ms drop-settle completes -> exact 0.0 and ZERO idle repaints!
+    let (settle_done, s_still) = drag.sample_card_offset("pins", 1.46, true);
+    assert_eq!(settle_done, 0.0);
+    assert!(!s_still);
+    assert!(!drag.is_animating(), "must settle to zero idle repaints");
+}
+
+#[test]
+fn sidebar_card_drag_low_power_snaps_instantly_and_preserves_hidden_pins() {
+    use crate::debug_view::{DragCardMetric, SIDEBAR_CARD_GAP, SidebarCardDragState};
+
+    // Simulate TCP/SSH mode where "pins" is hidden from visible_metrics
+    let visible = vec![
+        DragCardMetric { key: "conn".into(), base_top: 0.0, actual_h: 220.0, slot_h: 220.0 + SIDEBAR_CARD_GAP },
+        DragCardMetric { key: "rxcfg".into(), base_top: 227.0, actual_h: 176.0, slot_h: 176.0 + SIDEBAR_CARD_GAP },
+        DragCardMetric { key: "parse".into(), base_top: 410.0, actual_h: 38.0, slot_h: 38.0 + SIDEBAR_CARD_GAP },
+        DragCardMetric { key: "log".into(), base_top: 455.0, actual_h: 38.0, slot_h: 38.0 + SIDEBAR_CARD_GAP },
+    ];
+    let mut full_order: Vec<String> = ["conn", "pins", "rxcfg", "parse", "log"]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+    let mut drag = SidebarCardDragState::default();
+
+    // Drag "rxcfg" above "conn" in LowPower mode (anim_enabled = false)
+    drag.begin_press("rxcfg", 240.0, 227.0);
+    drag.update_drag(60.0, &visible, 2.0, false);
+    assert!(drag.is_dragging);
+    assert_eq!(drag.target_vis_idx, 0);
+    assert!(
+        !drag.is_animating(),
+        "LowPower mode must snap neighbor displacement & drop-slot in 0ms"
+    );
+    let (conn_off, conn_anim) = drag.sample_card_offset("conn", 2.0, false);
+    assert!((conn_off - (176.0 + SIDEBAR_CARD_GAP)).abs() < 0.01);
+    assert!(!conn_anim);
+
+    let changed = drag.finish_drop(&mut full_order, 2.05, false);
+    assert!(changed);
+    // "rxcfg" moved before "conn", and hidden "pins" is cleanly preserved!
+    assert_eq!(full_order, vec!["rxcfg", "conn", "pins", "parse", "log"]);
+    assert!(!drag.is_animating(), "LowPower drop-settle must snap in 0ms");
+}
+
+#[test]
+fn sidebar_pins_slide_and_parse_log_expand_settle_with_zero_idle_repaints() {
+    use crate::debug_view::{DebugViewState, draw_debug_view};
+    use serialtool_ui::{PerformanceMode, PerformanceProfile, set_animations_enabled};
+
+    let ctx = egui::Context::default();
+    let mut palette = Palette52::default();
+    let mut perf = PerformanceProfile::for_hardware(2, 8, 16 * 1024 * 1024 * 1024);
+    let templates = FrameTemplate::default_presets();
+    let mut dbg = DebugViewState::new(std::path::PathBuf::from("session_cards_anim.log"));
+
+    let step = |ctx: &egui::Context,
+                time: f64,
+                pal: &mut Palette52,
+                pf: &PerformanceProfile,
+                st: &mut DebugViewState|
+     -> bool {
+        set_animations_enabled(ctx, pf.animations_enabled());
+        ctx.global_style_mut(|s| {
+            s.animation_time = if pf.animations_enabled() { 1.0 / 12.0 } else { 0.0 };
+        });
+        let mut raw = egui::RawInput::default();
+        raw.time = Some(time);
+        raw.screen_rect = Some(egui::Rect::from_min_size(
+            egui::Pos2::ZERO,
+            egui::vec2(1280.0, 820.0),
+        ));
+        let mut out = ctx.run_ui(raw, |ui| {
+            let _ = draw_debug_view(ui, pal, pf, st, &templates);
+        });
+        out.textures_delta.clear();
+        out.viewport_output
+            .values()
+            .any(|v| v.repaint_delay.is_zero())
+    };
+
+    for i in 0..8 {
+        let _ = step(&ctx, 1.0 + i as f64 * 0.05, &mut palette, &perf, &mut dbg);
+    }
+
+    // Standard mode: toggle Serial -> TCP (CardPins 240ms slide-out) + expand Parse & Log (220ms dropdown)
+    dbg.conn_type_index = 1;
+    dbg.parse_enabled = true;
+    dbg.log_active = true;
+    let rep_anim = step(&ctx, 1.5, &mut palette, &perf, &mut dbg);
+    assert!(rep_anim, "Standard mode sidebar card transitions must animate");
+
+    // Settle after >300ms + ScrollArea scrollbar fade passes -> ZERO idle repaints!
+    for i in 0..8 {
+        let _ = step(&ctx, 1.9 + i as f64 * 0.03, &mut palette, &perf, &mut dbg);
+    }
+    let rep_idle = step(&ctx, 2.2, &mut palette, &perf, &mut dbg);
+    assert!(!rep_idle, "Sidebar card animations must settle to zero idle repaints");
+
+    // LowPower mode: toggle everything back -> snaps immediately with zero spin
+    perf.set_mode(PerformanceMode::LowPower);
+    dbg.conn_type_index = 0;
+    dbg.parse_enabled = false;
+    dbg.log_active = false;
+    let _ = step(&ctx, 2.25, &mut palette, &perf, &mut dbg);
+    let _ = step(&ctx, 2.30, &mut palette, &perf, &mut dbg);
+    let rep_lp = step(&ctx, 2.35, &mut palette, &perf, &mut dbg);
+    assert!(!rep_lp, "LowPower mode must snap sidebar card transitions cleanly");
 }
