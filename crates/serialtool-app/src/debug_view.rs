@@ -36,12 +36,13 @@ use serialtool_core::text_decode::{TextEncodingMode, to_display_with};
 use serialtool_platform::EnumeratedPort;
 use serialtool_ui::{
     BaudComboBoxState, ButtonKind, EaseKind, IconId, Palette52, PerformanceProfile,
-    QuickColorPopoverState, ScalarAnim, animate_bool_cubic, animate_directional_switch,
-    animate_entrance, animate_hover, animate_scalar, animations_enabled, borderless_icon_btn,
-    circle_icon_btn, circle_send_btn, draw_quick_color_popover, icon_text_button, idx,
-    inline_baud_combo, ios_switch, ios_switch_xs, lerp_color, lerp_f32, paint_dashed_rounded_rect,
-    paint_icon, paint_icon_stroke, paint_wavy_underline, pill_badge, quad_ease_in,
-    rounded_checkbox, scale_alpha, segmented_control, status_dot, styled_combo, tinted_button,
+    QuickColorPopoverState, ScalarAnim, animate_bool_cubic, animate_dual_cross_slide,
+    animate_entrance, animate_hover, animate_scalar, animate_spin_360, animations_enabled,
+    borderless_icon_btn, circle_icon_btn, circle_send_btn, cubic_ease_out,
+    draw_quick_color_popover, icon_text_button, idx, inline_baud_combo, ios_switch, ios_switch_xs,
+    lerp_color, lerp_f32, paint_dashed_rounded_rect, paint_icon, paint_icon_stroke,
+    paint_rotated_refresh, paint_wavy_underline, pill_badge, quad_ease_in, rounded_checkbox,
+    scale_alpha, segmented_control, status_dot, styled_combo, tinted_button,
 };
 
 pub const CONTINUATION_INDENT_TEMPLATE: &str = "[00:00:00.000] ← ";
@@ -926,6 +927,13 @@ pub struct DebugViewState {
     pub pins_natural_h: f32,
     pub parse_body_h: f32,
     pub log_body_h: f32,
+    pub refresh_spin_seq: u64,
+    pub conn_form_heights: [f32; 3],
+    pub last_sidebar_card_width: f32,
+    pub sidebar_anim_start_sec: Option<f64>,
+    pub sidebar_anim_target_collapsed: bool,
+    pub sidebar_anim_initialized: bool,
+    pub pending_rail_scroll_card: Option<String>,
 }
 
 impl DebugViewState {
@@ -991,8 +999,15 @@ impl DebugViewState {
             rx_rate_bps: 0.0,
             card_drag: SidebarCardDragState::default(),
             pins_natural_h: 98.0,
-            parse_body_h: 132.0,
-            log_body_h: 112.0,
+            parse_body_h: 186.0,
+            log_body_h: 128.0,
+            refresh_spin_seq: 0,
+            conn_form_heights: [204.0, 168.0, 198.0],
+            last_sidebar_card_width: 0.0,
+            sidebar_anim_start_sec: None,
+            sidebar_anim_target_collapsed: false,
+            sidebar_anim_initialized: false,
+            pending_rail_scroll_card: None,
         }
     }
 
@@ -1400,11 +1415,13 @@ pub fn draw_debug_view(
     }
 
     // 0. Dedicated full-width 30px bottom StatusBar (`MainWindow.xaml` lines 3425-3490)
+    let status_bar_argb = palette.composited_bar_argb(idx::MAIN_BG);
+    let status_sep_col = palette.composited_separator_over(status_bar_argb);
     Panel::bottom("debug_bottom_status_bar")
         .exact_size(30.0)
         .frame(
             egui::Frame::new()
-                .fill(palette.color32(idx::BAR_BG))
+                .fill(status_bar_argb.to_color32())
                 .stroke(Stroke::NONE)
                 .inner_margin(Margin::symmetric(12, 0)),
         )
@@ -1412,10 +1429,10 @@ pub fn draw_debug_view(
             let bar_r = ui.max_rect();
             ui.painter().line_segment(
                 [
-                    Pos2::new(bar_r.left() - 12.0, bar_r.top()),
-                    Pos2::new(bar_r.right() + 12.0, bar_r.top()),
+                    Pos2::new(bar_r.left() - 12.0, bar_r.top() + 0.5),
+                    Pos2::new(bar_r.right() + 12.0, bar_r.top() + 0.5),
                 ],
-                Stroke::new(1.0, palette.color32(idx::SEPARATOR)),
+                Stroke::new(1.0, status_sep_col),
             );
             ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                 let dot_col = if state.is_connected {
@@ -1562,8 +1579,8 @@ pub fn draw_debug_view(
             });
         });
 
-    // 1. Left collapsible & reorderable 5-card sidebar (v1.8.5 260ms CubicEase EaseOut: 276px ↔ 56px)
-    let sidebar_target_w = if state.sidebar_collapsed { 56.0 } else { 276.0 };
+    // 1. Left collapsible & reorderable 5-card sidebar (exact v1.8.5 260ms CubicOut: 276px ↔ 54px)
+    let sidebar_target_w = if state.sidebar_collapsed { 54.0 } else { 276.0 };
     let left_w = animate_scalar(
         ui.ctx(),
         Id::NULL.with("debug_sidebar_width"),
@@ -1571,7 +1588,7 @@ pub fn draw_debug_view(
         0.26,
         EaseKind::CubicOut,
     );
-    let sidebar_expand_t = ((left_w - 56.0) / (276.0 - 56.0)).clamp(0.0, 1.0);
+    let sidebar_expand_t = ((left_w - 54.0) / (276.0 - 54.0)).clamp(0.0, 1.0);
     Panel::left("debug_left_sidebar")
         .exact_size(left_w)
         .frame(
@@ -1579,7 +1596,7 @@ pub fn draw_debug_view(
                 .fill(palette.color32(idx::MAIN_BG))
                 .inner_margin(Margin {
                     left: 8,
-                    right: 4,
+                    right: 2,
                     top: 6,
                     bottom: 8,
                 }),
@@ -1716,455 +1733,534 @@ fn draw_left_sidebar(
     expand_t: f32,
     out: &mut DebugViewOutput,
 ) {
-    // Staggered cross-fade matching v1.8.5 AnimateSidebarCollapsed (zero squished layout during 260ms glide!)
-    if expand_t < 0.28 {
-        let rail_t = ((0.28 - expand_t) / 0.28).clamp(0.0, 1.0);
-        let rail_dx = lerp_f32(-8.0, 0.0, rail_t);
-        let clip_r = ui.available_rect_before_wrap();
-        ui.scope_builder(
-            egui::UiBuilder::new().max_rect(clip_r.translate(vec2(rail_dx, 0.0))),
-            |ui| {
-                ui.set_clip_rect(clip_r);
-                ui.multiply_opacity(rail_t.max(0.15));
-                // Exact 54px collapsed icon rail (`01_debug.png`!)
-                ui.vertical_centered(|ui| {
-                    ui.add_space(2.0);
-                    if borderless_icon_btn(
-                        ui,
-                        palette,
-                        IconId::SidebarLeft,
-                        32.0,
-                        16.5,
-                        "展开会话配置栏",
-                        false,
-                        false,
-                    )
-                    .clicked()
-                    {
-                        state.sidebar_collapsed = false;
-                        out.settings_changed = true;
-                    }
-                    ui.add_space(4.0);
-                    palette
-                        .card_frame()
-                        .inner_margin(Margin::symmetric(4, 10))
-                        .show(ui, |ui| {
-                            ui.set_min_height((ui.available_height() - 2.0).max(200.0));
-                            ui.vertical_centered(|ui| {
-                                ui.spacing_mut().item_spacing.y = 10.0;
-                                let rail_items: [(IconId, &str, Option<Color32>); 5] = [
-                                    (
-                                        IconId::Plug,
-                                        "连接",
-                                        state.is_connected.then(|| palette.color32(idx::OK)),
-                                    ),
-                                    (IconId::Cpu, "信号线", None),
-                                    (IconId::Sliders, "接收设置", None),
-                                    (
-                                        IconId::Layers,
-                                        "帧解析",
-                                        state.parse_enabled.then(|| palette.color32(idx::ACCENT)),
-                                    ),
-                                    (
-                                        IconId::Log,
-                                        "会话日志",
-                                        state.log_active.then(|| palette.color32(idx::ERR)),
-                                    ),
-                                ];
-                                for (ico, tip, dot) in rail_items {
-                                    let resp = borderless_icon_btn(
-                                        ui,
-                                        palette,
-                                        ico,
-                                        36.0,
-                                        17.5,
-                                        tip,
-                                        false,
-                                        false,
-                                    );
-                                    if let Some(d_col) = dot {
-                                        ui.painter().circle_filled(
-                                            Pos2::new(resp.rect.right() - 5.0, resp.rect.top() + 5.0),
-                                            3.6,
-                                            d_col,
-                                        );
-                                    }
-                                    if resp.clicked() {
-                                        state.sidebar_collapsed = false;
-                                        out.settings_changed = true;
-                                    }
-                                }
-                            });
-                        });
-                });
-            },
-        );
-        return;
+    let now_sec = ui.ctx().input(|i| i.time);
+    let anim_on = animations_enabled(ui.ctx());
+
+    // Track exact v1.8.5 `AnimateSidebarCollapsed` staggered transition clock (MainWindow.xaml.cs:2422-2476):
+    // Collapse (276 -> 54, 260ms CubicOut):
+    //   - Expanded cards: locked 260px width sliding out left edge, opacity 1->0 in 140ms
+    //   - Header title: X 0->-14 (180ms), opacity 1->0 (140ms)
+    //   - Collapsed 54px rail: staggered 95ms delay, then opacity 0->1 & X -10->0 in 165ms (zero ghost overlap!)
+    // Expand (54 -> 276, 260ms CubicOut):
+    //   - Collapsed 54px rail: opacity 1->0 in 90ms, X 0->-10 in 120ms
+    //   - Expanded cards: staggered 40ms delay, then opacity 0->1 in 200ms while sliding in from left edge
+    //   - Header title: X -14->0 (260ms), opacity 0->1 (200ms)
+    if !state.sidebar_anim_initialized || !anim_on {
+        state.sidebar_anim_initialized = true;
+        state.sidebar_anim_target_collapsed = state.sidebar_collapsed;
+        state.sidebar_anim_start_sec = None;
+    } else if state.sidebar_anim_target_collapsed != state.sidebar_collapsed {
+        state.sidebar_anim_target_collapsed = state.sidebar_collapsed;
+        state.sidebar_anim_start_sec = Some(now_sec);
     }
 
-    // Expanded view (locked to 264px inner width while gliding out/in so cards slide cleanly from the left edge!)
-    let clip_r = ui.available_rect_before_wrap();
-    let cards_alpha = ((expand_t - 0.28) / 0.72).clamp(0.0, 1.0);
-    let locked_w = 264.0_f32.max(clip_r.width());
-    let slide_left = clip_r.width() - locked_w;
-    let is_transitioning = expand_t < 0.995;
-
-    let draw_expanded = |ui: &mut Ui, state: &mut DebugViewState, out: &mut DebugViewOutput| {
-        // Expanded header: `会话配置` + `IcoSidebarLeft` (matching `01_debug_expanded.png`)
-        ui.horizontal(|ui| {
-            ui.add_space(4.0);
-            ui.label(
-                RichText::new("会话配置")
-                    .size(12.5)
-                    .strong()
-                    .color(palette.color32(idx::TEXT)),
-            );
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if borderless_icon_btn(
-                    ui,
-                    palette,
-                    IconId::SidebarLeft,
-                    26.0,
-                    15.0,
-                    "收起左侧会话配置栏",
-                    false,
-                    false,
-                )
-                .clicked()
-                {
-                    state.card_drag.reset_all();
-                    state.sidebar_collapsed = true;
-                    out.settings_changed = true;
+    let (scroll_op, rail_op, rail_dx, title_op, title_dx, sidebar_stagger_active) =
+        if let Some(t0) = state.sidebar_anim_start_sec {
+            let elapsed = (now_sec - t0).max(0.0) as f32;
+            let done = !elapsed.is_finite() || elapsed >= 0.265;
+            if done {
+                state.sidebar_anim_start_sec = None;
+                if state.sidebar_collapsed {
+                    (0.0, 1.0, 0.0, 0.0, -14.0, false)
+                } else {
+                    (1.0, 0.0, -10.0, 1.0, 0.0, false)
                 }
-            });
-        });
-        ui.add_space(2.0);
+            } else if state.sidebar_collapsed {
+                let s_op = 1.0 - cubic_ease_out((elapsed / 0.14).clamp(0.0, 1.0));
+                let r_t = cubic_ease_out(((elapsed - 0.095).max(0.0) / 0.165).clamp(0.0, 1.0));
+                let t_op = 1.0 - cubic_ease_out((elapsed / 0.14).clamp(0.0, 1.0));
+                let t_dx = lerp_f32(0.0, -14.0, cubic_ease_out((elapsed / 0.18).clamp(0.0, 1.0)));
+                (s_op, r_t, lerp_f32(-10.0, 0.0, r_t), t_op, t_dx, true)
+            } else {
+                let r_op = 1.0 - cubic_ease_out((elapsed / 0.09).clamp(0.0, 1.0));
+                let r_dx = lerp_f32(0.0, -10.0, cubic_ease_out((elapsed / 0.12).clamp(0.0, 1.0)));
+                let s_op = cubic_ease_out(((elapsed - 0.04).max(0.0) / 0.20).clamp(0.0, 1.0));
+                let t_op = cubic_ease_out((elapsed / 0.20).clamp(0.0, 1.0));
+                let t_dx = lerp_f32(-14.0, 0.0, cubic_ease_out((elapsed / 0.26).clamp(0.0, 1.0)));
+                (s_op, r_op, r_dx, t_op, t_dx, true)
+            }
+        } else if state.sidebar_collapsed {
+            (0.0, 1.0, 0.0, 0.0, -14.0, false)
+        } else {
+            (1.0, 0.0, -10.0, 1.0, 0.0, false)
+        };
 
-        let now_sec = ui.ctx().input(|i| i.time);
-        let anim_on = animations_enabled(ui.ctx());
-        let ptr_pos = ui.ctx().input(|i| i.pointer.interact_pos());
-        let pointer_down = ui.ctx().input(|i| i.pointer.primary_down());
+    if sidebar_stagger_active {
+        ui.ctx().request_repaint();
+    }
 
-        // Smooth v1.8.5 CardPins (240ms slide-out/in) & CardParse/CardLog (220/200ms body expand/collapse)
-        let pins_vis_t = animate_bool_cubic(
-            ui.ctx(),
-            Id::NULL.with("sidebar_card_pins_vis"),
-            state.conn_type_index == 0,
-            0.24,
-            0.24,
+    // Shared 28px header bar: title glides left & fades while toggle button glides smoothly right <-> centered!
+    let full_avail = ui.available_rect_before_wrap();
+    let (hdr_r, _) = ui.allocate_exact_size(vec2(full_avail.width().max(32.0), 28.0), Sense::hover());
+    if title_op > 0.01 {
+        let title_col = scale_alpha(palette.color32(idx::TEXT), title_op);
+        ui.painter().with_clip_rect(hdr_r).text(
+            Pos2::new(hdr_r.left() + 4.0 + title_dx, hdr_r.center().y),
+            Align2::LEFT_CENTER,
+            "会话配置",
+            FontId::new(12.5, FontFamily::Proportional),
+            title_col,
         );
-        let parse_exp_t = animate_bool_cubic(
-            ui.ctx(),
-            Id::NULL.with("sidebar_card_parse_expand"),
-            state.parse_enabled,
-            0.22,
-            0.20,
-        );
-        let log_exp_t = animate_bool_cubic(
-            ui.ctx(),
-            Id::NULL.with("sidebar_card_log_expand"),
-            state.log_active,
-            0.22,
-            0.20,
-        );
+    }
+    let btn_sz = 26.0_f32;
+    let expanded_btn_x = (hdr_r.right() - btn_sz - 6.0).max(hdr_r.left());
+    let collapsed_btn_x = hdr_r.left() + ((hdr_r.width() - btn_sz) * 0.5).max(0.0);
+    let btn_x = lerp_f32(collapsed_btn_x, expanded_btn_x, expand_t);
+    let btn_r = Rect::from_min_size(
+        Pos2::new(btn_x, hdr_r.center().y - btn_sz * 0.5),
+        vec2(btn_sz, btn_sz),
+    );
+    ui.scope_builder(egui::UiBuilder::new().max_rect(btn_r), |ui| {
+        if borderless_icon_btn(
+            ui,
+            palette,
+            IconId::SidebarLeft,
+            btn_sz,
+            15.5,
+            if state.sidebar_collapsed {
+                "展开左侧会话配置栏"
+            } else {
+                "收起左侧会话配置栏"
+            },
+            false,
+            false,
+        )
+        .clicked()
+        {
+            state.card_drag.reset_all();
+            state.sidebar_collapsed = !state.sidebar_collapsed;
+            out.settings_changed = true;
+        }
+    });
+    ui.add_space(2.0);
 
-        let scroll_out = ScrollArea::vertical()
-            .id_salt("debug_sidebar_scroll")
-            .show(ui, |ui| {
-                let scroll_origin = ui.cursor().min;
-                let avail_w = ui.available_width();
-                let card_order = state.sidebar_card_order.clone();
+    let body_clip_r = ui.available_rect_before_wrap();
 
-                // Build visible card metric list for real-time drag-reorder math
-                let mut visible_metrics: Vec<DragCardMetric> = Vec::with_capacity(card_order.len());
-                {
-                    let mut y = 0.0_f32;
-                    for key in &card_order {
-                        if key == "pins" && state.conn_type_index != 0 && pins_vis_t <= 0.005 {
+    // Layer A: Expanded 5-card scrollable column (locked to constant 266px width + permanent 6px right gutter
+    // matching WPF MainWindow.xaml:1022 so enabling Parse/Log NEVER changes card width or bounces borders!)
+    if scroll_op > 0.005 {
+        let locked_scroll_w = 266.0_f32;
+        let card_gutter_right = 6.0_f32;
+        let slide_left = body_clip_r.width() - locked_scroll_w;
+        let scroll_host_r = Rect::from_min_size(
+            Pos2::new(body_clip_r.left() + slide_left, body_clip_r.top()),
+            vec2(locked_scroll_w, body_clip_r.height().max(0.0)),
+        );
+        let cards_interactive = !state.sidebar_collapsed && scroll_op >= 0.95 && expand_t >= 0.95;
+
+        ui.scope_builder(egui::UiBuilder::new().max_rect(scroll_host_r), |ui| {
+            ui.set_clip_rect(body_clip_r);
+            ui.multiply_opacity(scroll_op);
+            if !cards_interactive {
+                ui.disable();
+            }
+
+            let ptr_pos = ui.ctx().input(|i| i.pointer.interact_pos());
+            let pointer_down = ui.ctx().input(|i| i.pointer.primary_down());
+
+            // Smooth v1.8.5 CardPins (240ms slide-out/in) & CardParse/CardLog (220/200ms body expand/collapse)
+            let pins_vis_t = animate_bool_cubic(
+                ui.ctx(),
+                Id::NULL.with("sidebar_card_pins_vis"),
+                state.conn_type_index == 0,
+                0.24,
+                0.24,
+            );
+            let parse_exp_t = animate_bool_cubic(
+                ui.ctx(),
+                Id::NULL.with("sidebar_card_parse_expand"),
+                state.parse_enabled,
+                0.22,
+                0.20,
+            );
+            let log_exp_t = animate_bool_cubic(
+                ui.ctx(),
+                Id::NULL.with("sidebar_card_log_expand"),
+                state.log_active,
+                0.22,
+                0.20,
+            );
+
+            let scroll_out = ScrollArea::vertical()
+                .id_salt("debug_sidebar_scroll")
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    let scroll_origin = ui.cursor().min;
+                    // Constant card width independent of scrollbar visibility (0.00px horizontal bounce!)
+                    let avail_w = (locked_scroll_w - card_gutter_right).max(180.0);
+                    state.last_sidebar_card_width = avail_w;
+                    let card_order = state.sidebar_card_order.clone();
+
+                    // Build visible card metric list for real-time drag-reorder math
+                    let mut visible_metrics: Vec<DragCardMetric> = Vec::with_capacity(card_order.len());
+                    {
+                        let mut y = 0.0_f32;
+                        for key in &card_order {
+                            if key == "pins" && state.conn_type_index != 0 && pins_vis_t <= 0.005 {
+                                continue;
+                            }
+                            let h = state
+                                .card_drag
+                                .card_heights
+                                .get(key)
+                                .copied()
+                                .unwrap_or_else(|| match key.as_str() {
+                                    "conn" => 256.0,
+                                    "pins" => state.pins_natural_h,
+                                    "rxcfg" => 176.0,
+                                    "parse" => {
+                                        if state.parse_enabled {
+                                            38.0 + state.parse_body_h
+                                        } else {
+                                            38.0
+                                        }
+                                    }
+                                    "log" => {
+                                        if state.log_active {
+                                            38.0 + state.log_body_h
+                                        } else {
+                                            38.0
+                                        }
+                                    }
+                                    _ => 80.0,
+                                });
+                            visible_metrics.push(DragCardMetric {
+                                key: key.clone(),
+                                base_top: y,
+                                actual_h: h,
+                                slot_h: h + SIDEBAR_CARD_GAP,
+                            });
+                            y += h + SIDEBAR_CARD_GAP;
+                        }
+                    }
+
+                    // Step drag state BEFORE painting cards so displacements & drop-slot are 0-frame-lag!
+                    if cards_interactive && state.card_drag.active_key.is_some() {
+                        if pointer_down {
+                            ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+                            if let Some(ptr) = ptr_pos {
+                                let ptr_content_y = ptr.y - scroll_origin.y;
+                                state.card_drag.update_drag(
+                                    ptr_content_y,
+                                    &visible_metrics,
+                                    now_sec,
+                                    anim_on,
+                                );
+                            }
+                        } else if state.card_drag.finish_drop(
+                            &mut state.sidebar_card_order,
+                            now_sec,
+                            anim_on,
+                        ) {
+                            out.settings_changed = true;
+                        }
+                    }
+
+                    let is_dragging_any = state.card_drag.is_dragging;
+                    let dragged_key = if is_dragging_any {
+                        state.card_drag.active_key.clone()
+                    } else {
+                        None
+                    };
+
+                    // Paint exact v1.8.5 CardDropSlot BEHIND cards while dragging (200ms CubicOut Y glide)
+                    if is_dragging_any {
+                        let (slot_y, slot_anim) = state.card_drag.drop_slot_y.sample(now_sec, anim_on);
+                        if slot_anim {
+                            ui.ctx().request_repaint();
+                        }
+                        let slot_rect = Rect::from_min_size(
+                            Pos2::new(scroll_origin.x, scroll_origin.y + slot_y),
+                            vec2(avail_w, state.card_drag.drag_actual_h.max(32.0)),
+                        );
+                        ui.painter().rect_filled(
+                            slot_rect,
+                            CornerRadius::same(14),
+                            scale_alpha(palette.color32(idx::TINT_BG), 0.65),
+                        );
+                        paint_dashed_rounded_rect(
+                            ui.painter(),
+                            slot_rect.shrink(0.75),
+                            14.0,
+                            Stroke::new(1.35, scale_alpha(palette.color32(idx::ACCENT), 0.55)),
+                            5.0,
+                            3.5,
+                        );
+                    }
+
+                    // Render each visible card in order with smooth Y displacement & drop-settle
+                    let active_order = state.sidebar_card_order.clone();
+                    let mut any_card_anim = false;
+                    let mut ghost_render_info: Option<(String, f32)> = None;
+                    let mut pending_scroll_rect: Option<Rect> = None;
+
+                    for card_key in &active_order {
+                        if card_key == "pins" && state.conn_type_index != 0 && pins_vis_t <= 0.005 {
                             continue;
                         }
-                        let h = state
-                            .card_drag
-                            .card_heights
-                            .get(key)
-                            .copied()
-                            .unwrap_or_else(|| match key.as_str() {
-                                "conn" => 256.0,
-                                "pins" => state.pins_natural_h,
-                                "rxcfg" => 176.0,
-                                "parse" => {
-                                    if state.parse_enabled {
-                                        38.0 + state.parse_body_h
-                                    } else {
-                                        38.0
-                                    }
-                                }
-                                "log" => {
-                                    if state.log_active {
-                                        38.0 + state.log_body_h
-                                    } else {
-                                        38.0
-                                    }
-                                }
-                                _ => 80.0,
-                            });
-                        visible_metrics.push(DragCardMetric {
-                            key: key.clone(),
-                            base_top: y,
-                            actual_h: h,
-                            slot_h: h + SIDEBAR_CARD_GAP,
-                        });
-                        y += h + SIDEBAR_CARD_GAP;
-                    }
-                }
 
-                // Step drag state BEFORE painting cards so displacements & drop-slot are 0-frame-lag!
-                if state.card_drag.active_key.is_some() {
-                    if pointer_down {
-                        ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
-                        if let Some(ptr) = ptr_pos {
-                            let ptr_content_y = ptr.y - scroll_origin.y;
-                            state.card_drag.update_drag(
-                                ptr_content_y,
-                                &visible_metrics,
-                                now_sec,
-                                anim_on,
-                            );
+                        let is_this_dragged = dragged_key.as_deref() == Some(card_key.as_str());
+                        if is_this_dragged {
+                            let placeholder_h = state.card_drag.drag_actual_h.max(34.0);
+                            let _ = ui.allocate_exact_size(vec2(avail_w, placeholder_h), Sense::hover());
+                            ui.add_space(SIDEBAR_CARD_GAP);
+                            ghost_render_info = Some((card_key.clone(), placeholder_h));
+                            continue;
                         }
-                    } else if state.card_drag.finish_drop(
-                        &mut state.sidebar_card_order,
-                        now_sec,
-                        anim_on,
-                    ) {
-                        out.settings_changed = true;
+
+                        let (dy, off_anim) =
+                            state.card_drag.sample_card_offset(card_key, now_sec, anim_on);
+                        if off_anim {
+                            any_card_anim = true;
+                        }
+
+                        // Special v1.8.5 240ms slide-out/in for `pins` when switching Serial <-> TCP/SSH
+                        if card_key == "pins" && pins_vis_t < 0.995 {
+                            let natural_h = state.pins_natural_h.max(88.0);
+                            let cur_h = (natural_h * pins_vis_t).max(0.0);
+                            let cur_gap = SIDEBAR_CARD_GAP * pins_vis_t;
+                            let (slot_r, _) =
+                                ui.allocate_exact_size(vec2(avail_w, cur_h), Sense::hover());
+                            let slide_x = -(1.0 - pins_vis_t) * avail_w.max(180.0);
+                            let op = if state.conn_type_index == 0 {
+                                pins_vis_t
+                            } else {
+                                1.0 - quad_ease_in(1.0 - pins_vis_t)
+                            };
+                            let inner_r = Rect::from_min_size(
+                                Pos2::new(slot_r.left() + slide_x, slot_r.top() + dy),
+                                vec2(avail_w, natural_h),
+                            );
+                            ui.scope_builder(egui::UiBuilder::new().max_rect(inner_r), |ui| {
+                                ui.set_clip_rect(slot_r);
+                                ui.multiply_opacity(op.clamp(0.0, 1.0));
+                                let _ = draw_single_sidebar_card(
+                                    ui,
+                                    palette,
+                                    state,
+                                    templates,
+                                    out,
+                                    card_key,
+                                    avail_w,
+                                    scroll_origin.y,
+                                    parse_exp_t,
+                                    log_exp_t,
+                                    false,
+                                );
+                            });
+                            if cur_gap > 0.1 {
+                                ui.add_space(cur_gap);
+                            }
+                            continue;
+                        }
+
+                        let card_top_before = ui.cursor().min.y;
+                        let use_y_shift = is_dragging_any || dy.abs() > 0.25;
+                        let card_h = if use_y_shift {
+                            let cached_h = state
+                                .card_drag
+                                .card_heights
+                                .get(card_key)
+                                .copied()
+                                .unwrap_or(96.0);
+                            let (base_rect, _) =
+                                ui.allocate_exact_size(vec2(avail_w, cached_h), Sense::hover());
+                            let shifted = base_rect.translate(vec2(0.0, dy));
+                            ui.scope_builder(egui::UiBuilder::new().max_rect(shifted), |ui| {
+                                let _ = draw_single_sidebar_card(
+                                    ui,
+                                    palette,
+                                    state,
+                                    templates,
+                                    out,
+                                    card_key,
+                                    avail_w,
+                                    scroll_origin.y,
+                                    parse_exp_t,
+                                    log_exp_t,
+                                    false,
+                                );
+                            });
+                            ui.add_space(SIDEBAR_CARD_GAP);
+                            cached_h
+                        } else {
+                            let measured_h = draw_single_sidebar_card(
+                                ui,
+                                palette,
+                                state,
+                                templates,
+                                out,
+                                card_key,
+                                avail_w,
+                                scroll_origin.y,
+                                parse_exp_t,
+                                log_exp_t,
+                                false,
+                            );
+                            state
+                                .card_drag
+                                .card_heights
+                                .insert(card_key.clone(), measured_h);
+                            if card_key == "pins" && pins_vis_t >= 0.995 && measured_h > 40.0 {
+                                state.pins_natural_h = measured_h;
+                            }
+                            ui.add_space(SIDEBAR_CARD_GAP);
+                            measured_h
+                        };
+
+                        if cards_interactive
+                            && state.pending_rail_scroll_card.as_deref() == Some(card_key.as_str())
+                        {
+                            pending_scroll_rect = Some(Rect::from_min_size(
+                                Pos2::new(scroll_origin.x, card_top_before),
+                                vec2(avail_w, card_h),
+                            ));
+                        }
                     }
-                }
 
-                let is_dragging_any = state.card_drag.is_dragging;
-                let dragged_key = if is_dragging_any {
-                    state.card_drag.active_key.clone()
-                } else {
-                    None
-                };
+                    if let Some(target_r) = pending_scroll_rect {
+                        ui.scroll_to_rect(target_r, Some(Align::TOP));
+                        state.pending_rail_scroll_card = None;
+                    }
 
-                // Paint exact v1.8.5 CardDropSlot BEHIND cards while dragging (200ms CubicOut Y glide)
-                if is_dragging_any {
-                    let (slot_y, slot_anim) = state.card_drag.drop_slot_y.sample(now_sec, anim_on);
-                    if slot_anim {
+                    if any_card_anim {
                         ui.ctx().request_repaint();
                     }
-                    let slot_rect = Rect::from_min_size(
-                        Pos2::new(scroll_origin.x, scroll_origin.y + slot_y),
-                        vec2(avail_w, state.card_drag.drag_actual_h.max(32.0)),
-                    );
-                    ui.painter().rect_filled(
-                        slot_rect,
-                        CornerRadius::same(14),
-                        scale_alpha(palette.color32(idx::TINT_BG), 0.65),
-                    );
-                    paint_dashed_rounded_rect(
-                        ui.painter(),
-                        slot_rect.shrink(0.75),
-                        14.0,
-                        Stroke::new(1.35, scale_alpha(palette.color32(idx::ACCENT), 0.55)),
-                        5.0,
-                        3.5,
-                    );
-                }
 
-                // Render each visible card in order with smooth Y displacement & drop-settle
-                let active_order = state.sidebar_card_order.clone();
-                let mut any_card_anim = false;
-                let mut ghost_render_info: Option<(String, f32)> = None;
-
-                for card_key in &active_order {
-                    if card_key == "pins" && state.conn_type_index != 0 && pins_vis_t <= 0.005 {
-                        continue;
-                    }
-
-                    let is_this_dragged = dragged_key.as_deref() == Some(card_key.as_str());
-                    if is_this_dragged {
-                        // Exact v1.8.5 `_dragCard.Opacity = 0`: reserve constant placeholder height
-                        let placeholder_h = state.card_drag.drag_actual_h.max(34.0);
-                        let _ = ui.allocate_exact_size(vec2(avail_w, placeholder_h), Sense::hover());
-                        ui.add_space(SIDEBAR_CARD_GAP);
-                        ghost_render_info = Some((card_key.clone(), placeholder_h));
-                        continue;
-                    }
-
-                    // Sample real-time neighbor Y displacement (200ms) or drop-settle (150ms)
-                    let (dy, off_anim) =
-                        state.card_drag.sample_card_offset(card_key, now_sec, anim_on);
-                    if off_anim {
-                        any_card_anim = true;
-                    }
-
-                    // Special v1.8.5 240ms slide-out/in for `pins` when switching Serial <-> TCP/SSH
-                    if card_key == "pins" && pins_vis_t < 0.995 {
-                        let natural_h = state.pins_natural_h.max(88.0);
-                        let cur_h = (natural_h * pins_vis_t).max(0.0);
-                        let cur_gap = SIDEBAR_CARD_GAP * pins_vis_t;
-                        let (slot_r, _) =
-                            ui.allocate_exact_size(vec2(avail_w, cur_h), Sense::hover());
-                        let slide_x = -(1.0 - pins_vis_t) * avail_w.max(180.0);
-                        let op = if state.conn_type_index == 0 {
-                            pins_vis_t
-                        } else {
-                            1.0 - quad_ease_in(1.0 - pins_vis_t)
-                        };
-                        let inner_r = Rect::from_min_size(
-                            Pos2::new(slot_r.left() + slide_x, slot_r.top() + dy),
-                            vec2(avail_w, natural_h),
-                        );
-                        ui.scope_builder(egui::UiBuilder::new().max_rect(inner_r), |ui| {
-                            ui.set_clip_rect(slot_r);
-                            ui.multiply_opacity(op.clamp(0.0, 1.0));
-                            let _ = draw_single_sidebar_card(
-                                ui,
-                                palette,
-                                state,
-                                templates,
-                                out,
-                                card_key,
-                                scroll_origin.y,
-                                parse_exp_t,
-                                log_exp_t,
-                                false,
-                            );
-                        });
-                        if cur_gap > 0.1 {
-                            ui.add_space(cur_gap);
+                    // Auto-scroll smoothly when dragging within 28px of top/bottom of sidebar scroll viewport
+                    if ghost_render_info.is_some() {
+                        let vp = ui.clip_rect();
+                        if let Some(ptr) = ptr_pos {
+                            if ptr.y < vp.top() + 28.0 && scroll_origin.y < vp.top() - 0.5 {
+                                ui.scroll_with_delta(vec2(0.0, 8.0));
+                                ui.ctx().request_repaint();
+                            } else if ptr.y > vp.bottom() - 28.0 {
+                                ui.scroll_with_delta(vec2(0.0, -8.0));
+                                ui.ctx().request_repaint();
+                            }
                         }
-                        continue;
                     }
 
-                    let use_y_shift = is_dragging_any || dy.abs() > 0.25;
-                    if use_y_shift {
-                        let cached_h = state
-                            .card_drag
-                            .card_heights
-                            .get(card_key)
-                            .copied()
-                            .unwrap_or(96.0);
-                        let (base_rect, _) =
-                            ui.allocate_exact_size(vec2(avail_w, cached_h), Sense::hover());
-                        let shifted = base_rect.translate(vec2(0.0, dy));
-                        ui.scope_builder(egui::UiBuilder::new().max_rect(shifted), |ui| {
-                            let _ = draw_single_sidebar_card(
-                                ui,
-                                palette,
-                                state,
-                                templates,
-                                out,
-                                card_key,
-                                scroll_origin.y,
-                                parse_exp_t,
-                                log_exp_t,
-                                false,
-                            );
-                        });
-                        ui.add_space(SIDEBAR_CARD_GAP);
-                    } else {
-                        let measured_h = draw_single_sidebar_card(
-                            ui,
-                            palette,
-                            state,
-                            templates,
-                            out,
-                            card_key,
-                            scroll_origin.y,
-                            parse_exp_t,
-                            log_exp_t,
-                            false,
-                        );
-                        state
-                            .card_drag
-                            .card_heights
-                            .insert(card_key.clone(), measured_h);
-                        if card_key == "pins" && pins_vis_t >= 0.995 && measured_h > 40.0 {
-                            state.pins_natural_h = measured_h;
-                        }
-                        ui.add_space(SIDEBAR_CARD_GAP);
-                    }
-                }
+                    (scroll_origin, avail_w, ghost_render_info)
+                });
 
-                if any_card_anim {
+            let (scroll_origin, avail_w, ghost_render_info) = scroll_out.inner;
+            let scroll_vp = scroll_out.inner_rect;
+            if let Some((ghost_key, ghost_h)) = ghost_render_info {
+                let (scale, scale_anim) = state.card_drag.ghost_scale.sample(now_sec, anim_on);
+                if scale_anim {
                     ui.ctx().request_repaint();
                 }
+                let raw_screen_y = scroll_origin.y + state.card_drag.ghost_top_y;
+                let clamped_y = raw_screen_y.clamp(
+                    scroll_vp.top() - 12.0,
+                    (scroll_vp.bottom() - 28.0).max(scroll_vp.top()),
+                );
+                let scaled_w = avail_w * scale;
+                let dx_scale = (scaled_w - avail_w) * 0.5;
+                let ghost_pos = Pos2::new(scroll_origin.x - dx_scale, clamped_y);
+                let _ = ghost_h;
 
-                // Auto-scroll smoothly when dragging within 28px of top/bottom of sidebar scroll viewport
-                if ghost_render_info.is_some() {
-                    let vp = ui.clip_rect();
-                    if let Some(ptr) = ptr_pos {
-                        if ptr.y < vp.top() + 28.0 && scroll_origin.y < vp.top() - 0.5 {
-                            ui.scroll_with_delta(vec2(0.0, 8.0));
-                            ui.ctx().request_repaint();
-                        } else if ptr.y > vp.bottom() - 28.0 {
-                            ui.scroll_with_delta(vec2(0.0, -8.0));
-                            ui.ctx().request_repaint();
-                        }
-                    }
-                }
-
-                (scroll_origin, avail_w, ghost_render_info)
-            });
-
-        let (scroll_origin, avail_w, ghost_render_info) = scroll_out.inner;
-        let scroll_vp = scroll_out.inner_rect;
-        if let Some((ghost_key, ghost_h)) = ghost_render_info {
-            // Floating lifted CardDragGhost (`Opacity=0.90`, `1.0 → 1.015` 120ms CubicOut, soft shadow)
-            let (scale, scale_anim) = state.card_drag.ghost_scale.sample(now_sec, anim_on);
-            if scale_anim {
-                ui.ctx().request_repaint();
+                egui::Area::new(Id::NULL.with("sidebar_card_drag_ghost_overlay"))
+                    .order(Order::Foreground)
+                    .interactable(false)
+                    .fade_in(false)
+                    .fixed_pos(ghost_pos)
+                    .show(ui.ctx(), |ui| {
+                        ui.multiply_opacity(0.90);
+                        ui.set_width(scaled_w);
+                        ui.push_id("sidebar_card_ghost_render", |ui| {
+                            let _ = draw_single_sidebar_card(
+                                ui,
+                                palette,
+                                state,
+                                templates,
+                                out,
+                                &ghost_key,
+                                scaled_w,
+                                scroll_origin.y,
+                                parse_exp_t,
+                                log_exp_t,
+                                true,
+                            );
+                        });
+                    });
             }
-            let raw_screen_y = scroll_origin.y + state.card_drag.ghost_top_y;
-            let clamped_y = raw_screen_y.clamp(
-                scroll_vp.top() - 12.0,
-                (scroll_vp.bottom() - 28.0).max(scroll_vp.top()),
-            );
-            let scaled_w = avail_w * scale;
-            let dx_scale = (scaled_w - avail_w) * 0.5;
-            let ghost_pos = Pos2::new(scroll_origin.x - dx_scale, clamped_y);
-            let _ = ghost_h;
+        });
+    }
 
-            egui::Area::new(Id::NULL.with("sidebar_card_drag_ghost_overlay"))
-                .order(Order::Foreground)
-                .interactable(false)
-                .fade_in(false)
-                .fixed_pos(ghost_pos)
-                .show(ui.ctx(), |ui| {
-                    ui.multiply_opacity(0.90);
-                    ui.set_width(scaled_w);
-                    ui.push_id("sidebar_card_ghost_render", |ui| {
-                        let _ = draw_single_sidebar_card(
-                            ui,
-                            palette,
-                            state,
-                            templates,
-                            out,
-                            &ghost_key,
-                            scroll_origin.y,
-                            parse_exp_t,
-                            log_exp_t,
-                            true,
-                        );
+    // Layer B: Collapsed 54px Icon Rail (exact v1.8.5 staggered entry/exit with live card order & click-to-scroll!)
+    if rail_op > 0.005 {
+        let rail_w = 42.0_f32;
+        let rail_rect = Rect::from_min_size(
+            Pos2::new(body_clip_r.left() + rail_dx, body_clip_r.top() + 2.0),
+            vec2(rail_w, (body_clip_r.height() - 2.0).max(0.0)),
+        );
+        let rail_interactive = state.sidebar_collapsed && rail_op >= 0.85;
+        ui.scope_builder(egui::UiBuilder::new().max_rect(rail_rect), |ui| {
+            ui.set_clip_rect(body_clip_r);
+            ui.multiply_opacity(rail_op);
+            if !rail_interactive {
+                ui.disable();
+            }
+            palette
+                .card_frame()
+                .inner_margin(Margin::symmetric(3, 10))
+                .show(ui, |ui| {
+                    ui.set_min_height((rail_rect.height() - 20.0).max(160.0));
+                    ui.vertical_centered(|ui| {
+                        ui.spacing_mut().item_spacing.y = 8.0;
+                        let rail_order = state.sidebar_card_order.clone();
+                        for key in &rail_order {
+                            if key == "pins" && state.conn_type_index != 0 {
+                                continue;
+                            }
+                            let (ico, tip, dot) = match key.as_str() {
+                                "conn" => (
+                                    IconId::Plug,
+                                    "展开 · 连接",
+                                    state.is_connected.then(|| palette.color32(idx::OK)),
+                                ),
+                                "pins" => (IconId::Cpu, "展开 · 信号线", None),
+                                "rxcfg" => (IconId::Sliders, "展开 · 接收设置", None),
+                                "parse" => (
+                                    IconId::Layers,
+                                    "展开 · 帧解析",
+                                    state.parse_enabled.then(|| palette.color32(idx::ACCENT)),
+                                ),
+                                "log" => (
+                                    IconId::Log,
+                                    "展开 · 会话日志",
+                                    state.log_active.then(|| palette.color32(idx::ERR)),
+                                ),
+                                _ => continue,
+                            };
+                            let resp = borderless_icon_btn(
+                                ui,
+                                palette,
+                                ico,
+                                34.0,
+                                17.0,
+                                tip,
+                                false,
+                                false,
+                            );
+                            if let Some(d_col) = dot {
+                                ui.painter().circle_filled(
+                                    Pos2::new(resp.rect.right() - 5.0, resp.rect.top() + 5.0),
+                                    3.6,
+                                    d_col,
+                                );
+                            }
+                            if resp.clicked() {
+                                state.sidebar_collapsed = false;
+                                state.pending_rail_scroll_card = Some(key.clone());
+                                out.settings_changed = true;
+                            }
+                        }
                     });
                 });
-        }
-    };
-
-    if is_transitioning {
-        let locked_r = Rect::from_min_size(
-            Pos2::new(clip_r.left() + slide_left, clip_r.top()),
-            vec2(locked_w, clip_r.height().max(0.0)),
-        );
-        ui.scope_builder(egui::UiBuilder::new().max_rect(locked_r), |ui| {
-            ui.set_clip_rect(clip_r);
-            ui.multiply_opacity(cards_alpha);
-            draw_expanded(ui, state, out);
         });
-    } else {
-        draw_expanded(ui, state, out);
     }
 }
 
@@ -2179,6 +2275,7 @@ fn draw_single_sidebar_card(
     templates: &[FrameTemplate],
     out: &mut DebugViewOutput,
     card_key: &str,
+    card_w: f32,
     scroll_origin_y: f32,
     parse_exp_t: f32,
     log_exp_t: f32,
@@ -2213,7 +2310,8 @@ fn draw_single_sidebar_card(
 
     let card_resp = frame
         .show(ui, |ui| {
-            ui.set_width(ui.available_width());
+            ui.set_width(card_w);
+            ui.set_max_width(card_w);
 
             // Exact 34/38px Card Header: entire bar is drag-grab zone (excluding right interactive switch!)
             let (hdr_rect, _) =
@@ -2506,14 +2604,20 @@ fn draw_collapsible_card_body(
         };
         let inner_r = Rect::from_min_size(
             Pos2::new(clip_r.left(), clip_r.top() + shift_y),
-            vec2(clip_r.width().max(0.0), target_h),
+            vec2(clip_r.width().max(0.0), target_h.max(320.0)),
         );
-        ui.scope_builder(egui::UiBuilder::new().max_rect(inner_r), |ui| {
-            ui.set_clip_rect(clip_r);
-            ui.multiply_opacity(op.clamp(0.0, 1.0));
-            body(ui);
-        });
-        None
+        let measured = ui
+            .scope_builder(egui::UiBuilder::new().max_rect(inner_r), |ui| {
+                ui.set_clip_rect(clip_r);
+                ui.multiply_opacity(op.clamp(0.0, 1.0));
+                ui.scope(body).response.rect.height()
+            })
+            .inner;
+        if measured > 12.0 {
+            Some(measured)
+        } else {
+            None
+        }
     }
 }
 
@@ -2542,20 +2646,139 @@ fn draw_conn_card_body(
     }
     ui.add_space(8.0);
 
-    // Smooth v1.8.5 directional opacity transition when switching Serial / TCP / SSH forms
-    let (_conn_dx, conn_op, _) = animate_directional_switch(
+    // Exact v1.8.5 MainWindow.xaml.cs:1572-1668 `AnimateConnForm`:
+    // Clipped `ConnFormHost` with simultaneous outgoing + incoming horizontal cross-slide
+    // (`travel=clamp(W*0.36, 58, 110)`, `out=0.72`, out 200ms X / 165ms O, in 220ms X / 185ms O)
+    // AND smooth 220ms CubicOut host height morphing!
+    let host_w = ui.available_width().max(180.0);
+    let travel = (host_w * 0.36).clamp(58.0, 110.0);
+    let conn_idx = state.conn_type_index.min(2);
+    let slide = animate_dual_cross_slide(
         ui.ctx(),
-        Id::NULL.with("debug_conn_form_transition"),
-        state.conn_type_index,
-        24.0,
+        Id::NULL.with("debug_conn_form_dual_slide"),
+        conn_idx,
+        travel,
+        0.72,
         0.20,
-        0.18,
+        0.165,
+        0.22,
+        0.185,
     );
-    ui.multiply_opacity(conn_op);
+    let target_h = state.conn_form_heights[conn_idx].max(168.0);
+    let cur_h = animate_scalar(
+        ui.ctx(),
+        Id::NULL.with("debug_conn_form_host_h"),
+        target_h,
+        0.22,
+        EaseKind::CubicOut,
+    );
+    let height_morphing = (cur_h - target_h).abs() > 0.5;
 
-    match state.conn_type_index {
+    if slide.is_animating || height_morphing {
+        let (clip_r, _) = ui.allocate_exact_size(vec2(host_w, cur_h.max(120.0)), Sense::hover());
+
+        // Paint outgoing form BEHIND (non-interactive) sliding out `-dir * out_travel` + fading 1 -> 0
+        if let Some((out_idx, out_x, out_op)) = slide.outgoing {
+            let out_r = Rect::from_min_size(
+                Pos2::new(clip_r.left() + out_x, clip_r.top()),
+                vec2(host_w, state.conn_form_heights[out_idx.min(2)].max(220.0)),
+            );
+            let mut dummy_out = DebugViewOutput::default();
+            ui.scope_builder(
+                egui::UiBuilder::new()
+                    .max_rect(out_r)
+                    .id_salt(("conn_form_out", out_idx)),
+                |ui| {
+                    ui.set_clip_rect(clip_r);
+                    ui.multiply_opacity(out_op);
+                    ui.disable();
+                    draw_conn_form_slot(ui, palette, state, &mut dummy_out, out_idx);
+                },
+            );
+        }
+
+        // Paint incoming form IN FRONT sliding `dir * travel -> 0` + fading 0 -> 1
+        let in_r = Rect::from_min_size(
+            Pos2::new(clip_r.left() + slide.in_x, clip_r.top()),
+            vec2(host_w, 340.0),
+        );
+        let measured = ui
+            .scope_builder(
+                egui::UiBuilder::new()
+                    .max_rect(in_r)
+                    .id_salt(("conn_form_in", conn_idx)),
+                |ui| {
+                    ui.set_clip_rect(clip_r);
+                    ui.multiply_opacity(slide.in_opacity);
+                    ui.scope(|ui| draw_conn_form_slot(ui, palette, state, out, conn_idx))
+                        .response
+                        .rect
+                        .height()
+                },
+            )
+            .inner;
+        if measured > 80.0 {
+            let clamped_h = measured.max(168.0);
+            if (state.conn_form_heights[conn_idx] - clamped_h).abs() > 1.5 {
+                state.conn_form_heights[conn_idx] = clamped_h;
+            }
+        }
+    } else {
+        let measured = ui
+            .push_id(("conn_form_in", conn_idx), |ui| {
+                ui.scope(|ui| draw_conn_form_slot(ui, palette, state, out, conn_idx))
+                    .response
+                    .rect
+                    .height()
+            })
+            .inner;
+        if measured > 80.0 {
+            let clamped_h = measured.max(168.0);
+            if (state.conn_form_heights[conn_idx] - clamped_h).abs() > 1.5 {
+                state.conn_form_heights[conn_idx] = clamped_h;
+            }
+        }
+    }
+
+    // Full-width 33px Connect / Disconnect CTA with IcoPlug / IcoPlugOff
+    ui.add_space(6.0);
+    let full_w = ui.available_width();
+    let conn_clicked = if state.is_connected {
+        icon_text_button(
+            ui,
+            palette,
+            ButtonKind::Danger,
+            Some(IconId::PlugOff),
+            "断开连接",
+            vec2(full_w, 33.0),
+        )
+        .clicked()
+    } else {
+        icon_text_button(
+            ui,
+            palette,
+            ButtonKind::Primary,
+            Some(IconId::Plug),
+            "打开连接",
+            vec2(full_w, 33.0),
+        )
+        .clicked()
+    };
+    if conn_clicked {
+        out.toggle_connect = true;
+    }
+}
+
+fn draw_conn_form_slot(
+    ui: &mut Ui,
+    palette: &Palette52,
+    state: &mut DebugViewState,
+    out: &mut DebugViewOutput,
+    slot_idx: usize,
+) {
+    match slot_idx {
         0 => {
-            // Port dropdown + 30x30 borderless IcoRefresh
+            // Port dropdown + 30x30 borderless IcoRefresh with exact v1.8.5 420ms 360° RefreshSpin
             ui.label(RichText::new("端口").size(11.5).color(palette.color32(idx::MUTED)));
             ui.add_space(2.0);
             ui.horizontal(|ui| {
@@ -2590,18 +2813,29 @@ fn draw_conn_card_body(
                         out.live_switch_port = Some(p.port_name.clone());
                     }
                 }
-                if borderless_icon_btn(
-                    ui,
-                    palette,
-                    IconId::Refresh,
-                    30.0,
-                    18.5,
-                    "刷新串口列表",
-                    false,
-                    false,
-                )
-                .clicked()
-                {
+                let (ref_r, ref_resp) = ui.allocate_exact_size(vec2(30.0, 30.0), Sense::click());
+                let ref_hov = animate_hover(ui.ctx(), ref_resp.id.with("ref_hov"), ref_resp.hovered());
+                if ref_hov > 0.01 {
+                    ui.painter().rect_filled(
+                        ref_r,
+                        CornerRadius::same(8),
+                        scale_alpha(palette.color32(idx::FILL), ref_hov),
+                    );
+                }
+                let spin_rad = animate_spin_360(
+                    ui.ctx(),
+                    Id::NULL.with("serial_port_refresh_spin"),
+                    state.refresh_spin_seq,
+                    0.42,
+                );
+                let ref_col = lerp_color(
+                    palette.color32(idx::MUTED),
+                    palette.color32(idx::TEXT),
+                    ref_hov,
+                );
+                paint_rotated_refresh(ui, ref_r.center(), 18.5, spin_rad, ref_col, 1.75);
+                if ref_resp.on_hover_text("刷新串口列表").clicked() {
+                    state.refresh_spin_seq = state.refresh_spin_seq.wrapping_add(1);
                     out.refresh_ports = true;
                 }
             });
@@ -2752,6 +2986,7 @@ fn draw_conn_card_body(
             let r1 = ui.add(
                 egui::TextEdit::singleline(&mut state.tcp_host)
                     .desired_width(ui.available_width())
+                    .align(Align2::LEFT_CENTER)
                     .font(FontId::new(12.0, FontFamily::Monospace))
                     .hint_text("127.0.0.1 / 192.168.1.100"),
             );
@@ -2765,6 +3000,7 @@ fn draw_conn_card_body(
                     let r2 = ui.add(
                         egui::TextEdit::singleline(&mut state.tcp_port)
                             .desired_width(half)
+                            .align(Align2::LEFT_CENTER)
                             .font(FontId::new(12.0, FontFamily::Monospace)),
                     );
                     if r2.lost_focus() && (r2.changed() || ui.input(|i| i.key_pressed(Key::Enter))) {
@@ -2780,6 +3016,7 @@ fn draw_conn_card_body(
                     let r3 = ui.add(
                         egui::TextEdit::singleline(&mut state.tcp_timeout_ms)
                             .desired_width(half)
+                            .align(Align2::LEFT_CENTER)
                             .font(FontId::new(12.0, FontFamily::Monospace)),
                     );
                     if r3.lost_focus() && (r3.changed() || ui.input(|i| i.key_pressed(Key::Enter))) {
@@ -2803,7 +3040,7 @@ fn draw_conn_card_body(
             });
         }
         _ => {
-            // SSH form matching MainWindow.xaml
+            // SSH form matching MainWindow.xaml (with dual-layer cross-slide for 密码 / 私钥!)
             let total = ui.available_width();
             let host_w = (total * 0.64).max(110.0);
             let port_w = (total - host_w - 8.0).max(52.0);
@@ -2816,6 +3053,7 @@ fn draw_conn_card_body(
                         .add(
                             egui::TextEdit::singleline(&mut state.ssh_host)
                                 .desired_width(host_w)
+                                .align(Align2::LEFT_CENTER)
                                 .font(FontId::new(12.0, FontFamily::Monospace)),
                         )
                         .changed()
@@ -2830,6 +3068,7 @@ fn draw_conn_card_body(
                         .add(
                             egui::TextEdit::singleline(&mut state.ssh_port)
                                 .desired_width(port_w)
+                                .align(Align2::LEFT_CENTER)
                                 .font(FontId::new(12.0, FontFamily::Monospace)),
                         )
                         .changed()
@@ -2849,6 +3088,7 @@ fn draw_conn_card_body(
                         .add(
                             egui::TextEdit::singleline(&mut state.ssh_user)
                                 .desired_width(half)
+                                .align(Align2::LEFT_CENTER)
                                 .font(FontId::new(12.0, FontFamily::Monospace)),
                         )
                         .changed()
@@ -2873,82 +3113,129 @@ fn draw_conn_card_body(
                 });
             });
             ui.add_space(6.0);
-            if state.ssh_auth_index == 0 {
-                ui.label(
-                    RichText::new("密码（仅内存，不落盘）")
-                        .size(11.5)
-                        .color(palette.color32(idx::MUTED)),
+
+            // Exact v1.8.5 `AnimateSshAuthForm` (MainWindow.xaml.cs:1686-1760):
+            // travel=clamp(W*0.34, 48, 96), out=0.72, out 195ms X / 160ms O, in 220ms X / 180ms O
+            let auth_idx = if state.ssh_auth_index == 1 { 1 } else { 0 };
+            let auth_w = ui.available_width().max(160.0);
+            let auth_travel = (auth_w * 0.34).clamp(48.0, 96.0);
+            let auth_slide = animate_dual_cross_slide(
+                ui.ctx(),
+                Id::NULL.with("debug_ssh_auth_dual_slide"),
+                auth_idx,
+                auth_travel,
+                0.72,
+                0.195,
+                0.160,
+                0.220,
+                0.180,
+            );
+            let draw_auth_pane = |ui: &mut Ui, st: &mut DebugViewState, o: &mut DebugViewOutput, idx_a: usize| {
+                if idx_a == 0 {
+                    ui.label(
+                        RichText::new("密码（仅内存，不落盘）")
+                            .size(11.5)
+                            .color(palette.color32(idx::MUTED)),
+                    );
+                    ui.add(
+                        egui::TextEdit::singleline(&mut st.ssh_password)
+                            .password(true)
+                            .align(Align2::LEFT_CENTER)
+                            .desired_width(ui.available_width()),
+                    );
+                } else {
+                    ui.label(RichText::new("私钥文件").size(11.5).color(palette.color32(idx::MUTED)));
+                    ui.horizontal(|ui| {
+                        if ui
+                            .add(
+                                egui::TextEdit::singleline(&mut st.ssh_key_path)
+                                    .hint_text("id_ed25519…")
+                                    .align(Align2::LEFT_CENTER)
+                                    .desired_width((ui.available_width() - 32.0).max(100.0)),
+                            )
+                            .changed()
+                        {
+                            o.settings_changed = true;
+                        }
+                        if borderless_icon_btn(
+                            ui,
+                            palette,
+                            IconId::Folder,
+                            28.0,
+                            14.5,
+                            "选择私钥文件…",
+                            false,
+                            false,
+                        )
+                        .clicked()
+                        {
+                            o.browse_ssh_key = true;
+                        }
+                    });
+                    ui.add_space(4.0);
+                    ui.add(
+                        egui::TextEdit::singleline(&mut st.ssh_key_passphrase)
+                            .password(true)
+                            .align(Align2::LEFT_CENTER)
+                            .hint_text("口令（可选，仅存内存）")
+                            .desired_width(ui.available_width()),
+                    );
+                }
+            };
+
+            if auth_slide.is_animating {
+                let auth_h = if auth_idx == 1 { 82.0 } else { 52.0 };
+                let anim_auth_h = animate_scalar(
+                    ui.ctx(),
+                    Id::NULL.with("debug_ssh_auth_h"),
+                    auth_h,
+                    0.22,
+                    EaseKind::CubicOut,
                 );
-                ui.add(
-                    egui::TextEdit::singleline(&mut state.ssh_password)
-                        .password(true)
-                        .desired_width(ui.available_width()),
+                let (clip_r, _) = ui.allocate_exact_size(vec2(auth_w, anim_auth_h), Sense::hover());
+                if let Some((out_i, out_x, out_op)) = auth_slide.outgoing {
+                    let mut dummy_o = DebugViewOutput::default();
+                    let out_r = Rect::from_min_size(
+                        Pos2::new(clip_r.left() + out_x, clip_r.top()),
+                        vec2(auth_w, 96.0),
+                    );
+                    ui.scope_builder(
+                        egui::UiBuilder::new()
+                            .max_rect(out_r)
+                            .id_salt(("ssh_auth_out", out_i)),
+                        |ui| {
+                            ui.set_clip_rect(clip_r);
+                            ui.multiply_opacity(out_op);
+                            ui.disable();
+                            draw_auth_pane(ui, state, &mut dummy_o, out_i);
+                        },
+                    );
+                }
+                let in_r = Rect::from_min_size(
+                    Pos2::new(clip_r.left() + auth_slide.in_x, clip_r.top()),
+                    vec2(auth_w, 96.0),
+                );
+                ui.scope_builder(
+                    egui::UiBuilder::new()
+                        .max_rect(in_r)
+                        .id_salt(("ssh_auth_in", auth_idx)),
+                    |ui| {
+                        ui.set_clip_rect(clip_r);
+                        ui.multiply_opacity(auth_slide.in_opacity);
+                        draw_auth_pane(ui, state, out, auth_idx);
+                    },
                 );
             } else {
-                ui.label(RichText::new("私钥文件").size(11.5).color(palette.color32(idx::MUTED)));
-                ui.horizontal(|ui| {
-                    if ui
-                        .add(
-                            egui::TextEdit::singleline(&mut state.ssh_key_path)
-                                .hint_text("id_ed25519…")
-                                .desired_width((ui.available_width() - 32.0).max(100.0)),
-                        )
-                        .changed()
-                    {
-                        out.settings_changed = true;
-                    }
-                    if borderless_icon_btn(
-                        ui,
-                        palette,
-                        IconId::Folder,
-                        28.0,
-                        14.5,
-                        "选择私钥文件…",
-                        false,
-                        false,
-                    )
-                    .clicked()
-                    {
-                        out.browse_ssh_key = true;
-                    }
-                });
-                ui.add_space(4.0);
-                ui.add(
-                    egui::TextEdit::singleline(&mut state.ssh_key_passphrase)
-                        .password(true)
-                        .hint_text("口令（可选，仅存内存）")
-                        .desired_width(ui.available_width()),
+                let _ = animate_scalar(
+                    ui.ctx(),
+                    Id::NULL.with("debug_ssh_auth_h"),
+                    if auth_idx == 1 { 82.0 } else { 52.0 },
+                    0.22,
+                    EaseKind::CubicOut,
                 );
+                draw_auth_pane(ui, state, out, auth_idx);
             }
         }
-    }
-
-    // Full-width 33px Connect / Disconnect CTA with IcoPlug / IcoPlugOff
-    ui.add_space(6.0);
-    let full_w = ui.available_width();
-    let conn_clicked = if state.is_connected {
-        icon_text_button(
-            ui,
-            palette,
-            ButtonKind::Danger,
-            Some(IconId::PlugOff),
-            "断开连接",
-            vec2(full_w, 33.0),
-        )
-        .clicked()
-    } else {
-        icon_text_button(
-            ui,
-            palette,
-            ButtonKind::Primary,
-            Some(IconId::Plug),
-            "打开连接",
-            vec2(full_w, 33.0),
-        )
-        .clicked()
-    };
-    if conn_clicked {
-        out.toggle_connect = true;
     }
 }
 
@@ -3574,7 +3861,7 @@ fn draw_rx_card(
                                 state.filter_help_open = !state.filter_help_open;
                             }
 
-                            // 28px rounded Fill filter pill matching `RxFilterPill` in `01_debug_expanded.png`
+                            // Exact 28px rounded Fill filter pill with dead-center vertical alignment (`Image #5`)
                             let pill_w = (ui.available_width() - 10.0).clamp(110.0, 228.0);
                             let active = state.rx_model.is_filtering_active();
                             egui::Frame::new()
@@ -3589,57 +3876,64 @@ fn draw_rx_card(
                                     Stroke::NONE
                                 })
                                 .corner_radius(CornerRadius::same(14))
-                                .inner_margin(Margin::symmetric(4, 2))
+                                .inner_margin(Margin::symmetric(6, 2))
                                 .show(ui, |ui| {
-                                    ui.set_width(pill_w);
-                                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                                        ui.spacing_mut().item_spacing.x = 4.0;
-                                        if borderless_icon_btn(
-                                            ui,
-                                            palette,
-                                            IconId::Filter,
-                                            22.0,
-                                            13.0,
-                                            "启用 / 暂停过滤",
-                                            active,
-                                            false,
-                                        )
-                                        .clicked()
-                                        {
-                                            let next = !state.rx_model.filter_enabled;
-                                            state.rx_model.set_filter_enabled(next);
-                                        }
-                                        let mut f_txt = state.rx_model.filter_text.clone();
-                                        let clear_space = if state.rx_model.has_filter_text() {
-                                            24.0
-                                        } else {
-                                            4.0
-                                        };
-                                        let ed = ui.add(
-                                            egui::TextEdit::singleline(&mut f_txt)
-                                                .frame(egui::Frame::NONE)
-                                                .hint_text("过滤 HEX / 文本…")
-                                                .desired_width((pill_w - 30.0 - clear_space).max(52.0)),
-                                        );
-                                        if ed.changed() {
-                                            state.rx_model.set_filter_text(f_txt);
-                                        }
-                                        if state.rx_model.has_filter_text()
-                                            && borderless_icon_btn(
+                                    ui.allocate_ui_with_layout(
+                                        vec2((pill_w - 12.0).max(96.0), 24.0),
+                                        Layout::left_to_right(Align::Center),
+                                        |ui| {
+                                            ui.spacing_mut().item_spacing.x = 4.0;
+                                            if borderless_icon_btn(
                                                 ui,
                                                 palette,
-                                                IconId::XmarkCircle,
-                                                20.0,
+                                                IconId::Filter,
+                                                22.0,
                                                 13.0,
-                                                "清空筛选词",
-                                                false,
+                                                "启用 / 暂停过滤",
+                                                active,
                                                 false,
                                             )
                                             .clicked()
-                                        {
-                                            state.rx_model.clear_filter();
-                                        }
-                                    });
+                                            {
+                                                let next = !state.rx_model.filter_enabled;
+                                                state.rx_model.set_filter_enabled(next);
+                                            }
+                                            let mut f_txt = state.rx_model.filter_text.clone();
+                                            let clear_space = if state.rx_model.has_filter_text() {
+                                                24.0
+                                            } else {
+                                                2.0
+                                            };
+                                            let ed_w =
+                                                ((pill_w - 12.0) - 28.0 - clear_space).max(52.0);
+                                            let ed = ui.add(
+                                                egui::TextEdit::singleline(&mut f_txt)
+                                                    .frame(egui::Frame::NONE)
+                                                    .align(Align2::LEFT_CENTER)
+                                                    .min_size(vec2(ed_w, 22.0))
+                                                    .desired_width(ed_w)
+                                                    .hint_text("过滤 HEX / 文本…"),
+                                            );
+                                            if ed.changed() {
+                                                state.rx_model.set_filter_text(f_txt);
+                                            }
+                                            if state.rx_model.has_filter_text()
+                                                && borderless_icon_btn(
+                                                    ui,
+                                                    palette,
+                                                    IconId::XmarkCircle,
+                                                    20.0,
+                                                    13.0,
+                                                    "清空筛选词",
+                                                    false,
+                                                    false,
+                                                )
+                                                .clicked()
+                                            {
+                                                state.rx_model.clear_filter();
+                                            }
+                                        },
+                                    );
                                 });
                         });
                     });
@@ -3773,6 +4067,7 @@ fn draw_rx_card(
                                 let ed = ui.add(
                                     egui::TextEdit::singleline(&mut q)
                                         .desired_width(180.0)
+                                        .align(Align2::LEFT_CENTER)
                                         .hint_text("查找文本 / HEX / 正则…"),
                                 );
                                 let mut changed = ed.changed();
@@ -4356,7 +4651,12 @@ fn draw_tx_composer_card(
                                 );
                                 ui.scope_builder(egui::UiBuilder::new().max_rect(inner_r), |ui| {
                                     ui.set_clip_rect(slot_r);
-                                    ui.multiply_opacity(le_t);
+                                    let le_op = if !state.tx_is_hex {
+                                        le_t
+                                    } else {
+                                        1.0 - quad_ease_in(1.0 - le_t)
+                                    };
+                                    ui.multiply_opacity(le_op.clamp(0.0, 1.0));
                                     let _ = styled_combo(
                                         ui,
                                         palette,
@@ -4769,7 +5069,62 @@ fn draw_right_drawer(
                 });
             ui.separator();
 
-            if state.right_drawer_tab == 0 {
+            // Smooth dual-layer directional cross-slide between 多帧发送 (0) and 自动应答 (1) (`Image #4`)
+            let content_r = ui.available_rect_before_wrap();
+            let active_tab = state.right_drawer_tab.min(1);
+            let travel = (content_r.width() * 0.24).clamp(60.0, 120.0);
+            let tab_slide = animate_dual_cross_slide(
+                ui.ctx(),
+                Id::NULL.with("debug_right_drawer_tab_slide"),
+                active_tab,
+                travel,
+                0.65,
+                0.18,
+                0.15,
+                0.21,
+                0.18,
+            );
+            if tab_slide.is_animating {
+                if let Some((out_tab, out_x, out_op)) = tab_slide.outgoing {
+                    let mut dummy_out = DebugViewOutput::default();
+                    let out_r = content_r.translate(vec2(out_x, 0.0));
+                    ui.scope_builder(
+                        egui::UiBuilder::new()
+                            .max_rect(out_r)
+                            .id_salt(("right_drawer_out", out_tab)),
+                        |ui| {
+                            ui.set_clip_rect(content_r);
+                            ui.multiply_opacity(out_op);
+                            ui.disable();
+                            draw_right_drawer_tab_body(ui, palette, state, &mut dummy_out, out_tab);
+                        },
+                    );
+                }
+                let in_r = content_r.translate(vec2(tab_slide.in_x, 0.0));
+                ui.scope_builder(
+                    egui::UiBuilder::new()
+                        .max_rect(in_r)
+                        .id_salt(("right_drawer_in", active_tab)),
+                    |ui| {
+                        ui.set_clip_rect(content_r);
+                        ui.multiply_opacity(tab_slide.in_opacity);
+                        draw_right_drawer_tab_body(ui, palette, state, out, active_tab);
+                    },
+                );
+            } else {
+                draw_right_drawer_tab_body(ui, palette, state, out, active_tab);
+            }
+        });
+}
+
+fn draw_right_drawer_tab_body(
+    ui: &mut Ui,
+    palette: &Palette52,
+    state: &mut DebugViewState,
+    out: &mut DebugViewOutput,
+    tab_idx: usize,
+) {
+    if tab_idx == 0 {
                 // Exact single-row Multi-Frame Table matching `01_debug_expanded.png` 1:1!
                 let avail_w = (ui.available_width() - 16.0).max(320.0);
                 let col_idx_w = 22.0;
@@ -4844,6 +5199,7 @@ fn draw_right_drawer(
                                         && !hex::diagnose(Some(&f.content)).is_valid;
                                     let mut ed = egui::TextEdit::singleline(&mut f.content)
                                         .desired_width(col_content_w)
+                                        .align(Align2::LEFT_CENTER)
                                         .font(FontId::new(11.5, FontFamily::Monospace))
                                         .hint_text(if f.is_hex { "HEX 字节（如 AA…" } else { "文本指令…" });
                                     if bad_hex {
@@ -5051,6 +5407,7 @@ fn draw_right_drawer(
                                             .add(
                                                 egui::TextEdit::singleline(&mut r.name)
                                                     .desired_width((ui.available_width() - 108.0).max(70.0))
+                                                    .align(Align2::LEFT_CENTER)
                                                     .hint_text("规则名"),
                                             )
                                             .changed()
@@ -5074,6 +5431,7 @@ fn draw_right_drawer(
                                             .add(
                                                 egui::TextEdit::singleline(&mut r.match_hex)
                                                     .desired_width(ui.available_width())
+                                                    .align(Align2::LEFT_CENTER)
                                                     .font(FontId::new(11.5, FontFamily::Monospace))
                                                     .hint_text("匹配 HEX（如 AA 55）"),
                                             )
@@ -5088,6 +5446,7 @@ fn draw_right_drawer(
                                             .add(
                                                 egui::TextEdit::singleline(&mut r.reply_hex)
                                                     .desired_width(ui.available_width())
+                                                    .align(Align2::LEFT_CENTER)
                                                     .font(FontId::new(11.5, FontFamily::Monospace))
                                                     .hint_text("回复 HEX（如 55 AA 00）"),
                                             )
@@ -5132,5 +5491,4 @@ fn draw_right_drawer(
                         });
                     });
             }
-        });
 }

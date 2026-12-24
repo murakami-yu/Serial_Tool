@@ -749,6 +749,7 @@ fn draw_server_config_drawer(
             ui.add_sized(
                 vec2(ui.available_width(), 28.0),
                 egui::TextEdit::singleline(&mut state.endpoint_input)
+                    .align(Align2::LEFT_CENTER)
                     .hint_text("https://serialtool-intake.cor2m4tes.workers.dev"),
             );
             ui.add_space(6.0);
@@ -913,7 +914,8 @@ fn draw_logs_tab(
     ui.add_sized(
         vec2(ui.available_width(), 30.0),
         egui::TextEdit::singleline(&mut state.log_title)
-            .margin(Margin::symmetric(9, 6))
+            .align(Align2::LEFT_CENTER)
+            .margin(Margin::symmetric(9, 4))
             .hint_text("例如：高频接收时切换 HEX 模式偶发卡顿"),
     );
 
@@ -1311,7 +1313,8 @@ fn draw_feedback_tab(ui: &mut Ui, palette: &Palette52, state: &mut SupportFlyout
     ui.add_sized(
         vec2(ui.available_width(), 30.0),
         egui::TextEdit::singleline(&mut state.fb_title)
-            .margin(Margin::symmetric(9, 6))
+            .align(Align2::LEFT_CENTER)
+            .margin(Margin::symmetric(9, 4))
             .hint_text("简明概括您的建议或遇到的问题"),
     );
 

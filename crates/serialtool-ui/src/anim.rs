@@ -642,6 +642,175 @@ pub fn animate_directional_switch(
     (ox, op, active)
 }
 
+/// Snapshot of a simultaneous dual-layer horizontal cross-slide transition matching v1.8.5 WPF
+/// (`AnimateConnForm`, `AnimateSshAuthForm`, `ChartViewPanel`, `Toolkit` sub-tabs, `MainWindow`).
+/// When `outgoing` is `Some((prev_idx, out_x, out_opacity))`, paint the outgoing layer non-interactively
+/// behind the incoming layer `(in_x, in_opacity)` inside the shared clip rect.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DualCrossSlideSample {
+    pub outgoing: Option<(usize, f32, f32)>,
+    pub in_x: f32,
+    pub in_opacity: f32,
+    pub is_animating: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct DualCrossSlideState {
+    active_idx: usize,
+    prev_idx: Option<usize>,
+    out_x: ScalarAnim,
+    out_op: ScalarAnim,
+    in_x: ScalarAnim,
+    in_op: ScalarAnim,
+    initialized: bool,
+}
+
+/// Simultaneous outgoing + incoming directional cross-slide matching v1.8.5 WPF exact curves:
+/// - Outgoing: `0 -> -dir * travel * out_ratio` over `dur_out_x`, opacity `1 -> 0` over `dur_out_op` (`CubicOut`)
+/// - Incoming: `dir * travel -> 0` over `dur_in_x`, opacity `0 -> 1` over `dur_in_op` (`CubicOut`)
+/// - Snaps in 0ms in `LowPower` mode and stops requesting repaints the instant all 4 channels settle.
+#[allow(clippy::too_many_arguments)]
+#[must_use]
+pub fn animate_dual_cross_slide(
+    ctx: &Context,
+    id: Id,
+    active_idx: usize,
+    travel_px: f32,
+    out_ratio: f32,
+    dur_out_x: f32,
+    dur_out_op: f32,
+    dur_in_x: f32,
+    dur_in_op: f32,
+) -> DualCrossSlideSample {
+    let enabled = animations_enabled(ctx);
+    let now = ctx.input(|i| i.time);
+
+    let mut st = ctx
+        .data(|d| d.get_temp::<DualCrossSlideState>(id))
+        .unwrap_or(DualCrossSlideState {
+            active_idx,
+            prev_idx: None,
+            out_x: ScalarAnim::settled(0.0),
+            out_op: ScalarAnim::settled(0.0),
+            in_x: ScalarAnim::settled(0.0),
+            in_op: ScalarAnim::settled(1.0),
+            initialized: false,
+        });
+
+    if !st.initialized || !enabled {
+        st.active_idx = active_idx;
+        st.prev_idx = None;
+        st.out_x.snap(0.0);
+        st.out_op.snap(0.0);
+        st.in_x.snap(0.0);
+        st.in_op.snap(1.0);
+        st.initialized = true;
+    } else if st.active_idx != active_idx {
+        let old_idx = st.active_idx;
+        let dir = if active_idx > old_idx { 1.0 } else { -1.0 };
+        let travel = if travel_px.is_finite() {
+            travel_px.max(0.0)
+        } else {
+            0.0
+        };
+        let out_travel = travel * out_ratio.clamp(0.1, 1.2);
+        let (cur_in_x, _) = st.in_x.sample(now, true);
+        let (cur_in_op, _) = st.in_op.sample(now, true);
+
+        // If reversing right back to the outgoing layer mid-flight, resume smoothly from its current pose!
+        let (in_start_x, in_start_op) = if st.prev_idx == Some(active_idx) && st.out_op.value() > 0.02 {
+            let (ox, _) = st.out_x.sample(now, true);
+            let (oo, _) = st.out_op.sample(now, true);
+            (ox, oo)
+        } else {
+            (dir * travel, 0.0)
+        };
+
+        st.prev_idx = Some(old_idx);
+        st.active_idx = active_idx;
+        st.out_x = ScalarAnim::started(cur_in_x, -dir * out_travel, now, dur_out_x, EaseKind::CubicOut, true);
+        st.out_op = ScalarAnim::started(cur_in_op, 0.0, now, dur_out_op, EaseKind::CubicOut, true);
+        st.in_x = ScalarAnim::started(in_start_x, 0.0, now, dur_in_x, EaseKind::CubicOut, true);
+        st.in_op = ScalarAnim::started(in_start_op, 1.0, now, dur_in_op, EaseKind::CubicOut, true);
+    }
+
+    let (ox, aox) = st.out_x.sample(now, enabled);
+    let (oo, aoo) = st.out_op.sample(now, enabled);
+    let (ix, aix) = st.in_x.sample(now, enabled);
+    let (io, aio) = st.in_op.sample(now, enabled);
+
+    let out_active = aox || aoo;
+    let in_active = aix || aio;
+    if !out_active && oo <= 0.005 {
+        st.prev_idx = None;
+    }
+
+    let outgoing = st
+        .prev_idx
+        .filter(|_| out_active || oo > 0.005)
+        .map(|idx| (idx, ox, oo.clamp(0.0, 1.0)));
+    let active = out_active || in_active;
+
+    ctx.data_mut(|d| d.insert_temp(id, st));
+    if active {
+        ctx.request_repaint();
+    }
+    DualCrossSlideSample {
+        outgoing,
+        in_x: ix,
+        in_opacity: io.clamp(0.0, 1.0),
+        is_animating: active,
+    }
+}
+
+/// Evaluate a one-shot 0..TAU (`360°`) `CubicEase EaseOut` rotation triggered when `trigger_seq` increments
+/// (exact v1.8.5 `RefreshSpin`: 420ms `CubicOut`). Returns angle in radians; 0ms snap in `LowPower`.
+#[must_use]
+pub fn animate_spin_360(
+    ctx: &Context,
+    id: Id,
+    trigger_seq: u64,
+    duration_sec: f32,
+) -> f32 {
+    let enabled = animations_enabled(ctx);
+    let now = ctx.input(|i| i.time);
+    let mut st = ctx
+        .data(|d| d.get_temp::<TriggerAnimState>(id))
+        .unwrap_or(TriggerAnimState {
+            last_seq: trigger_seq,
+            start_time: now,
+            active: false,
+        });
+
+    if trigger_seq != st.last_seq {
+        st.last_seq = trigger_seq;
+        if enabled && trigger_seq > 0 && duration_sec > 0.0 {
+            st.start_time = now;
+            st.active = true;
+        } else {
+            st.active = false;
+        }
+    }
+
+    if !st.active || !enabled || duration_sec <= 0.0 {
+        st.active = false;
+        ctx.data_mut(|d| d.insert_temp(id, st));
+        return 0.0;
+    }
+
+    let elapsed = (now - st.start_time).max(0.0) as f32;
+    if !elapsed.is_finite() || elapsed >= duration_sec {
+        st.active = false;
+        ctx.data_mut(|d| d.insert_temp(id, st));
+        return 0.0;
+    }
+
+    let t = cubic_ease_out((elapsed / duration_sec).clamp(0.0, 1.0));
+    ctx.data_mut(|d| d.insert_temp(id, st));
+    ctx.request_repaint();
+    t * std::f32::consts::TAU
+}
+
 #[derive(Debug, Clone, Copy)]
 struct TriggerAnimState {
     last_seq: u64,

@@ -24,7 +24,7 @@ use serialtool_core::framing::{
 use tiny_skia::{Color, Paint, PathBuilder, Pixmap, Stroke as SkiaStroke, Transform};
 
 use crate::anim::{
-    animate_directional_switch, animate_entrance, animations_enabled, cubic_ease_out,
+    animate_dual_cross_slide, animate_entrance, animations_enabled, cubic_ease_out,
     eval_pulse_anim,
 };
 use crate::icons::{IconId, paint_icon};
@@ -666,19 +666,44 @@ pub fn draw_chart_view(
                 });
             ui.separator();
 
-            let (tab_dx, tab_op, _) = animate_directional_switch(
+            // Exact v1.8.5 ChartViewPanel.xaml.cs:595-667 dual-layer cross-slide
+            // (travel=clamp(W*0.22, 120, 260), out=0.65, out 230ms X / 190ms O, in 250ms X / 200ms O, CubicOut)
+            let content_rect = ui.available_rect_before_wrap();
+            let travel = (content_rect.width() * 0.22).clamp(120.0, 260.0);
+            let slide = animate_dual_cross_slide(
                 ui.ctx(),
                 egui::Id::NULL.with("chart_tab_transition"),
                 state.active_tab,
-                32.0,
+                travel,
+                0.65,
+                0.23,
+                0.19,
+                0.25,
                 0.20,
-                0.17,
             );
-            let content_rect = ui.available_rect_before_wrap();
-            let shifted_rect = content_rect.translate(vec2(tab_dx, 0.0));
+            if let Some((prev_tab, out_x, out_op)) = slide.outgoing {
+                let out_rect = content_rect.translate(vec2(out_x, 0.0));
+                let mut dummy_out = ChartViewOutput::default();
+                ui.scope_builder(
+                    egui::UiBuilder::new()
+                        .max_rect(out_rect)
+                        .id_salt(("chart_tab_out", prev_tab)),
+                    |ui| {
+                        ui.set_clip_rect(content_rect);
+                        ui.multiply_opacity(out_op);
+                        ui.disable();
+                        if prev_tab == 0 {
+                            draw_wave_tab(ui, palette, state, main_baud, &mut dummy_out);
+                        } else {
+                            draw_field_tab(ui, palette, state, parse_enabled, templates, &mut dummy_out);
+                        }
+                    },
+                );
+            }
+            let shifted_rect = content_rect.translate(vec2(slide.in_x, 0.0));
             ui.scope_builder(egui::UiBuilder::new().max_rect(shifted_rect), |ui| {
                 ui.set_clip_rect(content_rect);
-                ui.multiply_opacity(tab_op);
+                ui.multiply_opacity(slide.in_opacity);
                 if state.active_tab == 0 {
                     draw_wave_tab(ui, palette, state, main_baud, &mut out);
                 } else {

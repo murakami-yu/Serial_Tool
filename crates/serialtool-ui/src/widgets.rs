@@ -84,10 +84,11 @@ pub fn segmented_control_icons(
     let mut changed = false;
     let trough_fill = palette.color32(idx::SEG_BG);
     let active_fill = palette.color32(idx::SEG_ACTIVE);
-    let sep_stroke = Stroke::new(0.8, palette.color32(idx::CONTROL_BORDER));
+    let sep_stroke = Stroke::new(0.75, palette.color32(idx::SEPARATOR));
     let text_col = palette.color32(idx::TEXT);
     let muted_col = palette.color32(idx::MUTED);
-    let hover_col = palette.color32(idx::FILL);
+    // Exact v1.8.5 SegmentedControl.cs:448 (`HoverBrush`, NOT heavy `FillBrush`!)
+    let hover_col = palette.color32(idx::HOVER);
     let accent_col = palette.color32(idx::ACCENT);
 
     let radius = (height * 0.31).clamp(7.0, 11.0);
@@ -185,13 +186,14 @@ pub fn segmented_control_icons(
                                 Pos2::new(pill_right, sel_rect.bottom()),
                             );
                             let shadow_r = pill_rect.translate(vec2(0.0, 1.0));
+                            // Exact v1.8.5 SegmentedControl.cs:113-114 ThumbShadowBrush (#18) & ThumbStrokeBrush (#12)
                             clip_painter.rect_filled(
                                 shadow_r,
                                 CornerRadius::same(inner_radius as u8),
                                 Color32::from_black_alpha(if palette.is_dark_theme() {
-                                    56
+                                    48
                                 } else {
-                                    24
+                                    0x18
                                 }),
                             );
                             clip_painter.rect_filled(
@@ -202,7 +204,14 @@ pub fn segmented_control_icons(
                             clip_painter.rect_stroke(
                                 pill_rect,
                                 CornerRadius::same(inner_radius as u8),
-                                Stroke::new(0.85, palette.color32(idx::CONTROL_BORDER)),
+                                Stroke::new(
+                                    0.75,
+                                    if palette.is_dark_theme() {
+                                        Color32::from_white_alpha(0x18)
+                                    } else {
+                                        Color32::from_black_alpha(0x12)
+                                    },
+                                ),
                                 egui::StrokeKind::Inside,
                             );
                         }
@@ -694,8 +703,92 @@ pub fn circle_send_btn(
     }
 }
 
-/// Clean v1.8.5 `Style A` ComboBox with rounded border and thin `IconId::ChevronDown`
-/// (replaces egui's heavy black triangle ComboBox). Returns `true` if `selected` changed.
+/// Compute compact v1.8.5 `ComboBox` popup width: matches trigger width (`MinWidth = ActualWidth`),
+/// expands cleanly only if an option label needs more space, and never stretches across the window.
+#[must_use]
+pub fn compute_combo_popup_width(trigger_w: f32, max_option_text_w: f32) -> f32 {
+    let trig = if trigger_w.is_finite() {
+        trigger_w.max(60.0)
+    } else {
+        80.0
+    };
+    let content = if max_option_text_w.is_finite() && max_option_text_w > 0.0 {
+        (max_option_text_w + 26.0).min(360.0)
+    } else {
+        0.0
+    };
+    trig.max(content).min(420.0)
+}
+
+/// Draw a crisp vector chevron rotated by `angle_rad` around `center` (`0` = down, `PI` = up),
+/// reproducing WPF `DesignSystem.xaml:962` & `InlineBaudComboBox.xaml.cs:21` 150ms smooth rotation.
+pub fn paint_rotated_chevron(
+    ui: &Ui,
+    center: Pos2,
+    size: f32,
+    angle_rad: f32,
+    color: Color32,
+    stroke_w: f32,
+) {
+    let half_w = size * 0.30;
+    let half_h = size * 0.16;
+    let (sin_a, cos_a) = angle_rad.sin_cos();
+    let rot = |x: f32, y: f32| -> Pos2 {
+        Pos2::new(
+            center.x + x * cos_a - y * sin_a,
+            center.y + x * sin_a + y * cos_a,
+        )
+    };
+    let pts = vec![
+        rot(-half_w, -half_h),
+        rot(0.0, half_h),
+        rot(half_w, -half_h),
+    ];
+    ui.painter()
+        .add(Shape::line(pts, Stroke::new(stroke_w, color)));
+}
+
+/// Draw a crisp rotated `Refresh` icon (`0..TAU` 420ms CubicOut spin matching `MainWindow.xaml.cs:2994`).
+pub fn paint_rotated_refresh(
+    ui: &Ui,
+    center: Pos2,
+    size: f32,
+    angle_rad: f32,
+    color: Color32,
+    stroke_w: f32,
+) {
+    if angle_rad.abs() < 0.005 {
+        paint_icon(ui, center, size, IconId::Refresh, color);
+        return;
+    }
+    let r = size * 0.34;
+    let steps = 16usize;
+    let start_a = -std::f32::consts::FRAC_PI_4 + angle_rad;
+    let end_a = start_a + std::f32::consts::TAU * 0.78;
+    let mut arc = Vec::with_capacity(steps + 1);
+    for i in 0..=steps {
+        let a = start_a + (end_a - start_a) * (i as f32 / steps as f32);
+        arc.push(Pos2::new(center.x + r * a.cos(), center.y + r * a.sin()));
+    }
+    let stroke = Stroke::new(stroke_w, color);
+    ui.painter().add(Shape::line(arc, stroke));
+    // Arrowhead at end_a
+    let tip = Pos2::new(center.x + r * end_a.cos(), center.y + r * end_a.sin());
+    let head = size * 0.16;
+    let a1 = end_a - 2.35;
+    let a2 = end_a - 0.95;
+    ui.painter().add(Shape::line(
+        vec![
+            Pos2::new(tip.x + head * a1.cos(), tip.y + head * a1.sin()),
+            tip,
+            Pos2::new(tip.x + head * a2.cos(), tip.y + head * a2.sin()),
+        ],
+        stroke,
+    ));
+}
+
+/// Clean v1.8.5 `Style A` ComboBox with rounded border and smooth 150ms rotating `ChevronDown`
+/// (compact popup matching trigger/content width). Returns `true` if `selected` changed.
 #[allow(clippy::too_many_arguments)]
 pub fn styled_combo(
     ui: &mut Ui,
@@ -765,21 +858,18 @@ pub fn styled_combo(
         );
     }
 
-    paint_icon_stroke(
+    let chev_col = lerp_color(
+        palette.color32(idx::MUTED),
+        palette.color32(idx::ACCENT),
+        open_t,
+    );
+    paint_rotated_chevron(
         ui,
         Pos2::new(rect.right() - 12.0, rect.center().y),
         11.5,
-        if is_open {
-            IconId::ChevronUp
-        } else {
-            IconId::ChevronDown
-        },
-        if is_open {
-            palette.color32(idx::ACCENT)
-        } else {
-            palette.color32(idx::MUTED)
-        },
-        1.75,
+        open_t * std::f32::consts::PI,
+        chev_col,
+        1.65,
     );
 
     if resp.clicked() {
@@ -788,7 +878,20 @@ pub fn styled_combo(
 
     if is_open {
         let (pop_op, pop_y) = animate_entrance(ui.ctx(), popup_id.with("ent"), true, -4.0, 0.13, 0.15);
-        let popup_pos = Pos2::new(rect.left(), rect.bottom() + 4.0 + pop_y);
+        let max_opt_w = ui.fonts_mut(|f| {
+            options
+                .iter()
+                .map(|&s| f.layout_no_wrap(s.to_owned(), font_id.clone(), text_col).size().x)
+                .fold(0.0_f32, f32::max)
+        });
+        let popup_w = compute_combo_popup_width(desired.x, max_opt_w);
+        let inner_w = (popup_w - 8.0).max(52.0);
+        let screen_r = ui.ctx().viewport_rect();
+        let clamped_x = rect
+            .left()
+            .min((screen_r.right() - popup_w - 6.0).max(screen_r.left() + 4.0))
+            .max(screen_r.left() + 4.0);
+        let popup_pos = Pos2::new(clamped_x, rect.bottom() + 4.0 + pop_y);
         let area_resp = egui::Area::new(popup_id)
             .order(Order::Foreground)
             .fade_in(false)
@@ -802,57 +905,66 @@ pub fn styled_combo(
                     .inner_margin(Margin::same(4))
                     .shadow(ui.style().visuals.popup_shadow)
                     .show(ui, |ui| {
-                        ui.set_min_width(width.max(76.0));
-                        egui::ScrollArea::vertical().max_height(220.0).show(ui, |ui| {
-                            if options.is_empty() {
-                                ui.label(
-                                    RichText::new(if placeholder.is_empty() {
-                                        "（无选项）"
+                        ui.set_width(inner_w);
+                        ui.set_max_width(inner_w);
+                        egui::ScrollArea::vertical()
+                            .max_height(220.0)
+                            .auto_shrink([false, true])
+                            .show(ui, |ui| {
+                                ui.set_width(inner_w);
+                                if options.is_empty() {
+                                    ui.label(
+                                        RichText::new(if placeholder.is_empty() {
+                                            "（无选项）"
+                                        } else {
+                                            placeholder
+                                        })
+                                        .size(11.5)
+                                        .color(palette.color32(idx::MUTED)),
+                                    );
+                                }
+                                for (i, &opt) in options.iter().enumerate() {
+                                    let is_cur = *selected == i;
+                                    let (r, b_resp) = ui.allocate_exact_size(
+                                        vec2(inner_w, 26.0),
+                                        Sense::click(),
+                                    );
+                                    let bg = if is_cur {
+                                        palette.color32(idx::TINT_BG)
+                                    } else if b_resp.hovered() {
+                                        palette.color32(idx::HOVER)
                                     } else {
-                                        placeholder
-                                    })
-                                    .size(11.5)
-                                    .color(palette.color32(idx::MUTED)),
-                                );
-                            }
-                            for (i, &opt) in options.iter().enumerate() {
-                                let is_cur = *selected == i;
-                                let (r, b_resp) = ui.allocate_exact_size(
-                                    vec2(ui.available_width().max(width - 8.0), 26.0),
-                                    Sense::click(),
-                                );
-                                let bg = if is_cur {
-                                    palette.color32(idx::TINT_BG)
-                                } else if b_resp.hovered() {
-                                    palette.color32(idx::HOVER)
-                                } else {
-                                    Color32::TRANSPARENT
-                                };
-                                if bg != Color32::TRANSPARENT {
-                                    ui.painter()
-                                        .rect_filled(r, CornerRadius::same(7), bg);
-                                }
-                                let fg = if is_cur {
-                                    palette.color32(idx::TINT_TEXT)
-                                } else {
-                                    palette.color32(idx::TEXT)
-                                };
-                                ui.painter().text(
-                                    Pos2::new(r.left() + 8.0, r.center().y),
-                                    Align2::LEFT_CENTER,
-                                    opt,
-                                    font_id.clone(),
-                                    fg,
-                                );
-                                if b_resp.clicked() {
-                                    if *selected != i {
-                                        *selected = i;
-                                        changed = true;
+                                        Color32::TRANSPARENT
+                                    };
+                                    if bg != Color32::TRANSPARENT {
+                                        ui.painter()
+                                            .rect_filled(r, CornerRadius::same(7), bg);
                                     }
-                                    is_open = false;
+                                    let fg = if is_cur {
+                                        palette.color32(idx::TINT_TEXT)
+                                    } else {
+                                        palette.color32(idx::TEXT)
+                                    };
+                                    let row_clip = Rect::from_min_max(
+                                        Pos2::new(r.left() + 8.0, r.top()),
+                                        Pos2::new((r.right() - 6.0).max(r.left() + 12.0), r.bottom()),
+                                    );
+                                    ui.painter().with_clip_rect(row_clip).text(
+                                        Pos2::new(row_clip.left(), r.center().y),
+                                        Align2::LEFT_CENTER,
+                                        opt,
+                                        font_id.clone(),
+                                        fg,
+                                    );
+                                    if b_resp.clicked() {
+                                        if *selected != i {
+                                            *selected = i;
+                                            changed = true;
+                                        }
+                                        is_open = false;
+                                    }
                                 }
-                            }
-                        });
+                            });
                     });
             });
 
@@ -1047,21 +1159,18 @@ pub fn inline_baud_combo(
         FontId::new(12.5, FontFamily::Monospace),
         palette.color32(idx::TEXT),
     );
-    paint_icon_stroke(
+    let chev_col = lerp_color(
+        palette.color32(idx::MUTED),
+        palette.color32(idx::ACCENT),
+        open_t,
+    );
+    paint_rotated_chevron(
         ui,
         Pos2::new(rect.right() - 12.0, rect.center().y),
         11.5,
-        if state.is_open {
-            IconId::ChevronUp
-        } else {
-            IconId::ChevronDown
-        },
-        if state.is_open {
-            palette.color32(idx::ACCENT)
-        } else {
-            palette.color32(idx::MUTED)
-        },
-        1.75,
+        open_t * std::f32::consts::PI,
+        chev_col,
+        1.65,
     );
 
     if resp.clicked() {
@@ -1074,7 +1183,14 @@ pub fn inline_baud_combo(
 
     if state.is_open {
         let (pop_op, pop_y) = animate_entrance(ui.ctx(), popup_id.with("ent"), true, -5.0, 0.14, 0.15);
-        let popup_pos = Pos2::new(rect.left(), rect.bottom() + 4.0 + pop_y);
+        let popup_w = desired.x.clamp(182.0, 280.0);
+        let inner_w = (popup_w - 12.0).max(168.0);
+        let screen_r = ui.ctx().viewport_rect();
+        let clamped_x = rect
+            .left()
+            .min((screen_r.right() - popup_w - 6.0).max(screen_r.left() + 4.0))
+            .max(screen_r.left() + 4.0);
+        let popup_pos = Pos2::new(clamped_x, rect.bottom() + 4.0 + pop_y);
         let area_resp = egui::Area::new(popup_id)
             .order(Order::Foreground)
             .fade_in(false)
@@ -1088,10 +1204,13 @@ pub fn inline_baud_combo(
                     .inner_margin(Margin::same(6))
                     .shadow(ui.style().visuals.popup_shadow)
                     .show(ui, |ui| {
-                        ui.set_min_width(width.max(176.0));
+                        ui.set_width(inner_w);
+                        ui.set_max_width(inner_w);
                         egui::ScrollArea::vertical()
                             .max_height(210.0)
+                            .auto_shrink([false, true])
                             .show(ui, |ui| {
+                                ui.set_width(inner_w);
                                 for (i, &preset) in BAUD_PRESETS.iter().enumerate() {
                                     let is_cur = preset == state.baud_value;
                                     let is_hi = i == state.highlight_idx;
@@ -1115,7 +1234,7 @@ pub fn inline_baud_combo(
                                     .fill(row_fill)
                                     .stroke(Stroke::NONE)
                                     .corner_radius(CornerRadius::same(6))
-                                    .min_size(vec2(ui.available_width(), 24.0));
+                                    .min_size(vec2(inner_w, 24.0));
                                     if ui.add(row_btn).clicked() {
                                         committed = Some(state.commit_preset(preset));
                                     }
@@ -1130,7 +1249,8 @@ pub fn inline_baud_combo(
                         ui.horizontal(|ui| {
                             let ed = ui.add(
                                 egui::TextEdit::singleline(&mut state.custom_input)
-                                    .desired_width(104.0)
+                                    .desired_width((inner_w - 56.0).max(96.0))
+                                    .align(Align2::LEFT_CENTER)
                                     .font(FontId::new(12.0, FontFamily::Monospace)),
                             );
                             let enter = ed.lost_focus()
@@ -1414,6 +1534,7 @@ pub fn draw_quick_color_popover(
                         let ed = ui.add(
                             egui::TextEdit::singleline(&mut state.hex_buf)
                                 .desired_width(ui.available_width())
+                                .align(Align2::LEFT_CENTER)
                                 .font(FontId::new(12.0, FontFamily::Monospace)),
                         );
                         if (ed.changed() || (ed.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter))))

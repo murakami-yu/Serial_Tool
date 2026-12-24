@@ -490,6 +490,34 @@ impl Palette52 {
         self.colors[index].to_color32()
     }
 
+    /// Composite semi-transparent `BarBg` (e.g. `#E0F9F9FB` in `iOS 浅色`) over the active view's
+    /// opaque background (`MainBg` / `TerminalBg` / etc.), matching WPF's window compositing 1:1
+    /// and preventing dark OpenGL framebuffer bleed (`Image #6`).
+    #[must_use]
+    pub fn composited_bar_argb(&self, view_bg_token_idx: usize) -> ARGBColor {
+        let bg = self
+            .colors
+            .get(view_bg_token_idx)
+            .copied()
+            .unwrap_or(self.colors[idx::MAIN_BG])
+            .opaque();
+        blend_over(self.colors[idx::BAR_BG], bg).opaque()
+    }
+
+    /// Opaque `Color32` for top titlebar / bottom status bar composited over `view_bg_token_idx`.
+    #[must_use]
+    pub fn composited_bar_bg(&self, view_bg_token_idx: usize) -> Color32 {
+        self.composited_bar_argb(view_bg_token_idx).to_color32()
+    }
+
+    /// Composite `Separator` cleanly over an opaque surface color so 1px hairlines match WPF exactly.
+    #[must_use]
+    pub fn composited_separator_over(&self, surface: ARGBColor) -> Color32 {
+        blend_over(self.colors[idx::SEPARATOR], surface.opaque())
+            .opaque()
+            .to_color32()
+    }
+
     /// Readable foreground on `OkBg` (calibrated to >= 4.8:1 over `OkBg` blended on `Panel`).
     #[must_use]
     pub fn ok_text_color(&self) -> Color32 {
@@ -633,7 +661,16 @@ impl Palette52 {
         style.spacing.button_padding = vec2(9.0, 4.0);
         style.spacing.interact_size.y = (base_fs + 15.0).clamp(24.0, 36.0);
         style.spacing.window_margin = Margin::same(10);
-        style.spacing.scroll = egui::style::ScrollStyle::thin();
+        // Zero-width-allocation floating thin scrollbar matching WPF's 6px non-reflowing ScrollViewer:
+        // prevents cards/borders from jumping horizontally whenever a collapsible section toggles scrolling!
+        let mut scroll = egui::style::ScrollStyle::floating();
+        scroll.floating = true;
+        scroll.bar_width = 5.0;
+        scroll.floating_width = 4.0;
+        scroll.floating_allocated_width = 0.0;
+        scroll.bar_inner_margin = 0.0;
+        scroll.bar_outer_margin = 1.0;
+        style.spacing.scroll = scroll;
 
         let target_theme = if is_dark {
             egui::Theme::Dark

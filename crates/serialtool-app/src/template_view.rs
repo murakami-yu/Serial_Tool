@@ -141,12 +141,13 @@ pub fn draw_template_studio_view(
     let bg = palette.color32(idx::TEMPLATE_BG);
 
     // 1. Fixed bottom 54px action bar (exact v1.8.5 `TemplateViewPanel.xaml`)
+    let bar_argb = palette.composited_bar_argb(idx::TEMPLATE_BG);
     egui::Panel::bottom("tpl_studio_footer")
         .exact_size(54.0)
         .frame(
             egui::Frame::new()
-                .fill(palette.color32(idx::BAR_BG))
-                .stroke(Stroke::new(1.0, palette.color32(idx::SEPARATOR)))
+                .fill(bar_argb.to_color32())
+                .stroke(Stroke::new(1.0, palette.composited_separator_over(bar_argb)))
                 .inner_margin(Margin::symmetric(14, 0)),
         )
         .show(ui, |ui| {

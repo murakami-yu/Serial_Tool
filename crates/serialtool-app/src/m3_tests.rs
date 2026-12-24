@@ -1265,3 +1265,227 @@ fn sidebar_pins_slide_and_parse_log_expand_settle_with_zero_idle_repaints() {
     let rep_lp = step(&ctx, 2.35, &mut palette, &perf, &mut dbg);
     assert!(!rep_lp, "LowPower mode must snap sidebar card transitions cleanly");
 }
+
+#[test]
+fn v185_parity_titlebar_bar_bg_compositing_all_six_presets() {
+    use serialtool_ui::{builtin_presets, idx};
+
+    for preset in builtin_presets() {
+        let mut pal = Palette52::default();
+        pal.apply_preset(&preset.name);
+        let comp = pal.composited_bar_argb(idx::MAIN_BG);
+        assert_eq!(comp.a, 255, "composited bar bg must be fully opaque for {}", preset.name);
+
+        if preset.name == "iOS 浅色" {
+            // Exact WPF compositing: #E0F9F9FB over #F2F2F7 = #F8F8FA (NOT dark gray #DEDEE0 over black!)
+            assert!(
+                comp.r >= 245 && comp.g >= 245 && comp.b >= 248,
+                "iOS 浅色 titlebar must be bright near-white (#F8F8FA), got #{:02X}{:02X}{:02X}",
+                comp.r,
+                comp.g,
+                comp.b
+            );
+            let sep = pal.composited_separator_over(comp);
+            assert!(
+                sep.r() >= 220 && sep.g() >= 220 && sep.b() >= 224,
+                "iOS 浅色 titlebar separator must be subtle light hairline, got {:?}",
+                sep
+            );
+        }
+    }
+}
+
+#[test]
+fn v185_parity_combo_popup_width_bounds_never_stretch() {
+    use serialtool_ui::compute_combo_popup_width;
+
+    // Tx line-ending trigger (68px, options: 无 / LF / CR / CRLF ~28px text) must stay tightly 68px!
+    let line_end_w = compute_combo_popup_width(68.0, 28.0);
+    assert!(
+        (line_end_w - 68.0).abs() < 0.01,
+        "narrow line-ending dropdown must match trigger width 68px, got {line_end_w}"
+    );
+
+    // Narrow 52px parity trigger with 34px text expands cleanly to 60px (min clamp), never 500px!
+    let parity_w = compute_combo_popup_width(52.0, 34.0);
+    assert!(
+        parity_w >= 60.0 && parity_w <= 72.0,
+        "parity dropdown width out of compact bounds: {parity_w}"
+    );
+
+    // Wide port name expands cleanly up to 360px cap without overflowing viewport
+    let long_port_w = compute_combo_popup_width(180.0, 500.0);
+    assert!(
+        long_port_w <= 360.0 && long_port_w >= 280.0,
+        "long port dropdown should cap cleanly around 360px, got {long_port_w}"
+    );
+}
+
+#[test]
+fn v185_parity_sidebar_parse_log_zero_horizontal_width_bounce() {
+    use crate::debug_view::{DebugViewState, draw_debug_view};
+    use serialtool_ui::{PerformanceProfile, set_animations_enabled};
+
+    let ctx = egui::Context::default();
+    let mut palette = Palette52::default();
+    let perf = PerformanceProfile::for_hardware(2, 8, 16 * 1024 * 1024 * 1024);
+    palette.apply_to_ctx_with_perf(&ctx, Some(&perf));
+    let templates = FrameTemplate::default_presets();
+    let mut dbg = DebugViewState::new(std::path::PathBuf::from("session_zero_bounce.log"));
+    // Match owner Image #7: SSH mode (no pins card -> no scrollbar initially), then toggle Parse & Log ON!
+    dbg.conn_type_index = 2;
+
+    let step = |ctx: &egui::Context,
+                time: f64,
+                pal: &mut Palette52,
+                pf: &PerformanceProfile,
+                st: &mut DebugViewState| {
+        set_animations_enabled(ctx, pf.animations_enabled());
+        let mut raw = egui::RawInput::default();
+        raw.time = Some(time);
+        raw.screen_rect = Some(egui::Rect::from_min_size(
+            egui::Pos2::ZERO,
+            egui::vec2(1280.0, 760.0),
+        ));
+        let mut out = ctx.run_ui(raw, |ui| {
+            let _ = draw_debug_view(ui, pal, pf, st, &templates);
+        });
+        out.textures_delta.clear();
+    };
+
+    for i in 0..5 {
+        step(&ctx, 1.0 + i as f64 * 0.04, &mut palette, &perf, &mut dbg);
+    }
+    let baseline_w = dbg.last_sidebar_card_width;
+    assert!(baseline_w >= 240.0, "expected full sidebar card width, got {baseline_w}");
+
+    // Enable BOTH Parse and Log -> triggers vertical overflow/scrollbar; card width MUST stay identical (0.00px delta)!
+    dbg.parse_enabled = true;
+    dbg.log_active = true;
+    for i in 0..12 {
+        step(&ctx, 1.4 + i as f64 * 0.03, &mut palette, &perf, &mut dbg);
+        assert!(
+            (dbg.last_sidebar_card_width - baseline_w).abs() < 0.01,
+            "sidebar card width bounced on frame {i}: baseline={baseline_w}, now={}",
+            dbg.last_sidebar_card_width
+        );
+    }
+}
+
+#[test]
+fn v185_parity_dual_cross_slide_conn_drawer_and_sidebar_stagger_settle_zero_idle() {
+    use crate::debug_view::{DebugViewState, draw_debug_view};
+    use serialtool_ui::{
+        PerformanceMode, PerformanceProfile, animate_dual_cross_slide, set_animations_enabled,
+    };
+
+    // 1. Unit check on DualCrossSlide: simultaneous outgoing + incoming mid-flight, 0ms LowPower, clean settle
+    let ctx = egui::Context::default();
+    let id = egui::Id::NULL.with("dual_slide_unit");
+    let run_slide = |time: f64, enabled: bool, idx: usize| {
+        set_animations_enabled(&ctx, enabled);
+        let mut raw = egui::RawInput::default();
+        raw.time = Some(time);
+        let mut sample = None;
+        let mut out = ctx.run_ui(raw, |ui| {
+            sample = Some(animate_dual_cross_slide(
+                ui.ctx(),
+                id,
+                idx,
+                90.0,
+                0.72,
+                0.20,
+                0.165,
+                0.22,
+                0.185,
+            ));
+        });
+        out.textures_delta.clear();
+        sample.expect("sample")
+    };
+
+    let s0 = run_slide(1.0, true, 0);
+    assert!(!s0.is_animating);
+    assert!(s0.outgoing.is_none());
+
+    let _ = run_slide(1.05, true, 2);
+    let mid = run_slide(1.13, true, 2);
+    assert!(mid.is_animating);
+    let (out_idx, out_x, out_op) = mid.outgoing.expect("outgoing layer must render simultaneously");
+    assert_eq!(out_idx, 0);
+    assert!(out_x < -10.0, "outgoing layer must slide left when moving 0 -> 2, got {out_x}");
+    assert!(out_op > 0.0 && out_op < 1.0);
+    assert!(mid.in_x > 0.0 && mid.in_x < 90.0);
+
+    let done = run_slide(1.40, true, 2);
+    assert!(!done.is_animating);
+    assert!(done.outgoing.is_none());
+    assert!((done.in_x).abs() < 1e-4 && (done.in_opacity - 1.0).abs() < 1e-4);
+
+    // LowPower snaps instantaneously with no outgoing ghost
+    let lp = run_slide(1.45, false, 1);
+    assert!(!lp.is_animating);
+    assert!(lp.outgoing.is_none());
+
+    // 2. Full DebugView headless check: sidebar collapse/expand + conn switch + ssh auth + right drawer tab + refresh spin
+    let ctx2 = egui::Context::default();
+    let mut palette = Palette52::default();
+    let mut perf = PerformanceProfile::for_hardware(2, 8, 16 * 1024 * 1024 * 1024);
+    palette.apply_to_ctx_with_perf(&ctx2, Some(&perf));
+    let templates = FrameTemplate::default_presets();
+    let mut dbg = DebugViewState::new(std::path::PathBuf::from("session_dual_parity.log"));
+
+    let step = |time: f64, pal: &mut Palette52, pf: &PerformanceProfile, st: &mut DebugViewState| -> bool {
+        set_animations_enabled(&ctx2, pf.animations_enabled());
+        ctx2.global_style_mut(|s| {
+            s.animation_time = if pf.animations_enabled() { 1.0 / 12.0 } else { 0.0 };
+        });
+        let mut raw = egui::RawInput::default();
+        raw.time = Some(time);
+        raw.screen_rect = Some(egui::Rect::from_min_size(
+            egui::Pos2::ZERO,
+            egui::vec2(1280.0, 820.0),
+        ));
+        let mut out = ctx2.run_ui(raw, |ui| {
+            let _ = draw_debug_view(ui, pal, pf, st, &templates);
+        });
+        out.textures_delta.clear();
+        out.viewport_output
+            .values()
+            .any(|v| v.repaint_delay.is_zero())
+    };
+
+    for i in 0..8 {
+        let _ = step(1.0 + i as f64 * 0.05, &mut palette, &perf, &mut dbg);
+    }
+
+    // Trigger ConnForm (Serial -> SSH), SSH Auth (Password -> KeyFile), Right Drawer Tab (0 -> 1), RefreshSpin
+    dbg.conn_type_index = 2;
+    dbg.ssh_auth_index = 1;
+    dbg.right_drawer_tab = 1;
+    dbg.refresh_spin_seq = 1;
+    let animating = step(1.5, &mut palette, &perf, &mut dbg);
+    assert!(animating, "ConnForm + RightDrawer + RefreshSpin must animate in Standard mode");
+
+    // Collapse sidebar -> staggered 260ms cross-fade
+    dbg.sidebar_collapsed = true;
+    let collapsing = step(1.55, &mut palette, &perf, &mut dbg);
+    assert!(collapsing);
+
+    // After >500ms + settle frames -> ZERO idle repaints!
+    for i in 0..8 {
+        let _ = step(2.15 + i as f64 * 0.03, &mut palette, &perf, &mut dbg);
+    }
+    let settled = step(2.5, &mut palette, &perf, &mut dbg);
+    assert!(!settled, "All v1.8.5 parity transitions must settle with zero idle repaints");
+
+    // LowPower expand back -> snaps with zero spin
+    perf.set_mode(PerformanceMode::LowPower);
+    dbg.sidebar_collapsed = false;
+    dbg.conn_type_index = 0;
+    dbg.right_drawer_tab = 0;
+    let _ = step(2.55, &mut palette, &perf, &mut dbg);
+    let _ = step(2.60, &mut palette, &perf, &mut dbg);
+    let lp_idle = step(2.65, &mut palette, &perf, &mut dbg);
+    assert!(!lp_idle, "LowPower mode must snap all sidebar/conn/drawer transitions cleanly");
+}

@@ -1583,6 +1583,14 @@ impl SerialToolApp {
 }
 
 impl eframe::App for SerialToolApp {
+    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
+        // Match active view's exact opaque background so translucent surfaces (BarBg, separators,
+        // popups) NEVER composite against eframe's near-black default rgb(12,12,12) backbuffer!
+        self.palette
+            .color32(self.active_view.bg_token_index())
+            .to_normalized_gamma_f32()
+    }
+
     fn logic(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
         // 1. UI heartbeat for CrashLogger 5s hang watchdog
         self.ui_heartbeat.beat();
@@ -1865,14 +1873,15 @@ impl eframe::App for SerialToolApp {
                 }
 
                 let host_rect = ui.available_rect_before_wrap();
-                let travel = (host_rect.width() * 0.10).clamp(48.0, 128.0);
+                // Exact v1.8.5 MainWindow.xaml.cs:1254-1311 travel & 250ms/200ms CubicOut timing
+                let travel = (host_rect.width() * 0.22).clamp(120.0, 260.0);
                 let (view_dx, view_op, view_animating) = animate_directional_switch(
                     &ctx,
                     egui::Id::NULL.with("main_five_view_transition"),
                     self.active_view as usize,
                     travel,
-                    0.21,
-                    0.18,
+                    0.25,
+                    0.20,
                 );
 
                 let render_active_view = |app: &mut Self, ui: &mut Ui| match app.active_view {

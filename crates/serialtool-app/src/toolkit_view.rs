@@ -21,7 +21,7 @@ use serialtool_core::toolkit::{
     UartParityMode, UartTimingCalculator,
 };
 use serialtool_ui::{
-    ButtonKind, IconId, Palette52, animate_bool_cubic, animate_directional_switch, animate_hover,
+    ButtonKind, IconId, Palette52, animate_bool_cubic, animate_dual_cross_slide, animate_hover,
     animations_enabled, borderless_icon_btn, eval_toast_anim, icon_text_button, idx, ios_switch_xs,
     lerp_color, paint_icon, pill_badge, rounded_checkbox, scale_alpha, segmented_control,
     styled_combo,
@@ -408,44 +408,65 @@ pub fn draw_toolkit_view(
             }),
         )
         .show(ui, |ui| {
-            let (pane_dx, pane_op, pane_anim) = animate_directional_switch(
+            let avail_r = ui.available_rect_before_wrap();
+            let travel = (avail_r.width() * 0.14).clamp(48.0, 120.0);
+            let slide = animate_dual_cross_slide(
                 ui.ctx(),
                 Id::NULL.with("toolkit_active_pane_transition"),
                 selected_tool,
-                26.0,
-                0.20,
-                0.17,
+                travel,
+                0.55,
+                0.18,
+                0.15,
+                0.21,
+                0.18,
             );
-            let avail_r = ui.available_rect_before_wrap();
-            let draw_tool_scroll = |ui: &mut Ui, state: &mut ToolkitViewState, out: &mut ToolkitViewOutput| {
-                ScrollArea::vertical()
-                    .id_salt(("toolkit_body", selected_tool))
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        match selected_tool {
-                            0 => draw_tool_encoding(ui, palette, state, out),
-                            1 => draw_tool_checksum(ui, palette, state, out),
-                            2 => draw_tool_bit_register(ui, palette, state, out),
-                            3 => draw_tool_float_endian(ui, palette, state, out),
-                            4 => draw_tool_time_ascii(ui, palette, state, out),
-                            5 => draw_tool_modbus_uart(ui, palette, state, out),
-                            _ => draw_tool_hardware_net(ui, palette, state, out),
-                        }
-                        ui.add_space(10.0);
-                    });
-            };
-            if pane_anim {
+            let draw_tool_scroll =
+                |ui: &mut Ui, tool_i: usize, state: &mut ToolkitViewState, out: &mut ToolkitViewOutput| {
+                    ScrollArea::vertical()
+                        .id_salt(("toolkit_body", tool_i))
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            match tool_i {
+                                0 => draw_tool_encoding(ui, palette, state, out),
+                                1 => draw_tool_checksum(ui, palette, state, out),
+                                2 => draw_tool_bit_register(ui, palette, state, out),
+                                3 => draw_tool_float_endian(ui, palette, state, out),
+                                4 => draw_tool_time_ascii(ui, palette, state, out),
+                                5 => draw_tool_modbus_uart(ui, palette, state, out),
+                                _ => draw_tool_hardware_net(ui, palette, state, out),
+                            }
+                            ui.add_space(10.0);
+                        });
+                };
+            if slide.is_animating {
+                if let Some((out_i, out_x, out_op)) = slide.outgoing {
+                    let mut dummy_out = ToolkitViewOutput::default();
+                    ui.scope_builder(
+                        egui::UiBuilder::new()
+                            .max_rect(avail_r.translate(vec2(out_x, 0.0)))
+                            .id_salt(("toolkit_pane_out", out_i)),
+                        |ui| {
+                            ui.set_clip_rect(avail_r);
+                            ui.multiply_opacity(out_op);
+                            ui.disable();
+                            draw_tool_scroll(ui, out_i, state, &mut dummy_out);
+                        },
+                    );
+                }
                 ui.scope_builder(
-                    egui::UiBuilder::new().max_rect(avail_r.translate(vec2(pane_dx, 0.0))),
+                    egui::UiBuilder::new()
+                        .max_rect(avail_r.translate(vec2(slide.in_x, 0.0)))
+                        .id_salt(("toolkit_pane_in", selected_tool)),
                     |ui| {
                         ui.set_clip_rect(avail_r);
-                        ui.multiply_opacity(pane_op);
-                        draw_tool_scroll(ui, state, &mut out);
+                        ui.multiply_opacity(slide.in_opacity);
+                        draw_tool_scroll(ui, selected_tool, state, &mut out);
                     },
                 );
             } else {
-                draw_tool_scroll(ui, state, &mut out);
+                draw_tool_scroll(ui, selected_tool, state, &mut out);
             }
         });
 

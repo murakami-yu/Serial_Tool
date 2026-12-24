@@ -118,23 +118,28 @@ pub fn draw_title_bar(
     let bar_h = 44.0;
     let ctx = ui.ctx().clone();
 
+    let bar_argb = palette.composited_bar_argb(props.active_view.bg_token_index());
+    let bar_fill = bar_argb.to_color32();
+    let sep_col = palette.composited_separator_over(bar_argb);
+
     Panel::top("serialtool_title_bar")
         .exact_size(bar_h)
         .frame(
             egui::Frame::new()
-                .fill(palette.color32(idx::BAR_BG))
+                .fill(bar_fill)
                 .stroke(Stroke::NONE)
                 .inner_margin(Margin::symmetric(12, 0)),
         )
         .show(ui, |ui| {
             let full_rect = ui.max_rect();
-            // Crisp 1px bottom separator line matching AppTitleBar.xaml
+            // Crisp 1px bottom separator painted strictly INSIDE the titlebar rect (zero dark seam bleed)
+            let sep_y = full_rect.bottom() - 0.5;
             ui.painter().line_segment(
                 [
-                    Pos2::new(full_rect.left() - 12.0, full_rect.bottom()),
-                    Pos2::new(full_rect.right() + 12.0, full_rect.bottom()),
+                    Pos2::new(full_rect.left() - 12.0, sep_y),
+                    Pos2::new(full_rect.right() + 12.0, sep_y),
                 ],
-                Stroke::new(1.0, palette.color32(idx::SEPARATOR)),
+                Stroke::new(1.0, sep_col),
             );
 
             // Track interactive bounding rects so drag NEVER fires over any button/tab!

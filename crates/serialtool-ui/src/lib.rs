@@ -19,11 +19,12 @@ pub mod waveform;
 pub mod widgets;
 
 pub use anim::{
-    EaseKind, ScalarAnim, TOAST_ENTER_OPACITY_SEC, TOAST_ENTER_SLIDE_SEC, TOAST_EXIT_SEC,
-    TOAST_HOLD_SEC, TOAST_TOTAL_SEC, ToastAnimSample, animate_bool_cubic,
-    animate_directional_switch, animate_entrance, animate_hover, animate_pulse_seq,
-    animate_scalar, animate_segment_pill, animations_enabled, cubic_ease_out, eval_pulse_anim,
-    eval_toast_anim, lerp_color, lerp_f32, quad_ease_in, scale_alpha, set_animations_enabled,
+    DualCrossSlideSample, EaseKind, ScalarAnim, TOAST_ENTER_OPACITY_SEC, TOAST_ENTER_SLIDE_SEC,
+    TOAST_EXIT_SEC, TOAST_HOLD_SEC, TOAST_TOTAL_SEC, ToastAnimSample, animate_bool_cubic,
+    animate_directional_switch, animate_dual_cross_slide, animate_entrance, animate_hover,
+    animate_pulse_seq, animate_scalar, animate_segment_pill, animate_spin_360, animations_enabled,
+    cubic_ease_out, eval_pulse_anim, eval_toast_anim, lerp_color, lerp_f32, quad_ease_in,
+    scale_alpha, set_animations_enabled,
 };
 
 pub use fonts::{
@@ -55,8 +56,9 @@ pub use waveform::{
 pub use widgets::{
     BAUD_PRESETS, BaudComboBoxState, ButtonKind, MAX_BAUD_INPUT, MIN_BAUD_INPUT,
     QuickColorPopoverState, VectorIcon, borderless_icon_btn, circle_icon_btn, circle_send_btn,
-    danger_button, draw_app_s1_icon, draw_quick_color_popover, icon_button, icon_text_button,
-    inline_baud_combo, ios_switch, ios_switch_xs, paint_checkerboard, paint_dashed_rounded_rect,
+    compute_combo_popup_width, danger_button, draw_app_s1_icon, draw_quick_color_popover,
+    icon_button, icon_text_button, inline_baud_combo, ios_switch, ios_switch_xs,
+    paint_checkerboard, paint_dashed_rounded_rect, paint_rotated_chevron, paint_rotated_refresh,
     paint_vector_icon, paint_wavy_underline, pill_badge, primary_button, rounded_checkbox,
     segmented_control, segmented_control_icons, status_dot, styled_combo, subtle_button,
     tinted_button,

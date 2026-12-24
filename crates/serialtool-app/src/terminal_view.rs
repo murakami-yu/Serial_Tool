@@ -1824,6 +1824,7 @@ pub fn draw_terminal_view(
                                 let ed = ui.add(
                                     egui::TextEdit::singleline(&mut state.search_query)
                                         .desired_width(220.0)
+                                        .align(Align2::LEFT_CENTER)
                                         .hint_text("在滚回中查找…"),
                                 );
                                 if ed.changed() {
