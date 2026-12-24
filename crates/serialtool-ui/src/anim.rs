@@ -37,26 +37,41 @@ impl EaseKind {
 }
 
 /// Exact `CubicEase { EasingMode = EaseOut }`: `1 - (1 - t)^3`.
+/// Non-finite inputs (`NaN` / `±Inf`) clamp safely to `1.0` so animations never stall or corrupt layout.
 #[inline]
 #[must_use]
 pub fn cubic_ease_out(t: f32) -> f32 {
+    if !t.is_finite() {
+        return 1.0;
+    }
     let t = t.clamp(0.0, 1.0);
     let inv = 1.0 - t;
     1.0 - inv * inv * inv
 }
 
 /// Exact `QuadraticEase { EasingMode = EaseIn }`: `t^2`.
+/// Non-finite inputs clamp safely to `1.0`.
 #[inline]
 #[must_use]
 pub fn quad_ease_in(t: f32) -> f32 {
+    if !t.is_finite() {
+        return 1.0;
+    }
     let t = t.clamp(0.0, 1.0);
     t * t
 }
 
 /// Exact linear interpolation with guaranteed endpoint identity at `0.0` and `1.0`.
+/// Non-finite inputs fall back safely to finite endpoints (never propagating `NaN` into rects).
 #[inline]
 #[must_use]
 pub fn lerp_f32(a: f32, b: f32, t: f32) -> f32 {
+    if !t.is_finite() {
+        return if b.is_finite() { b } else if a.is_finite() { a } else { 0.0 };
+    }
+    if !a.is_finite() || !b.is_finite() {
+        return if b.is_finite() { b } else if a.is_finite() { a } else { 0.0 };
+    }
     if t <= 0.0 {
         a
     } else if t >= 1.0 {
@@ -70,11 +85,11 @@ pub fn lerp_f32(a: f32, b: f32, t: f32) -> f32 {
 #[inline]
 #[must_use]
 pub fn lerp_color(a: Color32, b: Color32, t: f32) -> Color32 {
+    if !t.is_finite() || t >= 1.0 {
+        return b;
+    }
     if t <= 0.0 {
         return a;
-    }
-    if t >= 1.0 {
-        return b;
     }
     let [ar, ag, ab, aa] = a.to_srgba_unmultiplied();
     let [br, bg, bb, ba] = b.to_srgba_unmultiplied();
@@ -90,6 +105,9 @@ pub fn lerp_color(a: Color32, b: Color32, t: f32) -> Color32 {
 #[inline]
 #[must_use]
 pub fn scale_alpha(c: Color32, factor: f32) -> Color32 {
+    if !factor.is_finite() {
+        return c;
+    }
     let f = factor.clamp(0.0, 1.0);
     if f >= 0.999 {
         return c;
@@ -140,13 +158,20 @@ impl ScalarAnim {
         easing: EaseKind,
         enabled: bool,
     ) -> Self {
-        if !enabled || duration_sec <= 0.0 || (to - from).abs() < 1e-4 {
-            return Self::settled(to);
+        let safe_to = if to.is_finite() { to } else { 0.0 };
+        let safe_from = if from.is_finite() { from } else { safe_to };
+        if !enabled
+            || !now_sec.is_finite()
+            || !duration_sec.is_finite()
+            || duration_sec <= 0.0
+            || (safe_to - safe_from).abs() < 1e-4
+        {
+            return Self::settled(safe_to);
         }
         Self {
-            from,
-            to,
-            current: from,
+            from: safe_from,
+            to: safe_to,
+            current: safe_from,
             start_time: now_sec,
             duration_sec,
             easing,
@@ -156,9 +181,10 @@ impl ScalarAnim {
 
     /// Snap immediately to `value` and stop animating.
     pub fn snap(&mut self, value: f32) {
-        self.from = value;
-        self.to = value;
-        self.current = value;
+        let safe = if value.is_finite() { value } else { 0.0 };
+        self.from = safe;
+        self.to = safe;
+        self.current = safe;
         self.active = false;
     }
 
@@ -172,21 +198,22 @@ impl ScalarAnim {
         easing: EaseKind,
         enabled: bool,
     ) {
-        if !enabled || duration_sec <= 0.0 {
-            self.snap(target);
+        let safe_target = if target.is_finite() { target } else { self.current };
+        if !enabled || !now_sec.is_finite() || !duration_sec.is_finite() || duration_sec <= 0.0 {
+            self.snap(safe_target);
             return;
         }
-        if (target - self.to).abs() < 1e-4 {
+        if (safe_target - self.to).abs() < 1e-4 {
             return;
         }
         // Sample up to `now_sec` before retargeting so mid-flight reversals are seamless!
         let _ = self.sample(now_sec, true);
-        if (target - self.current).abs() < 1e-4 {
-            self.snap(target);
+        if (safe_target - self.current).abs() < 1e-4 {
+            self.snap(safe_target);
             return;
         }
         self.from = self.current;
-        self.to = target;
+        self.to = safe_target;
         self.start_time = now_sec;
         self.duration_sec = duration_sec;
         self.easing = easing;
@@ -199,12 +226,16 @@ impl ScalarAnim {
         if !self.active {
             return (self.current, false);
         }
-        if !enabled || self.duration_sec <= 0.0 {
+        if !enabled
+            || !now_sec.is_finite()
+            || !self.duration_sec.is_finite()
+            || self.duration_sec <= 0.0
+        {
             self.snap(self.to);
             return (self.current, false);
         }
         let elapsed = (now_sec - self.start_time).max(0.0) as f32;
-        if elapsed >= self.duration_sec {
+        if !elapsed.is_finite() || elapsed >= self.duration_sec {
             self.snap(self.to);
             return (self.current, false);
         }
@@ -253,6 +284,15 @@ pub const TOAST_TOTAL_SEC: f32 = TOAST_ENTER_SLIDE_SEC + TOAST_HOLD_SEC + TOAST_
 /// for `TOAST_HOLD_SEC` with `animating = false` and a single scheduled dismiss wakeup.
 #[must_use]
 pub fn eval_toast_anim(elapsed_sec: f32, animations_enabled: bool) -> ToastAnimSample {
+    if !elapsed_sec.is_finite() {
+        return ToastAnimSample {
+            opacity: 0.0,
+            y_offset: 0.0,
+            visible: false,
+            animating: false,
+            next_wake_sec: None,
+        };
+    }
     let t = elapsed_sec.max(0.0);
     if !animations_enabled {
         if t >= TOAST_HOLD_SEC {
@@ -317,7 +357,12 @@ pub fn eval_toast_anim(elapsed_sec: f32, animations_enabled: bool) -> ToastAnimS
 /// In `LowPower` mode, returns `(0.0, false)` immediately (zero animation repaints).
 #[must_use]
 pub fn eval_pulse_anim(elapsed_sec: f32, duration_sec: f32, animations_enabled: bool) -> (f32, bool) {
-    if !animations_enabled || duration_sec <= 0.0 || elapsed_sec < 0.0 || elapsed_sec >= duration_sec
+    if !animations_enabled
+        || !elapsed_sec.is_finite()
+        || !duration_sec.is_finite()
+        || duration_sec <= 0.0
+        || elapsed_sec < 0.0
+        || elapsed_sec >= duration_sec
     {
         return (0.0, false);
     }
@@ -969,5 +1014,34 @@ mod tests {
         let (p4, pr4) = run_frame(&ctx, 5.85, |c| animate_pulse_seq(c, p_id, 1, 0.65));
         assert_eq!(p4, 0.0);
         assert!(!pr4);
+    }
+
+    #[test]
+    fn non_finite_inputs_snap_safely_without_nan_propagation_or_repaint_spin() {
+        assert_eq!(cubic_ease_out(f32::NAN), 1.0);
+        assert_eq!(cubic_ease_out(f32::INFINITY), 1.0);
+        assert_eq!(quad_ease_in(f32::NAN), 1.0);
+        assert_eq!(lerp_f32(10.0, 20.0, f32::NAN), 20.0);
+        assert_eq!(lerp_f32(f32::NAN, 20.0, 0.5), 20.0);
+        assert_eq!(lerp_f32(f32::NAN, f32::INFINITY, 0.5), 0.0);
+
+        let mut anim = ScalarAnim::started(0.0, f32::NAN, 1.0, 0.2, EaseKind::CubicOut, true);
+        assert_eq!(anim.value(), 0.0);
+        assert!(!anim.is_animating());
+
+        anim.set_target(100.0, 2.0, f32::NAN, EaseKind::CubicOut, true);
+        assert_eq!(anim.value(), 100.0);
+        assert!(!anim.is_animating());
+
+        anim.set_target(200.0, 3.0, 0.2, EaseKind::CubicOut, true);
+        let (v, still) = anim.sample(f64::NAN, true);
+        assert_eq!(v, 200.0);
+        assert!(!still);
+
+        let toast_nan = eval_toast_anim(f32::NAN, true);
+        assert!(!toast_nan.visible && !toast_nan.animating);
+        let (pulse_nan, p_act) = eval_pulse_anim(f32::NAN, 0.5, true);
+        assert_eq!(pulse_nan, 0.0);
+        assert!(!p_act);
     }
 }

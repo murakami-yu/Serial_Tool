@@ -14,7 +14,7 @@ use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::Graphics::Gdi::ScreenToClient;
 use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{
-    HTMAXBUTTON, WM_DEVICECHANGE, WM_NCHITTEST, WM_NCLBUTTONDOWN, WM_NCLBUTTONUP,
+    HTMAXBUTTON, WM_DEVICECHANGE, WM_NCDESTROY, WM_NCHITTEST, WM_NCLBUTTONDOWN, WM_NCLBUTTONUP,
 };
 
 const SUBCLASS_ID: usize = 0x5354_1900; // "ST 1.9.0"
@@ -158,9 +158,15 @@ unsafe extern "system" fn subclass_proc(
     msg: u32,
     wparam: WPARAM,
     lparam: LPARAM,
-    _uid_subclass: usize,
+    uid_subclass: usize,
     ref_data: usize,
 ) -> LRESULT {
+    if msg == WM_NCDESTROY {
+        // Per Win32 SetWindowSubclass contract, detach subclass before HWND teardown completes
+        // while leaving `WindowSubclassGuard::drop` responsible for freeing `state_ptr` once.
+        let _ = unsafe { RemoveWindowSubclass(hwnd, Some(subclass_proc), uid_subclass) };
+        return unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) };
+    }
     if ref_data != 0 {
         let state = unsafe { &*(ref_data as *const WindowHookState) };
         match msg {

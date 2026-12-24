@@ -1067,3 +1067,39 @@ fn anim_headless_flyouts_and_template_pulse_respect_low_power_and_settle() {
         tpl_ctx.repaint_causes()
     );
 }
+
+#[test]
+fn anim_headless_minimized_zero_viewport_during_active_transitions_never_panics() {
+    use crate::debug_view::{DebugViewState, draw_debug_view};
+    use serialtool_ui::{PerformanceProfile, set_animations_enabled};
+
+    let ctx = egui::Context::default();
+    let mut palette = Palette52::default();
+    let perf = PerformanceProfile::for_hardware(2, 8, 16 * 1024 * 1024 * 1024);
+    let templates = FrameTemplate::default_presets();
+    let mut dbg = DebugViewState::new(std::path::PathBuf::from("session_min_test.log"));
+
+    set_animations_enabled(&ctx, true);
+    // Start active sidebar, drawer, and find-bar animations at normal size
+    for (t, size) in [
+        (1.0, egui::vec2(1280.0, 820.0)),
+        (1.05, egui::vec2(1280.0, 820.0)),
+        // Simulate abrupt OS minimize (0x0 viewport) mid-animation!
+        (1.10, egui::vec2(0.0, 0.0)),
+        (1.15, egui::vec2(1.0, 1.0)),
+        (1.40, egui::vec2(1280.0, 820.0)),
+    ] {
+        if (t - 1.05_f64).abs() < 1e-6 {
+            dbg.sidebar_collapsed = true;
+            dbg.show_right_drawer = false;
+            dbg.rx_model.find_open = true;
+        }
+        let mut raw = egui::RawInput::default();
+        raw.time = Some(t);
+        raw.screen_rect = Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size));
+        let mut out = ctx.run_ui(raw, |ui| {
+            let _ = draw_debug_view(ui, &mut palette, &perf, &mut dbg, &templates);
+        });
+        out.textures_delta.clear();
+    }
+}

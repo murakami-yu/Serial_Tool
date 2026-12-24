@@ -1801,15 +1801,15 @@ pub fn draw_terminal_view(
             );
             if search_t > 0.01 {
                 let target_h = 34.0;
-                let cur_h = target_h * search_t;
+                let cur_h = (target_h * search_t).max(0.0);
                 let (bar_rect, _) = ui.allocate_exact_size(
-                    vec2(ui.available_width(), cur_h),
+                    vec2(ui.available_width().max(0.0), cur_h),
                     Sense::hover(),
                 );
                 let shift_y = -(1.0 - search_t) * 10.0;
                 let inner_rect = Rect::from_min_size(
                     Pos2::new(bar_rect.left(), bar_rect.top() + shift_y),
-                    vec2(bar_rect.width(), target_h),
+                    vec2(bar_rect.width().max(0.0), target_h),
                 );
                 ui.scope_builder(egui::UiBuilder::new().max_rect(inner_rect), |ui| {
                     ui.set_clip_rect(bar_rect);

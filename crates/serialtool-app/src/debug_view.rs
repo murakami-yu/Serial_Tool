@@ -1316,7 +1316,7 @@ pub fn draw_debug_view(
                     let clip_r = ui.available_rect_before_wrap();
                     let locked_r = Rect::from_min_size(
                         Pos2::new(clip_r.left() + slide_x, clip_r.top()),
-                        vec2((target_w - 12.0).max(200.0), clip_r.height()),
+                        vec2((target_w - 12.0).max(200.0), clip_r.height().max(0.0)),
                     );
                     ui.scope_builder(egui::UiBuilder::new().max_rect(locked_r), |ui| {
                         ui.set_clip_rect(clip_r);
@@ -1824,7 +1824,7 @@ fn draw_left_sidebar(
     if is_transitioning {
         let locked_r = Rect::from_min_size(
             Pos2::new(clip_r.left() + slide_left, clip_r.top()),
-            vec2(locked_w, clip_r.height()),
+            vec2(locked_w, clip_r.height().max(0.0)),
         );
         ui.scope_builder(egui::UiBuilder::new().max_rect(locked_r), |ui| {
             ui.set_clip_rect(clip_r);
@@ -3033,15 +3033,15 @@ fn draw_rx_card(
             );
             if find_t > 0.01 {
                 let target_h = 34.0;
-                let cur_h = target_h * find_t;
+                let cur_h = (target_h * find_t).max(0.0);
                 let (bar_rect, _) = ui.allocate_exact_size(
-                    vec2(ui.available_width(), cur_h),
+                    vec2(ui.available_width().max(0.0), cur_h),
                     Sense::hover(),
                 );
                 let shift_y = -(1.0 - find_t) * 10.0;
                 let inner_rect = Rect::from_min_size(
                     Pos2::new(bar_rect.left(), bar_rect.top() + shift_y),
-                    vec2(bar_rect.width(), target_h),
+                    vec2(bar_rect.width().max(0.0), target_h),
                 );
                 ui.scope_builder(egui::UiBuilder::new().max_rect(inner_rect), |ui| {
                     ui.set_clip_rect(bar_rect);
