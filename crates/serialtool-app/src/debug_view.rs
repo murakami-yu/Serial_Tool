@@ -843,12 +843,59 @@ pub fn project_record(
 
 // ---------- Full DebugView UI State & Events ----------
 
+pub const MULTI_FRAME_CONTENT_MIN_W: f32 = 90.0;
+pub const MULTI_FRAME_NOTE_MIN_W: f32 = 54.0;
+pub const MULTI_FRAME_DEFAULT_CONTENT_WEIGHT: f32 = 1.6;
+pub const MULTI_FRAME_DEFAULT_NOTE_WEIGHT: f32 = 1.0;
+
+/// Resolve outer column widths `(content_outer_w, note_outer_w)` from star weights, matching
+/// WPF v1.8.5 `MainWindow.xaml` (`MinWidth="90"` / `MinWidth="54"`, default `1.6* : 1.0*`).
+#[must_use]
+pub fn resolve_multi_frame_flex_columns(
+    total_flex_outer_w: f32,
+    content_weight: f32,
+    note_weight: f32,
+) -> (f32, f32) {
+    let total = if total_flex_outer_w.is_finite() {
+        total_flex_outer_w.max(120.0)
+    } else {
+        190.0
+    };
+    let (cw, nw) = if content_weight.is_finite()
+        && note_weight.is_finite()
+        && content_weight >= 0.05
+        && note_weight >= 0.05
+    {
+        (content_weight, note_weight)
+    } else {
+        (
+            MULTI_FRAME_DEFAULT_CONTENT_WEIGHT,
+            MULTI_FRAME_DEFAULT_NOTE_WEIGHT,
+        )
+    };
+    let ratio = (cw / (cw + nw)).clamp(0.05, 0.95);
+    let min_sum = MULTI_FRAME_CONTENT_MIN_W + MULTI_FRAME_NOTE_MIN_W;
+    if total <= min_sum {
+        let c = (total * (MULTI_FRAME_CONTENT_MIN_W / min_sum)).max(60.0);
+        return (c, (total - c).max(40.0));
+    }
+    let content_w = (total * ratio).clamp(
+        MULTI_FRAME_CONTENT_MIN_W,
+        total - MULTI_FRAME_NOTE_MIN_W,
+    );
+    let note_w = (total - content_w).max(MULTI_FRAME_NOTE_MIN_W);
+    (content_w, note_w)
+}
+
 pub struct DebugViewState {
     // Sidebar geometry & card order
     pub sidebar_collapsed: bool,
     pub sidebar_card_order: Vec<String>,
     pub show_right_drawer: bool,
     pub right_drawer_width: f32,
+    pub composer_height: f32,
+    pub multi_frame_content_weight: f32,
+    pub multi_frame_note_weight: f32,
     pub right_drawer_tab: usize, // 0 = 多帧发送, 1 = 自动应答
 
     // Connection settings (ConnTypeIndex: 0 = Serial, 1 = TCP, 2 = SSH)
@@ -934,6 +981,11 @@ pub struct DebugViewState {
     pub last_left_sidebar_rect: Rect,
     pub last_center_pane_rect: Rect,
     pub last_right_drawer_rect: Rect,
+    pub last_composer_rect: Rect,
+    pub last_multi_frame_content_col_w: f32,
+    pub last_multi_frame_note_col_w: f32,
+    pub last_multi_frame_col_divider_rect: Rect,
+    multi_frame_col_drag_anchor: Option<(f32, f32, f32)>,
     pub view_transitioning: bool,
     pub sidebar_anim_start_sec: Option<f64>,
     pub sidebar_anim_target_collapsed: bool,
@@ -949,6 +1001,9 @@ impl DebugViewState {
             sidebar_card_order: DEFAULT_SIDEBAR_CARDS.iter().map(|s| (*s).to_owned()).collect(),
             show_right_drawer: true,
             right_drawer_width: 444.0,
+            composer_height: 168.0,
+            multi_frame_content_weight: MULTI_FRAME_DEFAULT_CONTENT_WEIGHT,
+            multi_frame_note_weight: MULTI_FRAME_DEFAULT_NOTE_WEIGHT,
             right_drawer_tab: 0,
             conn_type_index: 0,
             ports: Vec::new(),
@@ -1013,6 +1068,11 @@ impl DebugViewState {
             last_left_sidebar_rect: Rect::NOTHING,
             last_center_pane_rect: Rect::NOTHING,
             last_right_drawer_rect: Rect::NOTHING,
+            last_composer_rect: Rect::NOTHING,
+            last_multi_frame_content_col_w: 0.0,
+            last_multi_frame_note_col_w: 0.0,
+            last_multi_frame_col_divider_rect: Rect::NOTHING,
+            multi_frame_col_drag_anchor: None,
             view_transitioning: false,
             sidebar_anim_start_sec: None,
             sidebar_anim_target_collapsed: false,
@@ -1732,11 +1792,13 @@ pub fn draw_debug_view(
                         if dx.is_finite() && dx.abs() > 0.0 {
                             state.right_drawer_width =
                                 (target_w - dx).clamp(RIGHT_DRAWER_MIN_W, max_right_w);
+                            out.settings_changed = true;
                         }
                     }
                     if sresp.double_clicked() {
                         state.right_drawer_width =
                             RIGHT_DRAWER_DEFAULT_W.clamp(RIGHT_DRAWER_MIN_W, max_right_w);
+                        out.settings_changed = true;
                     }
                     let _ = sresp.on_hover_text("左右拖动调整宽度 · 双击还原默认宽度");
                 }
@@ -1745,7 +1807,7 @@ pub fn draw_debug_view(
         state.last_right_drawer_rect = Rect::NOTHING;
     }
 
-    // 3. Center area: Rx high-throughput viewer + Bottom AGY Tx composer
+    // 3. Center area: Rx high-throughput viewer + 6px WPF `ComposerSplitter` + Bottom AGY Tx composer
     let center_resp = egui::CentralPanel::default()
         .frame(
             egui::Frame::new()
@@ -1758,8 +1820,21 @@ pub fn draw_debug_view(
                 }),
         )
         .show(ui, |ui| {
-            let composer_h = 168.0_f32;
-            let rx_h = (ui.available_height() - composer_h - 8.0).max(180.0);
+            ui.spacing_mut().item_spacing.y = 0.0;
+            const COMPOSER_SPLITTER_H: f32 = 6.0;
+            const COMPOSER_DEFAULT_H: f32 = 168.0;
+            const COMPOSER_MIN_H: f32 = 136.0;
+            const COMPOSER_MAX_H: f32 = 380.0;
+            const RX_MIN_H: f32 = 180.0;
+
+            let avail_h = ui.available_height();
+            let max_composer_h = (avail_h - RX_MIN_H - COMPOSER_SPLITTER_H)
+                .clamp(COMPOSER_MIN_H, COMPOSER_MAX_H);
+            if !state.composer_height.is_finite() {
+                state.composer_height = COMPOSER_DEFAULT_H;
+            }
+            let composer_h = state.composer_height.clamp(COMPOSER_MIN_H, max_composer_h);
+            let rx_h = (avail_h - composer_h - COMPOSER_SPLITTER_H).max(RX_MIN_H);
 
             ui.allocate_ui_with_layout(
                 vec2(ui.available_width(), rx_h),
@@ -1769,15 +1844,57 @@ pub fn draw_debug_view(
                 },
             );
 
-            ui.add_space(8.0);
+            // 6px horizontal `ComposerSplitter` matching WPF v1.8.5 `RowGridSplitter`
+            let splitter_sense = if !state.view_transitioning {
+                Sense::click_and_drag()
+            } else {
+                Sense::empty()
+            };
+            let (hsr, hsresp) = ui.allocate_exact_size(
+                vec2(ui.available_width().max(1.0), COMPOSER_SPLITTER_H),
+                splitter_sense,
+            );
+            if !state.view_transitioning {
+                let active = hsresp.hovered() || hsresp.dragged();
+                if active {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeVertical);
+                    let bar_w = (hsr.width() * 0.16).clamp(48.0, 140.0);
+                    let bar_r = Rect::from_center_size(hsr.center(), vec2(bar_w, 3.0));
+                    ui.painter().rect_filled(
+                        bar_r,
+                        CornerRadius::same(2),
+                        if hsresp.dragged() {
+                            palette.color32(idx::ACCENT)
+                        } else {
+                            palette.color32(idx::CONTROL_BORDER)
+                        },
+                    );
+                }
+                if hsresp.dragged() {
+                    let dy = hsresp.drag_delta().y;
+                    if dy.is_finite() && dy.abs() > 0.0 {
+                        state.composer_height =
+                            (composer_h - dy).clamp(COMPOSER_MIN_H, max_composer_h);
+                        out.settings_changed = true;
+                    }
+                }
+                if hsresp.double_clicked() {
+                    state.composer_height =
+                        COMPOSER_DEFAULT_H.clamp(COMPOSER_MIN_H, max_composer_h);
+                    out.settings_changed = true;
+                }
+                let _ = hsresp.on_hover_text("上下拖动调整发送区高度 · 双击还原默认高度");
+            }
 
-            ui.allocate_ui_with_layout(
-                vec2(ui.available_width(), composer_h.min(ui.available_height())),
+            let composer_alloc_h = composer_h.min(ui.available_height().max(1.0));
+            let comp_resp = ui.allocate_ui_with_layout(
+                vec2(ui.available_width(), composer_alloc_h),
                 Layout::top_down(Align::LEFT),
                 |ui| {
                     draw_tx_composer_card(ui, palette, state, &mut out);
                 },
             );
+            state.last_composer_rect = comp_resp.response.rect;
         });
     state.last_center_pane_rect = center_resp.response.rect;
 
@@ -5193,32 +5310,111 @@ fn draw_right_drawer_tab_body(
     tab_idx: usize,
 ) {
     if tab_idx == 0 {
-                // Exact single-row Multi-Frame Table matching WPF v1.8.5 (`MainWindow.xaml` 404..560px):
-                // Account for `TextEdit` horizontal frame padding (~10px × 3) + vertical scrollbar gutter
-                // so all 8 columns fit cleanly inside the drawer with zero right-edge clipping!
+                // Exact single-row Multi-Frame Table matching WPF v1.8.5 (`MainWindow.xaml:2960-3130`):
+                // - Proportional star weights `MultiFrameContentWeight : MultiFrameNoteWeight` (default 1.6 : 1.0)
+                // - Exact min widths: 内容 >= 90 DIP, 备注 >= 54 DIP (outer column widths)
+                // - Draggable `MultiFrameColResizeThumb` divider between 内容 and 备注 (header + inter-column gap,
+                //   plus double-click reset to 1.6 : 1.0)
+                // - In egui 0.38, `TextEdit::singleline().desired_width(w)` sets the exact outer box width `w`,
+                //   so using the exact same column widths in header and rows keeps every column & divider
+                //   dead-vertical to 0.0px!
                 let avail_w = (ui.available_width() - 16.0 - 6.0).max(340.0);
                 let col_idx_w = 20.0;
                 let col_hex_w = 30.0;
-                let col_period_w = 46.0; // rendered ~56px with TextEdit padding
+                let col_period_box_w = 54.0;
+                let col_period_outer_w = col_period_box_w;
                 let col_cyc_w = 34.0;
                 let col_send_w = 26.0;
                 let col_del_w = 22.0;
                 let spacing_total = 4.0 * 7.0;
-                let textedit_pad_total = 10.0 * 3.0;
                 let fixed_sum = col_idx_w
                     + col_hex_w
-                    + col_period_w
+                    + col_period_outer_w
                     + col_cyc_w
                     + col_send_w
                     + col_del_w
-                    + spacing_total
-                    + textedit_pad_total;
-                let flex = (avail_w - fixed_sum).max(120.0);
-                let col_note_w = (flex * 0.34).clamp(52.0, 92.0);
-                let col_content_w = (flex - col_note_w).max(68.0);
+                    + spacing_total;
+                let flex_total_outer = (avail_w - fixed_sum).max(144.0);
+                let (col_content_outer_w, col_note_outer_w) = resolve_multi_frame_flex_columns(
+                    flex_total_outer,
+                    state.multi_frame_content_weight,
+                    state.multi_frame_note_weight,
+                );
+                let col_content_w = col_content_outer_w;
+                let col_note_w = col_note_outer_w;
+                state.last_multi_frame_content_col_w = col_content_outer_w;
+                state.last_multi_frame_note_col_w = col_note_outer_w;
 
-                // Fixed table header
-                egui::Frame::new()
+                // Helper applying 1:1 WPF `MultiFrameColResizeThumb` drag & double-click semantics
+                let apply_col_divider_interaction = |ui: &Ui,
+                                                     resp: &egui::Response,
+                                                     state: &mut DebugViewState,
+                                                     out: &mut DebugViewOutput|
+                 -> bool {
+                    let mut is_dragging = false;
+                    if resp.hovered() || resp.dragged() {
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+                    }
+                    if resp.drag_started()
+                        && let Some(p) = ui
+                            .input(|i| i.pointer.press_origin())
+                            .or_else(|| resp.interact_pointer_pos())
+                    {
+                        state.multi_frame_col_drag_anchor =
+                            Some((p.x, col_content_outer_w, flex_total_outer));
+                    }
+                    if resp.dragged() {
+                        is_dragging = true;
+                        let next_c = if let (Some((sx, sc, st)), Some(p)) = (
+                            state.multi_frame_col_drag_anchor,
+                            resp.interact_pointer_pos(),
+                        ) {
+                            if st > MULTI_FRAME_CONTENT_MIN_W + MULTI_FRAME_NOTE_MIN_W {
+                                Some((sc + (p.x - sx)).clamp(
+                                    MULTI_FRAME_CONTENT_MIN_W,
+                                    st - MULTI_FRAME_NOTE_MIN_W,
+                                ))
+                            } else {
+                                None
+                            }
+                        } else {
+                            let dx = resp.drag_delta().x;
+                            if dx.is_finite() && dx.abs() > 0.0 && flex_total_outer > 144.0 {
+                                Some((col_content_outer_w + dx).clamp(
+                                    MULTI_FRAME_CONTENT_MIN_W,
+                                    flex_total_outer - MULTI_FRAME_NOTE_MIN_W,
+                                ))
+                            } else {
+                                None
+                            }
+                        };
+                        if let Some(nc) = next_c {
+                            let total_ref = state
+                                .multi_frame_col_drag_anchor
+                                .map_or(flex_total_outer, |(_, _, st)| st);
+                            let nn = (total_ref - nc).max(MULTI_FRAME_NOTE_MIN_W);
+                            state.multi_frame_content_weight = nc;
+                            state.multi_frame_note_weight = nn;
+                            out.settings_changed = true;
+                        }
+                    }
+                    if resp.drag_stopped() {
+                        state.multi_frame_col_drag_anchor = None;
+                        out.settings_changed = true;
+                    }
+                    if resp.double_clicked() {
+                        state.multi_frame_content_weight = MULTI_FRAME_DEFAULT_CONTENT_WEIGHT;
+                        state.multi_frame_note_weight = MULTI_FRAME_DEFAULT_NOTE_WEIGHT;
+                        state.multi_frame_col_drag_anchor = None;
+                        out.settings_changed = true;
+                    }
+                    is_dragging
+                };
+
+                // Fixed table header with 1:1 WPF `MultiFrameColResizeThumb` between `内容` and `备注`
+                let mut divider_x = 0.0_f32;
+                let mut divider_dragging = false;
+                let hdr_resp = egui::Frame::new()
                     .inner_margin(Margin {
                         left: 8,
                         right: 8,
@@ -5228,7 +5424,7 @@ fn draw_right_drawer_tab_body(
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 4.0;
-                            let hdr = |ui: &mut Ui, w: f32, txt: &str, center: bool| {
+                            let hdr = |ui: &mut Ui, w: f32, txt: &str, center: bool| -> Rect {
                                 let (r, _) = ui.allocate_exact_size(vec2(w, 20.0), Sense::hover());
                                 ui.painter().text(
                                     if center { r.center() } else { Pos2::new(r.left() + 3.0, r.center().y) },
@@ -5237,20 +5433,64 @@ fn draw_right_drawer_tab_body(
                                     FontId::new(11.5, FontFamily::Proportional),
                                     palette.color32(idx::MUTED),
                                 );
+                                r
                             };
-                            hdr(ui, col_idx_w, "#", true);
-                            hdr(ui, col_content_w + 10.0, "内容", false);
-                            hdr(ui, col_note_w + 10.0, "备注", true);
-                            hdr(ui, col_hex_w, "HEX", true);
-                            hdr(ui, col_period_w + 10.0, "周期 ms", true);
-                            hdr(ui, col_cyc_w, "循环", true);
+                            let _ = hdr(ui, col_idx_w, "#", true);
+                            let content_hdr_r = hdr(ui, col_content_outer_w, "内容", false);
+                            let _ = hdr(ui, col_note_outer_w, "备注", true);
+                            let _ = hdr(ui, col_hex_w, "HEX", true);
+                            let _ = hdr(ui, col_period_outer_w, "周期 ms", true);
+                            let _ = hdr(ui, col_cyc_w, "循环", true);
+
+                            // Column divider placed at the exact boundary between 内容 and 备注
+                            divider_x = content_hdr_r.right() + 2.0;
+                            let thumb_r = Rect::from_center_size(
+                                Pos2::new(divider_x, content_hdr_r.center().y),
+                                vec2(10.0, 22.0),
+                            );
+                            state.last_multi_frame_col_divider_rect = thumb_r;
+                            let thumb_sense = if ui.is_enabled() && !state.view_transitioning {
+                                Sense::click_and_drag()
+                            } else {
+                                Sense::empty()
+                            };
+                            let thumb_resp = ui.interact(
+                                thumb_r,
+                                ui.scope_id().with("mf_col_resize_thumb"),
+                                thumb_sense,
+                            );
+                            if ui.is_enabled() && !state.view_transitioning {
+                                if apply_col_divider_interaction(ui, &thumb_resp, state, out) {
+                                    divider_dragging = true;
+                                }
+                                let bar_col = if thumb_resp.dragged() {
+                                    palette.color32(idx::ACCENT)
+                                } else if thumb_resp.hovered() {
+                                    palette.color32(idx::CONTROL_BORDER)
+                                } else {
+                                    scale_alpha(palette.color32(idx::SEPARATOR), 0.85)
+                                };
+                                let bar_w = if thumb_resp.hovered() || thumb_resp.dragged() {
+                                    2.0
+                                } else {
+                                    1.0
+                                };
+                                let bar_r = Rect::from_center_size(
+                                    Pos2::new(divider_x, content_hdr_r.center().y),
+                                    vec2(bar_w, 13.0),
+                                );
+                                ui.painter().rect_filled(bar_r, CornerRadius::same(1), bar_col);
+                                let _ = thumb_resp
+                                    .on_hover_text("左右拖动调整「内容」与「备注」列宽比例 · 双击还原");
+                            }
                         });
                     });
+                let header_bottom_y = hdr_resp.response.rect.bottom();
                 ui.separator();
 
                 // Rows + pinned full-width `+ 添加` button right below list
                 let list_max_h = (ui.available_height() - 48.0).max(120.0);
-                ScrollArea::vertical()
+                let scroll_out = ScrollArea::vertical()
                     .id_salt("multi_frame_scroll")
                     .max_height(list_max_h)
                     .show(ui, |ui| {
@@ -5316,7 +5556,7 @@ fn draw_right_drawer_tab_body(
                                     if ui
                                         .add(
                                             egui::TextEdit::singleline(&mut p_str)
-                                                .desired_width(col_period_w)
+                                                .desired_width(col_period_box_w)
                                                 .align(Align2::CENTER_CENTER)
                                                 .font(FontId::new(11.5, FontFamily::Monospace)),
                                         )
@@ -5374,6 +5614,32 @@ fn draw_right_drawer_tab_body(
                             }
                         });
                     });
+
+                // Also allow dragging directly in the 4px gap between 内容 and 备注 columns across the row list,
+                // and paint a crisp accent guide line while resizing!
+                if ui.is_enabled() && !state.view_transitioning && divider_x > 0.0 {
+                    let body_gap_r = Rect::from_min_max(
+                        Pos2::new(divider_x - 3.0, scroll_out.inner_rect.top()),
+                        Pos2::new(divider_x + 3.0, scroll_out.inner_rect.bottom()),
+                    );
+                    let body_resp = ui.interact(
+                        body_gap_r,
+                        ui.scope_id().with("mf_col_resize_body_gap"),
+                        Sense::click_and_drag(),
+                    );
+                    if apply_col_divider_interaction(ui, &body_resp, state, out) {
+                        divider_dragging = true;
+                    }
+                    if divider_dragging {
+                        ui.painter().line_segment(
+                            [
+                                Pos2::new(divider_x, header_bottom_y),
+                                Pos2::new(divider_x, scroll_out.inner_rect.bottom()),
+                            ],
+                            Stroke::new(1.5, scale_alpha(palette.color32(idx::ACCENT), 0.72)),
+                        );
+                    }
+                }
 
                 // Full-width `+ 添加` button right below list (`BottomAddFrameButtonStyle` in `01_debug_expanded.png`!)
                 egui::Frame::new()

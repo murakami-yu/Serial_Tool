@@ -2396,3 +2396,308 @@ fn debug_tab_switch_back_preserves_three_column_layout_and_right_drawer_width() 
     let (still_anim, repainting) = step(t + 0.1, active_view, win, &mut palette, &mut dbg);
     assert!(!still_anim && !repainting, "must settle with zero idle repaints");
 }
+
+#[test]
+fn multi_frame_column_resize_drag_clamp_double_click_drawer_and_tab_switch() {
+    use crate::debug_view::{
+        DebugViewState, MULTI_FRAME_CONTENT_MIN_W, MULTI_FRAME_DEFAULT_CONTENT_WEIGHT,
+        MULTI_FRAME_DEFAULT_NOTE_WEIGHT, MULTI_FRAME_NOTE_MIN_W, draw_debug_view,
+        resolve_multi_frame_flex_columns,
+    };
+    use serialtool_core::config::{SendFrameDto, UiSettingsFile};
+    use serialtool_ui::{
+        PerformanceProfile, animate_directional_switch, paint_clipped_child,
+        set_animations_enabled,
+    };
+
+    // 1. Pure math invariants: default 1.6:1.0, clamping at 90 / 54, non-finite fallback
+    let (def_c, def_n) = resolve_multi_frame_flex_columns(200.0, 1.6, 1.0);
+    assert!((def_c + def_n - 200.0).abs() < 0.01);
+    assert!((def_c / def_n - 1.6).abs() < 0.02);
+    let (min_c, max_n) = resolve_multi_frame_flex_columns(200.0, 0.05, 100.0);
+    assert!((min_c - MULTI_FRAME_CONTENT_MIN_W).abs() < 0.01);
+    assert!((max_n - 110.0).abs() < 0.01);
+    let (max_c, min_n) = resolve_multi_frame_flex_columns(200.0, 100.0, 0.05);
+    assert!((min_n - MULTI_FRAME_NOTE_MIN_W).abs() < 0.01);
+    assert!((max_c - 146.0).abs() < 0.01);
+    let (nan_c, nan_n) = resolve_multi_frame_flex_columns(200.0, f32::NAN, -1.0);
+    assert!((nan_c - def_c).abs() < 0.01 && (nan_n - def_n).abs() < 0.01);
+
+    // 2. Headless egui live drag on the 内容/备注 divider
+    let ctx = egui::Context::default();
+    let mut palette = Palette52::default();
+    let perf = PerformanceProfile::for_hardware(2, 8, 16 * 1024 * 1024 * 1024);
+    palette.apply_to_ctx_with_perf(&ctx, Some(&perf));
+    let templates = FrameTemplate::default_presets();
+    let mut dbg = DebugViewState::new(std::path::PathBuf::from("session_mf_col_resize.log"));
+    dbg.show_right_drawer = true;
+    dbg.send_frames = (0..8).map(|_| SendFrameDto::default()).collect();
+
+    let run_frame = |time: f64,
+                     view_idx: usize,
+                     events: Vec<egui::Event>,
+                     pal: &mut Palette52,
+                     st: &mut DebugViewState|
+     -> bool {
+        set_animations_enabled(&ctx, true);
+        let mut raw = egui::RawInput::default();
+        raw.time = Some(time);
+        raw.events = events;
+        raw.screen_rect = Some(egui::Rect::from_min_size(
+            egui::Pos2::ZERO,
+            egui::vec2(1360.0, 820.0),
+        ));
+        let mut settings_changed = false;
+        let mut out = ctx.run_ui(raw, |ui| {
+            egui::CentralPanel::default()
+                .frame(egui::Frame::new().inner_margin(egui::Margin::same(0)))
+                .show(ui, |ui| {
+                    let host_rect = ui.available_rect_before_wrap();
+                    let (dx, op, anim) = animate_directional_switch(
+                        &ctx,
+                        egui::Id::NULL.with("mf_col_test_view_switch"),
+                        view_idx,
+                        160.0,
+                        0.20,
+                        0.16,
+                    );
+                    let (fixed_r, _) = ui.allocate_exact_size(
+                        host_rect.size().max(egui::vec2(1.0, 1.0)),
+                        egui::Sense::empty(),
+                    );
+                    let shifted = if anim && dx.abs() > 0.05 {
+                        fixed_r.translate(egui::vec2(dx, 0.0))
+                    } else {
+                        fixed_r
+                    };
+                    let _ = paint_clipped_child(
+                        ui,
+                        ("main_view_slot", view_idx),
+                        fixed_r,
+                        shifted,
+                        if anim { op } else { 1.0 },
+                        false,
+                        |ui| {
+                            if view_idx == 0 {
+                                st.view_transitioning = anim;
+                                let o = draw_debug_view(ui, pal, &perf, st, &templates);
+                                settings_changed = o.settings_changed;
+                            } else {
+                                ui.label("Other tab");
+                            }
+                        },
+                    );
+                });
+        });
+        out.textures_delta.clear();
+        settings_changed
+    };
+
+    let mut t = 1.0;
+    for _ in 0..6 {
+        t += 0.03;
+        let _ = run_frame(t, 0, vec![], &mut palette, &mut dbg);
+    }
+    let init_content_w = dbg.last_multi_frame_content_col_w;
+    let init_note_w = dbg.last_multi_frame_note_col_w;
+    let total_w = init_content_w + init_note_w;
+    let div_c = dbg.last_multi_frame_col_divider_rect.center();
+    assert!(init_content_w >= MULTI_FRAME_CONTENT_MIN_W);
+    assert!(init_note_w >= MULTI_FRAME_NOTE_MIN_W);
+    assert!(dbg.last_multi_frame_col_divider_rect.width() >= 6.0);
+
+    // Drag divider RIGHT by +120px -> clamps cleanly at note min width (54px)!
+    t += 0.02;
+    let _ = run_frame(t, 0, vec![egui::Event::PointerMoved(div_c)], &mut palette, &mut dbg);
+    t += 0.02;
+    let _ = run_frame(
+        t,
+        0,
+        vec![egui::Event::PointerButton {
+            pos: div_c,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: egui::Modifiers::NONE,
+        }],
+        &mut palette,
+        &mut dbg,
+    );
+    t += 0.02;
+    let p_right = egui::pos2(div_c.x + 120.0, div_c.y);
+    let changed_r = run_frame(t, 0, vec![egui::Event::PointerMoved(p_right)], &mut palette, &mut dbg);
+    t += 0.02;
+    let _ = run_frame(
+        t,
+        0,
+        vec![egui::Event::PointerButton {
+            pos: p_right,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        }],
+        &mut palette,
+        &mut dbg,
+    );
+    t += 0.02;
+    let _ = run_frame(t, 0, vec![], &mut palette, &mut dbg);
+    assert!(changed_r, "dragging column divider must mark settings_changed");
+    assert!(dbg.last_multi_frame_content_col_w > init_content_w + 5.0);
+    assert!((dbg.last_multi_frame_note_col_w - MULTI_FRAME_NOTE_MIN_W).abs() < 0.5);
+    assert!((dbg.last_multi_frame_content_col_w + dbg.last_multi_frame_note_col_w - total_w).abs() < 0.5);
+
+    // Drag divider LEFT by -150px -> clamps cleanly at content min width (90px)!
+    let div_after_r = dbg.last_multi_frame_col_divider_rect.center();
+    t += 0.02;
+    let _ = run_frame(t, 0, vec![egui::Event::PointerMoved(div_after_r)], &mut palette, &mut dbg);
+    t += 0.02;
+    let _ = run_frame(
+        t,
+        0,
+        vec![egui::Event::PointerButton {
+            pos: div_after_r,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: egui::Modifiers::NONE,
+        }],
+        &mut palette,
+        &mut dbg,
+    );
+    t += 0.02;
+    let p_left = egui::pos2(div_after_r.x - 150.0, div_after_r.y);
+    let _ = run_frame(t, 0, vec![egui::Event::PointerMoved(p_left)], &mut palette, &mut dbg);
+    t += 0.02;
+    let _ = run_frame(
+        t,
+        0,
+        vec![egui::Event::PointerButton {
+            pos: p_left,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        }],
+        &mut palette,
+        &mut dbg,
+    );
+    t += 0.02;
+    let _ = run_frame(t, 0, vec![], &mut palette, &mut dbg);
+    assert!((dbg.last_multi_frame_content_col_w - MULTI_FRAME_CONTENT_MIN_W).abs() < 0.5);
+    assert!(dbg.last_multi_frame_note_col_w > init_note_w + 10.0);
+
+    // Dragged ratio survives right drawer resize (444 -> 520 -> 444) & tab switch (0 -> 1 -> 0)!
+    let saved_cw = dbg.multi_frame_content_weight;
+    let saved_nw = dbg.multi_frame_note_weight;
+    dbg.right_drawer_width = 520.0;
+    for _ in 0..4 {
+        t += 0.02;
+        let _ = run_frame(t, 0, vec![], &mut palette, &mut dbg);
+    }
+    assert!(dbg.last_multi_frame_content_col_w >= MULTI_FRAME_CONTENT_MIN_W);
+    assert!(dbg.last_multi_frame_note_col_w >= MULTI_FRAME_NOTE_MIN_W);
+    dbg.right_drawer_width = 444.0;
+    for _ in 0..16 {
+        t += 0.02;
+        let _ = run_frame(t, 1, vec![], &mut palette, &mut dbg);
+    }
+    for _ in 0..18 {
+        t += 0.016;
+        let _ = run_frame(t, 0, vec![], &mut palette, &mut dbg);
+    }
+    assert!((dbg.multi_frame_content_weight - saved_cw).abs() < 0.01);
+    assert!((dbg.multi_frame_note_weight - saved_nw).abs() < 0.01);
+
+    // Double-click divider -> resets cleanly to default 1.6 : 1.0!
+    let div_now = dbg.last_multi_frame_col_divider_rect.center();
+    for _ in 0..2 {
+        t += 0.03;
+        let _ = run_frame(
+            t,
+            0,
+            vec![
+                egui::Event::PointerMoved(div_now),
+                egui::Event::PointerButton {
+                    pos: div_now,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            &mut palette,
+            &mut dbg,
+        );
+        t += 0.02;
+        let _ = run_frame(
+            t,
+            0,
+            vec![egui::Event::PointerButton {
+                pos: div_now,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            &mut palette,
+            &mut dbg,
+        );
+    }
+    t += 0.02;
+    let _ = run_frame(t, 0, vec![], &mut palette, &mut dbg);
+    assert!((dbg.multi_frame_content_weight - MULTI_FRAME_DEFAULT_CONTENT_WEIGHT).abs() < 0.01);
+    assert!((dbg.multi_frame_note_weight - MULTI_FRAME_DEFAULT_NOTE_WEIGHT).abs() < 0.01);
+
+    // 3. Persistence round-trip with exact v1.8.5 PascalCase JSON field names
+    let dto = UiSettingsFile {
+        tools_panel_width: Some(488.5),
+        composer_height: Some(212.0),
+        multi_frame_content_weight: Some(132.5),
+        multi_frame_note_weight: Some(65.5),
+        ..Default::default()
+    };
+    let json = serde_json::to_string(&dto).unwrap();
+    assert!(json.contains("\"ToolsPanelWidth\":488.5"));
+    assert!(json.contains("\"ComposerHeight\":212.0"));
+    assert!(json.contains("\"MultiFrameContentWeight\":132.5"));
+    assert!(json.contains("\"MultiFrameNoteWeight\":65.5"));
+    let parsed: UiSettingsFile = serde_json::from_str(&json).unwrap();
+    assert_eq!(parsed.tools_panel_width, Some(488.5));
+    assert_eq!(parsed.composer_height, Some(212.0));
+    assert_eq!(parsed.multi_frame_content_weight, Some(132.5));
+    assert_eq!(parsed.multi_frame_note_weight, Some(65.5));
+}
+
+#[test]
+fn debug_composer_splitter_clamps_within_v185_bounds() {
+    use crate::debug_view::{DebugViewState, draw_debug_view};
+    use serialtool_ui::{PerformanceProfile, set_animations_enabled};
+
+    let ctx = egui::Context::default();
+    let mut palette = Palette52::default();
+    let perf = PerformanceProfile::for_hardware(2, 8, 16 * 1024 * 1024 * 1024);
+    palette.apply_to_ctx_with_perf(&ctx, Some(&perf));
+    let templates = FrameTemplate::default_presets();
+    let mut dbg = DebugViewState::new(std::path::PathBuf::from("session_comp_split.log"));
+
+    let step = |time: f64, pal: &mut Palette52, st: &mut DebugViewState| {
+        set_animations_enabled(&ctx, false);
+        let mut raw = egui::RawInput::default();
+        raw.time = Some(time);
+        raw.screen_rect = Some(egui::Rect::from_min_size(
+            egui::Pos2::ZERO,
+            egui::vec2(1360.0, 820.0),
+        ));
+        let mut out = ctx.run_ui(raw, |ui| {
+            let _ = draw_debug_view(ui, pal, &perf, st, &templates);
+        });
+        out.textures_delta.clear();
+    };
+
+    dbg.composer_height = 60.0; // below 136 min
+    step(1.0, &mut palette, &mut dbg);
+    assert!(dbg.last_composer_rect.height() >= 135.0);
+
+    dbg.composer_height = 600.0; // above 380 max
+    step(1.1, &mut palette, &mut dbg);
+    assert!(dbg.last_composer_rect.height() <= 382.0);
+
+    dbg.composer_height = 240.0;
+    step(1.2, &mut palette, &mut dbg);
+    assert!((dbg.last_composer_rect.height() - 240.0).abs() < 2.0);
+}

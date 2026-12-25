@@ -390,6 +390,29 @@ impl SerialToolApp {
             debug.sidebar_card_order = order.clone();
         }
         debug.show_right_drawer = ui_settings_raw.show_frames_panel.unwrap_or(true);
+        if let Some(tw) = ui_settings_raw.tools_panel_width
+            && tw.is_finite()
+            && tw >= 404.0
+        {
+            debug.right_drawer_width = (tw as f32).clamp(404.0, 560.0);
+        }
+        if let Some(ch) = ui_settings_raw.composer_height
+            && ch.is_finite()
+            && ch >= 136.0
+        {
+            debug.composer_height = (ch as f32).clamp(136.0, 380.0);
+        }
+        if let (Some(cw), Some(nw)) = (
+            ui_settings_raw.multi_frame_content_weight,
+            ui_settings_raw.multi_frame_note_weight,
+        ) && cw.is_finite()
+            && nw.is_finite()
+            && cw >= 0.1
+            && nw >= 0.1
+        {
+            debug.multi_frame_content_weight = cw as f32;
+            debug.multi_frame_note_weight = nw as f32;
+        }
         debug.send_frames = send_frames;
         debug.auto_reply_hits = vec![0; auto_replies.len()];
         debug.auto_replies = auto_replies;
@@ -658,6 +681,26 @@ impl SerialToolApp {
             s.sidebar_collapsed = Some(self.debug.sidebar_collapsed);
             s.sidebar_card_order = Some(self.debug.sidebar_card_order.clone());
             s.show_frames_panel = Some(self.debug.show_right_drawer);
+            if self.debug.right_drawer_width.is_finite() && self.debug.right_drawer_width >= 320.0 {
+                s.tools_panel_width =
+                    Some((f64::from(self.debug.right_drawer_width) * 10.0).round() / 10.0);
+            }
+            if self.debug.composer_height.is_finite() && self.debug.composer_height >= 100.0 {
+                s.composer_height =
+                    Some((f64::from(self.debug.composer_height) * 10.0).round() / 10.0);
+            }
+            if self.debug.multi_frame_content_weight.is_finite()
+                && self.debug.multi_frame_content_weight > 0.05
+            {
+                s.multi_frame_content_weight =
+                    Some((f64::from(self.debug.multi_frame_content_weight) * 1000.0).round() / 1000.0);
+            }
+            if self.debug.multi_frame_note_weight.is_finite()
+                && self.debug.multi_frame_note_weight > 0.05
+            {
+                s.multi_frame_note_weight =
+                    Some((f64::from(self.debug.multi_frame_note_weight) * 1000.0).round() / 1000.0);
+            }
             s.wave_follow = Some(self.chart.wave_follow);
             s.field_follow = Some(self.chart.field_follow);
             s.wave_window_sec = Some(self.chart.wave_window_sec);
