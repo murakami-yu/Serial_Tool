@@ -923,6 +923,9 @@ pub struct DebugViewState {
 
     pub auto_reconnect: bool,
     pub is_connected: bool,
+    pub is_connecting: bool,
+    pub connecting_target: String,
+    pub connecting_since: Option<Instant>,
     pub hot_hint: Option<(String, bool)>, // (text, is_error)
 
     // Pins
@@ -978,6 +981,7 @@ pub struct DebugViewState {
     pub conn_form_heights: [f32; 3],
     pub last_sidebar_card_width: f32,
     pub last_conn_card_rect: Rect,
+    pub last_conn_btn_rect: Rect,
     pub last_left_sidebar_rect: Rect,
     pub last_center_pane_rect: Rect,
     pub last_right_drawer_rect: Rect,
@@ -1024,6 +1028,9 @@ impl DebugViewState {
             ssh_key_passphrase: String::new(),
             auto_reconnect: false,
             is_connected: false,
+            is_connecting: false,
+            connecting_target: String::new(),
+            connecting_since: None,
             hot_hint: None,
             rts_enabled: false,
             dtr_enabled: false,
@@ -1065,6 +1072,7 @@ impl DebugViewState {
             conn_form_heights: [204.0, 168.0, 198.0],
             last_sidebar_card_width: 0.0,
             last_conn_card_rect: Rect::NOTHING,
+            last_conn_btn_rect: Rect::NOTHING,
             last_left_sidebar_rect: Rect::NOTHING,
             last_center_pane_rect: Rect::NOTHING,
             last_right_drawer_rect: Rect::NOTHING,
@@ -1099,6 +1107,9 @@ impl DebugViewState {
 
     #[must_use]
     pub fn main_link_badge(&self) -> String {
+        if self.is_connecting {
+            return self.connecting_target.clone();
+        }
         if !self.is_connected {
             return String::new();
         }
@@ -1446,6 +1457,7 @@ impl SidebarCardDragState {
 #[derive(Debug, Clone, Default)]
 pub struct DebugViewOutput {
     pub toggle_connect: bool,
+    pub cancel_connect: bool,
     pub refresh_ports: bool,
     pub live_reconfig_serial: bool,
     pub live_switch_port: Option<String>,
@@ -1507,13 +1519,34 @@ pub fn draw_debug_view(
             ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                 let dot_col = if state.is_connected {
                     palette.color32(idx::OK)
+                } else if state.is_connecting {
+                    let pulse = if animations_enabled(ui.ctx()) {
+                        let t = ui.ctx().input(|i| i.time);
+                        0.55 + 0.45 * ((t * 4.5).sin() as f32 * 0.5 + 0.5)
+                    } else {
+                        1.0
+                    };
+                    ui.ctx().request_repaint_after(Duration::from_millis(120));
+                    scale_alpha(palette.color32(idx::WARN), pulse)
                 } else if state.hot_hint.as_ref().is_some_and(|(_, err)| *err) {
                     palette.color32(idx::ERR)
                 } else {
                     palette.color32(idx::MUTED)
                 };
                 status_dot(ui, dot_col, 7.0);
-                let status_str = if let Some((ref msg, _)) = state.hot_hint {
+                let status_str = if state.is_connecting {
+                    let elapsed = state
+                        .connecting_since
+                        .map_or(0.0, |t| t.elapsed().as_secs_f32());
+                    if state.connecting_target.is_empty() {
+                        format!("正在连接... ({elapsed:.1}s) · 点击「取消连接」或按 Esc 可随时打断")
+                    } else {
+                        format!(
+                            "正在连接 {}... ({elapsed:.1}s) · 点击「取消连接」或按 Esc 可随时打断",
+                            state.connecting_target
+                        )
+                    }
+                } else if let Some((ref msg, _)) = state.hot_hint {
                     msg.clone()
                 } else if state.is_connected {
                     format!("已连接 {}", state.main_link_badge())
@@ -2428,7 +2461,13 @@ fn draw_left_sidebar(
                                 "conn" => (
                                     IconId::Plug,
                                     "展开 · 连接",
-                                    state.is_connected.then(|| palette.color32(idx::OK)),
+                                    if state.is_connected {
+                                        Some(palette.color32(idx::OK))
+                                    } else if state.is_connecting {
+                                        Some(palette.color32(idx::WARN))
+                                    } else {
+                                        None
+                                    },
                                 ),
                                 "pins" => (IconId::Cpu, "展开 · 信号线", None),
                                 "rxcfg" => (IconId::Sliders, "展开 · 接收设置", None),
@@ -2624,12 +2663,27 @@ fn draw_single_sidebar_card(
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     match card_key {
                         "conn" => {
-                            let (bg, dot_c, fg, txt) = if state.is_connected {
+                            let (bg, dot_c, fg, txt, pill_w) = if state.is_connected {
                                 (
                                     palette.color32(idx::OK_BG),
                                     palette.color32(idx::OK),
                                     palette.ok_text_color(),
                                     "已连接",
+                                    58.0,
+                                )
+                            } else if state.is_connecting {
+                                let pulse = if animations_enabled(ui.ctx()) {
+                                    let t = ui.ctx().input(|i| i.time);
+                                    0.45 + 0.55 * ((t * 5.0).sin() as f32 * 0.5 + 0.5)
+                                } else {
+                                    1.0
+                                };
+                                (
+                                    palette.color32(idx::WARN_BG),
+                                    scale_alpha(palette.color32(idx::WARN), pulse),
+                                    palette.warn_text_color(),
+                                    "连接中...",
+                                    72.0,
                                 )
                             } else {
                                 (
@@ -2637,9 +2691,9 @@ fn draw_single_sidebar_card(
                                     palette.color32(idx::MUTED),
                                     palette.color32(idx::MUTED),
                                     "未连接",
+                                    58.0,
                                 )
                             };
-                            let pill_w = 58.0;
                             let (pr, _) =
                                 ui.allocate_exact_size(vec2(pill_w, 20.0), Sense::hover());
                             ui.painter().rect_filled(pr, CornerRadius::same(10), bg);
@@ -2856,7 +2910,9 @@ fn draw_conn_card_body(
     ) && prev_type != state.conn_type_index
     {
         out.settings_changed = true;
-        if state.is_connected {
+        if state.is_connecting {
+            out.cancel_connect = true;
+        } else if state.is_connected {
             out.live_hot_switch_endpoint = true;
         }
     }
@@ -2930,10 +2986,10 @@ fn draw_conn_card_body(
         }
     }
 
-    // Full-width 33px Connect / Disconnect CTA with IcoPlug / IcoPlugOff
+    // Full-width 33px Connect / Abort / Disconnect CTA (NEVER disabled while connecting!)
     ui.add_space(6.0);
     let full_w = ui.available_width();
-    let conn_clicked = if state.is_connected {
+    let conn_resp = if state.is_connected {
         icon_text_button(
             ui,
             palette,
@@ -2942,7 +2998,16 @@ fn draw_conn_card_body(
             "断开连接",
             vec2(full_w, 33.0),
         )
-        .clicked()
+    } else if state.is_connecting {
+        icon_text_button(
+            ui,
+            palette,
+            ButtonKind::Danger,
+            Some(IconId::Xmark),
+            "取消连接",
+            vec2(full_w, 33.0),
+        )
+        .on_hover_text("立即手动打断当前连接尝试（快捷键 Esc）")
     } else {
         icon_text_button(
             ui,
@@ -2952,10 +3017,14 @@ fn draw_conn_card_body(
             "打开连接",
             vec2(full_w, 33.0),
         )
-        .clicked()
     };
-    if conn_clicked {
-        out.toggle_connect = true;
+    state.last_conn_btn_rect = conn_resp.rect;
+    if conn_resp.clicked() {
+        if state.is_connecting {
+            out.cancel_connect = true;
+        } else {
+            out.toggle_connect = true;
+        }
     }
 }
 

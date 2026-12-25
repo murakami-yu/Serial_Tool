@@ -15,6 +15,7 @@ use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
 
+use crate::cancel::ConnectCancelToken;
 use crate::errors::{BackendErrorKind, BackendErrors};
 use crate::runtime::shared_runtime;
 use crate::{BackendError, BackendEvent, BusBackend, SessionEvent, SessionKey, TimedChunk};
@@ -86,8 +87,26 @@ impl TcpBackend {
 
     /// Connect synchronously (runs on the shared Tokio runtime).
     pub fn open(&self, key: SessionKey, cfg: TcpConfig) -> Result<(), BackendError> {
+        let cancel = ConnectCancelToken::new();
+        self.open_cancellable(key, cfg, &cancel)
+    }
+
+    /// Connect with immediate cancellation support (aborts DNS lookup / TCP handshake via `tokio::select!`).
+    pub fn open_cancellable(
+        &self,
+        key: SessionKey,
+        cfg: TcpConfig,
+        cancel: &ConnectCancelToken,
+    ) -> Result<(), BackendError> {
+        if cancel.is_cancelled() {
+            return Err(BackendError::Cancelled);
+        }
         self.close();
-        let active = self.connect_session(key, cfg)?;
+        let active = self.connect_session(key, cfg, cancel)?;
+        if cancel.is_cancelled() {
+            teardown_tcp(active);
+            return Err(BackendError::Cancelled);
+        }
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         *guard = Some(active);
         Ok(())
@@ -95,7 +114,8 @@ impl TcpBackend {
 
     /// Hot-switch to a new TCP endpoint without dropping the old socket until the new one connects.
     pub fn switch_endpoint(&self, new_key: SessionKey, cfg: TcpConfig) -> Result<(), BackendError> {
-        let next = self.connect_session(new_key, cfg)?;
+        let cancel = ConnectCancelToken::new();
+        let next = self.connect_session(new_key, cfg, &cancel)?;
         let old = {
             let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             guard.replace(next)
@@ -115,7 +135,15 @@ impl TcpBackend {
             .map(|a| a.config.clone())
     }
 
-    fn connect_session(&self, key: SessionKey, cfg: TcpConfig) -> Result<ActiveTcp, BackendError> {
+    fn connect_session(
+        &self,
+        key: SessionKey,
+        cfg: TcpConfig,
+        cancel: &ConnectCancelToken,
+    ) -> Result<ActiveTcp, BackendError> {
+        if cancel.is_cancelled() {
+            return Err(BackendError::Cancelled);
+        }
         if cfg.host.trim().is_empty() {
             return Err(BackendError::InvalidParameter("目标主机不能为空".into()));
         }
@@ -123,7 +151,11 @@ impl TcpBackend {
             return Err(BackendError::InvalidParameter("端口号必须大于 0".into()));
         }
 
-        let stream = shared_runtime().block_on(connect_tcp_stream(&cfg))?;
+        let stream = shared_runtime().block_on(connect_tcp_stream_cancellable(&cfg, cancel))?;
+        if cancel.is_cancelled() {
+            drop(stream);
+            return Err(BackendError::Cancelled);
+        }
         let (mut reader, mut writer) = stream.into_split();
 
         let running = Arc::new(AtomicBool::new(true));
@@ -291,11 +323,29 @@ fn teardown_tcp(active: ActiveTcp) {
 }
 
 /// Shared TCP stream connector applying `TCP_NODELAY` and KeepAlive (20s idle / 5s interval / 3 retries).
+#[allow(dead_code)]
 pub(crate) async fn connect_tcp_stream(cfg: &TcpConfig) -> Result<TcpStream, BackendError> {
+    let cancel = ConnectCancelToken::new();
+    connect_tcp_stream_cancellable(cfg, &cancel).await
+}
+
+/// Cancellable TCP stream connector aborting DNS lookup or TCP connect immediately when `cancel` fires.
+pub(crate) async fn connect_tcp_stream_cancellable(
+    cfg: &TcpConfig,
+    cancel: &ConnectCancelToken,
+) -> Result<TcpStream, BackendError> {
+    if cancel.is_cancelled() {
+        return Err(BackendError::Cancelled);
+    }
     let addr_spec = format!("{}:{}", cfg.host.trim(), cfg.port);
     let dur = Duration::from_millis(cfg.connect_timeout_ms.max(200));
 
-    let addrs: Vec<SocketAddr> = match timeout(dur, lookup_host(&addr_spec)).await {
+    let lookup_res = tokio::select! {
+        biased;
+        () = cancel.cancelled() => return Err(BackendError::Cancelled),
+        res = timeout(dur, lookup_host(&addr_spec)) => res,
+    };
+    let addrs: Vec<SocketAddr> = match lookup_res {
         Ok(Ok(iter)) => iter.collect(),
         Ok(Err(err)) => {
             return Err(BackendError::Io(BackendErrors::format_io(
@@ -323,8 +373,17 @@ pub(crate) async fn connect_tcp_stream(cfg: &TcpConfig) -> Result<TcpStream, Bac
 
     let mut last_err = None;
     for addr in addrs {
-        match timeout(dur, TcpStream::connect(addr)).await {
+        let conn_res = tokio::select! {
+            biased;
+            () = cancel.cancelled() => return Err(BackendError::Cancelled),
+            res = timeout(dur, TcpStream::connect(addr)) => res,
+        };
+        match conn_res {
             Ok(Ok(stream)) => {
+                if cancel.is_cancelled() {
+                    drop(stream);
+                    return Err(BackendError::Cancelled);
+                }
                 configure_tcp_socket(&stream);
                 return Ok(stream);
             }
@@ -336,6 +395,10 @@ pub(crate) async fn connect_tcp_stream(cfg: &TcpConfig) -> Result<TcpStream, Bac
                 ));
             }
         }
+    }
+
+    if cancel.is_cancelled() {
+        return Err(BackendError::Cancelled);
     }
 
     Err(BackendError::Io(

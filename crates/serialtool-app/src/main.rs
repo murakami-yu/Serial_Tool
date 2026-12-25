@@ -1,6 +1,7 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod app;
+mod connect_manager;
 mod debug_view;
 mod flyout_guard;
 #[cfg(test)]
@@ -51,6 +52,7 @@ fn main() {
     let qa_screenshots_dir = parse_extra_cli_flag(&raw_args, "--qa-screenshots");
     let qa_m3_screenshots_dir = parse_extra_cli_flag(&raw_args, "--qa-m3-screenshots");
     let qa_anim_screenshots_dir = parse_extra_cli_flag(&raw_args, "--qa-anim-screenshots");
+    let qa_connect_abort_dir = parse_extra_cli_flag(&raw_args, "--qa-connect-abort-screenshots");
     let _ = configure_crash_test_flag(&raw_args);
     let release_label = env!("SERIALTOOL_RELEASE_LABEL");
 
@@ -132,13 +134,16 @@ fn main() {
         ..Default::default()
     };
 
-    let (qa_dir, qa_m3_mode, qa_anim_mode) = if let Some(anim) = qa_anim_screenshots_dir {
-        (Some(anim), false, true)
-    } else if let Some(m3) = qa_m3_screenshots_dir {
-        (Some(m3), true, false)
-    } else {
-        (qa_screenshots_dir, false, false)
-    };
+    let (qa_dir, qa_m3_mode, qa_anim_mode, qa_connect_abort_mode) =
+        if let Some(ca) = qa_connect_abort_dir {
+            (Some(ca), false, false, true)
+        } else if let Some(anim) = qa_anim_screenshots_dir {
+            (Some(anim), false, true, false)
+        } else if let Some(m3) = qa_m3_screenshots_dir {
+            (Some(m3), true, false, false)
+        } else {
+            (qa_screenshots_dir, false, false, false)
+        };
 
     let launch_opts = AppLaunchOptions {
         roots: roots.clone(),
@@ -147,6 +152,7 @@ fn main() {
         qa_screenshots_dir: qa_dir,
         qa_m3_mode,
         qa_anim_mode,
+        qa_connect_abort_mode,
         app_log,
         crash_dir,
         ui_heartbeat,

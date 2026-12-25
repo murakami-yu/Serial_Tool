@@ -20,9 +20,13 @@ use tokio::sync::{Mutex as AsyncMutex, mpsc};
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
 
+use crate::cancel::ConnectCancelToken;
 use crate::errors::BackendErrors;
 use crate::runtime::shared_runtime;
-use crate::tcp::{DEFAULT_TCP_CONNECT_TIMEOUT_MS, DEFAULT_TCP_WRITE_TIMEOUT_MS, TcpConfig, connect_tcp_stream};
+use crate::tcp::{
+    DEFAULT_TCP_CONNECT_TIMEOUT_MS, DEFAULT_TCP_WRITE_TIMEOUT_MS, TcpConfig,
+    connect_tcp_stream_cancellable,
+};
 use crate::{BackendError, BackendEvent, BusBackend, SessionEvent, SessionKey, TimedChunk};
 
 const IAC: u8 = 255;
@@ -250,9 +254,26 @@ impl TelnetBackend {
     }
 
     pub fn open(&self, key: SessionKey, cfg: TelnetConfig) -> Result<(), BackendError> {
+        let cancel = ConnectCancelToken::new();
+        self.open_cancellable(key, cfg, &cancel)
+    }
+
+    pub fn open_cancellable(
+        &self,
+        key: SessionKey,
+        cfg: TelnetConfig,
+        cancel: &ConnectCancelToken,
+    ) -> Result<(), BackendError> {
+        if cancel.is_cancelled() {
+            return Err(BackendError::Cancelled);
+        }
         self.close();
         let tcp_cfg = TcpConfig::with_timeout(cfg.host.clone(), cfg.port, cfg.connect_timeout_ms);
-        let stream = shared_runtime().block_on(connect_tcp_stream(&tcp_cfg))?;
+        let stream = shared_runtime().block_on(connect_tcp_stream_cancellable(&tcp_cfg, cancel))?;
+        if cancel.is_cancelled() {
+            drop(stream);
+            return Err(BackendError::Cancelled);
+        }
         let (mut reader, writer) = stream.into_split();
 
         let shared_writer = Arc::new(AsyncMutex::new(writer));

@@ -30,10 +30,10 @@ use egui::{
     output::IMEOutput, text::LayoutJob, vec2,
 };
 use serialtool_backends::{
-    BackendEvent, BusBackend, ConPtyBackend, ConPtyConfig, HostKeyDecision, KnownHostsStore,
-    RttBackend, RttConfig, RttProbeScanResult, SessionEvent, SessionKey, SessionLoggerConfig,
-    SshBackend, SshConfig, SshHostKeyChallenge, TelnetBackend, TelnetConfig, TerminalResizeExt,
-    TerminalSessionLogger,
+    BackendError, BackendEvent, BusBackend, ConPtyBackend, ConPtyConfig, ConnectCancelToken,
+    HostKeyDecision, KnownHostsStore, RttBackend, RttConfig, RttProbeScanResult, SessionEvent,
+    SessionKey, SessionLoggerConfig, SshBackend, SshConfig, SshHostKeyChallenge, TelnetBackend,
+    TelnetConfig, TerminalResizeExt, TerminalSessionLogger,
 };
 use serialtool_core::config::{RttLastUsedDto, SavedSessionDto};
 use serialtool_core::framing::TerminalFrameBreakTracker;
@@ -270,6 +270,11 @@ pub enum ReconnectSpec {
     Rtt(RttConfig),
 }
 
+struct TabConnectOutcome {
+    key: SessionKey,
+    result: Result<(SessionBackendHandle, Receiver<SessionEvent>), BackendError>,
+}
+
 /// One terminal session tab backed by `alacritty_terminal 0.26` + real M1 backend + optional live logger.
 pub struct TerminalSessionTab {
     pub id: u64,
@@ -278,6 +283,8 @@ pub struct TerminalSessionTab {
     pub is_pinned: bool,
     pub session_key: SessionKey,
     pub is_connected: bool,
+    pub is_connecting: bool,
+    pub connecting_since: Option<Instant>,
     pub is_pending_start: bool,
     pub disconnect_reason: Option<String>,
     pub reconnect_spec: Option<ReconnectSpec>,
@@ -321,6 +328,8 @@ pub struct TerminalSessionTab {
     // Backend transport
     backend: SessionBackendHandle,
     event_rx: Option<Receiver<SessionEvent>>,
+    connect_cancel: Option<ConnectCancelToken>,
+    connect_rx: Option<Receiver<TabConnectOutcome>>,
 }
 
 impl TerminalSessionTab {
@@ -359,6 +368,8 @@ impl TerminalSessionTab {
             is_pinned,
             session_key: SessionKey { id, generation: 1 },
             is_connected: is_pinned,
+            is_connecting: false,
+            connecting_since: None,
             is_pending_start: false,
             disconnect_reason: None,
             reconnect_spec: None,
@@ -388,6 +399,8 @@ impl TerminalSessionTab {
             pending_resize: None,
             backend: SessionBackendHandle::None,
             event_rx: None,
+            connect_cancel: None,
+            connect_rx: None,
         }
     }
 
@@ -438,6 +451,51 @@ impl TerminalSessionTab {
     /// Pump backend events & up to 64 KiB into `alacritty_terminal`. Returns `true` if UI needs repaint.
     pub fn pump(&mut self) -> bool {
         let mut dirty = false;
+
+        // Poll async background connect completion (SSH / Telnet / RTT)
+        let connect_outcome = self
+            .connect_rx
+            .as_ref()
+            .and_then(|rx| match rx.try_recv() {
+                Ok(o) => Some(Ok(o)),
+                Err(crossbeam_channel::TryRecvError::Empty) => None,
+                Err(crossbeam_channel::TryRecvError::Disconnected) => Some(Err(())),
+            });
+        if let Some(res) = connect_outcome {
+            self.connect_rx = None;
+            self.connect_cancel = None;
+            self.is_connecting = false;
+            self.connecting_since = None;
+            dirty = true;
+            match res {
+                Ok(outcome) if outcome.key == self.session_key => match outcome.result {
+                    Ok((handle, ev_rx)) => {
+                        self.backend = handle;
+                        self.event_rx = Some(ev_rx);
+                        self.is_connected = true;
+                        self.disconnect_reason = None;
+                    }
+                    Err(BackendError::Cancelled) => {
+                        self.is_connected = false;
+                        self.disconnect_reason = Some("已手动取消连接".into());
+                    }
+                    Err(err) => {
+                        self.is_connected = false;
+                        self.disconnect_reason = Some(err.to_string());
+                    }
+                },
+                Ok(stale) => {
+                    if let Ok((handle, _)) = stale.result {
+                        std::thread::spawn(move || handle.close());
+                    }
+                }
+                Err(()) => {
+                    if !self.is_connected && self.disconnect_reason.is_none() {
+                        self.disconnect_reason = Some("已手动取消连接".into());
+                    }
+                }
+            }
+        }
 
         // Flush debounced resize after 80ms
         if let Some((c, r, since)) = self.pending_resize
@@ -607,8 +665,34 @@ impl TerminalSessionTab {
         }
     }
 
+    pub fn cancel_connecting(&mut self) -> bool {
+        if !self.is_connecting && self.connect_cancel.is_none() {
+            return false;
+        }
+        self.session_key.generation += 1;
+        if let Some(cancel) = self.connect_cancel.take() {
+            cancel.cancel();
+        }
+        self.connect_rx = None;
+        self.is_connecting = false;
+        self.connecting_since = None;
+        self.is_connected = false;
+        self.disconnect_reason = Some("已手动取消连接".into());
+        self.enqueue_bytes(Bytes::from_static(
+            b"\r\n\x1b[33m[\xe5\xb7\xb2\xe6\x89\x8b\xe5\x8a\xa8\xe5\x8f\x96\xe6\xb6\x88\xe8\xbf\x9e\xe6\x8e\xa5]\x1b[0m\r\n",
+        ));
+        true
+    }
+
     pub fn close_backend(&mut self) {
         self.stop_live_log();
+        self.session_key.generation += 1;
+        if let Some(cancel) = self.connect_cancel.take() {
+            cancel.cancel();
+        }
+        self.connect_rx = None;
+        self.is_connecting = false;
+        self.connecting_since = None;
         self.backend.close();
         self.backend = SessionBackendHandle::None;
         self.event_rx = None;
@@ -926,8 +1010,19 @@ impl TerminalWorkspaceState {
     }
 
     pub fn dispose_all_for_exit(&mut self) {
+        self.pending_host_key = None;
         for t in &mut self.tabs {
             t.close_backend();
+        }
+    }
+
+    pub fn dismiss_host_key_for_session(&mut self, session_id: u64) {
+        if self
+            .pending_host_key
+            .as_ref()
+            .is_some_and(|ch| ch.key.id == session_id)
+        {
+            self.pending_host_key = None;
         }
     }
 
@@ -1064,15 +1159,17 @@ impl TerminalWorkspaceState {
                 cfg.cols = tab.cols;
                 cfg.rows = tab.rows;
                 let hook = self.make_host_key_hook(ctx);
-                let err_tx = raw_tx.clone();
-                let backend = Arc::new(SshBackend::new(raw_tx, Some(self.known_hosts.clone())));
-                backend.set_host_key_challenge_hook(hook);
-                let open_backend = Arc::clone(&backend);
+                let known_hosts = self.known_hosts.clone();
+                let cancel = ConnectCancelToken::new();
+                let worker_cancel = cancel.clone();
+                let (res_tx, res_rx) = bounded::<TabConnectOutcome>(1);
                 let wake2 = ctx.clone();
-                // Run SSH connect asynchronously so TOFU modal never blocks UI thread!
-                tab.backend = SessionBackendHandle::Ssh(backend);
-                tab.event_rx = Some(ev_rx);
-                tab.is_connected = true;
+
+                tab.is_connecting = true;
+                tab.connecting_since = Some(Instant::now());
+                tab.is_connected = false;
+                tab.connect_cancel = Some(cancel);
+                tab.connect_rx = Some(res_rx);
                 tab.enqueue_bytes(Bytes::from(format!(
                     "\x1b[90m正在连接 SSH {}@{}:{}...\x1b[0m\r\n",
                     cfg.username, cfg.host, cfg.port
@@ -1080,45 +1177,96 @@ impl TerminalWorkspaceState {
                 std::thread::Builder::new()
                     .name("SshConnect".into())
                     .spawn(move || {
-                        if let Err(err) = open_backend.open(key, cfg) {
-                            let _ = err_tx.send(SessionEvent {
-                                key,
-                                event: BackendEvent::Disconnected {
-                                    reason: err.to_string(),
-                                },
-                            });
-                            wake2.request_repaint();
+                        let backend = Arc::new(SshBackend::new(raw_tx, Some(known_hosts)));
+                        backend.set_host_key_challenge_hook(hook);
+                        let res = backend
+                            .open_cancellable(key, cfg, &worker_cancel)
+                            .map(|()| (SessionBackendHandle::Ssh(Arc::clone(&backend)), ev_rx));
+                        if worker_cancel.is_cancelled() {
+                            backend.close();
+                            return;
                         }
+                        if let Err(crossbeam_channel::SendError(unsent)) =
+                            res_tx.send(TabConnectOutcome { key, result: res })
+                            && let Ok((handle, _)) = unsent.result
+                        {
+                            handle.close();
+                        }
+                        wake2.request_repaint();
                     })
                     .ok();
             }
             ReconnectSpec::Telnet(cfg) => {
-                let backend = Arc::new(TelnetBackend::new(raw_tx));
-                match backend.open(key, cfg) {
-                    Ok(()) => {
-                        tab.backend = SessionBackendHandle::Telnet(backend);
-                        tab.event_rx = Some(ev_rx);
-                        tab.is_connected = true;
-                    }
-                    Err(err) => {
-                        tab.is_connected = false;
-                        tab.disconnect_reason = Some(err.to_string());
-                    }
-                }
+                let cancel = ConnectCancelToken::new();
+                let worker_cancel = cancel.clone();
+                let (res_tx, res_rx) = bounded::<TabConnectOutcome>(1);
+                let wake2 = ctx.clone();
+
+                tab.is_connecting = true;
+                tab.connecting_since = Some(Instant::now());
+                tab.is_connected = false;
+                tab.connect_cancel = Some(cancel);
+                tab.connect_rx = Some(res_rx);
+                tab.enqueue_bytes(Bytes::from(format!(
+                    "\x1b[90m正在连接 Telnet {}:{}...\x1b[0m\r\n",
+                    cfg.host, cfg.port
+                )));
+                std::thread::Builder::new()
+                    .name("TelnetConnect".into())
+                    .spawn(move || {
+                        let backend = Arc::new(TelnetBackend::new(raw_tx));
+                        let res = backend
+                            .open_cancellable(key, cfg, &worker_cancel)
+                            .map(|()| (SessionBackendHandle::Telnet(Arc::clone(&backend)), ev_rx));
+                        if worker_cancel.is_cancelled() {
+                            backend.close();
+                            return;
+                        }
+                        if let Err(crossbeam_channel::SendError(unsent)) =
+                            res_tx.send(TabConnectOutcome { key, result: res })
+                            && let Ok((handle, _)) = unsent.result
+                        {
+                            handle.close();
+                        }
+                        wake2.request_repaint();
+                    })
+                    .ok();
             }
             ReconnectSpec::Rtt(cfg) => {
-                let backend = Arc::new(RttBackend::new(raw_tx));
-                match backend.open(key, cfg) {
-                    Ok(()) => {
-                        tab.backend = SessionBackendHandle::Rtt(backend);
-                        tab.event_rx = Some(ev_rx);
-                        tab.is_connected = true;
-                    }
-                    Err(err) => {
-                        tab.is_connected = false;
-                        tab.disconnect_reason = Some(err.to_string());
-                    }
-                }
+                let cancel = ConnectCancelToken::new();
+                let worker_cancel = cancel.clone();
+                let (res_tx, res_rx) = bounded::<TabConnectOutcome>(1);
+                let wake2 = ctx.clone();
+
+                tab.is_connecting = true;
+                tab.connecting_since = Some(Instant::now());
+                tab.is_connected = false;
+                tab.connect_cancel = Some(cancel);
+                tab.connect_rx = Some(res_rx);
+                tab.enqueue_bytes(Bytes::from(format!(
+                    "\x1b[90m正在连接 J-Link RTT {} ch{}...\x1b[0m\r\n",
+                    cfg.device, cfg.channel
+                )));
+                std::thread::Builder::new()
+                    .name("RttConnect".into())
+                    .spawn(move || {
+                        let backend = Arc::new(RttBackend::new(raw_tx));
+                        let res = backend
+                            .open_cancellable(key, cfg, &worker_cancel)
+                            .map(|()| (SessionBackendHandle::Rtt(Arc::clone(&backend)), ev_rx));
+                        if worker_cancel.is_cancelled() {
+                            backend.close();
+                            return;
+                        }
+                        if let Err(crossbeam_channel::SendError(unsent)) =
+                            res_tx.send(TabConnectOutcome { key, result: res })
+                            && let Ok((handle, _)) = unsent.result
+                        {
+                            handle.close();
+                        }
+                        wake2.request_repaint();
+                    })
+                    .ok();
             }
         }
         ctx.request_repaint();
@@ -1183,6 +1331,15 @@ pub fn draw_terminal_view(
                     (
                         palette.color32(idx::MUTED),
                         format!("本地 {} 已就绪 · 按任意键或点击启动", tab.title),
+                    )
+                } else if tab.is_connecting {
+                    let elapsed = tab
+                        .connecting_since
+                        .map_or(0.0, |t| t.elapsed().as_secs_f32());
+                    ctx.request_repaint_after(Duration::from_millis(120));
+                    (
+                        palette.color32(idx::WARN),
+                        format!("{} · 正在连接... ({elapsed:.1}s)", tab.title),
                     )
                 } else if tab.is_connected {
                     (
@@ -1785,7 +1942,9 @@ pub fn draw_terminal_view(
                 && ci < state.tabs.len()
             {
                 let mut removed = state.tabs.remove(ci);
+                let removed_id = removed.id;
                 removed.close_backend();
+                state.dismiss_host_key_for_session(removed_id);
                 if state.active_tab_idx >= state.tabs.len() {
                     state.active_tab_idx = state.tabs.len().saturating_sub(1);
                 }
@@ -1942,11 +2101,69 @@ pub fn draw_terminal_view(
                 }
             }
 
-            // Inline disconnected reconnect banner (only when NOT pending start)
+            // Inline connecting abort banner (SSH / Telnet / RTT)
+            let mut cancel_tab_connect = false;
+            if let Some(tab) = state.tabs.get(state.active_tab_idx)
+                && !tab.is_pinned
+                && tab.is_connecting
+            {
+                let elapsed = tab
+                    .connecting_since
+                    .map_or(0.0, |t| t.elapsed().as_secs_f32());
+                egui::Frame::new()
+                    .fill(palette.color32(idx::WARN_BG))
+                    .inner_margin(Margin::symmetric(12, 5))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            status_dot(ui, palette.color32(idx::WARN), 7.0);
+                            ui.label(
+                                RichText::new(format!(
+                                    "正在连接 {}... ({elapsed:.1}s)",
+                                    tab.title
+                                ))
+                                .size(12.0)
+                                .color(palette.warn_text_color()),
+                            );
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if icon_text_button(
+                                    ui,
+                                    palette,
+                                    ButtonKind::Danger,
+                                    Some(IconId::Xmark),
+                                    "取消连接",
+                                    vec2(82.0, 24.0),
+                                )
+                                .on_hover_text("立即打断当前终端连接尝试（Esc）")
+                                .clicked()
+                                {
+                                    cancel_tab_connect = true;
+                                }
+                            });
+                        });
+                    });
+                if !state.ssh_dialog.open
+                    && !state.telnet_dialog.open
+                    && !state.rtt_dialog.open
+                    && state.pending_host_key.is_none()
+                    && !state.search_open
+                    && !state.new_menu_open
+                    && ctx.input(|i| i.key_pressed(Key::Escape))
+                {
+                    cancel_tab_connect = true;
+                }
+            }
+            if cancel_tab_connect {
+                let tab_id = state.tabs[state.active_tab_idx].id;
+                state.tabs[state.active_tab_idx].cancel_connecting();
+                state.dismiss_host_key_for_session(tab_id);
+            }
+
+            // Inline disconnected reconnect banner (only when NOT pending start and NOT connecting)
             let mut reconnect_now = false;
             if let Some(tab) = state.tabs.get(state.active_tab_idx)
                 && !tab.is_pinned
                 && !tab.is_pending_start
+                && !tab.is_connecting
                 && !tab.is_connected
                 && tab.reconnect_spec.is_some()
             {

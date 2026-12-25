@@ -24,6 +24,7 @@ use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
 
+use crate::cancel::ConnectCancelToken;
 use crate::errors::{BackendErrorKind, BackendErrors};
 use crate::runtime::shared_runtime;
 use crate::{
@@ -171,6 +172,7 @@ struct SshClientHandler {
     challenge_hook: Option<HostKeyChallengeHook>,
     active_generation: Arc<AtomicU64>,
     host_key_rejected: Arc<AtomicBool>,
+    cancel: ConnectCancelToken,
     prompt_timeout: Duration,
 }
 
@@ -181,8 +183,10 @@ impl client::Handler for SshClientHandler {
         &mut self,
         server_public_key: &PublicKey,
     ) -> Result<bool, Self::Error> {
-        // Reject immediately if this handshake has already been superseded by a newer generation/close
-        if self.active_generation.load(Ordering::Acquire) != self.key.generation {
+        // Reject immediately if cancelled or superseded by a newer generation/close
+        if self.cancel.is_cancelled()
+            || self.active_generation.load(Ordering::Acquire) != self.key.generation
+        {
             self.host_key_rejected.store(true, Ordering::SeqCst);
             return Ok(false);
         }
@@ -215,13 +219,19 @@ impl client::Handler for SshClientHandler {
         };
         hook(challenge);
 
-        let decision = match timeout(self.prompt_timeout, rx).await {
-            Ok(Ok(d)) => d,
-            _ => HostKeyDecision::Reject,
+        let decision = tokio::select! {
+            biased;
+            () = self.cancel.cancelled() => HostKeyDecision::Reject,
+            res = timeout(self.prompt_timeout, rx) => match res {
+                Ok(Ok(d)) => d,
+                _ => HostKeyDecision::Reject,
+            },
         };
 
-        // Re-check generation AFTER user answers so a stale dialog can never authorize a newer session
-        if self.active_generation.load(Ordering::Acquire) != self.key.generation {
+        // Re-check cancellation & generation AFTER user answers so a stale dialog can never authorize
+        if self.cancel.is_cancelled()
+            || self.active_generation.load(Ordering::Acquire) != self.key.generation
+        {
             self.host_key_rejected.store(true, Ordering::SeqCst);
             return Ok(false);
         }
@@ -329,6 +339,20 @@ impl SshBackend {
 
     /// Connect, verify host key (TOFU), authenticate, open `xterm-256color` PTY shell, and spawn I/O tasks.
     pub fn open(&self, key: SessionKey, cfg: SshConfig) -> Result<(), BackendError> {
+        let cancel = ConnectCancelToken::new();
+        self.open_cancellable(key, cfg, &cancel)
+    }
+
+    /// Cancellable SSH connect: aborts TCP handshake, TOFU challenge, authentication, and PTY setup immediately.
+    pub fn open_cancellable(
+        &self,
+        key: SessionKey,
+        cfg: SshConfig,
+        cancel: &ConnectCancelToken,
+    ) -> Result<(), BackendError> {
+        if cancel.is_cancelled() {
+            return Err(BackendError::Cancelled);
+        }
         self.close();
         if cfg.host.trim().is_empty() {
             return Err(BackendError::InvalidParameter("SSH 主机地址不能为空".into()));
@@ -378,10 +402,19 @@ impl SshBackend {
             hook,
             active_gen,
             host_key_rejected,
+            cancel.clone(),
             prompt_timeout,
             self.events_tx.clone(),
             self.epoch,
         ))?;
+
+        if cancel.is_cancelled() {
+            active.silent_close.store(true, Ordering::SeqCst);
+            active.running.store(false, Ordering::SeqCst);
+            let _ = active.ctrl_tx.try_send(SshControl::Close);
+            active.io_task.abort();
+            return Err(BackendError::Cancelled);
+        }
 
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         *guard = Some(active);
@@ -399,10 +432,14 @@ async fn connect_and_start_ssh(
     challenge_hook: Option<HostKeyChallengeHook>,
     active_generation: Arc<AtomicU64>,
     host_key_rejected: Arc<AtomicBool>,
+    cancel: ConnectCancelToken,
     prompt_timeout: Duration,
     events_tx: Sender<SessionEvent>,
     epoch: Instant,
 ) -> Result<ActiveSsh, BackendError> {
+    if cancel.is_cancelled() {
+        return Err(BackendError::Cancelled);
+    }
     let client_cfg = Arc::new(client::Config {
         inactivity_timeout: None,
         keepalive_interval: Some(KEEPALIVE_INTERVAL),
@@ -418,14 +455,22 @@ async fn connect_and_start_ssh(
         challenge_hook,
         active_generation,
         host_key_rejected: Arc::clone(&host_key_rejected),
+        cancel: cancel.clone(),
         prompt_timeout,
     };
 
     let addr = (cfg.host.trim(), cfg.port);
-    let mut handle = match timeout(CONNECT_TIMEOUT, client::connect(client_cfg, addr, handler)).await
-    {
+    let conn_res = tokio::select! {
+        biased;
+        () = cancel.cancelled() => return Err(BackendError::Cancelled),
+        res = timeout(CONNECT_TIMEOUT, client::connect(client_cfg, addr, handler)) => res,
+    };
+    let mut handle = match conn_res {
         Ok(Ok(h)) => h,
         Ok(Err(err)) => {
+            if cancel.is_cancelled() {
+                return Err(BackendError::Cancelled);
+            }
             if host_key_rejected.load(Ordering::Acquire) {
                 return Err(BackendError::Io(
                     "已拒绝该服务器的主机指纹，连接未建立".into(),
@@ -437,6 +482,9 @@ async fn connect_and_start_ssh(
             )));
         }
         Err(_) => {
+            if cancel.is_cancelled() {
+                return Err(BackendError::Cancelled);
+            }
             return Err(BackendError::Io(BackendErrors::format(
                 &BackendErrorKind::SshTimeout("SSH 连接超时".into()),
                 "SSH 连接失败",
@@ -446,19 +494,27 @@ async fn connect_and_start_ssh(
 
     // Authentication: publickey OR password with automatic PAM keyboard-interactive fallback
     let authed = if let Some(priv_key) = loaded_key {
-        let best_rsa = handle
-            .best_supported_rsa_hash()
-            .await
-            .ok()
-            .flatten()
-            .flatten();
+        let best_rsa = tokio::select! {
+            biased;
+            () = cancel.cancelled() => {
+                let _ = handle.disconnect(Disconnect::ByApplication, "", "en").await;
+                return Err(BackendError::Cancelled);
+            }
+            res = handle.best_supported_rsa_hash() => res.ok().flatten().flatten(),
+        };
         let key_with_alg = PrivateKeyWithHashAlg::new(Arc::new(priv_key), best_rsa);
-        match timeout(
-            CONNECT_TIMEOUT,
-            handle.authenticate_publickey(&cfg.username, key_with_alg),
-        )
-        .await
-        {
+        let auth_res = tokio::select! {
+            biased;
+            () = cancel.cancelled() => {
+                let _ = handle.disconnect(Disconnect::ByApplication, "", "en").await;
+                return Err(BackendError::Cancelled);
+            }
+            res = timeout(
+                CONNECT_TIMEOUT,
+                handle.authenticate_publickey(&cfg.username, key_with_alg),
+            ) => res,
+        };
+        match auth_res {
             Ok(Ok(AuthResult::Success)) => true,
             Ok(Ok(_)) => false,
             Ok(Err(e)) => {
@@ -472,22 +528,31 @@ async fn connect_and_start_ssh(
             }
         }
     } else if let Some(ref pwd) = password {
-        let mut ok = matches!(
-            timeout(
+        let pwd_res = tokio::select! {
+            biased;
+            () = cancel.cancelled() => {
+                let _ = handle.disconnect(Disconnect::ByApplication, "", "en").await;
+                return Err(BackendError::Cancelled);
+            }
+            res = timeout(
                 CONNECT_TIMEOUT,
                 handle.authenticate_password(&cfg.username, pwd),
-            )
-            .await,
-            Ok(Ok(AuthResult::Success))
-        );
+            ) => res,
+        };
+        let mut ok = matches!(pwd_res, Ok(Ok(AuthResult::Success)));
         if !ok {
             // Automatic PAM keyboard-interactive fallback
-            ok = authenticate_kbd_interactive(&mut handle, &cfg.username, pwd).await?;
+            ok = authenticate_kbd_interactive(&mut handle, &cfg.username, pwd, &cancel).await?;
         }
         ok
     } else {
         false
     };
+
+    if cancel.is_cancelled() {
+        let _ = handle.disconnect(Disconnect::ByApplication, "", "en").await;
+        return Err(BackendError::Cancelled);
+    }
 
     if !authed {
         let _ = handle
@@ -500,15 +565,26 @@ async fn connect_and_start_ssh(
     }
 
     // Open interactive PTY shell (`xterm-256color`)
-    let channel = handle
-        .channel_open_session()
-        .await
-        .map_err(|e| BackendError::Io(format!("打开 SSH 会话通道失败：{e}")))?;
+    let channel = tokio::select! {
+        biased;
+        () = cancel.cancelled() => {
+            let _ = handle.disconnect(Disconnect::ByApplication, "", "en").await;
+            return Err(BackendError::Cancelled);
+        }
+        res = handle.channel_open_session() => {
+            res.map_err(|e| BackendError::Io(format!("打开 SSH 会话通道失败：{e}")))?
+        }
+    };
 
     let cols = u32::from(cfg.cols.max(10));
     let rows = u32::from(cfg.rows.max(2));
-    channel
-        .request_pty(
+    tokio::select! {
+        biased;
+        () = cancel.cancelled() => {
+            let _ = handle.disconnect(Disconnect::ByApplication, "", "en").await;
+            return Err(BackendError::Cancelled);
+        }
+        res = channel.request_pty(
             true,
             "xterm-256color",
             cols,
@@ -516,13 +592,25 @@ async fn connect_and_start_ssh(
             cols * 10,
             rows * 20,
             &[],
-        )
-        .await
-        .map_err(|e| BackendError::Io(format!("请求 SSH PTY 失败：{e}")))?;
-    channel
-        .request_shell(true)
-        .await
-        .map_err(|e| BackendError::Io(format!("启动 SSH Shell 失败：{e}")))?;
+        ) => {
+            res.map_err(|e| BackendError::Io(format!("请求 SSH PTY 失败：{e}")))?;
+        }
+    };
+    tokio::select! {
+        biased;
+        () = cancel.cancelled() => {
+            let _ = handle.disconnect(Disconnect::ByApplication, "", "en").await;
+            return Err(BackendError::Cancelled);
+        }
+        res = channel.request_shell(true) => {
+            res.map_err(|e| BackendError::Io(format!("启动 SSH Shell 失败：{e}")))?;
+        }
+    };
+
+    if cancel.is_cancelled() {
+        let _ = handle.disconnect(Disconnect::ByApplication, "", "en").await;
+        return Err(BackendError::Cancelled);
+    }
 
     let (mut read_half, write_half) = channel.split();
     let running = Arc::new(AtomicBool::new(true));
@@ -612,13 +700,17 @@ async fn authenticate_kbd_interactive(
     handle: &mut client::Handle<SshClientHandler>,
     username: &str,
     password: &str,
+    cancel: &ConnectCancelToken,
 ) -> Result<bool, BackendError> {
-    let mut resp = match timeout(
-        CONNECT_TIMEOUT,
-        handle.authenticate_keyboard_interactive_start(username, None),
-    )
-    .await
-    {
+    let start_res = tokio::select! {
+        biased;
+        () = cancel.cancelled() => return Err(BackendError::Cancelled),
+        res = timeout(
+            CONNECT_TIMEOUT,
+            handle.authenticate_keyboard_interactive_start(username, None),
+        ) => res,
+    };
+    let mut resp = match start_res {
         Ok(Ok(r)) => r,
         Ok(Err(_)) => return Ok(false),
         Err(_) => {
@@ -635,12 +727,15 @@ async fn authenticate_kbd_interactive(
             KeyboardInteractiveAuthResponse::Failure { .. } => return Ok(false),
             KeyboardInteractiveAuthResponse::InfoRequest { prompts, .. } => {
                 let answers: Vec<String> = prompts.iter().map(|_| password.to_string()).collect();
-                resp = match timeout(
-                    CONNECT_TIMEOUT,
-                    handle.authenticate_keyboard_interactive_respond(answers),
-                )
-                .await
-                {
+                let step_res = tokio::select! {
+                    biased;
+                    () = cancel.cancelled() => return Err(BackendError::Cancelled),
+                    res = timeout(
+                        CONNECT_TIMEOUT,
+                        handle.authenticate_keyboard_interactive_respond(answers),
+                    ) => res,
+                };
+                resp = match step_res {
                     Ok(Ok(r)) => r,
                     Ok(Err(_)) => return Ok(false),
                     Err(_) => {

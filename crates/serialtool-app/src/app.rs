@@ -21,10 +21,9 @@ use crossbeam_channel::{Receiver, bounded};
 use egui::{Color32, Context, Key, Margin, Ui, ViewportCommand};
 use serde::Serialize;
 use serialtool_backends::{
-    BackgroundSession, BackendEvent, BusBackend, SerialBackend, SerialLineParams, SerialParity,
-    SerialPortConfig, SerialStopBits, SessionCommand, SessionEvent, SessionFrameNotice, SessionKey,
-    SessionLogger, SessionLoggerConfig, SshBackend, SshConfig, TcpBackend, TcpConfig,
-    validate_serial_line_params,
+    BackendError, BackgroundSession, SerialLineParams, SerialParity, SerialPortConfig,
+    SerialStopBits, SessionCommand, SessionFrameNotice, SessionKey, SessionLogger,
+    SessionLoggerConfig, SshConfig, TcpConfig,
 };
 use serialtool_core::config::{KNOWN_HOSTS_FILE_NAME, UiSettingsFile};
 use serialtool_core::diagnostics::{DiagnosticEnvironmentInfo, PrivacyRedactionOptions};
@@ -61,6 +60,7 @@ use serialtool_platform::windows::{
     wndproc::{WindowHookState, WindowSubclassGuard},
 };
 
+use crate::connect_manager::{MainConnectManager, MainConnectRequest, MainTransport};
 use crate::debug_view::{DebugViewState, RxLineKind, draw_debug_view};
 use crate::flyout_guard::FlyoutController;
 use crate::support_flyout::{SupportFlyoutState, draw_support_flyout};
@@ -78,6 +78,7 @@ pub struct AppLaunchOptions {
     pub qa_screenshots_dir: Option<PathBuf>,
     pub qa_m3_mode: bool,
     pub qa_anim_mode: bool,
+    pub qa_connect_abort_mode: bool,
     pub app_log: Option<Arc<AppLogger>>,
     pub crash_dir: PathBuf,
     pub ui_heartbeat: UiHeartbeat,
@@ -116,38 +117,12 @@ enum BenchPhase {
     Done,
 }
 
-enum MainTransport {
-    None,
-    Serial(Arc<SerialBackend>),
-    Tcp(Arc<TcpBackend>),
-    Ssh(Arc<SshBackend>),
-}
-
-impl MainTransport {
-    fn as_bus(&self) -> Option<Arc<dyn BusBackend>> {
-        match self {
-            Self::None => None,
-            Self::Serial(b) => Some(b.clone()),
-            Self::Tcp(b) => Some(b.clone()),
-            Self::Ssh(b) => Some(b.clone()),
-        }
-    }
-
-    fn close(&self) {
-        match self {
-            Self::None => {}
-            Self::Serial(b) => b.close(),
-            Self::Tcp(b) => b.close(),
-            Self::Ssh(b) => b.close(),
-        }
-    }
-}
-
 /// Automated screenshot QA sequence (`--qa-screenshots <dir>` / `--qa-m3-screenshots <dir>`).
 struct QaScreenshotRunner {
     out_dir: PathBuf,
     m3_mode: bool,
     anim_mode: bool,
+    connect_abort_mode: bool,
     step: usize,
     frames_in_step: usize,
     step_started: Instant,
@@ -240,6 +215,7 @@ pub struct SerialToolApp {
     frame_parser: MultiFrameParser,
 
     // Live main connection & session logger
+    connect_mgr: MainConnectManager,
     main_transport: MainTransport,
     bg_session: Option<BackgroundSession>,
     ui_notice_rx: Option<Receiver<SessionFrameNotice>>,
@@ -452,6 +428,7 @@ impl SerialToolApp {
             out_dir,
             m3_mode: opts.qa_m3_mode,
             anim_mode: opts.qa_anim_mode,
+            connect_abort_mode: opts.qa_connect_abort_mode,
             step: 0,
             frames_in_step: 0,
             step_started: Instant::now(),
@@ -565,6 +542,7 @@ impl SerialToolApp {
             template_studio,
             toolkit,
             frame_parser,
+            connect_mgr: MainConnectManager::new(),
             main_transport: MainTransport::None,
             bg_session: None,
             ui_notice_rx: None,
@@ -772,49 +750,24 @@ impl SerialToolApp {
         }
     }
 
-    // ---------- Main Connection Lifecycle (Serial / TCP / SSH) ----------
+    // ---------- Main Connection Lifecycle (Non-blocking & Cancellable: Serial / TCP / SSH) ----------
 
     fn connect_main(&mut self, ctx: &Context) {
-        self.disconnect_main(true);
-        self.session_gen += 1;
-        let key = SessionKey {
-            id: 1,
-            generation: self.session_gen,
-        };
-        let (ev_tx, ev_rx) = bounded::<SessionEvent>(4096);
-        let (notice_tx, notice_rx) = bounded::<SessionFrameNotice>(2048);
-
-        let open_res: Result<MainTransport, String> = match self.debug.conn_type_index {
+        let req = match self.debug.conn_type_index {
             0 => {
-                if self.debug.selected_port_name.trim().is_empty() {
-                    Err("请先选择可用串口".into())
-                } else {
-                    let params = SerialLineParams {
-                        baud_rate: self.debug.baud_combo.baud_value,
-                        data_bits: self.debug.data_bits,
-                        parity: parity_from_idx(self.debug.parity_idx),
-                        stop_bits: stop_bits_from_idx(self.debug.stop_bits_idx),
-                    };
-                    if let Err(err) = validate_serial_line_params(params) {
-                        Err(err.to_string())
-                    } else {
-                        let backend = Arc::new(SerialBackend::new(ev_tx));
-                        let cfg = SerialPortConfig {
-                            port_name: self.debug.selected_port_name.clone(),
-                            params,
-                        };
-                        match backend.open(key, cfg) {
-                            Ok(()) => {
-                                let _ = backend.set_rts(self.debug.rts_enabled);
-                                let _ = backend.set_dtr(self.debug.dtr_enabled);
-                                self.last_serial_params = params;
-                                self.auto_reconnect_target_port =
-                                    Some(self.debug.selected_port_name.clone());
-                                Ok(MainTransport::Serial(backend))
-                            }
-                            Err(err) => Err(err.to_string()),
-                        }
-                    }
+                let params = SerialLineParams {
+                    baud_rate: self.debug.baud_combo.baud_value,
+                    data_bits: self.debug.data_bits,
+                    parity: parity_from_idx(self.debug.parity_idx),
+                    stop_bits: stop_bits_from_idx(self.debug.stop_bits_idx),
+                };
+                MainConnectRequest::Serial {
+                    cfg: SerialPortConfig {
+                        port_name: self.debug.selected_port_name.clone(),
+                        params,
+                    },
+                    rts: self.debug.rts_enabled,
+                    dtr: self.debug.dtr_enabled,
                 }
             }
             1 => {
@@ -826,71 +779,152 @@ impl SerialToolApp {
                     .parse::<u64>()
                     .unwrap_or(3000)
                     .clamp(200, 30_000);
-                let backend = Arc::new(TcpBackend::new(ev_tx));
-                let cfg = TcpConfig::with_timeout(self.debug.tcp_host.trim(), port, timeout_ms);
-                match backend.open(key, cfg) {
-                    Ok(()) => Ok(MainTransport::Tcp(backend)),
-                    Err(err) => Err(err.to_string()),
+                MainConnectRequest::Tcp {
+                    cfg: TcpConfig::with_timeout(self.debug.tcp_host.trim(), port, timeout_ms),
                 }
             }
             _ => {
                 let port = self.debug.ssh_port.trim().parse::<u16>().unwrap_or(22);
-                let cfg = SshConfig {
-                    host: self.debug.ssh_host.trim().to_owned(),
-                    port,
-                    username: self.debug.ssh_user.trim().to_owned(),
-                    password: if self.debug.ssh_auth_index == 0 {
-                        Some(self.debug.ssh_password.clone())
-                    } else {
-                        None
+                MainConnectRequest::Ssh {
+                    cfg: SshConfig {
+                        host: self.debug.ssh_host.trim().to_owned(),
+                        port,
+                        username: self.debug.ssh_user.trim().to_owned(),
+                        password: if self.debug.ssh_auth_index == 0 {
+                            Some(self.debug.ssh_password.clone())
+                        } else {
+                            None
+                        },
+                        key_file_path: if self.debug.ssh_auth_index == 1 {
+                            Some(PathBuf::from(self.debug.ssh_key_path.trim()))
+                        } else {
+                            None
+                        },
+                        key_passphrase: if self.debug.ssh_auth_index == 1
+                            && !self.debug.ssh_key_passphrase.is_empty()
+                        {
+                            Some(self.debug.ssh_key_passphrase.clone())
+                        } else {
+                            None
+                        },
+                        cols: 100,
+                        rows: 28,
                     },
-                    key_file_path: if self.debug.ssh_auth_index == 1 {
-                        Some(PathBuf::from(self.debug.ssh_key_path.trim()))
-                    } else {
-                        None
-                    },
-                    key_passphrase: if self.debug.ssh_auth_index == 1
-                        && !self.debug.ssh_key_passphrase.is_empty()
-                    {
-                        Some(self.debug.ssh_key_passphrase.clone())
-                    } else {
-                        None
-                    },
-                    cols: 100,
-                    rows: 28,
-                };
-                let err_tx = ev_tx.clone();
-                let backend =
-                    Arc::new(SshBackend::new(ev_tx, Some(self.terminal.known_hosts.clone())));
-                backend.set_host_key_challenge_hook(self.terminal.make_host_key_hook(ctx));
-                let open_b = Arc::clone(&backend);
-                let wake = ctx.clone();
-                std::thread::Builder::new()
-                    .name("MainSshConnect".into())
-                    .spawn(move || {
-                        if let Err(err) = open_b.open(key, cfg) {
-                            let _ = err_tx.send(SessionEvent {
-                                key,
-                                event: BackendEvent::Disconnected {
-                                    reason: err.to_string(),
-                                },
-                            });
-                            wake.request_repaint();
-                        }
-                    })
-                    .ok();
-                Ok(MainTransport::Ssh(backend))
+                    known_hosts: self.terminal.known_hosts.clone(),
+                    host_key_hook: self.terminal.make_host_key_hook(ctx),
+                }
             }
         };
 
-        match open_res {
-            Ok(transport) => {
-                if let Some(bus) = transport.as_bus() {
+        // Validate parameters and same-port draining guard BEFORE tearing down any existing session
+        if let Err(err) = req.validate() {
+            self.debug.hot_hint = Some((err, true));
+            return;
+        }
+        if let Some(port) = req.serial_port_name()
+            && self.connect_mgr.draining_ports().is_draining(port)
+        {
+            self.debug.hot_hint = Some((
+                format!(
+                    "{} 上一次连接仍在等待系统驱动释放，请稍候重试或切换其他串口",
+                    port.trim()
+                ),
+                true,
+            ));
+            return;
+        }
+
+        self.disconnect_main(false);
+        self.session_gen += 1;
+        let key = SessionKey {
+            id: 1,
+            generation: self.session_gen,
+        };
+
+        let wake_ctx = ctx.clone();
+        match self.connect_mgr.start_connect(
+            key,
+            req,
+            Arc::new(move || wake_ctx.request_repaint()),
+        ) {
+            Ok(target_label) => {
+                self.debug.is_connected = false;
+                self.debug.is_connecting = true;
+                self.debug.connecting_target = target_label.clone();
+                self.debug.connecting_since = Some(Instant::now());
+                self.debug.hot_hint = Some((format!("正在连接 {target_label}..."), false));
+                if let Some(ref log) = self.app_log {
+                    log.info(&format!("MainConn Connecting: {target_label}"));
+                }
+                ctx.request_repaint();
+            }
+            Err(err) => {
+                self.debug.is_connecting = false;
+                self.debug.is_connected = false;
+                self.debug.connecting_target.clear();
+                self.debug.connecting_since = None;
+                self.debug.hot_hint = Some((err, true));
+            }
+        }
+    }
+
+    fn cancel_pending_connect(&mut self) {
+        // Manually aborting ALWAYS disarms auto-reconnect so an accidentally selected
+        // Bluetooth port is never silently re-dialed!
+        self.auto_reconnect_target_port = None;
+        self.terminal.dismiss_host_key_for_session(1);
+
+        let cancelled_target = self.connect_mgr.cancel_active().or_else(|| {
+            if self.debug.is_connecting {
+                Some(self.debug.connecting_target.clone())
+            } else {
+                None
+            }
+        });
+        let Some(target) = cancelled_target else {
+            return;
+        };
+
+        self.debug.is_connecting = false;
+        self.debug.is_connected = false;
+        self.debug.connecting_target.clear();
+        self.debug.connecting_since = None;
+        let msg = if target.is_empty() {
+            "已手动取消连接".to_owned()
+        } else {
+            format!("已手动取消连接（{target}）")
+        };
+        self.debug.hot_hint = Some((msg.clone(), false));
+        self.debug.rx_model.push_record(
+            RxLineKind::System,
+            Bytes::new(),
+            Some(msg.clone()),
+            None,
+            self.perf.rx_max_lines(),
+        );
+        if let Some(ref log) = self.app_log {
+            log.info(&format!("MainConn Aborted: {target}"));
+        }
+    }
+
+    fn poll_pending_connect(&mut self, ctx: &Context) -> bool {
+        let Some(outcome) = self.connect_mgr.poll() else {
+            return false;
+        };
+
+        self.debug.is_connecting = false;
+        self.debug.connecting_since = None;
+        self.debug.connecting_target.clear();
+
+        match outcome.result {
+            Ok(est) => {
+                let (notice_tx, notice_rx) = bounded::<SessionFrameNotice>(2048);
+                if let Some(bus) = est.transport.as_bus() {
                     let wake_ctx = ctx.clone();
                     let session = BackgroundSession::spawn_with_wakeup(
-                        key,
+                        outcome.key,
                         bus,
-                        ev_rx,
+                        est.ev_rx,
                         notice_tx,
                         self.debug.rx_timeout_ms,
                         Some(Arc::new(move || wake_ctx.request_repaint())),
@@ -898,35 +932,59 @@ impl SerialToolApp {
                     self.bg_session = Some(session);
                     self.sync_auto_reply_rules_to_session();
                 }
-                self.main_transport = transport;
+                if let Some(params) = est.serial_params {
+                    self.last_serial_params = params;
+                }
+                if let Some(port_name) = est.serial_port_name {
+                    self.auto_reconnect_target_port = Some(port_name);
+                }
+                self.main_transport = est.transport;
                 self.ui_notice_rx = Some(notice_rx);
                 self.debug.is_connected = true;
                 self.debug.connected_since = Some(Instant::now());
                 let badge = self.debug.main_link_badge();
-                self.debug.hot_hint = Some((format!("已连接：{badge}"), false));
-                self.terminal.set_main_monitor_connected(true, &badge);
+                let display_badge = if badge.is_empty() {
+                    outcome.target_label
+                } else {
+                    badge
+                };
+                self.debug.hot_hint = Some((format!("已连接：{display_badge}"), false));
+                self.terminal
+                    .set_main_monitor_connected(true, &display_badge);
                 self.debug.rx_model.push_record(
                     RxLineKind::System,
                     Bytes::new(),
-                    Some(format!("已连接 {badge}")),
+                    Some(format!("已连接 {display_badge}")),
                     None,
                     self.perf.rx_max_lines(),
                 );
                 if let Some(ref log) = self.app_log {
-                    log.info(&format!("MainConn Connected: {badge}"));
+                    log.info(&format!("MainConn Connected: {display_badge}"));
                 }
+            }
+            Err(BackendError::Cancelled) => {
+                self.debug.is_connected = false;
             }
             Err(err) => {
                 self.debug.is_connected = false;
-                self.debug.hot_hint = Some((err, true));
+                self.debug.hot_hint = Some((err.to_string(), true));
+                if let Some(ref log) = self.app_log {
+                    log.warn(&format!("MainConn Failed: {err}"), None);
+                }
             }
         }
+        true
     }
 
     fn disconnect_main(&mut self, clear_reconnect_target: bool) {
         if clear_reconnect_target {
             self.auto_reconnect_target_port = None;
         }
+        let _ = self.connect_mgr.cancel_active();
+        self.terminal.dismiss_host_key_for_session(1);
+        self.debug.is_connecting = false;
+        self.debug.connecting_since = None;
+        self.debug.connecting_target.clear();
         if let Some(bg) = self.bg_session.take() {
             bg.shutdown();
         }
@@ -977,49 +1035,11 @@ impl SerialToolApp {
         }
     }
 
-    fn apply_live_port_switch(&mut self, new_port: &str) {
-        let MainTransport::Serial(ref sb) = self.main_transport else {
-            return;
-        };
-        self.session_gen += 1;
-        let new_key = SessionKey {
-            id: 1,
-            generation: self.session_gen,
-        };
-        let params = SerialLineParams {
-            baud_rate: self.debug.baud_combo.baud_value,
-            data_bits: self.debug.data_bits,
-            parity: parity_from_idx(self.debug.parity_idx),
-            stop_bits: stop_bits_from_idx(self.debug.stop_bits_idx),
-        };
-        let cfg = SerialPortConfig {
-            port_name: new_port.to_owned(),
-            params,
-        };
-        match sb.switch_port(new_key, cfg) {
-            Ok(()) => {
-                if let Some(ref bg) = self.bg_session {
-                    bg.send_command(SessionCommand::SwitchBackend {
-                        new_key,
-                        backend: sb.clone(),
-                    });
-                }
-                self.auto_reconnect_target_port = Some(new_port.to_owned());
-                let badge = self.debug.main_link_badge();
-                self.terminal.set_main_monitor_connected(true, &badge);
-                self.debug.hot_hint = Some((format!("已热切换至 {badge}"), false));
-                self.debug.rx_model.push_record(
-                    RxLineKind::System,
-                    Bytes::new(),
-                    Some(format!("─── 已热切换串口至 {badge} ───")),
-                    None,
-                    self.perf.rx_max_lines(),
-                );
-            }
-            Err(err) => {
-                self.debug.hot_hint = Some((format!("热切换失败（保留原口）：{err}"), true));
-            }
-        }
+    fn apply_live_port_switch(&mut self, ctx: &Context, new_port: &str) {
+        // Route port switching through the non-blocking cancellable connect flow so selecting
+        // an offline Bluetooth virtual COM port while connected never freezes the UI thread!
+        self.debug.selected_port_name = new_port.to_owned();
+        self.connect_main(ctx);
     }
 
     fn send_main_payload(&mut self, payload: Bytes, record_label: Option<&str>) {
@@ -1349,6 +1369,54 @@ impl SerialToolApp {
             qa.step += 1;
             qa.frames_in_step = 0;
             qa.step_started = Instant::now();
+        }
+
+        if qa.connect_abort_mode {
+            if qa.step >= 2 {
+                ctx.send_viewport_cmd(ViewportCommand::Close);
+                return;
+            }
+            qa.frames_in_step += 1;
+            let step = qa.step;
+            let frames_in_step = qa.frames_in_step;
+            let waiting = qa.waiting_screenshot;
+            let out_path = qa.out_dir.join(if step == 0 {
+                "01_connecting_abort_ready.png"
+            } else {
+                "02_after_manual_abort.png"
+            });
+            if frames_in_step == 1 {
+                self.active_view = AppView::Debug;
+                self.flyout_ctrl.set_active_flyout(ActiveFlyout::None);
+                self.debug.sidebar_collapsed = false;
+                self.debug.conn_type_index = 0;
+                if step == 0 {
+                    self.debug.is_connected = false;
+                    self.debug.is_connecting = true;
+                    self.debug.connecting_target = "COM7 (蓝牙虚拟串口) · 115200".into();
+                    self.debug.connecting_since = Some(Instant::now() - Duration::from_millis(2400));
+                    self.debug.hot_hint =
+                        Some(("正在连接 COM7 (蓝牙虚拟串口) · 115200...".into(), false));
+                } else {
+                    self.cancel_pending_connect();
+                }
+            }
+            if !waiting && frames_in_step >= 5 {
+                if let Some(ref mut qa) = self.qa_runner {
+                    qa.waiting_screenshot = true;
+                    let (tx, rx) = bounded::<()>(1);
+                    qa.done_rx = Some(rx);
+                    let wake = ctx.clone();
+                    ctx.request_screenshot(move |img| {
+                        let _ = save_color_image_png(&img, &out_path);
+                        let _ = tx.send(());
+                        wake.request_repaint();
+                    });
+                }
+            } else if !waiting {
+                ctx.request_repaint();
+            }
+            return;
         }
 
         if qa.anim_mode {
@@ -1758,16 +1826,28 @@ impl eframe::App for SerialToolApp {
             }
         }
 
-        // 1c. Escape dismisses active flyout / nested menu deterministically
+        // 1c. Escape dismisses active flyout / nested menu, or aborts in-flight Debug connection
         if ctx.input(|i| i.key_pressed(Key::Escape)) {
             if self.flyout_ctrl.on_escape() {
                 self.palette_flyout_state.custom_font_size_open =
                     self.flyout_ctrl.is_nested_font_menu_open();
+            } else if self.active_view == AppView::Debug
+                && self.debug.is_connecting
+                && !self.debug.rx_model.find_open
+                && !self.debug.quick_color_pop.open
+                && !self.debug.filter_help_open
+                && !self.debug.tx_history_open
+                && !self.debug.baud_combo.is_open
+            {
+                self.cancel_pending_connect();
             }
         }
 
-        // 2. Drain live main connection, terminal tabs, update & support workers
-        let mut need_repaint = self.drain_main_notices();
+        // 2. Drain pending connect results, live main connection, terminal tabs, update & support workers
+        let mut need_repaint = self.poll_pending_connect(ctx);
+        if self.drain_main_notices() {
+            need_repaint = true;
+        }
         if self.terminal.pump_all() {
             need_repaint = true;
         }
@@ -1812,6 +1892,7 @@ impl eframe::App for SerialToolApp {
                 self.refresh_ports();
                 if self.debug.auto_reconnect
                     && !self.debug.is_connected
+                    && !self.debug.is_connecting
                     && self.debug.conn_type_index == 0
                     && let Some(ref target) = self.auto_reconnect_target_port.clone()
                     && self
@@ -1830,6 +1911,7 @@ impl eframe::App for SerialToolApp {
         // Periodic AutoReconnect retry if target port already returned
         if self.debug.auto_reconnect
             && !self.debug.is_connected
+            && !self.debug.is_connecting
             && self.debug.conn_type_index == 0
             && self.last_auto_reconnect_try.elapsed() >= Duration::from_secs(2)
         {
@@ -1950,6 +2032,7 @@ impl eframe::App for SerialToolApp {
             active_flyout,
             is_maximized: self.is_maximized,
             is_connected: self.debug.is_connected,
+            is_connecting: self.debug.is_connecting,
             is_logging: self.debug.log_active,
             main_link_badge: &link_badge,
             show_right_drawer: self.debug.show_right_drawer,
@@ -2277,9 +2360,14 @@ impl SerialToolApp {
         if out.refresh_ports {
             self.refresh_ports();
         }
+        if out.cancel_connect {
+            self.cancel_pending_connect();
+        }
         if out.toggle_connect {
             if self.debug.is_connected {
                 self.disconnect_main(true);
+            } else if self.debug.is_connecting {
+                self.cancel_pending_connect();
             } else {
                 self.connect_main(ctx);
             }
@@ -2288,7 +2376,7 @@ impl SerialToolApp {
             self.apply_live_serial_reconfig();
         }
         if let Some(new_port) = out.live_switch_port {
-            self.apply_live_port_switch(&new_port);
+            self.apply_live_port_switch(ctx, &new_port);
         }
         if out.live_hot_switch_endpoint && self.debug.is_connected {
             self.connect_main(ctx);

@@ -1299,3 +1299,352 @@ fn terminal_session_logger_flushes_scrollback_then_streams_and_switches_encoding
     let content = std::fs::read_to_string(&log_path).unwrap();
     assert_eq!(content, "HISTORY_LINE_1\n中\n文\n");
 }
+
+// ============================================================================
+// 8. Manual Connection Interrupt / Abort Tests (Serial / TCP / Telnet / SSH / RTT)
+// ============================================================================
+
+#[test]
+fn serial_open_cancellable_blocked_driver_aborts_and_invokes_cancel_io() {
+    use serialtool_backends::ConnectCancelToken;
+
+    let (ev_tx, _ev_rx) = unbounded();
+    let serial = Arc::new(SerialBackend::new(ev_tx));
+    let cancel = ConnectCancelToken::new();
+    let entered = Arc::new(AtomicBool::new(false));
+    let hook_fired = Arc::new(AtomicBool::new(false));
+
+    let entered_w = Arc::clone(&entered);
+    let hook_flag = Arc::clone(&hook_fired);
+    cancel.set_on_cancel_hook(Arc::new(move || {
+        hook_flag.store(true, Ordering::SeqCst);
+    }));
+
+    let serial_w = Arc::clone(&serial);
+    let cancel_w = cancel.clone();
+    let worker = thread::spawn(move || {
+        let cfg = SerialPortConfig {
+            port_name: "COM99".into(),
+            params: SerialLineParams::default(),
+        };
+        let cancel_inner = cancel_w.clone();
+        serial_w.open_cancellable_with(
+            SessionKey { id: 1, generation: 1 },
+            cfg,
+            &cancel_w,
+            move |_| {
+                entered_w.store(true, Ordering::SeqCst);
+                // Simulate a Bluetooth RFCOMM CreateFileW blocking until cancelled
+                let start = Instant::now();
+                while !cancel_inner.is_cancelled() && start.elapsed() < Duration::from_secs(5) {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Err(std::io::Error::from_raw_os_error(995)) // ERROR_OPERATION_ABORTED
+            },
+        )
+    });
+
+    while !entered.load(Ordering::Acquire) {
+        thread::sleep(Duration::from_millis(2));
+    }
+
+    let t0 = Instant::now();
+    cancel.cancel();
+    let res = worker.join().unwrap();
+    assert!(t0.elapsed() < Duration::from_millis(500));
+    assert!(matches!(res, Err(BackendError::Cancelled)));
+    assert!(hook_fired.load(Ordering::Acquire));
+    #[cfg(windows)]
+    assert!(
+        cancel.cancel_io_attempts() >= 1,
+        "Windows cancel() must issue CancelSynchronousIo on the registered Serial open thread"
+    );
+    assert!(!serial.is_open());
+}
+
+#[test]
+fn ssh_open_cancellable_stalled_banner_aborts_immediately() {
+    use serialtool_backends::ConnectCancelToken;
+    use std::net::TcpListener;
+
+    // Bind a real loopback socket that accepts connections but NEVER sends an SSH banner,
+    // deterministically forcing russh::client::connect to block in handshake until cancelled!
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let stop_srv = Arc::new(AtomicBool::new(false));
+    let stop_srv_c = Arc::clone(&stop_srv);
+    let srv_thread = thread::spawn(move || {
+        let _ = listener.set_nonblocking(true);
+        let mut held = Vec::new();
+        while !stop_srv_c.load(Ordering::Acquire) {
+            if let Ok((sock, _)) = listener.accept() {
+                held.push(sock);
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+    });
+
+    let (ev_tx, _ev_rx) = unbounded();
+    let ssh = Arc::new(SshBackend::new(ev_tx, None));
+    let cancel = ConnectCancelToken::new();
+    let ssh_w = Arc::clone(&ssh);
+    let cancel_w = cancel.clone();
+
+    let worker = thread::spawn(move || {
+        ssh_w.open_cancellable(
+            SessionKey { id: 1, generation: 1 },
+            SshConfig::with_password("127.0.0.1", port, "tester", "secret"),
+            &cancel_w,
+        )
+    });
+
+    thread::sleep(Duration::from_millis(45));
+    let t0 = Instant::now();
+    cancel.cancel();
+    let res = worker.join().unwrap();
+    let abort_ms = t0.elapsed().as_millis();
+
+    stop_srv.store(true, Ordering::SeqCst);
+    let _ = srv_thread.join();
+
+    assert!(
+        matches!(res, Err(BackendError::Cancelled)),
+        "expected Cancelled, got {res:?}"
+    );
+    assert!(
+        abort_ms < 800,
+        "stalled SSH handshake must abort immediately, took {abort_ms}ms"
+    );
+    assert!(!ssh.is_open());
+}
+
+#[test]
+fn tcp_and_telnet_open_cancellable_aborts_promptly_without_waiting_timeout() {
+    use serialtool_backends::ConnectCancelToken;
+    use std::net::{SocketAddr, TcpListener};
+
+    // 1. Pre-cancelled token MUST reject immediately without touching even a live loopback listener
+    let live_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let live_port = live_listener.local_addr().unwrap().port();
+    let pre_cancel = ConnectCancelToken::new();
+    pre_cancel.cancel();
+
+    let (ev_tx0, _ev_rx0) = unbounded();
+    let tcp0 = TcpBackend::new(ev_tx0);
+    assert!(matches!(
+        tcp0.open_cancellable(
+            SessionKey { id: 10, generation: 1 },
+            TcpConfig::with_timeout("127.0.0.1", live_port, 5_000),
+            &pre_cancel,
+        ),
+        Err(BackendError::Cancelled)
+    ));
+    assert!(!tcp0.is_open());
+
+    let (ev_tx1, _ev_rx1) = unbounded();
+    let telnet0 = TelnetBackend::new(ev_tx1);
+    assert!(matches!(
+        telnet0.open_cancellable(
+            SessionKey { id: 11, generation: 1 },
+            TelnetConfig::new("127.0.0.1", live_port),
+            &pre_cancel,
+        ),
+        Err(BackendError::Cancelled)
+    ));
+    assert!(!telnet0.is_open());
+    drop(live_listener);
+
+    // 2. Live mid-handshake cancellation using a deterministic loopback backlog-saturated listener
+    // (immune to host VPN/TUN transparent proxies that accept external RFC5737 IPs immediately!)
+    let sock = socket2::Socket::new(
+        socket2::Domain::IPV4,
+        socket2::Type::STREAM,
+        Some(socket2::Protocol::TCP),
+    )
+    .unwrap();
+    let bind_addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
+    sock.bind(&bind_addr.into()).unwrap();
+    sock.listen(1).unwrap();
+    let stall_port = sock.local_addr().unwrap().as_socket_ipv4().unwrap().port();
+
+    // Saturate the tiny backlog without calling accept() so subsequent connects block in SYN wait
+    let mut fillers = Vec::new();
+    for _ in 0..8 {
+        match std::net::TcpStream::connect_timeout(
+            &SocketAddr::from(([127, 0, 0, 1], stall_port)),
+            Duration::from_millis(25),
+        ) {
+            Ok(s) => fillers.push(s),
+            Err(_) => break,
+        }
+    }
+
+    // Abort TCP connect mid-wait
+    let (ev_tx, _ev_rx) = unbounded();
+    let tcp = Arc::new(TcpBackend::new(ev_tx));
+    let cancel = ConnectCancelToken::new();
+    let tcp_w = Arc::clone(&tcp);
+    let cancel_w = cancel.clone();
+    let worker = thread::spawn(move || {
+        tcp_w.open_cancellable(
+            SessionKey { id: 1, generation: 1 },
+            TcpConfig::with_timeout("127.0.0.1", stall_port, 10_000),
+            &cancel_w,
+        )
+    });
+    thread::sleep(Duration::from_millis(40));
+    let t0 = Instant::now();
+    cancel.cancel();
+    let res = worker.join().unwrap();
+    assert!(t0.elapsed() < Duration::from_millis(800));
+    assert!(
+        matches!(res, Err(BackendError::Cancelled)),
+        "expected Cancelled while TCP SYN stalled, got {res:?}"
+    );
+    assert!(!tcp.is_open());
+
+    // Abort Telnet connect mid-wait
+    let (ev_tx2, _ev_rx2) = unbounded();
+    let telnet = Arc::new(TelnetBackend::new(ev_tx2));
+    let cancel2 = ConnectCancelToken::new();
+    let telnet_w = Arc::clone(&telnet);
+    let cancel2_w = cancel2.clone();
+    let worker2 = thread::spawn(move || {
+        let mut cfg = TelnetConfig::new("127.0.0.1", stall_port);
+        cfg.connect_timeout_ms = 10_000;
+        telnet_w.open_cancellable(SessionKey { id: 2, generation: 1 }, cfg, &cancel2_w)
+    });
+    thread::sleep(Duration::from_millis(40));
+    let t1 = Instant::now();
+    cancel2.cancel();
+    let res2 = worker2.join().unwrap();
+    assert!(t1.elapsed() < Duration::from_millis(800));
+    assert!(
+        matches!(res2, Err(BackendError::Cancelled)),
+        "expected Cancelled while Telnet SYN stalled, got {res2:?}"
+    );
+    assert!(!telnet.is_open());
+
+    drop(fillers);
+    drop(sock);
+}
+
+struct SlowCloseTrackingRttEngine {
+    entered: Arc<AtomicBool>,
+    release: Arc<AtomicBool>,
+    closed_count: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl RttEngine for SlowCloseTrackingRttEngine {
+    fn scan_probes(&self) -> RttProbeScanResult {
+        RttProbeScanResult {
+            probes: vec![],
+            dll_loaded: true,
+            diagnostic_message: "mock".into(),
+        }
+    }
+    fn open_target(&self, _cfg: &RttConfig) -> Result<(), BackendError> {
+        self.entered.store(true, Ordering::SeqCst);
+        while !self.release.load(Ordering::Acquire) {
+            thread::sleep(Duration::from_millis(5));
+        }
+        Ok(())
+    }
+    fn read_channel(&self, _channel: i32, _buf: &mut [u8]) -> Result<usize, i32> {
+        Ok(0)
+    }
+    fn write_channel(&self, _channel: i32, data: &[u8]) -> Result<usize, i32> {
+        Ok(data.len())
+    }
+    fn close_target(&self) {
+        self.closed_count.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+#[test]
+fn rtt_open_cancellable_closes_late_target_and_releases_single_slot() {
+    use serialtool_backends::ConnectCancelToken;
+    use std::sync::atomic::AtomicUsize;
+
+    let _guard = RTT_SLOT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let entered = Arc::new(AtomicBool::new(false));
+    let release = Arc::new(AtomicBool::new(false));
+    let closed_count = Arc::new(AtomicUsize::new(0));
+    let eng = Arc::new(SlowCloseTrackingRttEngine {
+        entered: Arc::clone(&entered),
+        release: Arc::clone(&release),
+        closed_count: Arc::clone(&closed_count),
+    });
+
+    let (ev_tx, _ev_rx) = unbounded();
+    let rtt1 = Arc::new(RttBackend::with_engine(ev_tx, eng.clone()));
+    let cancel = ConnectCancelToken::new();
+    let rtt1_w = Arc::clone(&rtt1);
+    let cancel_w = cancel.clone();
+
+    let worker = thread::spawn(move || {
+        rtt1_w.open_cancellable(
+            SessionKey { id: 1, generation: 1 },
+            RttConfig::new("STM32F407VG"),
+            &cancel_w,
+        )
+    });
+
+    while !entered.load(Ordering::Acquire) {
+        thread::sleep(Duration::from_millis(2));
+    }
+    cancel.cancel();
+    release.store(true, Ordering::SeqCst);
+
+    let res = worker.join().unwrap();
+    assert!(matches!(res, Err(BackendError::Cancelled)));
+    assert!(!rtt1.is_open());
+    assert!(
+        closed_count.load(Ordering::Acquire) >= 1,
+        "late RTT open after cancel must close_target() immediately"
+    );
+
+    // Slot must be released so another RTT session can open cleanly!
+    let (ev_tx2, _ev_rx2) = unbounded();
+    let rtt2 = RttBackend::with_engine(ev_tx2, eng);
+    rtt2.open(
+        SessionKey { id: 2, generation: 1 },
+        RttConfig::new("STM32F407VG"),
+    )
+    .expect("RTT slot must be free after cancelled attempt");
+    rtt2.close();
+}
+
+#[test]
+#[ignore = "requires physical USB-SERIAL CH340 on COM4"]
+fn hardware_com4_cancellable_open_signals_and_close() {
+    use serialtool_backends::ConnectCancelToken;
+
+    let (ev_tx, _ev_rx) = unbounded();
+    let serial = SerialBackend::new(ev_tx);
+    let cancel = ConnectCancelToken::new();
+    let cfg = SerialPortConfig {
+        port_name: "COM4".into(),
+        params: SerialLineParams::default(),
+    };
+
+    serial
+        .open_cancellable(SessionKey { id: 1, generation: 1 }, cfg.clone(), &cancel)
+        .expect("real physical COM4 open_cancellable must succeed");
+    assert!(serial.is_open());
+    let _ = serial.set_rts(true);
+    let _ = serial.set_dtr(true);
+    let (cts, dsr) = serial.signals();
+    println!("COM4 opened cleanly: is_open=true, cts={cts}, dsr={dsr}");
+    serial.close();
+    assert!(!serial.is_open());
+
+    // Verify clean immediate re-open after close (zero leaked handle)
+    let cancel2 = ConnectCancelToken::new();
+    serial
+        .open_cancellable(SessionKey { id: 1, generation: 2 }, cfg, &cancel2)
+        .expect("real physical COM4 reopen after close must succeed");
+    assert!(serial.is_open());
+    serial.close();
+    assert!(!serial.is_open());
+}

@@ -86,6 +86,7 @@ pub struct TitleBarProps<'a> {
     pub active_flyout: ActiveFlyout,
     pub is_maximized: bool,
     pub is_connected: bool,
+    pub is_connecting: bool,
     pub is_logging: bool,
     pub main_link_badge: &'a str,
     pub show_right_drawer: bool,
@@ -388,8 +389,8 @@ pub fn draw_title_bar(
                         {
                             out.toggle_right_drawer = true;
                         }
-                    } else if props.is_connected || props.is_logging {
-                        // Cross-view active connection / REC pill
+                    } else if props.is_connected || props.is_connecting || props.is_logging {
+                        // Cross-view active connection / connecting / REC pill
                         ui.add_space(4.0);
                         let resp = draw_cross_view_pill(ui, palette, props);
                         interactive_rects.push(resp.rect);
@@ -454,6 +455,12 @@ fn draw_cross_view_pill(
     let mut text = String::new();
     if props.is_connected && !props.main_link_badge.is_empty() {
         text.push_str(props.main_link_badge);
+    } else if props.is_connecting {
+        if props.main_link_badge.is_empty() {
+            text.push_str("连接中...");
+        } else {
+            text.push_str(&format!("连接中 · {}", props.main_link_badge));
+        }
     }
     if props.is_logging {
         if !text.is_empty() {
@@ -474,6 +481,8 @@ fn draw_cross_view_pill(
                 ui.spacing_mut().item_spacing.x = 5.0;
                 if props.is_connected {
                     status_dot(ui, palette.color32(idx::OK), 7.0);
+                } else if props.is_connecting {
+                    status_dot(ui, palette.color32(idx::WARN), 7.0);
                 }
                 if props.is_logging {
                     status_dot(ui, palette.color32(idx::ERR), 7.0);

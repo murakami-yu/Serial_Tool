@@ -2157,6 +2157,7 @@ fn debug_tab_switch_back_preserves_three_column_layout_and_right_drawer_width() 
                 active_flyout: ActiveFlyout::None,
                 is_maximized: false,
                 is_connected: false,
+                is_connecting: false,
                 is_logging: false,
                 main_link_badge: &badge,
                 show_right_drawer: st.show_right_drawer,
@@ -2700,4 +2701,413 @@ fn debug_composer_splitter_clamps_within_v185_bounds() {
     dbg.composer_height = 240.0;
     step(1.2, &mut palette, &mut dbg);
     assert!((dbg.last_composer_rect.height() - 240.0).abs() < 2.0);
+}
+
+// ============================================================================
+// Manual Connection Interrupt / Abort Regression Tests (Serial / TCP / SSH / Terminal)
+// ============================================================================
+
+struct MockAbortTestBackend {
+    open: std::sync::atomic::AtomicBool,
+    closed: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl serialtool_backends::BusBackend for MockAbortTestBackend {
+    fn name(&self) -> &'static str {
+        "MockSerial"
+    }
+    fn is_open(&self) -> bool {
+        self.open.load(std::sync::atomic::Ordering::Acquire)
+    }
+    fn try_write(
+        &self,
+        _key: serialtool_backends::SessionKey,
+        _data: bytes::Bytes,
+    ) -> Result<u64, serialtool_backends::BackendError> {
+        Ok(1)
+    }
+    fn close(&self) {
+        self.open.store(false, std::sync::atomic::Ordering::SeqCst);
+        self.closed.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+#[test]
+fn debug_view_blocked_serial_connect_stays_responsive_and_cancel_button_aborts_immediately() {
+    use crate::connect_manager::{EstablishedMainConn, MainConnectManager, MainTransport};
+    use crate::debug_view::{DebugViewState, draw_debug_view};
+    use serialtool_backends::{BackendError, SessionKey};
+    use serialtool_ui::{PerformanceProfile, set_animations_enabled};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let ctx = egui::Context::default();
+    let mut palette = Palette52::default();
+    let perf = PerformanceProfile::for_hardware(2, 8, 16 * 1024 * 1024 * 1024);
+    palette.apply_to_ctx_with_perf(&ctx, Some(&perf));
+    let templates = FrameTemplate::default_presets();
+    let mut dbg = DebugViewState::new(std::path::PathBuf::from("session_abort_ui.log"));
+    let mut mgr = MainConnectManager::new();
+    let mut auto_reconnect_target: Option<String> = Some("COM7".into());
+
+    let worker_entered = Arc::new(AtomicBool::new(false));
+    let worker_release = Arc::new(AtomicBool::new(false));
+    let cancel_hook_fired = Arc::new(AtomicBool::new(false));
+
+    let entered_w = Arc::clone(&worker_entered);
+    let release_w = Arc::clone(&worker_release);
+    let (_gen, token) = mgr
+        .start_custom_for_test(
+            SessionKey { id: 1, generation: 1 },
+            "COM7 · 115200".into(),
+            Some("COM7".into()),
+            move |_key, cancel| {
+                let _guard = cancel.register_current_thread()?;
+                entered_w.store(true, Ordering::SeqCst);
+                while !cancel.is_cancelled() && !release_w.load(Ordering::Acquire) {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                if cancel.is_cancelled() {
+                    return Err(BackendError::Cancelled);
+                }
+                let (_tx, rx) = crossbeam_channel::bounded(8);
+                let closed = Arc::new(AtomicBool::new(false));
+                Ok(EstablishedMainConn {
+                    transport: MainTransport::Mock(Arc::new(MockAbortTestBackend {
+                        open: AtomicBool::new(true),
+                        closed,
+                    })),
+                    ev_rx: rx,
+                    serial_params: None,
+                    serial_port_name: Some("COM7".into()),
+                })
+            },
+        )
+        .expect("start blocked COM7 connect");
+
+    let hook_c = Arc::clone(&cancel_hook_fired);
+    token.set_on_cancel_hook(Arc::new(move || {
+        hook_c.store(true, Ordering::SeqCst);
+    }));
+
+    while !worker_entered.load(Ordering::Acquire) {
+        std::thread::sleep(Duration::from_millis(2));
+    }
+
+    // Enter Connecting UI state while worker is blocked on COM7
+    dbg.is_connecting = true;
+    dbg.is_connected = false;
+    dbg.connecting_target = "COM7 · 115200".into();
+    dbg.connecting_since = Some(std::time::Instant::now());
+
+    let run_frame = |time: f64,
+                     events: Vec<egui::Event>,
+                     pal: &mut Palette52,
+                     st: &mut DebugViewState| {
+        set_animations_enabled(&ctx, false);
+        let mut raw = egui::RawInput::default();
+        raw.time = Some(time);
+        raw.events = events;
+        raw.screen_rect = Some(egui::Rect::from_min_size(
+            egui::Pos2::ZERO,
+            egui::vec2(1360.0, 820.0),
+        ));
+        let mut dbg_out = None;
+        let mut out = ctx.run_ui(raw, |ui| {
+            dbg_out = Some(draw_debug_view(ui, pal, &perf, st, &templates));
+        });
+        out.textures_delta.clear();
+        dbg_out.unwrap()
+    };
+
+    // UI remains responsive across multiple frames while COM7 worker is blocked!
+    for i in 0..4 {
+        let out = run_frame(1.0 + i as f64 * 0.016, vec![], &mut palette, &mut dbg);
+        assert!(!out.cancel_connect);
+        assert!(dbg.is_connecting);
+        assert!(dbg.last_conn_btn_rect.width() > 120.0);
+        assert!(dbg.last_conn_btn_rect.height() >= 30.0);
+    }
+
+    // Click the red `取消连接` button with real pointer events
+    let click_pos = dbg.last_conn_btn_rect.center();
+    let _ = run_frame(
+        1.10,
+        vec![
+            egui::Event::PointerMoved(click_pos),
+            egui::Event::PointerButton {
+                pos: click_pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ],
+        &mut palette,
+        &mut dbg,
+    );
+    let out_click = run_frame(
+        1.12,
+        vec![egui::Event::PointerButton {
+            pos: click_pos,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        }],
+        &mut palette,
+        &mut dbg,
+    );
+    assert!(
+        out_click.cancel_connect,
+        "clicking `取消连接` while Connecting must emit cancel_connect=true"
+    );
+
+    // Apply coordinator cancel handling
+    assert_eq!(auto_reconnect_target.as_deref(), Some("COM7"));
+    let aborted_label = mgr.cancel_active().expect("active connect cancelled");
+    auto_reconnect_target = None;
+    dbg.is_connecting = false;
+    dbg.is_connected = false;
+    dbg.connecting_target.clear();
+    dbg.connecting_since = None;
+    dbg.hot_hint = Some((format!("已手动取消连接（{aborted_label}）"), false));
+
+    assert!(!mgr.is_connecting());
+    assert!(token.is_cancelled());
+    assert!(cancel_hook_fired.load(Ordering::Acquire));
+    #[cfg(windows)]
+    assert!(token.cancel_io_attempts() >= 1);
+    assert!(auto_reconnect_target.is_none());
+    assert!(!dbg.is_connecting && !dbg.is_connected);
+    assert!(
+        dbg.hot_hint
+            .as_ref()
+            .is_some_and(|(m, is_err)| m.contains("已手动取消连接") && !*is_err)
+    );
+    worker_release.store(true, Ordering::SeqCst);
+    let drain_deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while mgr.draining_ports().is_draining("COM7") {
+        assert!(std::time::Instant::now() < drain_deadline);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[test]
+fn connect_manager_late_stale_ok_closes_handle_without_disturbing_new_port() {
+    use crate::connect_manager::{EstablishedMainConn, MainConnectManager, MainTransport};
+    use serialtool_backends::SessionKey;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let mut mgr = MainConnectManager::new();
+    let bt_entered = Arc::new(AtomicBool::new(false));
+    let bt_release = Arc::new(AtomicBool::new(false));
+    let bt_late_closed = Arc::new(AtomicBool::new(false));
+
+    let entered_w = Arc::clone(&bt_entered);
+    let release_w = Arc::clone(&bt_release);
+    let late_closed_w = Arc::clone(&bt_late_closed);
+
+    // 1. Start stubborn Bluetooth COM7 open that takes extra time even after cancel and resolves Ok late!
+    let (_gen1, token1) = mgr
+        .start_custom_for_test(
+            SessionKey { id: 1, generation: 1 },
+            "COM7 · 115200".into(),
+            Some("COM7".into()),
+            move |_key, _cancel| {
+                entered_w.store(true, Ordering::SeqCst);
+                while !release_w.load(Ordering::Acquire) {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                let (_tx, rx) = crossbeam_channel::bounded(8);
+                Ok(EstablishedMainConn {
+                    transport: MainTransport::Mock(Arc::new(MockAbortTestBackend {
+                        open: AtomicBool::new(true),
+                        closed: late_closed_w,
+                    })),
+                    ev_rx: rx,
+                    serial_params: None,
+                    serial_port_name: Some("COM7".into()),
+                })
+            },
+        )
+        .expect("start COM7");
+
+    while !bt_entered.load(Ordering::Acquire) {
+        std::thread::sleep(Duration::from_millis(2));
+    }
+
+    // 2. User aborts COM7 manually while driver is still draining
+    assert_eq!(mgr.cancel_active().as_deref(), Some("COM7 · 115200"));
+    assert!(token1.is_cancelled());
+    assert!(mgr.draining_ports().is_draining("COM7"));
+
+    // 3. Re-opening the exact same still-draining COM7 fails fast with non-blocking guard
+    let same_port_err = mgr
+        .start_custom_for_test(
+            SessionKey { id: 1, generation: 2 },
+            "COM7 · 115200".into(),
+            Some("COM7".into()),
+            |_k, _c| Err(serialtool_backends::BackendError::Cancelled),
+        )
+        .unwrap_err();
+    assert!(same_port_err.contains("COM7") && same_port_err.contains("释放"));
+
+    // 4. Switching immediately to COM4 succeeds without waiting for COM7!
+    let com4_closed = Arc::new(AtomicBool::new(false));
+    let com4_closed_w = Arc::clone(&com4_closed);
+    let (_gen2, _token2) = mgr
+        .start_custom_for_test(
+            SessionKey { id: 1, generation: 3 },
+            "COM4 · 115200".into(),
+            Some("COM4".into()),
+            move |_key, _cancel| {
+                let (_tx, rx) = crossbeam_channel::bounded(8);
+                Ok(EstablishedMainConn {
+                    transport: MainTransport::Mock(Arc::new(MockAbortTestBackend {
+                        open: AtomicBool::new(true),
+                        closed: com4_closed_w,
+                    })),
+                    ev_rx: rx,
+                    serial_params: None,
+                    serial_port_name: Some("COM4".into()),
+                })
+            },
+        )
+        .expect("COM4 must connect immediately while COM7 is draining");
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    let com4_outcome = loop {
+        if let Some(o) = mgr.poll() {
+            break o;
+        }
+        assert!(std::time::Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    let com4_conn = com4_outcome.result.expect("COM4 connected");
+    assert_eq!(com4_conn.serial_port_name.as_deref(), Some("COM4"));
+    assert!(!com4_closed.load(Ordering::Acquire));
+
+    // 5. Now release the stubborn COM7 worker -> it resolves Ok(late_handle) AFTER abort!
+    bt_release.store(true, Ordering::SeqCst);
+    let drain_deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while !bt_late_closed.load(Ordering::Acquire) || mgr.draining_ports().is_draining("COM7") {
+        assert!(std::time::Instant::now() < drain_deadline);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
+    // Late COM7 handle MUST be closed automatically, poll() stays None, and COM4 is undisturbed!
+    assert!(bt_late_closed.load(Ordering::Acquire));
+    assert!(mgr.poll().is_none());
+    assert!(!com4_closed.load(Ordering::Acquire));
+    assert!(com4_conn.transport.as_bus().unwrap().is_open());
+    com4_conn.transport.close();
+}
+
+#[test]
+fn connect_manager_late_stale_err_after_abort_is_silently_ignored() {
+    use crate::connect_manager::MainConnectManager;
+    use serialtool_backends::{BackendError, SessionKey};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let mut mgr = MainConnectManager::new();
+    let entered = Arc::new(AtomicBool::new(false));
+    let release = Arc::new(AtomicBool::new(false));
+    let entered_w = Arc::clone(&entered);
+    let release_w = Arc::clone(&release);
+
+    let (_gen, _tok) = mgr
+        .start_custom_for_test(
+            SessionKey { id: 1, generation: 1 },
+            "COM8 · 115200".into(),
+            Some("COM8".into()),
+            move |_k, _c| {
+                entered_w.store(true, Ordering::SeqCst);
+                while !release_w.load(Ordering::Acquire) {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(BackendError::Io("semaphore timeout".into()))
+            },
+        )
+        .expect("start COM8");
+
+    while !entered.load(Ordering::Acquire) {
+        std::thread::sleep(Duration::from_millis(2));
+    }
+
+    assert!(mgr.cancel_active().is_some());
+    release.store(true, Ordering::SeqCst);
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while mgr.draining_ports().is_draining("COM8") {
+        assert!(std::time::Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(
+        mgr.poll().is_none(),
+        "stale late Err after manual abort must be silently dropped"
+    );
+    assert_eq!(mgr.current_generation(), 2);
+}
+
+#[test]
+fn terminal_tab_stalled_ssh_connect_manual_abort_cleans_up_immediately() {
+    use crate::terminal_view::TerminalWorkspaceState;
+    use serialtool_backends::SshConfig;
+    use std::net::TcpListener;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_c = Arc::clone(&stop);
+    let srv = std::thread::spawn(move || {
+        let _ = listener.set_nonblocking(true);
+        let mut held = Vec::new();
+        while !stop_c.load(Ordering::Acquire) {
+            if let Ok((s, _)) = listener.accept() {
+                held.push(s);
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    });
+
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = egui::Context::default();
+    let mut ws = TerminalWorkspaceState::new(
+        1000,
+        dir.path().join("known_hosts.json"),
+        dir.path().to_path_buf(),
+        Vec::new(),
+        None,
+    );
+
+    ws.open_ssh_tab(
+        SshConfig::with_password("127.0.0.1", port, "tester", "secret"),
+        &ctx,
+        1000,
+    );
+    let tab = ws.tabs.last_mut().unwrap();
+    assert!(tab.is_connecting);
+    assert!(!tab.is_connected);
+
+    std::thread::sleep(Duration::from_millis(40));
+    let t0 = std::time::Instant::now();
+    assert!(tab.cancel_connecting());
+    assert!(t0.elapsed() < Duration::from_millis(200));
+    assert!(!tab.is_connecting);
+    assert!(!tab.is_connected);
+    assert_eq!(tab.disconnect_reason.as_deref(), Some("已手动取消连接"));
+
+    // Pumping afterward must NOT flip back to connected or overwrite reason with timeout
+    std::thread::sleep(Duration::from_millis(50));
+    let _ = ws.pump_all();
+    let tab2 = ws.tabs.last().unwrap();
+    assert!(!tab2.is_connecting);
+    assert!(!tab2.is_connected);
+    assert_eq!(tab2.disconnect_reason.as_deref(), Some("已手动取消连接"));
+
+    stop.store(true, Ordering::SeqCst);
+    let _ = srv.join();
 }

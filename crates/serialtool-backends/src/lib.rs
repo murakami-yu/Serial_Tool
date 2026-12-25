@@ -1,6 +1,7 @@
 //! Transport backends (Serial, TCP, Telnet, SSH, J-Link RTT, ConPTY)
 //! and generation-isolated background session actor for Serial Tool v1.9.0.
 
+pub mod cancel;
 pub mod errors;
 pub mod pty;
 pub mod rtt;
@@ -15,6 +16,8 @@ use std::time::SystemTime;
 
 use bytes::Bytes;
 use thiserror::Error;
+
+pub use cancel::{ConnectCancelToken, DrainingPortRegistry, PortDrainGuard, ThreadCancelGuard};
 
 pub use errors::{BackendErrorKind, BackendErrors, extract_win32_error_code};
 pub use pty::{ConPtyBackend, ConPtyConfig};
@@ -83,6 +86,8 @@ pub enum BackendEvent {
 pub enum BackendError {
     #[error("参数无效：{0}")]
     InvalidParameter(String),
+    #[error("已手动取消连接")]
+    Cancelled,
     #[error("设备未连接")]
     NotOpen,
     #[error("连接代次已失效（预期 {expected:?}，当前 {actual:?}）")]

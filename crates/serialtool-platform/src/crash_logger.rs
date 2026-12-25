@@ -402,30 +402,33 @@ fn try_write_minidump(dmp_path: &Path) -> Result<(), String> {
         callback_param: *const c_void,
     ) -> i32;
 
-    let file = fs::File::create(dmp_path).map_err(|e| format!("创建转储文件失败: {e}"))?;
     let lib = unsafe { Library::new("dbghelp.dll") }
         .map_err(|e| format!("加载 dbghelp.dll 失败: {e}"))?;
     let func: libloading::Symbol<'_, FnMiniDumpWriteDump> = unsafe { lib.get(b"MiniDumpWriteDump\0") }
         .map_err(|e| format!("查找 MiniDumpWriteDump 失败: {e}"))?;
 
     // WithDataSegs | WithHandleData | WithUnloadedModules | WithIndirectlyReferencedMemory | WithProcessThreadData | WithThreadInfo
-    const DUMP_TYPE: u32 =
+    const FULL_DUMP_TYPE: u32 =
         0x0000_0001 | 0x0000_0004 | 0x0000_0020 | 0x0000_0040 | 0x0000_0100 | 0x0000_1000;
+    // Fallback without WithHandleData/WithIndirectlyReferencedMemory when concurrent thread/handle churn causes ERROR_PARTIAL_COPY
+    const FALLBACK_DUMP_TYPE: u32 = 0x0000_0001 | 0x0000_0020 | 0x0000_0100 | 0x0000_1000;
     let proc = unsafe { GetCurrentProcess() };
-    let ok = unsafe {
-        func(
-            proc.0,
-            std::process::id(),
-            file.as_raw_handle(),
-            DUMP_TYPE,
-            std::ptr::null(),
-            std::ptr::null(),
-            std::ptr::null(),
-        )
-    };
-    if ok != 0 {
-        Ok(())
-    } else {
-        Err("MiniDumpWriteDump 返回 FALSE".into())
+    for &dump_type in &[FULL_DUMP_TYPE, FALLBACK_DUMP_TYPE, 0x0000_1000] {
+        let file = fs::File::create(dmp_path).map_err(|e| format!("创建转储文件失败: {e}"))?;
+        let ok = unsafe {
+            func(
+                proc.0,
+                std::process::id(),
+                file.as_raw_handle(),
+                dump_type,
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null(),
+            )
+        };
+        if ok != 0 {
+            return Ok(());
+        }
     }
+    Err("MiniDumpWriteDump 返回 FALSE".into())
 }

@@ -11,6 +11,7 @@ use bytes::Bytes;
 use crossbeam_channel::{Receiver, Sender, bounded};
 use serial2::SerialPort;
 
+use crate::cancel::ConnectCancelToken;
 use crate::{BackendError, BackendEvent, BusBackend, SessionEvent, SessionKey, TimedChunk};
 
 pub const MIN_CUSTOM_BAUD: u32 = 50;
@@ -338,8 +339,42 @@ impl SerialBackend {
     }
 
     pub fn open(&self, key: SessionKey, cfg: SerialPortConfig) -> Result<(), BackendError> {
+        let cancel = ConnectCancelToken::new();
+        self.open_cancellable(key, cfg, &cancel)
+    }
+
+    /// Open a serial port with Win32 `CancelSynchronousIo` support so a blocked Bluetooth
+    /// virtual COM port (`CreateFileW`) can be interrupted manually at any time.
+    pub fn open_cancellable(
+        &self,
+        key: SessionKey,
+        cfg: SerialPortConfig,
+        cancel: &ConnectCancelToken,
+    ) -> Result<(), BackendError> {
+        self.open_cancellable_with(key, cfg, cancel, default_open_serial_port)
+    }
+
+    /// Testable cancellable open allowing an injected port-open hook to simulate blocked drivers.
+    pub fn open_cancellable_with<F>(
+        &self,
+        key: SessionKey,
+        cfg: SerialPortConfig,
+        cancel: &ConnectCancelToken,
+        open_fn: F,
+    ) -> Result<(), BackendError>
+    where
+        F: FnOnce(&SerialPortConfig) -> std::io::Result<SerialPort>,
+    {
+        if cancel.is_cancelled() {
+            return Err(BackendError::Cancelled);
+        }
         self.close();
-        let active = self.spawn_port_session(key, cfg, false)?;
+        let active = self.spawn_port_session_cancellable(key, cfg, false, cancel, open_fn)?;
+        if cancel.is_cancelled() {
+            active.silent_close.store(true, Ordering::SeqCst);
+            teardown_active_port(active);
+            return Err(BackendError::Cancelled);
+        }
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         *guard = Some(active);
         Ok(())
@@ -363,6 +398,19 @@ impl SerialBackend {
         new_key: SessionKey,
         cfg: SerialPortConfig,
     ) -> Result<(), BackendError> {
+        let cancel = ConnectCancelToken::new();
+        self.switch_port_cancellable(new_key, cfg, &cancel)
+    }
+
+    pub fn switch_port_cancellable(
+        &self,
+        new_key: SessionKey,
+        cfg: SerialPortConfig,
+        cancel: &ConnectCancelToken,
+    ) -> Result<(), BackendError> {
+        if cancel.is_cancelled() {
+            return Err(BackendError::Cancelled);
+        }
         {
             let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(cur) = guard.as_mut()
@@ -375,7 +423,18 @@ impl SerialBackend {
             }
         }
 
-        let new_active = self.spawn_port_session(new_key, cfg, true)?;
+        let new_active = self.spawn_port_session_cancellable(
+            new_key,
+            cfg,
+            true,
+            cancel,
+            default_open_serial_port,
+        )?;
+        if cancel.is_cancelled() {
+            new_active.silent_close.store(true, Ordering::SeqCst);
+            teardown_active_port(new_active);
+            return Err(BackendError::Cancelled);
+        }
         let old = {
             let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             guard.replace(new_active)
@@ -460,28 +519,67 @@ impl SerialBackend {
             .map(|a| a.config.clone())
     }
 
-    fn spawn_port_session(
+    fn spawn_port_session_cancellable<F>(
         &self,
         key: SessionKey,
         cfg: SerialPortConfig,
         inherit_signals: bool,
-    ) -> Result<ActivePort, BackendError> {
+        cancel: &ConnectCancelToken,
+        open_fn: F,
+    ) -> Result<ActivePort, BackendError>
+    where
+        F: FnOnce(&SerialPortConfig) -> std::io::Result<SerialPort>,
+    {
+        if cancel.is_cancelled() {
+            return Err(BackendError::Cancelled);
+        }
         validate_serial_line_params(cfg.params)?;
 
-        let mut port = SerialPort::open(&cfg.port_name, |mut settings: serial2::Settings| {
-            settings.set_raw();
-            settings.set_baud_rate(cfg.params.baud_rate)?;
-            Ok(settings)
-        })
-        .map_err(|e| BackendError::Io(format!("打开 {} 失败: {e}", cfg.port_name)))?;
+        let mut port = {
+            // Register OS thread handle ONLY around blocking open/DCB calls so CancelSynchronousIo
+            // can abort a stalled Bluetooth RFCOMM CreateFileW / SetCommState immediately.
+            let _thread_guard = cancel.register_current_thread()?;
+            let port = match open_fn(&cfg) {
+                Ok(p) => p,
+                Err(e) => {
+                    if cancel.is_cancelled() || e.raw_os_error() == Some(995) {
+                        return Err(BackendError::Cancelled);
+                    }
+                    return Err(BackendError::Io(format!("打开 {} 失败: {e}", cfg.port_name)));
+                }
+            };
+            if cancel.is_cancelled() {
+                drop(port);
+                return Err(BackendError::Cancelled);
+            }
+            port
+        };
 
         let _ = port.set_read_timeout(Duration::from_millis(50));
         let _ = port.set_write_timeout(Duration::from_millis(3000));
-        apply_params_with_readback_and_rollback(&port, cfg.params)?;
+        {
+            let _thread_guard = cancel.register_current_thread()?;
+            apply_params_with_readback_and_rollback(&port, cfg.params).map_err(|err| {
+                if cancel.is_cancelled() {
+                    BackendError::Cancelled
+                } else {
+                    err
+                }
+            })?;
+            if cancel.is_cancelled() {
+                drop(port);
+                return Err(BackendError::Cancelled);
+            }
+        }
 
         if inherit_signals {
             let _ = port.set_rts(self.rts_state.load(Ordering::Relaxed));
             let _ = port.set_dtr(self.dtr_state.load(Ordering::Relaxed));
+        }
+
+        if cancel.is_cancelled() {
+            drop(port);
+            return Err(BackendError::Cancelled);
         }
 
         let port = Arc::new(port);
@@ -668,6 +766,14 @@ fn spawn_read_loop(
             }
         })
         .expect("spawn serial read thread")
+}
+
+fn default_open_serial_port(cfg: &SerialPortConfig) -> std::io::Result<SerialPort> {
+    SerialPort::open(&cfg.port_name, |mut settings: serial2::Settings| {
+        settings.set_raw();
+        settings.set_baud_rate(cfg.params.baud_rate)?;
+        Ok(settings)
+    })
 }
 
 fn teardown_active_port(mut active: ActivePort) {

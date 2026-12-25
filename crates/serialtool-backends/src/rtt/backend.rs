@@ -15,6 +15,7 @@ use crossbeam_channel::{Receiver, Sender, bounded};
 
 use super::RttEngine;
 use super::jlink::JLinkNative;
+use crate::cancel::ConnectCancelToken;
 use crate::{BackendError, BackendEvent, BusBackend, SessionEvent, SessionKey, TimedChunk};
 
 const READ_BUF_SIZE: usize = 4096;
@@ -274,6 +275,19 @@ impl RttBackend {
     }
 
     pub fn open(&self, key: SessionKey, cfg: RttConfig) -> Result<(), BackendError> {
+        let cancel = ConnectCancelToken::new();
+        self.open_cancellable(key, cfg, &cancel)
+    }
+
+    pub fn open_cancellable(
+        &self,
+        key: SessionKey,
+        cfg: RttConfig,
+        cancel: &ConnectCancelToken,
+    ) -> Result<(), BackendError> {
+        if cancel.is_cancelled() {
+            return Err(BackendError::Cancelled);
+        }
         validate_rtt_config(&cfg)?;
         self.close();
 
@@ -287,9 +301,24 @@ impl RttBackend {
             ));
         }
 
-        if let Err(err) = self.engine.open_target(&cfg) {
+        let open_res = {
+            match cancel.register_current_thread() {
+                Ok(_guard) => self.engine.open_target(&cfg),
+                Err(err) => Err(err),
+            }
+        };
+        if let Err(err) = open_res {
             self.release_slot();
-            return Err(err);
+            return Err(if cancel.is_cancelled() {
+                BackendError::Cancelled
+            } else {
+                err
+            });
+        }
+        if cancel.is_cancelled() {
+            self.engine.close_target();
+            self.release_slot();
+            return Err(BackendError::Cancelled);
         }
 
         let running = Arc::new(AtomicBool::new(true));
