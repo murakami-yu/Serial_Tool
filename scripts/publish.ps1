@@ -1,46 +1,47 @@
-﻿# 自包含单文件发布：免安装、零运行时依赖，双击即用
-# 产物: dist/v<版本号或标签>/SerialTool.exe (~73MB，固定单文件名，版本通过目录与程序集版本号区分)
-# 版本目录制（2026-09-19 用户要求）：每次发布新建版本目录，不覆盖历史版本；
-# 同版本号重复发布自动加 _yyyyMMdd_HHmmss 后缀。发新版本 = 先升 csproj <Version>。
-# 可选 -ReleaseLabel（如 "1.7.0-preview.1"）：覆盖输出目录名与程序集 InformationalVersion（支持自更新精确比对预发布与正式版）。
-# 可选 -FeedbackEndpointUrl / -FeedbackAppKey（亦支持环境变量 SERIALTOOL_FEEDBACK_ENDPOINT / SERIALTOOL_FEEDBACK_APP_KEY）：注入内置免登录直传服务器地址与可选校验密钥。
-# dist 根部的 SerialTool.App.exe/Config/Logs/RELEASE_NOTES.md 为版本目录制之前的遗留，本脚本不再触碰。
-# 注意: WPF 不支持 PublishTrimmed（会启动失败），勿开启裁剪
+﻿# Serial Tool Rust 单文件 Release 打包脚本（官方发布入口）
+# 参数说明：
+#   -ReleaseLabel        可选预发布/正式包标签（如 "1.9.0-rc.1"），注入编译期 SERIALTOOL_RELEASE_LABEL 并决定 dist/v<标签>/ 目录名
+#   -FeedbackEndpointUrl 可选覆盖内建 Cloudflare Worker 直传地址（亦支持环境变量 SERIALTOOL_FEEDBACK_ENDPOINT 或 gitignore 的 scripts/publish.local.ps1）
+#   -FeedbackAppKey      可选覆盖内建 X-SerialTool-App-Key（亦支持环境变量 SERIALTOOL_FEEDBACK_APP_KEY）
+#   -Renderer            可选图形后端：glow（默认）或 wgpu
+# 产物：dist/v<pkgLabel>/SerialTool.exe + dist/LATEST.txt（不覆盖已有版本目录，重打包自动追加 _yyyyMMdd_HHmmss 后缀）
 param(
     [string]$ReleaseLabel = "",
     [string]$FeedbackEndpointUrl = "",
-    [string]$FeedbackAppKey = ""
+    [string]$FeedbackAppKey = "",
+    [ValidateSet("glow", "wgpu")]
+    [string]$Renderer = "glow"
 )
 
 $ErrorActionPreference = "Stop"
 Set-Location (Join-Path $PSScriptRoot "..")
 
-$dotnet = (Get-Command dotnet -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source -First 1)
-if (-not $dotnet -and (Test-Path "C:\Program Files\dotnet\dotnet.exe")) { $dotnet = "C:\Program Files\dotnet\dotnet.exe" }
-if (-not $dotnet) { throw "找不到 dotnet CLI" }
+# 可选本地私有配置脚本（已在 .gitignore 中忽略）
+$localOverrides = Join-Path $PSScriptRoot "publish.local.ps1"
+if (Test-Path $localOverrides) {
+    . $localOverrides
+}
 
-# 程序集内部版本号唯一来源 = csproj <Version>（APP 标题栏显示此版本号）
-$csprojPath = "src/SerialTool.App/SerialTool.App.csproj"
-$version = ([xml](Get-Content $csprojPath -Encoding UTF8)).Project.PropertyGroup.Version | Select-Object -First 1
-if ([string]::IsNullOrWhiteSpace($version)) { throw "无法从 $csprojPath 读取 <Version>" }
-$version = $version.Trim()
+$cargo = (Get-Command cargo -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source -First 1)
+if (-not $cargo) { throw "找不到 cargo，请先确认 Rust 工具链已加入 PATH" }
 
-# 发布产物包标签：默认等于 csproj <Version>；指定 -ReleaseLabel 时（如 1.6.0-preview）用于输出目录名与程序集 InformationalVersion
+# 从根 Cargo.toml 读取唯一 Workspace 版本号
+$cargoToml = Get-Content "Cargo.toml" -Raw -Encoding UTF8
+$verMatch = [regex]::Match($cargoToml, '(?m)^\s*version\s*=\s*"([^"]+)"')
+if (-not $verMatch.Success) { throw "无法从 Cargo.toml 读取 workspace version" }
+$version = $verMatch.Groups[1].Value.Trim()
+
 $pkgLabel = if ([string]::IsNullOrWhiteSpace($ReleaseLabel)) {
     $version
 } else {
     ($ReleaseLabel.Trim() -replace '^[vV]', '')
 }
-if ([string]::IsNullOrWhiteSpace($pkgLabel)) { throw "-ReleaseLabel 不能为空白前缀" }
+if ([string]::IsNullOrWhiteSpace($pkgLabel)) { throw "-ReleaseLabel 不能为空白" }
 
 $dest = "dist/v$pkgLabel"
 if (Test-Path $dest) {
     $dest = "dist/v${pkgLabel}_$(Get-Date -Format yyyyMMdd_HHmmss)"
     Write-Host "dist/v$pkgLabel 已存在 → 改发布到 $dest（不覆盖历史版本）" -ForegroundColor Yellow
-}
-
-if ($pkgLabel -ne $version) {
-    Write-Host "程序集内部版本: $version | 发布包标签: v$pkgLabel" -ForegroundColor Cyan
 }
 
 $resolvedEndpoint = if (-not [string]::IsNullOrWhiteSpace($FeedbackEndpointUrl)) {
@@ -59,37 +60,60 @@ $resolvedAppKey = if (-not [string]::IsNullOrWhiteSpace($FeedbackAppKey)) {
     ""
 }
 
-$publishArgs = @(
-    "publish", "src/SerialTool.App",
-    "-c", "Release", "-r", "win-x64", "--self-contained",
-    "-p:PublishSingleFile=true",
-    "-p:PublishReadyToRun=true",
-    "-p:EnableCompressionInSingleFile=true",
-    "-p:IncludeNativeLibrariesForSelfExtract=true",
-    "-p:InformationalVersion=$pkgLabel",
-    "-p:IncludeSourceRevisionInInformationalVersion=false",
-    "-o", $dest
-)
+$gitSha = ""
+try {
+    $gitSha = (& git rev-parse --short HEAD 2>$null).Trim()
+} catch {}
 
-if (-not [string]::IsNullOrWhiteSpace($resolvedEndpoint)) {
-    $publishArgs += "-p:FeedbackEndpointUrl=$resolvedEndpoint"
-    Write-Host "内置反馈/日志直传地址: $resolvedEndpoint" -ForegroundColor Cyan
+$prevLabel = $env:SERIALTOOL_RELEASE_LABEL
+$prevEndpoint = $env:SERIALTOOL_FEEDBACK_ENDPOINT
+$prevAppKey = $env:SERIALTOOL_FEEDBACK_APP_KEY
+$prevSha = $env:SERIALTOOL_GIT_SHA
+
+try {
+    $env:SERIALTOOL_RELEASE_LABEL = $pkgLabel
+    $env:SERIALTOOL_FEEDBACK_ENDPOINT = $resolvedEndpoint
+    $env:SERIALTOOL_FEEDBACK_APP_KEY = $resolvedAppKey
+    if (-not [string]::IsNullOrWhiteSpace($gitSha)) {
+        $env:SERIALTOOL_GIT_SHA = $gitSha
+    }
+
+    Write-Host "构建 Serial Tool Rust Release: v$pkgLabel (renderer=$Renderer, sha=$gitSha)" -ForegroundColor Cyan
+    if (-not [string]::IsNullOrWhiteSpace($resolvedEndpoint)) {
+        Write-Host "内置反馈/日志直传地址: $resolvedEndpoint" -ForegroundColor Cyan
+    }
+    if (-not [string]::IsNullOrWhiteSpace($resolvedAppKey)) {
+        Write-Host "内置反馈/日志客户端校验密钥: 已配置" -ForegroundColor Cyan
+    }
+
+    $cargoArgs = @("build", "--release", "--locked", "-p", "serialtool-app")
+    if ($Renderer -eq "wgpu") {
+        $cargoArgs += @("--no-default-features", "--features", "wgpu-renderer")
+    }
+
+    & $cargo @cargoArgs
+    if ($LASTEXITCODE -ne 0) { throw "cargo build --release 失败（exit $LASTEXITCODE）" }
 }
-if (-not [string]::IsNullOrWhiteSpace($resolvedAppKey)) {
-    $publishArgs += "-p:FeedbackAppKey=$resolvedAppKey"
-    Write-Host "内置反馈/日志客户端校验密钥: 已配置" -ForegroundColor Cyan
+finally {
+    $env:SERIALTOOL_RELEASE_LABEL = $prevLabel
+    $env:SERIALTOOL_FEEDBACK_ENDPOINT = $prevEndpoint
+    $env:SERIALTOOL_FEEDBACK_APP_KEY = $prevAppKey
+    $env:SERIALTOOL_GIT_SHA = $prevSha
 }
 
-& $dotnet @publishArgs
-if ($LASTEXITCODE -ne 0) { throw "dotnet publish 失败（exit $LASTEXITCODE）" }
+$builtExe = "target/release/serialtool-app.exe"
+if (-not (Test-Path $builtExe)) { throw "未找到编译产物: $builtExe" }
 
-# 固定单文件名（v1.7.1 起统一使用 SerialTool.exe，避免版本号后缀且兼容 GitHub Releases 资产命名；版本以目录 dist/v<版本号>/ 与程序集版本区分）
-$rawExe = Join-Path $dest "SerialTool.App.exe"
-$namedExe = Join-Path $dest "SerialTool.exe"
-if (Test-Path $rawExe) { Move-Item $rawExe $namedExe -Force }
+New-Item -ItemType Directory -Force -Path $dest | Out-Null
+$targetExe = Join-Path $dest "SerialTool.exe"
+Copy-Item $builtExe $targetExe -Force
 
-# 最新版本指针（脚本/人工快速定位当前版本目录）
-Set-Content -Path "dist/LATEST.txt" -Value $dest -Encoding UTF8
+# 写入最新目录指针（UTF-8 无 BOM）
+[System.IO.File]::WriteAllText((Join-Path (Get-Location) "dist/LATEST.txt"), "$dest`r`n", [System.Text.UTF8Encoding]::new($false))
 
-Write-Host "`n发布完成 → $dest"
-Get-ChildItem $dest | Select-Object Name, @{N = "SizeMB"; E = { [math]::Round($_.Length / 1MB, 1) } }
+$hash = (Get-FileHash -Algorithm SHA256 $targetExe).Hash.ToLowerInvariant()
+$sizeMb = [math]::Round((Get-Item $targetExe).Length / 1MB, 2)
+
+Write-Host "`n发布完成 → $targetExe" -ForegroundColor Green
+Write-Host "大小: $sizeMb MiB | SHA-256: $hash"
+Get-Item $targetExe | Select-Object FullName, @{N = "SizeMiB"; E = { $sizeMb } }

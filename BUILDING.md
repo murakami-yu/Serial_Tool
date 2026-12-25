@@ -1,74 +1,95 @@
 # 构建说明
 
-仅支持在 Windows x64 上构建与运行，发行产物为免安装自包含单文件程序 `SerialTool.exe`。
+仅支持在 Windows x64 上构建与运行，发行产物为免安装单文件程序 `SerialTool.exe`（纯 Rust 编译，零外部运行时依赖）。
 
 ## 1. 环境
 
 | 工具 | 版本要求 | 说明 |
 |---|---|---|
 | Windows | 10 / 11 x64 | 本地 ConPTY 终端需 Windows 10 1809 及以上；DWM 原生圆角窗口需 Windows 11 |
-| .NET SDK | 10.0（当前开发验证版本 `10.0.401`） | 目标框架为 `net10.0`（Core）与 `net10.0-windows`（App / Backends / Tests） |
-| Visual Studio | 2026（可选） | 需安装「.NET 桌面开发」工作负载，可直接打开 `SerialTool.slnx` |
+| Rust 工具链 | `1.95+`（`x86_64-pc-windows-msvc`，Edition 2024） | 包含 `rustc`、`cargo`；使用 `--locked` 对齐 `Cargo.lock` |
+| MSVC 构建工具 | Visual Studio 2022/2026 Build Tools（C++ 桌面开发工具与 Windows SDK） | 提供链接器与 Windows 原生库 |
 | PowerShell | Windows PowerShell 5.1 或 PowerShell 7 | 用于执行单文件发布脚本 `scripts/publish.ps1` |
 | SEGGER J-Link 驱动 | 任意 64 位版本（可选） | 仅开发或运行 RTT 会话时需要 `JLink_x64.dll` / `JLinkARM.dll`，不参与编译 |
 
-首次构建时会从 `nuget.org` 自动还原项目依赖包，需要可访问 NuGet 官方源的网络环境。若当前 shell 的 `PATH` 未包含 `dotnet`，可显式调用 `C:\Program Files\dotnet\dotnet.exe`。
+首次构建时会从 `crates.io` 自动下载并编译锁定依赖，需要可访问 crates.io（或镜像源）的网络环境。
 
 ## 2. 编译与运行
 
 在仓库根目录执行构建：
 
 ```powershell
-dotnet build SerialTool.slnx -c Debug
-dotnet build SerialTool.slnx -c Release
+cargo build --workspace --locked
+cargo build --workspace --release --locked
 ```
 
 直接启动桌面主程序：
 
 ```powershell
-dotnet run --project src/SerialTool.App
+cargo run --locked -p serialtool-app
 ```
 
-也可以在 Visual Studio 中打开解决方案文件 `SerialTool.slnx` 进行调试。首次还原或构建时出现的 `NU1701`（针对传递依赖 `SkiaSharp.Views.WPF 3.119.0`）为已知上游兼容提示，属正常现象。
+支持使用独立临时配置目录进行调试或验收（不污染实机 `Config/`）：
+
+```powershell
+cargo run --locked -p serialtool-app -- --config-dir "$env:TEMP\serialtool_dev"
+```
+
+无头自检与串口扫描 CLI：
+
+```powershell
+cargo run --locked -p serialtool-cli -- scan
+```
 
 ## 3. 测试
 
-运行全部单元测试（涵盖核心协议解析、校验算法、流式解码、波形重解码、筛选与查找、在线更新引擎、后端生命周期及 WPF 控件/视图模型回归测试）：
+运行全工作区单元与集成回归测试（涵盖核心协议解析、校验算法、流式解码、波形重解码、过滤与查找、串口/蓝牙枚举与中断、TCP/SSH/Telnet/RTT 生命周期、在线自更新回滚、52 项调色与多帧 UI 回归测试）：
 
 ```powershell
-dotnet test tests/SerialTool.Core.Tests
+cargo test --workspace --locked
+```
+
+若本机连接了物理 `COM4` 串口设备，可额外运行实机硬件自检：
+
+```powershell
+cargo test -p serialtool-backends --test category_c_tests hardware_com4_cancellable_open_signals_and_close --locked -- --ignored --nocapture
 ```
 
 ## 4. 单文件发布
 
-执行仓库自带发布脚本生成免安装自包含单文件产物：
+执行仓库自带发布脚本生成免安装单文件 Release 产物：
 
 ```powershell
 ./scripts/publish.ps1
 ```
 
-若需要构建预发布标签版本，可附加 `-ReleaseLabel` 参数（仅覆盖输出目录名与程序集 `InformationalVersion`）：
+若需要构建预发布标签版本或指定图形后端，可附加 `-ReleaseLabel` / `-Renderer` 参数：
 
 ```powershell
-./scripts/publish.ps1 -ReleaseLabel 1.7.5-preview.1
+./scripts/publish.ps1 -ReleaseLabel 1.9.1-rc.1
+./scripts/publish.ps1 -Renderer wgpu
 ```
 
 发布行为说明：
 
-- 版本号自动读取自 `src/SerialTool.App/SerialTool.App.csproj` 中的 `<Version>`。
+- 版本号自动读取自根目录 `Cargo.toml` 中的 `[workspace.package].version`（`-ReleaseLabel` 可覆盖注入编译期 `SERIALTOOL_RELEASE_LABEL` 与输出目录名）。
 - 输出路径为 `dist/v<版本号或标签>/SerialTool.exe`（重复发布同版本号或标签时自动追加 `_yyyyMMdd_HHmmss` 后缀，不覆盖历史产物），并在 `dist/LATEST.txt` 记录最新输出目录。
-- 发布参数固定启用 `--self-contained`、`PublishSingleFile=true`、`PublishReadyToRun=true`、`EnableCompressionInSingleFile=true` 与 `IncludeNativeLibrariesForSelfExtract=true`。
-- **切勿开启 `PublishTrimmed`**：WPF 不支持裁剪，开启会导致单文件程序启动崩溃。
+- 默认采用 `glow`（OpenGL）渲染后端与 `opt-level = "s"` + `lto = true` + `strip = "symbols"` 优化配置，单文件体积约 14 MB。
+- 可通过 `scripts/publish.local.ps1`（已加入 `.gitignore`）或 `-FeedbackEndpointUrl` / `-FeedbackAppKey` 注入内建 Cloudflare Workers 诊断直传地址与客户端密钥。
 
 ## 5. 目录结构
 
 | 目录 / 文件 | 内容 |
 |---|---|
-| `SerialTool.slnx` | .NET 10 解决方案文件 |
-| `src/SerialTool.App/` | WPF 桌面主程序（四视图界面、自定义控件、主题外观、ConPTY、在线自更新、日志与配置存储） |
-| `src/SerialTool.Core/` | 零外部依赖核心库（HEX 工具、校验算法、协议帧解析、流式解码、筛选与查找、波形与曲线求值、SemVer 更新解析） |
-| `src/SerialTool.Backends/` | 统一 `IBusBackend` 硬件与网络通信层（串口、TCP、SSH、Telnet、SEGGER RTT） |
-| `tests/SerialTool.Core.Tests/` | xUnit 自动化单元测试工程 |
-| `scripts/` | 单文件发布脚本 `publish.ps1` 与端到端辅助检查脚本 |
-| `Docs/` | 架构设计、技术调研、帧解析使用指导与 UI 重构决策文档 |
-| `legacy/` | 早期原型代码归档（不纳入 `SerialTool.slnx` 构建） |
+| `Cargo.toml` / `Cargo.lock` | Rust Workspace 根配置与依赖锁文件（唯一版本号来源） |
+| `crates/serialtool-core/` | 纯 Rust 核心库（HEX 工具、校验算法、多模板协议帧解析、流式解码、过滤查找、波形与曲线、SemVer 更新与嵌入式工具箱） |
+| `crates/serialtool-platform/` | Windows 系统层（SetupAPI/SERIALCOMM 枚举、ConPTY、DWM、WndProc、原生文件/目录对话框、原子配置、自更新事务、AppLog 与 CrashLogger） |
+| `crates/serialtool-backends/` | 统一 `BusBackend` 通信后端（Serial、TCP、SSH、Telnet、SEGGER RTT、ConPTY）、`ConnectCancelToken` 与后台会话 actor |
+| `crates/serialtool-ui/` | 52 项调色盘、矢量图标、动画系统、控件库、无边框标题栏、波形/曲线画布与外观浮层 |
+| `crates/serialtool-app/` | 桌面主程序与五视图 UI（调试 / 终端 / 图表 / 模板 / 工具）及 UI 回归测试 |
+| `tools/serialtool-cli/` | 串口扫描、基准测试与升级演练无头 CLI |
+| `fixtures/config_v185/` | v1.8.5 脱敏配置兼容测试夹具（11 份 JSON） |
+| `server/` | Cloudflare Workers 免登录日志与反馈直传中转服务端 |
+| `scripts/` | 单文件发布脚本 `publish.ps1` 与辅助脚本 |
+| `Docs/` | 架构设计、帧解析指导与界面决策文档 |
+| `legacy/` | 早期原型代码归档（不纳入当前 Cargo Workspace 构建） |

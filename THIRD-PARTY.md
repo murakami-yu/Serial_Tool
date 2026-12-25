@@ -1,46 +1,46 @@
 # 第三方组件
 
-本仓库的 .NET 依赖在构建时从 `nuget.org` 还原，各第三方组件保留其原有开源许可。以下清单按当前解决方案（`SerialTool.slnx`）的实际引用关系整理。
+本仓库的 Rust 依赖由根目录 `Cargo.toml` 声明并经 `Cargo.lock` 精确锁定，各第三方开源组件保留其原有许可。以下清单按当前 Cargo Workspace 的实际直接依赖整理。
 
 ## 直接依赖（运行期）
 
-| 组件 | 版本 | 许可 | 所属项目 | 用途 |
+| 组件 | 版本 | 许可 | 主要所属 crate | 用途 |
 |---|---|---|---|---|
-| CommunityToolkit.Mvvm | 8.4.2 | MIT | `SerialTool.App` | MVVM 源码生成（`ObservableObject`、`RelayCommand` 等） |
-| ScottPlot.WPF | 5.1.59 | MIT | `SerialTool.App` | UART 时序波形与协议字段实时曲线绘制 |
-| XTerm.NET | 2.0.2 | MIT | `SerialTool.App` | VT100/xterm 终端状态机与滚回缓冲区仿真 |
-| RJCP.SerialPortStream | 3.0.5 | MS-PL | `SerialTool.Backends` | 串口收发、参数热切换与 RTS/DTR/CTS/DSR 信号线访问 |
-| SSH.NET | 2026.0.0 | MIT | `SerialTool.Backends` | SSH 交互式 Shell、密码/私钥/Keyboard-Interactive 认证与主机指纹校验 |
-| System.Management | 10.0.11 | MIT | `SerialTool.Backends` | 通过 Windows WMI 查询串口友好设备名称 |
+| `egui` / `eframe` | 0.38 | MIT OR Apache-2.0 | `serialtool-ui`、`serialtool-app` | 即时模式原生桌面界面框架与窗口/渲染宿主（默认 `glow` OpenGL 后端，可选 `wgpu`） |
+| `alacritty_terminal` | 0.26 | Apache-2.0 | `serialtool-app` | VT100/xterm 终端状态机、ANSI 解析与滚回缓冲 |
+| `serial2` | 0.2.41 | BSD-2-Clause | `serialtool-backends` | 串口句柄打开与底层 I/O（配合 Win32 DCB 扩展与 `CancelSynchronousIo` 中断） |
+| `russh` | 0.52 | Apache-2.0 | `serialtool-backends` | 纯 Rust 异步 SSH 客户端（密码、OpenSSH/PEM 私钥、Keyboard-Interactive 认证、TOFU 主机指纹校验与 PTY 交互） |
+| `tokio` | 1.x | MIT | `serialtool-backends`、`serialtool-platform`、`serialtool-app` | 多线程异步 I/O 运行时（TCP、Telnet、SSH、HTTP 更新与诊断提交） |
+| `reqwest` | 0.12 | MIT OR Apache-2.0 | `serialtool-platform` | HTTPS 客户端（基于 `rustls-tls`，支持在线更新多源探测、流式下载与诊断直传） |
+| `windows` | 0.101.0 | MIT OR Apache-2.0 | `serialtool-platform`、`serialtool-backends` | Microsoft 官方 Win32/COM 绑定（SetupAPI、DCB、`CancelSynchronousIo`、ConPTY、DWM、WndProc、`IFileOpenDialog`、`dbghelp`） |
+| `tiny-skia` | 0.11 | BSD-3-Clause | `serialtool-ui` | 2D 矢量路径反走样栅格化（58 枚细线矢量图标与高分 PNG 波形导出） |
+| `fontdb` | 0.23 | MIT OR Apache-2.0 | `serialtool-ui` | 本机系统字体发现与按需加载（零内嵌字体二进制） |
+| `png` | 0.17 | MIT OR Apache-2.0 | `serialtool-ui`、`serialtool-app` | 波形/曲线 2x 高清 PNG 导出与截图编码 |
+| `crossbeam-channel` | 0.5 | MIT OR Apache-2.0 | `serialtool-backends`、`serialtool-platform`、`serialtool-app` | 后台会话 actor、日志落盘与跨线程事件通道 |
+| `socket2` | 0.5 | MIT OR Apache-2.0 | `serialtool-backends` | TCP `TCP_NODELAY` 与 KeepAlive 套接字参数配置 |
+| `libloading` | 0.8 | ISC | `serialtool-backends`、`serialtool-platform` | 运行时动态加载 64 位 SEGGER J-Link DLL 与 `dbghelp.dll` |
+| `encoding_rs` | 0.8 | (Apache-2.0 OR MIT) AND BSD-3-Clause | `serialtool-core` | UTF-8 / GB18030 / GBK 流式文本解码与编码转换 |
+| `regex` / `fancy-regex` | 1.x / 0.14 | MIT OR Apache-2.0 / MIT | `serialtool-core` | 接收查找正则引擎与带步数/时间预算的 ReDoS 防护 |
+| `serde` / `serde_json` | 1.x | MIT OR Apache-2.0 | 全工作区 | v1.8.5 兼容 `Config/*.json` 配置序列化、未知字段透传与诊断/更新 JSON 协议 |
+| `bytes` / `memchr` | 1.x / 2.x | MIT / Unlicense OR MIT | `serialtool-backends`、`serialtool-platform`、`serialtool-app` | 零拷贝字节缓冲与 Telnet IAC / 分帧高速扫描 |
+| `chrono` | 0.4 | MIT OR Apache-2.0 | `serialtool-core`、`serialtool-platform`、`serialtool-app` | 本地时间戳格式化、RTC/时间戳换算与按天滚动日志命名 |
+| `sha2` / `hex` / `base64` | 0.10 / 0.4 / 0.22 | MIT OR Apache-2.0 | `serialtool-core`、`serialtool-platform`、`serialtool-backends` | 更新包流式 SHA-256 校验、HEX 编解码与 Base64 转换 |
+| `zip` | 2.x | MIT | `serialtool-platform` | 离线脱敏诊断包 `.zip` 打包（deflate） |
+| `url` / `thiserror` / `tracing` / `raw-window-handle` | 2.x / 2.x / 0.1 / 0.6 | MIT OR Apache-2.0 | 全工作区 | URL 校验、错误类型定义、结构化日志与窗口句柄提取 |
+| `clap` | 4.x | MIT OR Apache-2.0 | `serialtool-cli` | 无头自检与基准 CLI 参数解析 |
 
-## 主要传递依赖（运行期）
+## 构建期与测试依赖
 
-| 组件 | 版本 | 许可 | 引入来源 | 说明 |
-|---|---|---|---|---|
-| ScottPlot | 5.1.59 | MIT | `ScottPlot.WPF` | 图表绘图核心引擎 |
-| SkiaSharp / SkiaSharp.Views.WPF / SkiaSharp.Views.Desktop.Common / SkiaSharp.HarfBuzz / SkiaSharp.NativeAssets.Win32 | 3.119.0 | MIT（内嵌 Skia/ANGLE 等见包内 `THIRD-PARTY-NOTICES.txt`） | `ScottPlot.WPF`、`ScottPlot` | 2D 图形渲染后端与 Windows 原生库 `libSkiaSharp.dll` |
-| HarfBuzzSharp / HarfBuzzSharp.NativeAssets.Win32 | 8.3.1.1 | MIT（内嵌 HarfBuzz 见包内 `THIRD-PARTY-NOTICES.txt`） | `ScottPlot`（经 `SkiaSharp.HarfBuzz`） | 文本字形塑形与 Windows 原生库 `libHarfBuzzSharp.dll` |
-| OpenTK（含 `OpenTK.*` 子包） / OpenTK.GLWpfControl | 4.9.4 / 4.3.3 | MIT | `ScottPlot.WPF` | OpenGL WPF 托管绑定 |
-| OpenTK.redist.glfw | 3.4.0.44 | zlib | `OpenTK`（经 `OpenTK.Windowing.GraphicsLibraryFramework`） | Windows 原生库 `glfw3.dll`（许可原文见包内 `COPYING.md`） |
-| BouncyCastle.Cryptography | 2.7.0 | MIT | `SSH.NET` | SSH 密钥解析与密码学算法支持 |
-| RJCP.IO.Device / RJCP.IO.Buffer / RJCP.Core.Environment / RJCP.Core.SysCompat / RJCP.Diagnostics.Trace | 0.2.1–0.8.4 | MIT | `RJCP.SerialPortStream` | 底层设备信息与串口缓冲支持库 |
-| Microsoft.Extensions.Logging.Abstractions / Microsoft.Extensions.DependencyInjection.Abstractions | 10.0.0 | MIT | `RJCP.SerialPortStream`、`SSH.NET` | .NET 标准日志与依赖注入抽象 |
-| System.CodeDom | 10.0.11 | MIT | `System.Management` | .NET 代码对象模型支持库 |
-
-## 测试依赖（仅测试工程）
-
-| 组件 | 版本 | 许可 | 所属项目 | 用途 |
-|---|---|---|---|---|
-| xunit | 2.9.3 | Apache-2.0 | `SerialTool.Core.Tests` | 单元测试框架 |
-| xunit.runner.visualstudio | 3.1.4 | Apache-2.0 | `SerialTool.Core.Tests` | 测试运行器适配器 |
-| Microsoft.NET.Test.Sdk | 17.14.1 | MIT | `SerialTool.Core.Tests` | .NET 测试宿主与执行框架（传递引入 `Newtonsoft.Json 13.0.3` 等 MIT 组件） |
-| coverlet.collector | 6.0.4 | MIT | `SerialTool.Core.Tests` | 代码覆盖率采集器 |
+| 组件 | 版本 | 许可 | 用途 |
+|---|---|---|---|
+| `winres` | 0.1 | MIT | 为 `SerialTool.exe` 嵌入应用图标与 Windows PE `VERSIONINFO` 资源 |
+| `tempfile` | 3.x | MIT OR Apache-2.0 | 隔离临时目录测试（配置持久化、升级演练、诊断打包与会话日志测试） |
 
 ## 外部与系统组件（不随仓库分发）
 
 | 组件 | 获取方式 | 说明 |
 |---|---|---|
-| SEGGER J-Link DLL（64 位 `JLink_x64.dll` / `JLinkARM.dll`） | 用户自行安装 64 位 SEGGER J-Link 驱动或放置于程序目录 | 仅 RTT 终端会话在运行时通过 `NativeLibrary.Load` 动态加载（不兼容 32 位 DLL）；按 SEGGER 许可要求不随本仓库或单文件发行包分发 |
-| Windows 系统动态库（`kernel32.dll`、`user32.dll`、`dwmapi.dll`、`dbghelp.dll`） | Windows 10 / 11 系统自带 | 用于 ConPTY 本地伪终端、USB 设备热插拔通知、Windows 11 DWM 原生圆角与崩溃/挂起 MiniDump 转储 |
+| SEGGER J-Link DLL（64 位 `JLink_x64.dll` / `JLinkARM.dll`） | 用户自行安装 64 位 SEGGER J-Link 驱动或放置于程序目录 | 仅 RTT 终端会话在运行时通过 `libloading` 动态加载（不兼容 32 位 DLL）；按 SEGGER 许可要求不随本仓库或单文件发行包分发 |
+| Windows 系统动态库（`kernel32.dll`、`user32.dll`、`dwmapi.dll`、`setupapi.dll`、`comdlg32.dll`、`ole32.dll`、`shell32.dll`、`dbghelp.dll`） | Windows 10 / 11 系统自带 | 用于 ConPTY 本地伪终端、SetupAPI 串口枚举、`CancelSynchronousIo` 串口中断、USB 热插拔监听、Win11 DWM 原生圆角、原生文件/目录选择器与 MiniDump 转储 |
 
-另注：`legacy/` 目录保存早期 Go 原型代码归档（`legacy/go.mod`），不参与当前 .NET 解决方案的编译、测试与发行打包。
+另注：`legacy/` 目录保存早期 Go 原型代码归档（`legacy/go.mod`），不参与当前 Cargo Workspace 的编译、测试与发行打包；v1.8.5 C# WPF 终版源码完整归档于 `archive/v1.8.5-wpf` 分支。
