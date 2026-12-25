@@ -98,16 +98,36 @@ impl GitHubReleaseParser {
     /// Parse a single GitHub Release JSON (`/releases/latest`).
     #[must_use]
     pub fn try_parse_single_release_json(json: &str, os_arch: TargetArch) -> Option<ReleaseCandidate> {
+        Self::try_parse_single_release_json_with_loopback(json, os_arch, false)
+    }
+
+    /// Parse a single GitHub Release JSON, optionally allowing loopback download URLs for `--test-update-api`.
+    #[must_use]
+    pub fn try_parse_single_release_json_with_loopback(
+        json: &str,
+        os_arch: TargetArch,
+        allow_loopback: bool,
+    ) -> Option<ReleaseCandidate> {
         if json.trim().is_empty() {
             return None;
         }
         let dto: GitHubReleaseDto = serde_json::from_str(json).ok()?;
-        Self::try_convert_release(&dto, os_arch)
+        Self::try_convert_release_with_loopback(&dto, os_arch, allow_loopback)
     }
 
     /// Parse a list of GitHub Releases JSON (`/releases?per_page=N`).
     #[must_use]
     pub fn parse_release_list_json(json: &str, os_arch: TargetArch) -> Vec<ReleaseCandidate> {
+        Self::parse_release_list_json_with_loopback(json, os_arch, false)
+    }
+
+    /// Parse a list of GitHub Releases JSON, optionally allowing loopback download URLs for `--test-update-api`.
+    #[must_use]
+    pub fn parse_release_list_json_with_loopback(
+        json: &str,
+        os_arch: TargetArch,
+        allow_loopback: bool,
+    ) -> Vec<ReleaseCandidate> {
         if json.trim().is_empty() {
             return Vec::new();
         }
@@ -115,12 +135,21 @@ impl GitHubReleaseParser {
             return Vec::new();
         };
         list.iter()
-            .filter_map(|dto| Self::try_convert_release(dto, os_arch))
+            .filter_map(|dto| Self::try_convert_release_with_loopback(dto, os_arch, allow_loopback))
             .collect()
     }
 
     #[must_use]
     pub fn try_convert_release(dto: &GitHubReleaseDto, os_arch: TargetArch) -> Option<ReleaseCandidate> {
+        Self::try_convert_release_with_loopback(dto, os_arch, false)
+    }
+
+    #[must_use]
+    pub fn try_convert_release_with_loopback(
+        dto: &GitHubReleaseDto,
+        os_arch: TargetArch,
+        allow_loopback: bool,
+    ) -> Option<ReleaseCandidate> {
         if dto.draft {
             return None;
         }
@@ -137,7 +166,9 @@ impl GitHubReleaseParser {
         if asset_name.is_empty() || download_url.is_empty() {
             return None;
         }
-        if !Self::is_safe_https_github_url(Some(download_url)) {
+        let url_ok = Self::is_safe_https_github_url(Some(download_url))
+            || (allow_loopback && is_loopback_http_url(download_url));
+        if !url_ok {
             return None;
         }
 
@@ -300,6 +331,21 @@ impl GitHubReleaseParser {
         host.eq_ignore_ascii_case("github.com")
             || ends_with_ignore_ascii_case(host, ".github.com")
             || ends_with_ignore_ascii_case(host, ".githubusercontent.com")
+    }
+}
+
+fn is_loopback_http_url(raw: &str) -> bool {
+    let Ok(uri) = Url::parse(raw) else {
+        return false;
+    };
+    if !matches!(uri.scheme(), "http" | "https") {
+        return false;
+    }
+    match uri.host() {
+        Some(url::Host::Domain(d)) => d.eq_ignore_ascii_case("localhost"),
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        None => false,
     }
 }
 

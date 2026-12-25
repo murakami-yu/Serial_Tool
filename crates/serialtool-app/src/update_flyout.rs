@@ -303,6 +303,7 @@ pub struct ActiveSessionSummary {
     pub main_connected: bool,
     pub main_link_label: String,
     pub main_logging: bool,
+    pub active_cyclic_timers: usize,
     pub active_terminal_count: usize,
     pub active_terminal_log_count: usize,
 }
@@ -312,6 +313,7 @@ impl ActiveSessionSummary {
     pub fn has_any_activity(&self) -> bool {
         self.main_connected
             || self.main_logging
+            || self.active_cyclic_timers > 0
             || self.active_terminal_count > 0
             || self.active_terminal_log_count > 0
     }
@@ -321,6 +323,9 @@ impl ActiveSessionSummary {
         let mut parts = Vec::new();
         if self.main_connected {
             parts.push(format!("主连接（{}）", self.main_link_label));
+        }
+        if self.active_cyclic_timers > 0 {
+            parts.push(format!("{} 个定时发送任务", self.active_cyclic_timers));
         }
         if self.main_logging {
             parts.push("调试会话日志录制".into());

@@ -23,7 +23,9 @@ use serialtool_platform::crash_logger::{
     configure_crash_test_flag, install_crash_logger, spawn_ui_watchdog,
 };
 use serialtool_platform::paths::StorageRoots;
-use serialtool_platform::self_update::{MigrationGuard, parse_startup_args, run_update_helper};
+use serialtool_platform::self_update::{
+    MigrationGuard, parse_startup_args, recover_interrupted_upgrade, run_update_helper,
+};
 
 use crate::app::{AppLaunchOptions, SerialToolApp};
 
@@ -93,7 +95,13 @@ fn main() {
         ));
     }
 
-    // 3. Begin upgrade transaction & private config snapshot BEFORE graphics or config writes!
+    // 3. Recover any prior interrupted mid-swap on normal launch, or begin new upgrade snapshot!
+    if startup_args.updated_from.is_none()
+        && let Ok(true) = recover_interrupted_upgrade(&exe_path, &roots.config_dir)
+        && let Some(ref log) = app_log
+    {
+        log.warn("检测到上次未完成的更新事务，已幂等恢复配置快照与旧版文件", None);
+    }
     let migration_guard = MigrationGuard::begin_if_upgraded(
         &exe_path,
         &roots.config_dir,

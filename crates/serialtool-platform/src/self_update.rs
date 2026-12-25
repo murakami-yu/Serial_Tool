@@ -13,7 +13,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 use serialtool_core::{PeValidationResult, sha256_hex_bytes, validate_pe64_header};
 
-use crate::paths::{replace_file_atomic, write_bytes_atomic};
+use crate::paths::{is_dir_writable, replace_file_atomic, write_bytes_atomic};
 
 /// Parsed startup flags compatible with WPF v1.8.5 and Rust single-file helper modes.
 #[derive(Debug, Clone, Default)]
@@ -38,6 +38,7 @@ pub struct UpdateHelperArgs {
     pub staged_new_exe: PathBuf,
     pub expected_sha256: String,
     pub config_dir: PathBuf,
+    pub from_version: String,
     pub confirm_timeout_ms: u64,
     pub forward_args: Vec<String>,
     pub result_file: Option<PathBuf>,
@@ -86,6 +87,7 @@ pub fn parse_startup_args(args: &[String]) -> UpdateStartupArgs {
     let mut helper_staged: Option<PathBuf> = None;
     let mut helper_sha256 = String::new();
     let mut helper_cfg_dir: Option<PathBuf> = None;
+    let mut helper_from_ver: Option<String> = None;
     let mut helper_timeout_ms: u64 = 10_000;
     let mut helper_forward = Vec::new();
     let mut helper_result: Option<PathBuf> = None;
@@ -153,6 +155,10 @@ pub fn parse_startup_args(args: &[String]) -> UpdateStartupArgs {
                 helper_cfg_dir = Some(PathBuf::from(&args[i + 1]));
                 i += 2;
             }
+            "--helper-from-version" if i + 1 < args.len() => {
+                helper_from_ver = Some(args[i + 1].clone());
+                i += 2;
+            }
             "--helper-confirm-timeout-ms" if i + 1 < args.len() => {
                 helper_timeout_ms = args[i + 1].parse().unwrap_or(10_000);
                 i += 2;
@@ -181,6 +187,9 @@ pub fn parse_startup_args(args: &[String]) -> UpdateStartupArgs {
             staged_new_exe,
             expected_sha256: helper_sha256,
             config_dir,
+            from_version: helper_from_ver
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_string()),
             confirm_timeout_ms: helper_timeout_ms,
             forward_args: helper_forward,
             result_file: helper_result,
@@ -419,7 +428,7 @@ fn run_update_helper_inner(args: &UpdateHelperArgs) -> HelperOutcome {
     let mut cmd = Command::new(&args.target_exe);
     cmd.current_dir(&exe_dir)
         .arg("--updated-from")
-        .arg(env!("CARGO_PKG_VERSION"))
+        .arg(&args.from_version)
         .arg("--confirm-file")
         .arg(&confirm_file);
     for fa in &args.forward_args {
@@ -551,32 +560,164 @@ fn rollback_swap(
     (old_restored, cfg_restored)
 }
 
+/// Check whether `target_exe`'s parent directory allows safe in-place replacement.
+#[must_use]
+pub fn is_in_place_update_allowed(target_exe: &Path) -> bool {
+    target_exe.parent().is_some_and(is_dir_writable)
+}
+
+/// Save a verified update binary into an isolated fallback `Updates/` directory when the install
+/// directory is read-only (ACL protected). NEVER touches `target_exe` or its directory!
+pub fn save_verified_fallback_update(
+    staged_new_exe: &Path,
+    expected_sha256: &str,
+    fallback_updates_dir: &Path,
+    tag_name: &str,
+) -> io::Result<PathBuf> {
+    verify_staged_package(staged_new_exe, expected_sha256)?;
+    fs::create_dir_all(fallback_updates_dir)?;
+    let safe_tag: String = tag_name
+        .trim()
+        .trim_start_matches(['v', 'V'])
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let file_name = if safe_tag.is_empty() {
+        "SerialTool_update.exe".to_string()
+    } else {
+        format!("SerialTool_v{safe_tag}.exe")
+    };
+    let dest = fallback_updates_dir.join(file_name);
+    let bytes = fs::read(staged_new_exe)?;
+    write_bytes_atomic(&dest, &bytes)?;
+    Ok(dest)
+}
+
+/// Idempotently recover from an interrupted mid-swap crash / power-loss:
+/// - If `target_exe` is missing while a verified `<target_exe>.<pid>.old` (or `.old`) backup exists
+///   in the same directory, restores it atomically to `target_exe`.
+/// - If `.update_staging/pending_upgrade.json` was left in `PendingFirstFrame` and holds a valid
+///   config snapshot, restores the snapshot and marks the transaction `RolledBack`.
+/// Returns `Ok(true)` if any recovery action was performed, `Ok(false)` if already clean.
+pub fn recover_interrupted_upgrade(
+    target_exe: &Path,
+    config_dir: &Path,
+) -> io::Result<bool> {
+    let Some(exe_dir) = target_exe.parent() else {
+        return Ok(false);
+    };
+    let exe_name = target_exe
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("SerialTool.exe");
+    let lower_exe = exe_name.to_ascii_lowercase();
+    let mut recovered = false;
+
+    // 1. Restore missing target_exe from exact matching `<exe>.old` or `<exe>.<pid>.old`
+    if !target_exe.exists() && exe_dir.is_dir() {
+        let mut candidates: Vec<PathBuf> = Vec::new();
+        if let Ok(entries) = fs::read_dir(exe_dir) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.is_file()
+                    && let Some(n) = p.file_name().and_then(|s| s.to_str())
+                {
+                    let ln = n.to_ascii_lowercase();
+                    if ln == format!("{lower_exe}.old")
+                        || (ln.starts_with(&format!("{lower_exe}.")) && ln.ends_with(".old"))
+                    {
+                        candidates.push(p);
+                    }
+                }
+            }
+        }
+        candidates.sort();
+        if let Some(backup) = candidates.last() {
+            replace_file_atomic(backup, target_exe)?;
+            recovered = true;
+        }
+    }
+
+    // 2. If pending_upgrade.json remained in PendingFirstFrame, restore its config snapshot once
+    let tx_path = exe_dir.join(".update_staging").join("pending_upgrade.json");
+    if tx_path.is_file()
+        && let Ok(raw) = fs::read_to_string(&tx_path)
+        && let Ok(mut tx) = serde_json::from_str::<UpgradeTransaction>(&raw)
+        && tx.stage == UpgradeStage::PendingFirstFrame
+    {
+        if let Some(ref snap) = tx.config_snapshot_dir
+            && snap.is_dir()
+        {
+            restore_config_snapshot(snap, config_dir)?;
+            recovered = true;
+        }
+        tx.stage = UpgradeStage::RolledBack;
+        if let Ok(json) = serde_json::to_vec_pretty(&tx) {
+            let _ = write_bytes_atomic(&tx_path, &json);
+        }
+    }
+
+    Ok(recovered)
+}
+
+/// Build the CLI argument list passed to the temporary single-file update helper executable.
+#[must_use]
+pub fn build_update_helper_args(
+    old_pid: u32,
+    target_exe: &Path,
+    staged_new_exe: &Path,
+    expected_sha256: &str,
+    config_dir: &Path,
+    from_version: &str,
+    confirm_timeout_ms: u64,
+) -> Vec<String> {
+    vec![
+        "--update-helper".to_string(),
+        "--helper-old-pid".to_string(),
+        old_pid.to_string(),
+        "--helper-target-exe".to_string(),
+        target_exe.to_string_lossy().into_owned(),
+        "--helper-staged-exe".to_string(),
+        staged_new_exe.to_string_lossy().into_owned(),
+        "--helper-sha256".to_string(),
+        expected_sha256.to_string(),
+        "--helper-config-dir".to_string(),
+        config_dir.to_string_lossy().into_owned(),
+        "--helper-from-version".to_string(),
+        from_version.to_string(),
+        "--helper-confirm-timeout-ms".to_string(),
+        confirm_timeout_ms.to_string(),
+    ]
+}
+
 /// Copy the currently running single-file exe to a temporary helper executable and spawn it
-/// in `--helper-mode` so the main app can exit cleanly while the helper swaps & monitors first frame.
+/// in `--update-helper` mode so the main app can exit cleanly while the helper swaps & monitors first frame.
 pub fn spawn_single_file_update_helper(
     target_exe: &Path,
     staged_new_exe: &Path,
     expected_sha256: &str,
     config_dir: &Path,
+    from_version: &str,
 ) -> io::Result<()> {
     let pid = std::process::id();
     let helper_exe = std::env::temp_dir().join(format!("SerialTool_updater_{pid}.exe"));
     fs::copy(target_exe, &helper_exe)?;
-    Command::new(&helper_exe)
-        .arg("--helper-mode")
-        .arg("--helper-old-pid")
-        .arg(pid.to_string())
-        .arg("--helper-target-exe")
-        .arg(target_exe)
-        .arg("--helper-staged-exe")
-        .arg(staged_new_exe)
-        .arg("--helper-sha256")
-        .arg(expected_sha256)
-        .arg("--helper-config-dir")
-        .arg(config_dir)
-        .arg("--helper-confirm-timeout-ms")
-        .arg("15000")
-        .spawn()?;
+    let args = build_update_helper_args(
+        pid,
+        target_exe,
+        staged_new_exe,
+        expected_sha256,
+        config_dir,
+        from_version,
+        15_000,
+    );
+    Command::new(&helper_exe).args(&args).spawn()?;
     Ok(())
 }
 
@@ -746,5 +887,73 @@ mod tests {
         guard.confirm_first_frame().unwrap();
         assert!(guard.config_writes_allowed);
         assert_eq!(guard.tx.stage, UpgradeStage::Confirmed);
+    }
+
+    #[test]
+    fn helper_args_round_trip_uses_update_helper_and_preserves_prerelease_from_version() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("SerialTool.exe");
+        let staged = dir.path().join("staged.exe");
+        let cfg = dir.path().join("Config");
+        let args = build_update_helper_args(
+            4242,
+            &target,
+            &staged,
+            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            &cfg,
+            "1.9.0-preview.1",
+            15_000,
+        );
+        let parsed = parse_startup_args(&args);
+        let h = parsed
+            .helper_mode
+            .expect("build_update_helper_args must parse into helper_mode");
+        assert_eq!(h.old_pid, 4242);
+        assert_eq!(h.from_version, "1.9.0-preview.1");
+        assert_eq!(h.target_exe, target);
+        assert_eq!(h.staged_new_exe, staged);
+        assert_eq!(h.config_dir, cfg);
+    }
+
+    #[test]
+    fn interrupted_mid_swap_recovery_is_idempotent_and_preserves_siblings() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("SerialTool.exe");
+        let backup = dir.path().join("SerialTool.exe.9999.old");
+        let sibling = dir.path().join("OtherApp.exe.old");
+        let cfg = dir.path().join("Config");
+        let snap = dir.path().join(".update_staging").join("config_snapshot_1");
+        fs::create_dir_all(&cfg).unwrap();
+        fs::create_dir_all(&snap).unwrap();
+
+        fs::write(&backup, b"OLD_EXE_BYTES").unwrap();
+        fs::write(&sibling, b"UNRELATED_APP").unwrap();
+        fs::write(cfg.join("ui_settings.json"), b"CORRUPTED_PARTIAL").unwrap();
+        fs::write(snap.join("ui_settings.json"), br#"{"Baud":"115200"}"#).unwrap();
+
+        let tx = UpgradeTransaction {
+            updated_from: "1.9.0-preview.1".into(),
+            target_version: "1.9.0-rc.1".into(),
+            target_exe: target.clone(),
+            old_backup_path: Some(backup.clone()),
+            config_snapshot_dir: Some(snap),
+            stage: UpgradeStage::PendingFirstFrame,
+            created_epoch_sec: 1,
+            confirmed_epoch_sec: None,
+        };
+        let tx_path = dir.path().join(".update_staging").join("pending_upgrade.json");
+        fs::write(&tx_path, serde_json::to_vec_pretty(&tx).unwrap()).unwrap();
+
+        // First recovery restores target_exe & config snapshot cleanly
+        assert!(recover_interrupted_upgrade(&target, &cfg).unwrap());
+        assert_eq!(fs::read(&target).unwrap(), b"OLD_EXE_BYTES");
+        assert_eq!(
+            fs::read_to_string(cfg.join("ui_settings.json")).unwrap(),
+            r#"{"Baud":"115200"}"#
+        );
+        assert!(sibling.exists(), "unrelated sibling backup must never be touched");
+
+        // Second recovery call is a clean idempotent no-op
+        assert!(!recover_interrupted_upgrade(&target, &cfg).unwrap());
     }
 }

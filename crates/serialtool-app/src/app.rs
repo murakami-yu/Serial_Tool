@@ -39,7 +39,8 @@ use serialtool_platform::diagnostic_client::DiagnosticServiceConfig;
 use serialtool_platform::paths::{ConfigStorage, StorageRoots};
 use serialtool_platform::process_metrics::current_process_memory;
 use serialtool_platform::self_update::{
-    MigrationGuard, UpdateStartupArgs, spawn_single_file_update_helper,
+    MigrationGuard, UpdateStartupArgs, is_in_place_update_allowed,
+    save_verified_fallback_update, spawn_single_file_update_helper,
 };
 use serialtool_platform::update_service::UpdateEndpoints;
 use serialtool_platform::{
@@ -1575,10 +1576,18 @@ impl SerialToolApp {
             .iter()
             .filter(|t| t.live_logger.is_some())
             .count();
+        let active_cyclic_timers = usize::from(self.debug.tx_cyclic)
+            + self
+                .debug
+                .send_frames
+                .iter()
+                .filter(|f| f.is_cyclic)
+                .count();
         ActiveSessionSummary {
             main_connected: self.debug.is_connected,
             main_link_label: self.debug.main_link_badge(),
             main_logging: self.debug.log_active,
+            active_cyclic_timers,
             active_terminal_count,
             active_terminal_log_count,
         }
@@ -1592,7 +1601,50 @@ impl SerialToolApp {
             self.update_flyout.error_message = Some("无法解析当前可执行文件路径".into());
             return;
         };
-        // Flush configs & logs, cleanly release all ports/sessions BEFORE spawning helper
+
+        // Read-only install directory fallback (Section 6.3 Scenario D):
+        // Do NOT attempt in-place replacement or disrupt live sessions; save verified binary to fallback Updates dir.
+        if self.storage.roots().fell_back_to_local_appdata || !is_in_place_update_allowed(&exe_path)
+        {
+            let fallback_updates = self
+                .storage
+                .roots()
+                .config_dir
+                .parent()
+                .map_or_else(|| self.storage.roots().logs_dir.clone(), |p| p.join("Updates"));
+            let tag = self
+                .update_flyout
+                .candidate
+                .as_ref()
+                .map_or("latest", |c| c.tag_name.as_str());
+            match save_verified_fallback_update(
+                &outcome.staged_path,
+                &outcome.actual_sha256,
+                &fallback_updates,
+                tag,
+            ) {
+                Ok(saved_path) => {
+                    self.update_flyout.error_message = None;
+                    self.update_flyout.headline = "安装目录只读 · 已保存新版至安全目录".into();
+                    self.update_flyout.sub_status = format!(
+                        "未修改只读目录，已验证并保存至：{}",
+                        saved_path.display()
+                    );
+                    let _ = open_directory_in_explorer(&fallback_updates);
+                }
+                Err(err) => {
+                    self.update_flyout.error_message =
+                        Some(format!("保存回退更新包失败：{err}"));
+                }
+            }
+            return;
+        }
+
+        // Flush configs & logs, stop cyclic timers, and cleanly release all ports/sessions BEFORE spawning helper
+        self.debug.tx_cyclic = false;
+        for f in &mut self.debug.send_frames {
+            f.is_cyclic = false;
+        }
         self.flush_dirty_configs(true);
         if let Some(logger) = self.session_logger.take() {
             let _ = logger.close();
@@ -1606,6 +1658,7 @@ impl SerialToolApp {
             &outcome.staged_path,
             &outcome.actual_sha256,
             &self.storage.roots().config_dir,
+            env!("SERIALTOOL_RELEASE_LABEL"),
         ) {
             Ok(()) => {
                 ctx.send_viewport_cmd(ViewportCommand::Close);

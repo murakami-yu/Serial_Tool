@@ -715,6 +715,7 @@ fn m1_regression_pre_first_frame_failure_restores_old_exe_and_config_snapshot() 
         staged_new_exe: staged_exe,
         expected_sha256: new_sha,
         config_dir: cfg_dir.clone(),
+        from_version: "1.9.0-preview.1".into(),
         confirm_timeout_ms: 400,
         forward_args: vec![],
         result_file: None,

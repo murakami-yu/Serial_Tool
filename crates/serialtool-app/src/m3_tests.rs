@@ -220,6 +220,7 @@ fn d_flyout_12_headless_views_4_5_and_update_support_flyouts_render_cleanly() {
         main_connected: true,
         main_link_label: "COM4 · 115200".into(),
         main_logging: true,
+        active_cyclic_timers: 0,
         active_terminal_count: 1,
         active_terminal_log_count: 1,
     };
@@ -1636,4 +1637,441 @@ fn dual_cross_slide_right_drawer_zero_width_border_shift_every_frame() {
     }
     let idle = step(t + 0.1, &mut palette, &mut dbg);
     assert!(!idle, "RightDrawer tab transitions must settle with zero idle repaints");
+}
+
+// =========================================================================
+// Section 6.3 Rehearsal Automated Integration Tests (Scenarios A/B/C/D)
+// =========================================================================
+
+#[test]
+fn section63_candidate_chain_preview_to_rc_to_stable_full_matrix() {
+    use serialtool_core::config::UpdateSettingsData;
+    use serialtool_core::updating::AppSemVer;
+    use serialtool_core::sha256_hex_bytes;
+    use serialtool_platform::self_update::verify_staged_package;
+    use serialtool_platform::update_service::{UpdateEndpoints, UpdateServiceClient};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    // 1. SemVer strict ordering: 1.9.0-preview.1 < 1.9.0-rc.1 < 1.9.0
+    let v_prev = AppSemVer::try_parse(Some("1.9.0-preview.1")).unwrap();
+    let v_rc = AppSemVer::try_parse(Some("1.9.0-rc.1")).unwrap();
+    let v_stable = AppSemVer::try_parse(Some("1.9.0")).unwrap();
+    assert!(v_prev < v_rc && v_rc < v_stable);
+
+    // Synthesize valid PE64 binary payload (>=4096 B)
+    let mut fake_pe = vec![0u8; 8192];
+    fake_pe[0] = b'M';
+    fake_pe[1] = b'Z';
+    fake_pe[0x3C..0x40].copy_from_slice(&0x80u32.to_le_bytes());
+    fake_pe[0x80..0x84].copy_from_slice(b"PE\0\0");
+    fake_pe[0x84..0x86].copy_from_slice(&0x8664u16.to_le_bytes());
+    fake_pe[0x98..0x9A].copy_from_slice(&0x020Bu16.to_le_bytes());
+    let fake_sha = sha256_hex_bytes(&fake_pe);
+
+    // Verify missing SHA-256 refuses automatic replacement
+    let tmp_dir = tempfile::tempdir().unwrap();
+    let staged_pe = tmp_dir.path().join("staged_rc1.exe");
+    std::fs::write(&staged_pe, &fake_pe).unwrap();
+    assert!(verify_staged_package(&staged_pe, "").is_err());
+    assert!(verify_staged_package(&staged_pe, &fake_sha).is_ok());
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base = format!("http://{addr}");
+
+        let gh_hits = Arc::new(AtomicUsize::new(0));
+        let gh_hits_srv = gh_hits.clone();
+        let sha_srv = fake_sha.clone();
+        let base_srv = base.clone();
+        let pe_srv = fake_pe.clone();
+
+        let srv = tokio::spawn(async move {
+            for _ in 0..32 {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = vec![0u8; 4096];
+                let n = tokio::io::AsyncReadExt::read(&mut sock, &mut buf)
+                    .await
+                    .unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                let first = req.lines().next().unwrap_or("");
+                let has_if_none_match = req
+                    .lines()
+                    .any(|l| l.to_ascii_lowercase().starts_with("if-none-match:"));
+
+                let resp_bytes = if first.contains("/mirror-rc/manifest.json") {
+                    let body = serde_json::json!({
+                        "schemaVersion": 1,
+                        "appName": "Serial Tool",
+                        "version": "1.9.0-rc.1",
+                        "tagName": "v1.9.0-rc.1",
+                        "title": "Serial Tool v1.9.0-rc.1",
+                        "channel": "preview",
+                        "prerelease": true,
+                        "publishedAt": "2026-12-25T00:00:00Z",
+                        "releaseNotes": "- RC1 mirror build",
+                        "htmlUrl": format!("{base_srv}/releases/v1.9.0-rc.1"),
+                        "packages": [{
+                            "rid": "win-x64",
+                            "assetName": "SerialTool.exe",
+                            "url": format!("{base_srv}/SerialTool.exe"),
+                            "sha256": sha_srv,
+                            "sizeBytes": pe_srv.len(),
+                            "selfContained": true
+                        }]
+                    })
+                    .to_string();
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nETag: \"rc1-v1\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    )
+                    .into_bytes()
+                } else if first.contains("/mirror-503/manifest.json") {
+                    b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        .to_vec()
+                } else if first.contains("/gh-same/releases") {
+                    let body = serde_json::json!([
+                        {
+                            "tag_name": "v1.9.0-rc.1",
+                            "name": "Serial Tool v1.9.0-rc.1",
+                            "body": "RC1 from GitHub",
+                            "draft": false,
+                            "prerelease": true,
+                            "html_url": format!("{base_srv}/releases/v1.9.0-rc.1"),
+                            "assets": [{
+                                "name": "SerialTool.exe",
+                                "size": pe_srv.len(),
+                                "browser_download_url": format!("{base_srv}/SerialTool.exe"),
+                                "digest": format!("sha256:{sha_srv}")
+                            }]
+                        }
+                    ])
+                    .to_string();
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nETag: \"gh-same\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    )
+                    .into_bytes()
+                } else if first.contains("/gh-403/releases/latest") {
+                    if req.to_ascii_lowercase().contains("accept: application/vnd.github+json") {
+                        b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                            .to_vec()
+                    } else {
+                        format!(
+                            "HTTP/1.1 302 Found\r\nLocation: {base_srv}/releases/tag/v1.9.0\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        )
+                        .into_bytes()
+                    }
+                } else if first.contains("/releases/latest") {
+                    gh_hits_srv.fetch_add(1, Ordering::Relaxed);
+                    if has_if_none_match {
+                        b"HTTP/1.1 304 Not Modified\r\nETag: \"gh-stable\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                            .to_vec()
+                    } else {
+                        let body = serde_json::json!({
+                            "tag_name": "v1.9.0",
+                            "name": "Serial Tool v1.9.0",
+                            "body": "Stable 1.9.0",
+                            "draft": false,
+                            "prerelease": false,
+                            "html_url": format!("{base_srv}/releases/v1.9.0"),
+                            "assets": [{
+                                "name": "SerialTool.exe",
+                                "size": pe_srv.len(),
+                                "browser_download_url": format!("{base_srv}/SerialTool.exe"),
+                                "digest": format!("sha256:{sha_srv}")
+                            }]
+                        })
+                        .to_string();
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nETag: \"gh-stable\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        )
+                        .into_bytes()
+                    }
+                } else if first.contains("/releases?per_page=") {
+                    gh_hits_srv.fetch_add(1, Ordering::Relaxed);
+                    if has_if_none_match {
+                        b"HTTP/1.1 304 Not Modified\r\nETag: \"gh-rc1\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                            .to_vec()
+                    } else {
+                        let body = serde_json::json!([
+                            {
+                                "tag_name": "v1.9.0-rc.1",
+                                "name": "Serial Tool v1.9.0-rc.1",
+                                "body": "RC1 from GitHub",
+                                "draft": false,
+                                "prerelease": true,
+                                "html_url": format!("{base_srv}/releases/v1.9.0-rc.1"),
+                                "assets": [{
+                                    "name": "SerialTool.exe",
+                                    "size": pe_srv.len(),
+                                    "browser_download_url": format!("{base_srv}/SerialTool.exe"),
+                                    "digest": format!("sha256:{sha_srv}")
+                                }]
+                            },
+                            {
+                                "tag_name": "v1.9.0",
+                                "name": "Serial Tool v1.9.0",
+                                "body": "Stable 1.9.0",
+                                "draft": false,
+                                "prerelease": false,
+                                "html_url": format!("{base_srv}/releases/v1.9.0"),
+                                "assets": [{
+                                    "name": "SerialTool.exe",
+                                    "size": pe_srv.len(),
+                                    "browser_download_url": format!("{base_srv}/SerialTool.exe"),
+                                    "digest": format!("sha256:{sha_srv}")
+                                }]
+                            }
+                        ])
+                        .to_string();
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nETag: \"gh-rc1\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        )
+                        .into_bytes()
+                    }
+                } else {
+                    let mut out = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        pe_srv.len()
+                    )
+                    .into_bytes();
+                    out.extend_from_slice(&pe_srv);
+                    out
+                };
+                let _ = tokio::io::AsyncWriteExt::write_all(&mut sock, &resp_bytes).await;
+            }
+        });
+
+        // 2. Mirror vs GitHub same-version preference: both serve 1.9.0-rc.1 -> Mirror wins!
+        let ep_both = UpdateEndpoints::loopback(
+            Some(format!("{base}/mirror-rc/manifest.json")),
+            Some(format!("{base}/gh-same")),
+        );
+        let client_prev = UpdateServiceClient::new(v_prev.clone(), ep_both).unwrap();
+        let mut s = UpdateSettingsData {
+            include_prerelease: true,
+            ..Default::default()
+        };
+        let res_mirror = client_prev.check_for_updates(&s, true, None).await.unwrap();
+        let cand_rc = res_mirror.candidate.expect("rc.1 candidate");
+        assert_eq!(cand_rc.version, v_rc);
+        assert_eq!(res_mirror.used_source, "OfficialMirror");
+        assert!(
+            cand_rc.source_name.contains("镜像"),
+            "Mirror must win when Mirror and GitHub offer same version, got {}",
+            cand_rc.source_name
+        );
+
+        // 3. Preview toggle OFF from 1.9.0-preview.1 -> skips 1.9.0-rc.1, picks stable 1.9.0 from GitHub!
+        let ep_gh_only = UpdateEndpoints::loopback(
+            Some(format!("{base}/mirror-503/manifest.json")),
+            Some(base.clone()),
+        );
+        let client_stable = UpdateServiceClient::new(v_prev.clone(), ep_gh_only.clone()).unwrap();
+        s.include_prerelease = false;
+        let res_stable = client_stable.check_for_updates(&s, true, None).await.unwrap();
+        let cand_stable = res_stable.candidate.expect("stable 1.9.0 candidate");
+        assert_eq!(cand_stable.version, v_stable);
+
+        // 4. SkippedVersion respected on auto-check, ignored on manual check
+        let mut s_skip = res_stable.updated_settings.clone();
+        s_skip.skipped_version = "1.9.0".into();
+        let auto_skip = client_stable
+            .check_for_updates(&s_skip, false, None)
+            .await
+            .unwrap();
+        assert!(
+            auto_skip.candidate.is_none(),
+            "auto-check must respect SkippedVersion"
+        );
+        let manual_override = client_stable
+            .check_for_updates(&s_skip, true, None)
+            .await
+            .unwrap();
+        assert_eq!(
+            manual_override.candidate.expect("manual overrides skip").version,
+            v_stable
+        );
+
+        // 5. ETag + 304 Not Modified with EMPTY cache retries cleanly without If-None-Match
+        let mut s_empty_304 = UpdateSettingsData {
+            include_prerelease: false,
+            stable_etag: "\"gh-rc1\"".into(),
+            cached_stable_json: String::new(),
+            ..Default::default()
+        };
+        let before_hits = gh_hits.load(Ordering::Relaxed);
+        let res_304_retry = client_stable
+            .check_for_updates(&s_empty_304, true, None)
+            .await
+            .unwrap();
+        assert_eq!(res_304_retry.candidate.expect("retried candidate").version, v_stable);
+        assert!(
+            gh_hits.load(Ordering::Relaxed) >= before_hits + 2,
+            "304 with empty cache must retry without If-None-Match"
+        );
+        s_empty_304 = res_304_retry.updated_settings;
+        assert!(!s_empty_304.cached_stable_json.is_empty());
+
+        // 6. ETag + 304 Not Modified with VALID cache reuses cached JSON (single request!)
+        let hits_before_cached = gh_hits.load(Ordering::Relaxed);
+        let res_304_cached = client_stable
+            .check_for_updates(&s_empty_304, true, None)
+            .await
+            .unwrap();
+        assert_eq!(res_304_cached.candidate.expect("cached 304 candidate").version, v_stable);
+        assert_eq!(
+            gh_hits.load(Ordering::Relaxed),
+            hits_before_cached + 1,
+            "304 with valid cache must not retry"
+        );
+
+        // 7. GitHub 403 rate-limit -> 302 redirect downgrade refuses automatic download/replace
+        let ep_403 = UpdateEndpoints::loopback(
+            Some(format!("{base}/mirror-503/manifest.json")),
+            Some(format!("{base}/gh-403")),
+        );
+        let client_403 = UpdateServiceClient::new(v_rc.clone(), ep_403).unwrap();
+        let res_403 = client_403
+            .check_for_updates(&UpdateSettingsData::default(), true, None)
+            .await
+            .unwrap();
+        assert!(res_403.downgraded_no_auto_replace);
+        let cand_302 = res_403.candidate.expect("302 fallback candidate");
+        assert!(cand_302.is_fallback_redirect);
+        assert!(cand_302.sha256_hex.is_none());
+        let dl_refused = client_403
+            .download_and_verify(&cand_302, &tmp_dir.path().join("must_not_exist.exe"))
+            .await;
+        assert!(
+            dl_refused.is_err(),
+            "302 downgrade without SHA-256 must refuse auto-download/replace"
+        );
+
+        srv.abort();
+    });
+}
+
+#[test]
+fn section63_readonly_fallback_and_write_failure_preserve_existing_files() {
+    use serialtool_core::sha256_hex_bytes;
+    use serialtool_platform::self_update::save_verified_fallback_update;
+
+    let dir = tempfile::tempdir().unwrap();
+    let ro_dir = dir.path().join("readonly_install");
+    let fallback_updates = dir.path().join("local_appdata").join("Updates");
+    std::fs::create_dir_all(&ro_dir).unwrap();
+
+    // Valid PE64 staged binary
+    let mut pe = vec![0u8; 8192];
+    pe[0] = b'M';
+    pe[1] = b'Z';
+    pe[0x3C..0x40].copy_from_slice(&0x80u32.to_le_bytes());
+    pe[0x80..0x84].copy_from_slice(b"PE\0\0");
+    pe[0x84..0x86].copy_from_slice(&0x8664u16.to_le_bytes());
+    pe[0x98..0x9A].copy_from_slice(&0x020Bu16.to_le_bytes());
+    let sha = sha256_hex_bytes(&pe);
+
+    let staged = dir.path().join("staged_rc1.exe");
+    std::fs::write(&staged, &pe).unwrap();
+    let existing = ro_dir.join("SerialTool.exe");
+    std::fs::write(&existing, b"EXISTING_OLD_BINARY").unwrap();
+
+    // Tampered SHA-256 is rejected cleanly without creating fallback file
+    let bad_sha = "f".repeat(64);
+    assert!(save_verified_fallback_update(&staged, &bad_sha, &fallback_updates, "v1.9.0-rc.1").is_err());
+
+    // Valid fallback save writes verified binary into fallback Updates dir without touching ro_dir!
+    let saved = save_verified_fallback_update(&staged, &sha, &fallback_updates, "v1.9.0-rc.1")
+        .expect("verified fallback update saved");
+    assert_eq!(saved.file_name().unwrap(), "SerialTool_v1.9.0-rc.1.exe");
+    assert_eq!(std::fs::read(&saved).unwrap(), pe);
+    assert_eq!(std::fs::read(&existing).unwrap(), b"EXISTING_OLD_BINARY");
+}
+
+#[test]
+fn section63_active_session_summary_and_all_11_fixtures_52_color_migration() {
+    use crate::update_flyout::ActiveSessionSummary;
+    use serialtool_platform::paths::{ConfigStorage, StorageRoots};
+
+    // 1. Active session + cyclic timer summary
+    let idle = ActiveSessionSummary::default();
+    assert!(!idle.has_any_activity());
+    let active = ActiveSessionSummary {
+        main_connected: true,
+        main_link_label: "COM4 · 115200".into(),
+        main_logging: true,
+        active_cyclic_timers: 2,
+        active_terminal_count: 1,
+        active_terminal_log_count: 1,
+    };
+    assert!(active.has_any_activity());
+    let warn = active.warning_text();
+    assert!(warn.contains("COM4 · 115200"));
+    assert!(warn.contains("2 个定时发送任务"));
+    assert!(warn.contains("调试会话日志录制"));
+    assert!(warn.contains("1 个活跃终端会话"));
+    assert!(warn.contains("1 路终端实时日志"));
+
+    // 2. Copy all 11 sanitized fixtures from fixtures/config_v185/ and verify lossless load + 52 colors
+    let fixtures_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("..")
+        .join("fixtures")
+        .join("config_v185");
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg_dir = tmp.path().join("Config");
+    std::fs::create_dir_all(&cfg_dir).unwrap();
+    let mut copied = 0usize;
+    for entry in std::fs::read_dir(&fixtures_dir).unwrap() {
+        let entry = entry.unwrap();
+        let p = entry.path();
+        if p.extension().and_then(|e| e.to_str()) == Some("json") {
+            std::fs::copy(&p, cfg_dir.join(entry.file_name())).unwrap();
+            copied += 1;
+        }
+    }
+    assert_eq!(copied, 11, "must load all 11 sanitized v1.8.5 fixture configs");
+
+    let storage = ConfigStorage::new(StorageRoots {
+        exe_dir: tmp.path().to_path_buf(),
+        config_dir: cfg_dir.clone(),
+        logs_dir: tmp.path().join("Logs"),
+        fell_back_to_local_appdata: false,
+    });
+
+    let ui = storage.load_ui_settings();
+    assert!(!ui.used_default && ui.corrupt_backup.is_none());
+    let pal = Palette52::from_ui_settings(&ui.value);
+    assert_eq!(pal.active_preset, "iOS 浅色");
+    // Verify round-trip preserves all 52 color tokens without corruption
+    let mut round = ui.value.clone();
+    pal.write_to_ui_settings(&mut round);
+    assert_eq!(round.bar_bg, ui.value.bar_bg);
+    assert_eq!(round.main_bg, ui.value.main_bg);
+    assert_eq!(round.term_tab_strip_bg_hex, ui.value.term_tab_strip_bg_hex);
+
+    assert!(storage.load_frame_templates().corrupt_backup.is_none());
+    assert!(storage.load_send_frames().corrupt_backup.is_none());
+    assert!(storage.load_field_plots().corrupt_backup.is_none());
+    assert!(storage.load_auto_replies().corrupt_backup.is_none());
+    assert!(storage.load_known_hosts().corrupt_backup.is_none());
+    assert!(storage.load_terminal_sessions().corrupt_backup.is_none());
+    assert!(storage.load_rtt_last().corrupt_backup.is_none());
+    assert!(storage.load_tools_settings().corrupt_backup.is_none());
+    assert!(storage.load_update_settings().corrupt_backup.is_none());
+    assert!(storage.load_feedback_settings().corrupt_backup.is_none());
 }

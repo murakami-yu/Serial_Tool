@@ -146,7 +146,7 @@ impl UpdateServiceClient {
         let mut next_settings = settings.clone();
         next_settings.last_checked_utc = Some(chrono::Utc::now().to_rfc3339());
 
-        let (candidates, used_source, downgraded) = match settings.source_mode {
+        let (candidates, default_source, mut downgraded) = match settings.source_mode {
             UpdateSourceMode::OfficialMirror => {
                 let c = self.fetch_mirror(&mut next_settings).await?;
                 (c, "OfficialMirror".to_string(), false)
@@ -158,8 +158,9 @@ impl UpdateServiceClient {
                 (c, "GitHub".to_string(), down)
             }
             UpdateSourceMode::Auto => {
+                let mirror_res = self.fetch_mirror(&mut next_settings).await;
                 if !settings.include_prerelease {
-                    match self.fetch_mirror(&mut next_settings).await {
+                    match mirror_res {
                         Ok(c) if !c.is_empty() => (c, "OfficialMirror".to_string(), false),
                         _ => {
                             let (c, down) = self.fetch_github(&mut next_settings, false).await?;
@@ -167,8 +168,31 @@ impl UpdateServiceClient {
                         }
                     }
                 } else {
-                    let (c, down) = self.fetch_github(&mut next_settings, true).await?;
-                    (c, "GitHub(preview)".to_string(), down)
+                    // Match WPF v1.8.5 Auto + Preview behavior: merge Mirror candidates FIRST
+                    // and GitHub preview candidates SECOND so equal versions prefer Official Mirror
+                    // while newer GitHub prereleases are still discovered.
+                    let gh_res = self.fetch_github(&mut next_settings, true).await;
+                    let mut combined = Vec::new();
+                    let mut gh_down = false;
+                    let mut mirror_err = None;
+                    let mut gh_err = None;
+                    match mirror_res {
+                        Ok(c) => combined.extend(c),
+                        Err(e) => mirror_err = Some(e),
+                    }
+                    match gh_res {
+                        Ok((c, down)) => {
+                            combined.extend(c);
+                            gh_down = down;
+                        }
+                        Err(e) => gh_err = Some(e),
+                    }
+                    if combined.is_empty() {
+                        if let Some(e) = gh_err.or(mirror_err) {
+                            return Err(e);
+                        }
+                    }
+                    (combined, "Auto(Mirror+GitHub)".to_string(), gh_down)
                 }
             }
         };
@@ -185,6 +209,24 @@ impl UpdateServiceClient {
             is_manual,
         )
         .cloned();
+
+        let used_source = if default_source == "Auto(Mirror+GitHub)" {
+            if let Some(ref c) = selected {
+                downgraded = c.is_fallback_redirect;
+                if c.source_name.contains("镜像") {
+                    "OfficialMirror".to_string()
+                } else {
+                    "GitHub(preview)".to_string()
+                }
+            } else {
+                "GitHub(preview)".to_string()
+            }
+        } else {
+            if let Some(ref c) = selected {
+                downgraded = c.is_fallback_redirect;
+            }
+            default_source
+        };
 
         Ok(UpdateCheckOutcome {
             candidate: selected,
@@ -300,7 +342,14 @@ impl UpdateServiceClient {
             let status = resp.status();
             if status == reqwest::StatusCode::NOT_MODIFIED {
                 if !cached_json.is_empty() {
-                    return Ok((parse_github_body(&cached_json, include_preview), false));
+                    return Ok((
+                        parse_github_body(
+                            &cached_json,
+                            include_preview,
+                            self.endpoints.is_loopback_test,
+                        ),
+                        false,
+                    ));
                 }
                 send_etag = false;
                 continue;
@@ -336,7 +385,10 @@ impl UpdateServiceClient {
                     settings.cached_stable_json = body.clone();
                 }
             }
-            return Ok((parse_github_body(&body, include_preview), false));
+            return Ok((
+                parse_github_body(&body, include_preview, self.endpoints.is_loopback_test),
+                false,
+            ));
         }
 
         Err("GitHub API 304 缓存为空且重试失败".into())
@@ -488,12 +540,24 @@ impl UpdateServiceClient {
     }
 }
 
-fn parse_github_body(body: &str, include_preview: bool) -> Vec<ReleaseCandidate> {
+fn parse_github_body(
+    body: &str,
+    include_preview: bool,
+    allow_loopback: bool,
+) -> Vec<ReleaseCandidate> {
     if include_preview {
-        GitHubReleaseParser::parse_release_list_json(body, TargetArch::current())
+        GitHubReleaseParser::parse_release_list_json_with_loopback(
+            body,
+            TargetArch::current(),
+            allow_loopback,
+        )
     } else {
-        GitHubReleaseParser::try_parse_single_release_json(body, TargetArch::current())
-            .into_iter()
-            .collect()
+        GitHubReleaseParser::try_parse_single_release_json_with_loopback(
+            body,
+            TargetArch::current(),
+            allow_loopback,
+        )
+        .into_iter()
+        .collect()
     }
 }
