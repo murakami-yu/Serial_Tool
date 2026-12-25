@@ -1,0 +1,74 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/serialtool-core",
+    "crates/serialtool-platform",
+    "crates/serialtool-backends",
+    "crates/serialtool-ui",
+    "crates/serialtool-app",
+    "tools/serialtool-cli",
+]
+
+[workspace.package]
+version = "1.9.0"
+edition = "2024"
+rust-version = "1.95"
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "warn"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+
+[workspace.dependencies]
+# --- Internal workspace crates ---
+serialtool-core = { path = "crates/serialtool-core" }
+serialtool-platform = { path = "crates/serialtool-platform" }
+serialtool-backends = { path = "crates/serialtool-backends" }
+serialtool-ui = { path = "crates/serialtool-ui" }
+
+# --- GUI & Rendering (aligned with Lyra: egui 0.38, fontdb 0.23, tiny-skia 0.11, windows 0.101.0) ---
+egui = "0.38"
+eframe = { version = "0.38", default-features = false }
+fontdb = "0.23"
+tiny-skia = "0.11"
+png = "0.17"
+raw-window-handle = "0.6"
+
+# --- Terminal & Hardware ---
+alacritty_terminal = "0.26"
+serial2 = "0.2.41"
+windows = "0.101.0"
+winres = "0.1"
+
+# --- Core Runtime, Concurrency & Serialization ---
+base64 = "0.22"
+bytes = "1"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+crossbeam-channel = "0.5"
+encoding_rs = "0.8"
+fancy-regex = "0.14"
+libloading = "0.8"
+memchr = "2"
+regex = "1"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "multipart", "json", "stream", "gzip", "deflate"] }
+russh = "0.52"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+socket2 = { version = "0.5", features = ["all"] }
+hex = "0.4"
+thiserror = "2"
+tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "sync", "time", "macros"] }
+tracing = "0.1"
+url = "2"
+zip = { version = "2", default-features = false, features = ["deflate"] }
+clap = { version = "4", features = ["derive"] }
+tempfile = "3"
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+strip = "symbols"
+panic = "unwind"

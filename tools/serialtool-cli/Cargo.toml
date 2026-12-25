@@ -1,0 +1,21 @@
+[package]
+name = "serialtool-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Headless hardware probe, throughput benchmark, and loopback upgrade rehearsal CLI"
+
+[dependencies]
+bytes.workspace = true
+clap.workspace = true
+crossbeam-channel.workspace = true
+hex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+serialtool-backends.workspace = true
+serialtool-core.workspace = true
+serialtool-platform.workspace = true
+sha2.workspace = true
+
+[lints]
+workspace = true

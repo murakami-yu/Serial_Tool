@@ -1,0 +1,14 @@
+[
+  {
+    "Host": "192.0.2.10",
+    "Port": 22,
+    "Algorithm": "ssh-ed25519",
+    "FingerprintSha256": "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+  },
+  {
+    "Host": "lab-device.example.invalid",
+    "Port": 2222,
+    "Algorithm": "ecdsa-sha2-nistp256",
+    "FingerprintSha256": "SHA256:BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB"
+  }
+]

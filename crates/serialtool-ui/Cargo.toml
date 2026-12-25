@@ -1,0 +1,17 @@
+[package]
+name = "serialtool-ui"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Pure-Rust egui 0.38 design system, runtime OS CJK fonts, 52-token palette, and 60K-point waveform renderer"
+
+[dependencies]
+egui.workspace = true
+fontdb.workspace = true
+png.workspace = true
+serialtool-core.workspace = true
+tiny-skia.workspace = true
+tracing.workspace = true
+
+[lints]
+workspace = true

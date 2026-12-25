@@ -1,0 +1,22 @@
+[
+  {
+    "Enabled": false,
+    "Name": "reply1",
+    "Template": "",
+    "CommandHex": "",
+    "MatchHex": "",
+    "ReplyHex": "",
+    "DelayMs": 0,
+    "Once": false
+  },
+  {
+    "Enabled": false,
+    "Name": "reply2",
+    "Template": "",
+    "CommandHex": "",
+    "MatchHex": "",
+    "ReplyHex": "",
+    "DelayMs": 0,
+    "Once": false
+  }
+]

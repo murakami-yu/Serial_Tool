@@ -1,0 +1,16 @@
+[
+  {
+    "Enabled": true,
+    "Name": "temp",
+    "Template": "AA55 \u4F20\u611F\u5668\u9065\u6D4B\u5E27",
+    "CommandHex": "81",
+    "Offset": 0,
+    "Width": 2,
+    "BigEndian": true,
+    "Signed": true,
+    "Scale": 0.01,
+    "Unit": "\u00B0C",
+    "ColorHex": "#007AFF",
+    "IsFloat": false
+  }
+]

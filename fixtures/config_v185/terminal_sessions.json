@@ -1,0 +1,32 @@
+[
+  {
+    "Name": "Lab Linux SSH",
+    "Kind": "ssh",
+    "Host": "192.0.2.10",
+    "Port": 22,
+    "User": "engineer",
+    "AuthIndex": 1,
+    "KeyPath": "C:\\Users\\demo\\.ssh\\id_ed25519",
+    "Notes": ""
+  },
+  {
+    "Name": "Switch Console Telnet",
+    "Kind": "telnet",
+    "Host": "198.51.100.20",
+    "Port": 23,
+    "User": "",
+    "AuthIndex": 0,
+    "KeyPath": "",
+    "Notes": ""
+  },
+  {
+    "Name": "STM32 RTT Probe",
+    "Kind": "rtt",
+    "Host": "STM32F407VG",
+    "Port": 4000,
+    "User": "SWD",
+    "AuthIndex": 0,
+    "KeyPath": "",
+    "Notes": "sn=000123456;reset=1"
+  }
+]
