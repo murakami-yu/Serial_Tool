@@ -43,7 +43,7 @@ use serialtool_platform::self_update::{
 };
 use serialtool_platform::update_service::UpdateEndpoints;
 use serialtool_platform::{
-    enumerate_serial_ports, open_directory_in_explorer, pick_open_file, pick_save_file,
+    enumerate_serial_ports, open_directory_in_explorer, pick_folder, pick_open_file, pick_save_file,
 };
 use serialtool_ui::{
     ActiveFlyout, AppView, ChartViewState, LoadedFontsReport, Palette52, PaletteFlyoutState,
@@ -303,8 +303,16 @@ impl SerialToolApp {
             None
         };
 
-        // Initialize DebugViewState from ui_settings.json
-        let default_log_path = opts.roots.logs_dir.join("sessions").join(format!(
+        // Initialize DebugViewState from ui_settings.json (honoring persisted custom SessionLogDir if set)
+        let default_session_log_dir = opts.roots.logs_dir.join("sessions");
+        let initial_session_log_dir = ui_settings_raw
+            .session_log_dir
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| default_session_log_dir.clone());
+        let default_log_path = initial_session_log_dir.join(format!(
             "session_{}.log",
             Local::now().format("%Y%m%d_%H%M%S")
         ));
@@ -458,10 +466,20 @@ impl SerialToolApp {
 
         let built_in_ep = env!("SERIALTOOL_FEEDBACK_ENDPOINT").trim();
         let built_in_key = env!("SERIALTOOL_FEEDBACK_APP_KEY").trim();
+        let mut session_log_dirs = vec![
+            default_session_log_dir.clone(),
+            opts.roots.logs_dir.clone(),
+        ];
+        if !initial_session_log_dir
+            .to_string_lossy()
+            .eq_ignore_ascii_case(&default_session_log_dir.to_string_lossy())
+        {
+            session_log_dirs.insert(0, initial_session_log_dir.clone());
+        }
         let diag_cfg = DiagnosticServiceConfig {
             app_log_dir: opts.roots.logs_dir.join("app"),
             crash_log_dir: opts.crash_dir.clone(),
-            session_log_dirs: vec![opts.roots.logs_dir.join("sessions"), opts.roots.logs_dir.clone()],
+            session_log_dirs,
             built_in_endpoint_url: if built_in_ep.is_empty() {
                 None
             } else {
@@ -500,6 +518,17 @@ impl SerialToolApp {
 
         let mut palette_flyout_state = PaletteFlyoutState::default();
         palette_flyout_state.sync_from_palette(&palette);
+        let init_dir_str = initial_session_log_dir.display().to_string();
+        let init_is_default = initial_session_log_dir
+            .to_string_lossy()
+            .eq_ignore_ascii_case(&default_session_log_dir.to_string_lossy());
+        palette_flyout_state.session_log_dir = init_dir_str.clone();
+        palette_flyout_state.session_log_is_default = init_is_default;
+        palette_flyout_state.session_log_active = false;
+        let mut support_flyout = support_flyout;
+        support_flyout.session_log_dir = init_dir_str;
+        support_flyout.session_log_is_default = init_is_default;
+        support_flyout.session_log_active = false;
 
         Self {
             process_start,
@@ -622,6 +651,12 @@ impl SerialToolApp {
             && (force || since.elapsed() >= debounce)
         {
             self.dirty_ui_since = None;
+            let cur_log_dir = self.resolved_session_log_dir();
+            let session_log_dir_opt = if self.is_default_session_log_dir(&cur_log_dir) {
+                None
+            } else {
+                Some(cur_log_dir.display().to_string())
+            };
             let s = &mut self.ui_settings_raw;
             self.palette.write_to_ui_settings(s);
             s.performance_mode = Some(format_mode(self.perf.mode()).to_owned());
@@ -685,6 +720,7 @@ impl SerialToolApp {
             s.field_window_sec = Some(self.chart.field_window_sec);
             s.wave_decode_baud = Some(i64::from(self.chart.wave_decode_baud));
             s.wave_hex_mode = Some(self.chart.wave_hex_mode);
+            s.session_log_dir = session_log_dir_opt;
             let _ = self.storage.save_ui_settings(s);
         }
 
@@ -2206,6 +2242,7 @@ impl eframe::App for SerialToolApp {
         // 3. Active Flyout (strictly mutually exclusive via FlyoutController)
         match self.flyout_ctrl.active_flyout() {
             ActiveFlyout::Palette => {
+                self.sync_session_log_dir_to_flyouts();
                 let pal_out = draw_palette_flyout(
                     &ctx,
                     &mut self.palette,
@@ -2230,6 +2267,19 @@ impl eframe::App for SerialToolApp {
                 }
                 if pal_out.open_logs_dir {
                     let _ = open_directory_in_explorer(&self.storage.roots().logs_dir);
+                }
+                if pal_out.open_session_log_dir {
+                    let _ = open_directory_in_explorer(&self.resolved_session_log_dir());
+                }
+                if pal_out.change_session_log_dir {
+                    let cur_dir = self.resolved_session_log_dir();
+                    if let Some(chosen_dir) = pick_folder(
+                        self.hwnd_for_dialog(),
+                        "选择会话日志存放目录",
+                        Some(&cur_dir),
+                    ) {
+                        self.apply_session_log_dir(chosen_dir);
+                    }
                 }
                 if pal_out.close_requested {
                     self.flyout_ctrl.close_all();
@@ -2259,6 +2309,7 @@ impl eframe::App for SerialToolApp {
                 }
             }
             ActiveFlyout::Support => {
+                self.sync_session_log_dir_to_flyouts();
                 let env_info = self.build_environment_info();
                 let sup_out =
                     draw_support_flyout(&ctx, &self.palette, &mut self.support_flyout, &env_info);
@@ -2267,6 +2318,9 @@ impl eframe::App for SerialToolApp {
                 }
                 if sup_out.open_logs_dir {
                     let _ = open_directory_in_explorer(&self.storage.roots().logs_dir);
+                }
+                if sup_out.open_session_log_dir {
+                    let _ = open_directory_in_explorer(&self.resolved_session_log_dir());
                 }
                 if sup_out.test_health_requested {
                     self.support_flyout.trigger_health_check(&ctx);
@@ -2327,6 +2381,70 @@ impl SerialToolApp {
         {
             0
         }
+    }
+
+    fn default_session_log_dir(&self) -> PathBuf {
+        self.storage.roots().logs_dir.join("sessions")
+    }
+
+    fn resolved_session_log_dir(&self) -> PathBuf {
+        self.debug
+            .log_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| self.default_session_log_dir())
+    }
+
+    fn is_default_session_log_dir(&self, dir: &Path) -> bool {
+        let def = self.default_session_log_dir();
+        dir.to_string_lossy()
+            .trim_end_matches(['\\', '/'])
+            .eq_ignore_ascii_case(def.to_string_lossy().trim_end_matches(['\\', '/']))
+    }
+
+    fn sync_session_log_dir_to_flyouts(&mut self) {
+        let dir = self.resolved_session_log_dir();
+        let is_def = self.is_default_session_log_dir(&dir);
+        let dir_str = dir.display().to_string();
+
+        self.palette_flyout_state.session_log_dir = dir_str.clone();
+        self.palette_flyout_state.session_log_is_default = is_def;
+        self.palette_flyout_state.session_log_active = self.debug.log_active;
+
+        self.support_flyout.session_log_dir = dir_str;
+        self.support_flyout.session_log_is_default = is_def;
+        self.support_flyout.session_log_active = self.debug.log_active;
+
+        if !self.support_flyout.service_cfg.session_log_dirs.iter().any(|p| {
+            p.to_string_lossy()
+                .trim_end_matches(['\\', '/'])
+                .eq_ignore_ascii_case(dir.to_string_lossy().trim_end_matches(['\\', '/']))
+        }) {
+            self.support_flyout.service_cfg.session_log_dirs.insert(0, dir);
+        }
+    }
+
+    fn apply_session_log_dir(&mut self, new_dir: PathBuf) {
+        let file_name = self
+            .debug
+            .log_path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| format!("session_{}.log", Local::now().format("%Y%m%d_%H%M%S")));
+        self.debug.log_path = new_dir.join(file_name);
+        if self.debug.log_active {
+            self.toggle_session_logger();
+            self.toggle_session_logger();
+        }
+        self.mark_ui_dirty();
+        self.sync_session_log_dir_to_flyouts();
+        self.debug.hot_hint = Some((
+            format!("会话日志目录已更新：{}", new_dir.display()),
+            false,
+        ));
     }
 
     fn set_active_view(&mut self, ctx: &Context, next: AppView) {
@@ -2439,15 +2557,12 @@ impl SerialToolApp {
                     self.toggle_session_logger();
                     self.toggle_session_logger();
                 }
+                self.mark_ui_dirty();
+                self.sync_session_log_dir_to_flyouts();
             }
         }
         if out.open_log_dir {
-            let dir = self
-                .debug
-                .log_path
-                .parent()
-                .unwrap_or(&self.storage.roots().logs_dir);
-            let _ = open_directory_in_explorer(dir);
+            let _ = open_directory_in_explorer(&self.resolved_session_log_dir());
         }
         if out.browse_ssh_key
             && let Some(chosen) = pick_open_file(

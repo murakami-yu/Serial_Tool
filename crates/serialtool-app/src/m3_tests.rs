@@ -3111,3 +3111,158 @@ fn terminal_tab_stalled_ssh_connect_manual_abort_cleans_up_immediately() {
     stop.store(true, Ordering::SeqCst);
     let _ = srv.join();
 }
+
+#[test]
+fn top_right_flyouts_display_session_log_dir_when_log_off_and_sync_custom_dir_persistence() {
+    use crate::debug_view::DebugViewState;
+    use serialtool_core::config::UiSettingsFile;
+    use serialtool_ui::{
+        PaletteFlyoutState, PerformanceProfile, draw_palette_flyout, set_animations_enabled,
+    };
+
+    let ctx = egui::Context::default();
+    let mut palette = Palette52::default();
+    let mut perf = PerformanceProfile::for_hardware(2, 8, 16 * 1024 * 1024 * 1024);
+    palette.apply_to_ctx_with_perf(&ctx, Some(&perf));
+
+    let dir = tempfile::tempdir().unwrap();
+    let default_dir = dir.path().join("Logs").join("sessions");
+    let custom_dir = dir.path().join("CustomLogs").join("uart_capture");
+
+    // 1. Default path visible in PaletteFlyout & SupportFlyout even while `log_active == false`!
+    let mut dbg = DebugViewState::new(default_dir.join("session_test.log"));
+    assert!(!dbg.log_active);
+
+    let mut pal_st = PaletteFlyoutState::default();
+    pal_st.session_log_dir = default_dir.display().to_string();
+    pal_st.session_log_is_default = true;
+    pal_st.session_log_active = dbg.log_active;
+
+    let mut sup_st = SupportFlyoutState::new(
+        FeedbackSettingsData::default(),
+        make_test_diag_cfg(dir.path(), None, None),
+        "1.9.0".into(),
+    );
+    sup_st.session_log_dir = default_dir.display().to_string();
+    sup_st.session_log_is_default = true;
+    sup_st.session_log_active = dbg.log_active;
+    let env_info = sample_env_info();
+
+    let run_palette_frame = |time: f64,
+                             events: Vec<egui::Event>,
+                             pal: &mut Palette52,
+                             pf: &mut PerformanceProfile,
+                             st: &mut PaletteFlyoutState| {
+        set_animations_enabled(&ctx, false);
+        let mut raw = egui::RawInput::default();
+        raw.time = Some(time);
+        raw.events = events;
+        raw.screen_rect = Some(egui::Rect::from_min_size(
+            egui::Pos2::ZERO,
+            egui::vec2(1360.0, 820.0),
+        ));
+        let mut pal_out = None;
+        let mut out = ctx.run_ui(raw, |ui| {
+            pal_out = Some(draw_palette_flyout(ui.ctx(), pal, pf, st));
+        });
+        out.textures_delta.clear();
+        pal_out.unwrap()
+    };
+
+    let _ = run_palette_frame(1.0, vec![], &mut palette, &mut perf, &mut pal_st);
+    let _ = run_palette_frame(1.02, vec![], &mut palette, &mut perf, &mut pal_st);
+    assert!(
+        pal_st.last_session_log_section_rect.width() > 280.0
+            && pal_st.last_session_log_section_rect.height() >= 68.0,
+        "session log directory section must render in PaletteFlyout while log_active=false, got {:?}",
+        pal_st.last_session_log_section_rect
+    );
+
+    // Click the action buttons (`打开目录`, `选择目录`) using their exact rendered rects
+    let open_pos = pal_st.last_open_session_log_btn_rect.center();
+    let change_pos = pal_st.last_change_session_log_btn_rect.center();
+
+    let click_at = |t: f64,
+                    pos: egui::Pos2,
+                    pal: &mut Palette52,
+                    pf: &mut PerformanceProfile,
+                    st: &mut PaletteFlyoutState| {
+        let _ = run_palette_frame(
+            t,
+            vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            pal,
+            pf,
+            st,
+        );
+        run_palette_frame(
+            t + 0.02,
+            vec![egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            pal,
+            pf,
+            st,
+        )
+    };
+
+    let out_open = click_at(1.10, open_pos, &mut palette, &mut perf, &mut pal_st);
+    assert!(
+        out_open.open_session_log_dir,
+        "clicking `打开目录` in PaletteFlyout must emit open_session_log_dir=true"
+    );
+
+    let out_change = click_at(1.20, change_pos, &mut palette, &mut perf, &mut pal_st);
+    assert!(
+        out_change.change_session_log_dir,
+        "clicking `选择目录` in PaletteFlyout must emit change_session_log_dir=true"
+    );
+
+    // 2. Updating the session log directory syncs with DebugView + SupportFlyout & persists via SessionLogDir
+    dbg.log_path = custom_dir.join("session_test.log");
+    pal_st.session_log_dir = custom_dir.display().to_string();
+    pal_st.session_log_is_default = false;
+    sup_st.session_log_dir = custom_dir.display().to_string();
+    sup_st.session_log_is_default = false;
+    assert_eq!(dbg.log_path.parent(), Some(custom_dir.as_path()));
+
+    // Render SupportFlyout cleanly with custom session_log_dir while log_active=false
+    let mut raw_sup = egui::RawInput::default();
+    raw_sup.time = Some(1.30);
+    raw_sup.screen_rect = Some(egui::Rect::from_min_size(
+        egui::Pos2::ZERO,
+        egui::vec2(1360.0, 820.0),
+    ));
+    let mut sup_out = ctx.run_ui(raw_sup, |ui| {
+        let _ = draw_support_flyout(ui.ctx(), &palette, &mut sup_st, &env_info);
+    });
+    sup_out.textures_delta.clear();
+    assert!(sup_st.last_flyout_rect.is_some());
+
+    // 3. Config persistence round-trip: None omitted (100% v1.8.5 compatible), Some serialized as SessionLogDir
+    let def_dto = UiSettingsFile::default();
+    let def_json = serde_json::to_string(&def_dto).unwrap();
+    assert!(!def_json.contains("SessionLogDir"));
+
+    let custom_dto = UiSettingsFile {
+        session_log_dir: Some(custom_dir.display().to_string()),
+        ..Default::default()
+    };
+    let custom_json = serde_json::to_string(&custom_dto).unwrap();
+    assert!(custom_json.contains("\"SessionLogDir\""));
+    let parsed: UiSettingsFile = serde_json::from_str(&custom_json).unwrap();
+    assert_eq!(
+        parsed.session_log_dir.as_deref(),
+        Some(custom_dir.to_string_lossy().as_ref())
+    );
+}

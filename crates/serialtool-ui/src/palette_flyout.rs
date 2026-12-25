@@ -48,6 +48,13 @@ pub struct PaletteFlyoutState {
     pub g_buf: String,
     pub b_buf: String,
     pub custom_font_size_open: bool,
+    pub session_log_dir: String,
+    pub session_log_is_default: bool,
+    pub session_log_active: bool,
+    pub copied_log_dir_until: Option<f64>,
+    pub last_session_log_section_rect: Rect,
+    pub last_open_session_log_btn_rect: Rect,
+    pub last_change_session_log_btn_rect: Rect,
     last_synced_token: usize,
     last_synced_argb: Option<ARGBColor>,
 }
@@ -67,6 +74,13 @@ impl Default for PaletteFlyoutState {
             g_buf: "242".to_owned(),
             b_buf: "247".to_owned(),
             custom_font_size_open: false,
+            session_log_dir: String::new(),
+            session_log_is_default: true,
+            session_log_active: false,
+            copied_log_dir_until: None,
+            last_session_log_section_rect: Rect::NOTHING,
+            last_open_session_log_btn_rect: Rect::NOTHING,
+            last_change_session_log_btn_rect: Rect::NOTHING,
             last_synced_token: usize::MAX,
             last_synced_argb: None,
         };
@@ -188,6 +202,8 @@ pub struct PaletteFlyoutOutput {
     pub font_family_changed: bool,
     pub perf_changed: bool,
     pub open_logs_dir: bool,
+    pub open_session_log_dir: bool,
+    pub change_session_log_dir: bool,
     pub close_requested: bool,
 }
 
@@ -587,6 +603,127 @@ fn draw_presets_tab(
             out.perf_changed = true;
             out.palette_changed = true;
         }
+    }
+
+    // 5. Session Log Directory (always visible even when left `会话日志` toggle is OFF!)
+    if !state.session_log_dir.trim().is_empty() {
+        ui.add_space(10.0);
+        let section_resp = ui.vertical(|ui| {
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new("会话日志目录")
+                        .size(11.5)
+                        .strong()
+                        .color(palette.color32(idx::MUTED)),
+                );
+                if state.session_log_is_default {
+                    ui.label(
+                        RichText::new("(默认)")
+                            .size(10.5)
+                            .color(palette.color32(idx::MUTED)),
+                    );
+                }
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let (txt, bg, fg) = if state.session_log_active {
+                        ("已开启", palette.color32(idx::OK_BG), palette.ok_text_color())
+                    } else {
+                        ("未开启", palette.color32(idx::FILL), palette.color32(idx::MUTED))
+                    };
+                    pill_badge(ui, txt, bg, fg);
+                });
+            });
+            ui.add_space(4.0);
+
+            let path_full = state.session_log_dir.clone();
+            palette
+                .subcard_frame()
+                .inner_margin(Margin::symmetric(8, 5))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    let lbl = ui
+                        .add(
+                            egui::Label::new(
+                                RichText::new(&path_full)
+                                    .monospace()
+                                    .size(11.0)
+                                    .color(palette.color32(idx::TEXT)),
+                            )
+                            .truncate(),
+                        )
+                        .on_hover_text(&path_full);
+                    if lbl.clicked() {
+                        ui.ctx().copy_text(path_full.clone());
+                        let now = ui.ctx().input(|i| i.time);
+                        state.copied_log_dir_until = Some(now + 1.5);
+                    }
+                });
+            ui.add_space(5.0);
+
+            let now = ui.ctx().input(|i| i.time);
+            let copied_recently = state
+                .copied_log_dir_until
+                .is_some_and(|until| now < until);
+            if copied_recently {
+                ui.ctx()
+                    .request_repaint_after(std::time::Duration::from_millis(200));
+            } else {
+                state.copied_log_dir_until = None;
+            }
+
+            let btn_w = ((ui.available_width() - 10.0) / 3.0).max(74.0);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 5.0;
+                let open_resp = icon_text_button(
+                    ui,
+                    palette,
+                    ButtonKind::Tinted,
+                    Some(IconId::Folder),
+                    "打开目录",
+                    vec2(btn_w, 26.0),
+                )
+                .on_hover_text("在资源管理器中打开会话日志存放目录");
+                state.last_open_session_log_btn_rect = open_resp.rect;
+                if open_resp.clicked() {
+                    out.open_session_log_dir = true;
+                }
+                if icon_text_button(
+                    ui,
+                    palette,
+                    ButtonKind::Subtle,
+                    Some(if copied_recently {
+                        IconId::Check
+                    } else {
+                        IconId::Copy
+                    }),
+                    if copied_recently { "已复制" } else { "复制路径" },
+                    vec2(btn_w, 26.0),
+                )
+                .on_hover_text("复制会话日志完整目录路径到剪贴板")
+                .clicked()
+                {
+                    ui.ctx().copy_text(path_full);
+                    state.copied_log_dir_until = Some(now + 1.5);
+                }
+                let change_resp = icon_text_button(
+                    ui,
+                    palette,
+                    ButtonKind::Subtle,
+                    Some(IconId::Edit),
+                    "选择目录",
+                    vec2(btn_w, 26.0),
+                )
+                .on_hover_text("更改会话日志默认存放目录（与左侧「会话日志」卡片同步）");
+                state.last_change_session_log_btn_rect = change_resp.rect;
+                if change_resp.clicked() {
+                    out.change_session_log_dir = true;
+                }
+            });
+        });
+        state.last_session_log_section_rect = section_resp.response.rect;
+    } else {
+        state.last_session_log_section_rect = Rect::NOTHING;
+        state.last_open_session_log_btn_rect = Rect::NOTHING;
+        state.last_change_session_log_btn_rect = Rect::NOTHING;
     }
 }
 

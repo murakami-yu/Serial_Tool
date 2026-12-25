@@ -177,6 +177,69 @@ pub fn save_file_dialog(
     Some(PathBuf::from(OsString::from_wide(&file_buf[..end])))
 }
 
+/// Show modern native Windows Folder Picker dialog (`IFileOpenDialog` + `FOS_PICKFOLDERS`).
+pub fn pick_folder_dialog(
+    hwnd_owner: isize,
+    title: &str,
+    initial_dir: Option<&Path>,
+) -> Option<PathBuf> {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::System::Com::{
+        CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoCreateInstance,
+        CoInitializeEx, CoTaskMemFree, CoUninitialize,
+    };
+    use windows::Win32::UI::Shell::{
+        FOS_FORCEFILESYSTEM, FOS_NOCHANGEDIR, FOS_PICKFOLDERS, FileOpenDialog, IFileOpenDialog,
+        IShellItem, SHCreateItemFromParsingName, SIGDN_FILESYSPATH,
+    };
+    use windows::core::{PCWSTR, PWSTR};
+
+    let co_init_ok = unsafe {
+        CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE).is_ok()
+    };
+
+    let result = (|| -> Option<PathBuf> {
+        let dialog: IFileOpenDialog =
+            unsafe { CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER) }.ok()?;
+        let mut opts = unsafe { dialog.GetOptions() }.ok()?;
+        opts |= FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_NOCHANGEDIR;
+        unsafe { dialog.SetOptions(opts) }.ok()?;
+
+        let title_w = to_wide_null(title);
+        let _ = unsafe { dialog.SetTitle(PCWSTR(title_w.as_ptr())) };
+
+        if let Some(dir) = initial_dir
+            && dir.exists()
+        {
+            let dir_w: Vec<u16> = dir
+                .as_os_str()
+                .encode_wide()
+                .chain(std::iter::once(0))
+                .collect();
+            if let Ok(item) =
+                unsafe { SHCreateItemFromParsingName::<_, _, IShellItem>(PCWSTR(dir_w.as_ptr()), None) }
+            {
+                let _ = unsafe { dialog.SetFolder(&item) };
+            }
+        }
+
+        let owner = HWND(hwnd_owner as *mut core::ffi::c_void);
+        if unsafe { dialog.Show(Some(owner)) }.is_err() {
+            return None;
+        }
+        let item = unsafe { dialog.GetResult() }.ok()?;
+        let raw_path: PWSTR = unsafe { item.GetDisplayName(SIGDN_FILESYSPATH) }.ok()?;
+        let path_str = unsafe { raw_path.to_string() }.ok();
+        unsafe { CoTaskMemFree(Some(raw_path.0 as *const core::ffi::c_void)) };
+        path_str.filter(|s| !s.trim().is_empty()).map(PathBuf::from)
+    })();
+
+    if co_init_ok {
+        unsafe { CoUninitialize() };
+    }
+    result
+}
+
 /// Open a directory in Windows Explorer (creating it first if missing).
 pub fn open_directory_in_explorer(dir: &Path) -> std::io::Result<()> {
     let _ = std::fs::create_dir_all(dir);

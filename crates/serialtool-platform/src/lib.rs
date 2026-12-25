@@ -85,6 +85,23 @@ pub fn pick_save_file(
     }
 }
 
+/// Show OS-native Folder Picker dialog.
+pub fn pick_folder(
+    hwnd_owner: isize,
+    title: &str,
+    initial_dir: Option<&std::path::Path>,
+) -> Option<std::path::PathBuf> {
+    #[cfg(windows)]
+    {
+        windows::dialogs::pick_folder_dialog(hwnd_owner, title, initial_dir)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (hwnd_owner, title, initial_dir);
+        None
+    }
+}
+
 /// Open a directory in the host file explorer.
 pub fn open_directory_in_explorer(dir: &std::path::Path) -> std::io::Result<()> {
     #[cfg(windows)]

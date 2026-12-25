@@ -72,6 +72,10 @@ pub struct SupportFlyoutState {
     pub fb_include_env: bool,
 
     // Async state & banner feedback
+    pub session_log_dir: String,
+    pub session_log_is_default: bool,
+    pub session_log_active: bool,
+    pub copied_session_dir_until: Option<f64>,
     pub busy_label: Option<String>,
     pub status_banner: Option<(String, bool)>,
     msg_tx: Sender<SupportWorkerMsg>,
@@ -129,6 +133,10 @@ impl SupportFlyoutState {
             fb_desc: String::new(),
             fb_expected: String::new(),
             fb_include_env: true,
+            session_log_dir: String::new(),
+            session_log_is_default: true,
+            session_log_active: false,
+            copied_session_dir_until: None,
             busy_label: None,
             status_banner: None,
             msg_tx,
@@ -400,6 +408,7 @@ impl SupportFlyoutState {
 pub struct SupportFlyoutOutput {
     pub settings_changed: bool,
     pub open_logs_dir: bool,
+    pub open_session_log_dir: bool,
     pub export_zip_requested: bool,
     pub submit_logs_requested: bool,
     pub submit_feedback_requested: bool,
@@ -1059,6 +1068,80 @@ fn draw_logs_tab(
                 "附带串口/终端收发日志",
                 format_count_size(sess_n, sess_sz, "暂无收发日志"),
             );
+
+            if !state.session_log_dir.trim().is_empty() {
+                ui.add_space(5.0);
+                let path_full = state.session_log_dir.clone();
+                let now = ui.ctx().input(|i| i.time);
+                let copied = state
+                    .copied_session_dir_until
+                    .is_some_and(|until| now < until);
+                if copied {
+                    ui.ctx()
+                        .request_repaint_after(std::time::Duration::from_millis(200));
+                } else {
+                    state.copied_session_dir_until = None;
+                }
+                egui::Frame::new()
+                    .fill(palette.color32(idx::FILL))
+                    .corner_radius(CornerRadius::same(7))
+                    .inner_margin(Margin::symmetric(8, 5))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 5.0;
+                            ui.label(
+                                RichText::new(if state.session_log_is_default {
+                                    "会话日志目录 (默认)"
+                                } else {
+                                    "会话日志目录"
+                                })
+                                .size(10.8)
+                                .strong()
+                                .color(palette.color32(idx::MUTED)),
+                            );
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                ui.spacing_mut().item_spacing.x = 4.0;
+                                if icon_text_button(
+                                    ui,
+                                    palette,
+                                    ButtonKind::Ghost,
+                                    Some(IconId::Folder),
+                                    "打开目录",
+                                    vec2(72.0, 20.0),
+                                )
+                                .clicked()
+                                {
+                                    out.open_session_log_dir = true;
+                                }
+                                if icon_text_button(
+                                    ui,
+                                    palette,
+                                    ButtonKind::Ghost,
+                                    Some(if copied { IconId::Check } else { IconId::Copy }),
+                                    if copied { "已复制" } else { "复制" },
+                                    vec2(52.0, 20.0),
+                                )
+                                .clicked()
+                                {
+                                    ui.ctx().copy_text(path_full.clone());
+                                    state.copied_session_dir_until = Some(now + 1.5);
+                                }
+                            });
+                        });
+                        ui.add_space(2.0);
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(&path_full)
+                                    .monospace()
+                                    .size(10.8)
+                                    .color(palette.color32(idx::TEXT)),
+                            )
+                            .truncate(),
+                        )
+                        .on_hover_text(path_full);
+                    });
+            }
 
             if state.include_session_logs {
                 ui.add_space(4.0);
