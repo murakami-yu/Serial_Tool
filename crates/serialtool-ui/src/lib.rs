@@ -24,7 +24,7 @@ pub use anim::{
     animate_directional_switch, animate_dual_cross_slide, animate_entrance, animate_hover,
     animate_pulse_seq, animate_scalar, animate_segment_pill, animate_spin_360, animations_enabled,
     cubic_ease_out, eval_pulse_anim, eval_toast_anim, lerp_color, lerp_f32, paint_clipped_child,
-    quad_ease_in, scale_alpha, set_animations_enabled,
+    quad_ease_in, scale_alpha, set_animations_enabled, snap_scalar,
 };
 
 pub use fonts::{

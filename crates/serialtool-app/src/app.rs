@@ -52,6 +52,7 @@ use serialtool_ui::{
     draw_chart_view, draw_palette_flyout, draw_title_bar, draw_waveform_canvas,
     export_waveform_png, format_mode, idx, load_system_fonts_with_custom,
     load_system_fonts_with_terminal_cjk, paint_clipped_child, parse_mode, set_animations_enabled,
+    snap_scalar,
 };
 
 #[cfg(windows)]
@@ -1847,8 +1848,7 @@ impl eframe::App for SerialToolApp {
                 (Key::Num5, AppView::Tools),
             ] {
                 if ctx.input(|i| i.key_pressed(k)) && self.active_view != v {
-                    self.active_view = v;
-                    self.sync_dwm_colors();
+                    self.set_active_view(ctx, v);
                 }
             }
         }
@@ -1921,12 +1921,10 @@ impl eframe::App for SerialToolApp {
             self.hook_state.set_max_button_client_rect(l, t, r, b);
         }
         if let Some(next_v) = tb_out.next_view {
-            self.active_view = next_v;
-            self.sync_dwm_colors();
+            self.set_active_view(&ctx, next_v);
         }
         if tb_out.jump_to_debug {
-            self.active_view = AppView::Debug;
-            self.sync_dwm_colors();
+            self.set_active_view(&ctx, AppView::Debug);
         }
         if tb_out.toggle_right_drawer {
             self.debug.show_right_drawer = !self.debug.show_right_drawer;
@@ -1989,6 +1987,7 @@ impl eframe::App for SerialToolApp {
 
                 let render_active_view = |app: &mut Self, ui: &mut Ui| match app.active_view {
                     AppView::Debug => {
+                        app.debug.view_transitioning = view_animating;
                         let dbg_out = draw_debug_view(
                             ui,
                             &mut app.palette,
@@ -2041,11 +2040,9 @@ impl eframe::App for SerialToolApp {
                         if tpl_out.save_and_return {
                             app.dirty_templates_since.get_or_insert_with(Instant::now);
                             app.flush_dirty_configs(true);
-                            app.active_view = AppView::Debug;
-                            app.sync_dwm_colors();
+                            app.set_active_view(&ctx, AppView::Debug);
                         } else if tpl_out.return_to_debug {
-                            app.active_view = AppView::Debug;
-                            app.sync_dwm_colors();
+                            app.set_active_view(&ctx, AppView::Debug);
                         }
                     }
                     AppView::Tools => {
@@ -2056,24 +2053,28 @@ impl eframe::App for SerialToolApp {
                     }
                 };
 
-                if view_animating {
-                    let (fixed_r, _) = ui.allocate_exact_size(
-                        host_rect.size().max(egui::vec2(1.0, 1.0)),
-                        egui::Sense::hover(),
-                    );
-                    let shifted_rect = fixed_r.translate(egui::vec2(view_dx, 0.0));
-                    let _ = paint_clipped_child(
-                        ui,
-                        ("main_view_slot", self.active_view as usize),
-                        fixed_r,
-                        shifted_rect,
-                        view_op,
-                        false,
-                        |ui| render_active_view(self, ui),
-                    );
+                // ALWAYS render inside a stable `("main_view_slot", view_idx)` scope so `egui::Id`
+                // paths for panels, scroll areas, and widgets NEVER flip when `view_animating`
+                // transitions `true <-> false`!
+                let (fixed_r, _) = ui.allocate_exact_size(
+                    host_rect.size().max(egui::vec2(1.0, 1.0)),
+                    egui::Sense::empty(),
+                );
+                let shifted_rect = if view_animating && view_dx.abs() > 0.05 {
+                    fixed_r.translate(egui::vec2(view_dx, 0.0))
                 } else {
-                    render_active_view(self, ui);
-                }
+                    fixed_r
+                };
+                let opacity = if view_animating { view_op } else { 1.0 };
+                let _ = paint_clipped_child(
+                    ui,
+                    ("main_view_slot", self.active_view as usize),
+                    fixed_r,
+                    shifted_rect,
+                    opacity,
+                    false,
+                    |ui| render_active_view(self, ui),
+                );
             });
 
         // 3. Active Flyout (strictly mutually exclusive via FlyoutController)
@@ -2202,6 +2203,33 @@ impl SerialToolApp {
         }
     }
 
+    fn set_active_view(&mut self, ctx: &Context, next: AppView) {
+        if self.active_view == next {
+            return;
+        }
+        if self.active_view == AppView::Debug {
+            // Match WPF v1.8.5 SwitchActiveView: close transient Debug popovers and snap any
+            // in-flight sidebar/drawer width animations before leaving Debug so returning never
+            // sees stale mid-flight sizes.
+            self.debug.baud_combo.close();
+            self.debug.quick_color_pop.open = false;
+            self.debug.filter_help_open = false;
+            self.debug.tx_history_open = false;
+            snap_scalar(
+                ctx,
+                egui::Id::NULL.with("debug_right_drawer_t"),
+                if self.debug.show_right_drawer { 1.0 } else { 0.0 },
+            );
+            snap_scalar(
+                ctx,
+                egui::Id::NULL.with("debug_sidebar_width"),
+                if self.debug.sidebar_collapsed { 54.0 } else { 276.0 },
+            );
+        }
+        self.active_view = next;
+        self.sync_dwm_colors();
+    }
+
     fn handle_debug_output(&mut self, ctx: &Context, out: crate::debug_view::DebugViewOutput) {
         if out.refresh_ports {
             self.refresh_ports();
@@ -2255,8 +2283,7 @@ impl SerialToolApp {
             self.mark_ui_dirty();
         }
         if out.jump_to_templates {
-            self.active_view = AppView::Template;
-            self.sync_dwm_colors();
+            self.set_active_view(ctx, AppView::Template);
         }
         if out.toggle_session_log {
             self.toggle_session_logger();

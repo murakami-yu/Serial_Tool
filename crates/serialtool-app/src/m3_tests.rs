@@ -2075,3 +2075,324 @@ fn section63_active_session_summary_and_all_11_fixtures_52_color_migration() {
     assert!(storage.load_update_settings().corrupt_backup.is_none());
     assert!(storage.load_feedback_settings().corrupt_backup.is_none());
 }
+
+#[test]
+fn debug_tab_switch_back_preserves_three_column_layout_and_right_drawer_width() {
+    use crate::debug_view::{DebugViewState, draw_debug_view};
+    use crate::template_view::{TemplateStudioState, draw_template_studio_view};
+    use crate::terminal_view::{TerminalWorkspaceState, draw_terminal_view};
+    use crate::toolkit_view::{ToolkitViewState, draw_toolkit_view};
+    use serialtool_core::config::{SendFrameDto, ToolsSettingsDto};
+    use serialtool_ui::{
+        ActiveFlyout, AppView, ChartViewState, PerformanceProfile, TitleBarProps,
+        animate_directional_switch, draw_chart_view, draw_title_bar, load_system_fonts,
+        paint_clipped_child, set_animations_enabled, snap_scalar,
+    };
+
+    let ctx = egui::Context::default();
+    let mut palette = Palette52::default();
+    let _ = load_system_fonts(&ctx);
+    let perf = PerformanceProfile::for_hardware(2, 8, 16 * 1024 * 1024 * 1024);
+    palette.apply_to_ctx_with_perf(&ctx, Some(&perf));
+    let mut templates = FrameTemplate::default_presets();
+    let mut dbg = DebugViewState::new(std::path::PathBuf::from("session_tab_switch_reg.log"));
+    dbg.show_right_drawer = true;
+    dbg.conn_type_index = 1; // TCP
+    dbg.send_frames = (0..8).map(|_| SendFrameDto::default()).collect();
+    let mut term = TerminalWorkspaceState::new(
+        2000,
+        std::path::PathBuf::from("known_hosts_reg.json"),
+        std::path::PathBuf::from("term_logs_reg"),
+        Vec::new(),
+        None,
+    );
+    let mut chart = ChartViewState::default();
+    let mut tpl_state = TemplateStudioState::default();
+    let mut tk_state = ToolkitViewState::from_settings(ToolsSettingsDto::default());
+
+    let mut active_view = AppView::Debug;
+    let switch_view = |ctx: &egui::Context,
+                       cur: &mut AppView,
+                       next: AppView,
+                       st: &mut DebugViewState| {
+        if *cur == AppView::Debug && next != AppView::Debug {
+            st.baud_combo.close();
+            st.quick_color_pop.open = false;
+            st.filter_help_open = false;
+            st.tx_history_open = false;
+            snap_scalar(
+                ctx,
+                egui::Id::NULL.with("debug_right_drawer_t"),
+                if st.show_right_drawer { 1.0 } else { 0.0 },
+            );
+            snap_scalar(
+                ctx,
+                egui::Id::NULL.with("debug_sidebar_width"),
+                if st.sidebar_collapsed { 54.0 } else { 276.0 },
+            );
+        }
+        *cur = next;
+    };
+
+    let mut step = |time: f64,
+                    view: AppView,
+                    win_size: egui::Vec2,
+                    pal: &mut Palette52,
+                    st: &mut DebugViewState|
+     -> (bool, bool) {
+        set_animations_enabled(&ctx, true);
+        let mut raw = egui::RawInput::default();
+        raw.time = Some(time);
+        raw.screen_rect = Some(egui::Rect::from_min_size(egui::Pos2::ZERO, win_size));
+        raw.viewports
+            .get_mut(&egui::ViewportId::ROOT)
+            .unwrap()
+            .native_pixels_per_point = Some(1.5);
+        let mut out_anim = false;
+        let mut out = ctx.run_ui(raw, |ui| {
+            let badge = st.main_link_badge();
+            let tb = TitleBarProps {
+                version_str: "1.9.0-rc.1",
+                active_view: view,
+                active_flyout: ActiveFlyout::None,
+                is_maximized: false,
+                is_connected: false,
+                is_logging: false,
+                main_link_badge: &badge,
+                show_right_drawer: st.show_right_drawer,
+                has_bg_activity: false,
+                has_unread_crash: false,
+                has_update_available: false,
+            };
+            let _ = draw_title_bar(ui, pal, &tb);
+
+            egui::CentralPanel::default()
+                .frame(egui::Frame::new().inner_margin(egui::Margin::same(0)))
+                .show(ui, |ui| {
+                    let host_rect = ui.available_rect_before_wrap();
+                    let travel = (host_rect.width() * 0.22).clamp(120.0, 260.0);
+                    let (view_dx, view_op, view_animating) = animate_directional_switch(
+                        &ctx,
+                        egui::Id::NULL.with("main_five_view_transition"),
+                        view as usize,
+                        travel,
+                        0.25,
+                        0.20,
+                    );
+                    out_anim = view_animating;
+                    let (fixed_r, _) = ui.allocate_exact_size(
+                        host_rect.size().max(egui::vec2(1.0, 1.0)),
+                        egui::Sense::empty(),
+                    );
+                    let shifted_rect = if view_animating && view_dx.abs() > 0.05 {
+                        fixed_r.translate(egui::vec2(view_dx, 0.0))
+                    } else {
+                        fixed_r
+                    };
+                    let opacity = if view_animating { view_op } else { 1.0 };
+                    let _ = paint_clipped_child(
+                        ui,
+                        ("main_view_slot", view as usize),
+                        fixed_r,
+                        shifted_rect,
+                        opacity,
+                        false,
+                        |ui| match view {
+                            AppView::Debug => {
+                                st.view_transitioning = view_animating;
+                                let _ = draw_debug_view(ui, pal, &perf, st, &templates);
+                            }
+                            AppView::Terminal => {
+                                let _ = draw_terminal_view(ui, pal, &perf, &mut term);
+                            }
+                            AppView::Chart => {
+                                let _ = draw_chart_view(
+                                    ui,
+                                    pal,
+                                    &perf,
+                                    &mut chart,
+                                    st.baud_combo.baud_value,
+                                    st.parse_enabled,
+                                    &templates,
+                                );
+                            }
+                            AppView::Template => {
+                                let _ = draw_template_studio_view(
+                                    ui,
+                                    pal,
+                                    &mut templates,
+                                    &mut tpl_state,
+                                );
+                            }
+                            AppView::Tools => {
+                                let _ = draw_toolkit_view(ui, pal, &mut tk_state);
+                            }
+                        },
+                    );
+                });
+        });
+        out.textures_delta.clear();
+        let repainting = out
+            .viewport_output
+            .values()
+            .any(|v| v.repaint_delay.is_zero());
+        (out_anim, repainting)
+    };
+
+    let win = egui::vec2(1360.0, 820.0);
+    let mut t = 1.0;
+    for _ in 0..8 {
+        t += 0.03;
+        let _ = step(t, active_view, win, &mut palette, &mut dbg);
+    }
+    let base_left_w = dbg.last_left_sidebar_rect.width();
+    let base_center_w = dbg.last_center_pane_rect.width();
+    let base_right_w = dbg.last_right_drawer_rect.width();
+    assert!((base_left_w - 276.0).abs() < 1.0, "expected 276px left sidebar, got {base_left_w}");
+    assert!(base_center_w >= 620.0, "expected >=620px center pane at 1360w, got {base_center_w}");
+    assert!(
+        (base_right_w - 436.0).abs() < 2.0,
+        "expected ~436px right drawer card (444px outer), got {base_right_w}"
+    );
+
+    // 1. Switch to every other tab (Terminal, Chart, Template, Tools) and back to Debug,
+    //    stepping every 16ms across the entire transition and settled state!
+    for target_view in [AppView::Terminal, AppView::Chart, AppView::Template, AppView::Tools] {
+        switch_view(&ctx, &mut active_view, target_view, &mut dbg);
+        for _ in 0..22 {
+            t += 0.02;
+            let _ = step(t, active_view, win, &mut palette, &mut dbg);
+        }
+        switch_view(&ctx, &mut active_view, AppView::Debug, &mut dbg);
+        for f in 0..24 {
+            t += 0.016;
+            let _ = step(t, active_view, win, &mut palette, &mut dbg);
+            assert!(
+                (dbg.right_drawer_width - 444.0).abs() < 0.01,
+                "right_drawer_width drifted from {target_view:?} frame {f}: {}",
+                dbg.right_drawer_width
+            );
+            assert!(
+                (dbg.last_left_sidebar_rect.width() - base_left_w).abs() < 1.0,
+                "left sidebar width drifted from {target_view:?} frame {f}: {} vs {base_left_w}",
+                dbg.last_left_sidebar_rect.width()
+            );
+            assert!(
+                (dbg.last_center_pane_rect.width() - base_center_w).abs() < 1.0,
+                "center pane width drifted from {target_view:?} frame {f}: {} vs {base_center_w}",
+                dbg.last_center_pane_rect.width()
+            );
+            assert!(
+                (dbg.last_right_drawer_rect.width() - base_right_w).abs() < 1.0,
+                "right drawer card width drifted from {target_view:?} frame {f}: {} vs {base_right_w}",
+                dbg.last_right_drawer_rect.width()
+            );
+        }
+    }
+
+    // 2. Regression for exact PanelState pollution bug: close right drawer, reopen it,
+    //    immediately switch to Terminal mid-drawer-open, settle, and switch back to Debug!
+    dbg.show_right_drawer = false;
+    for _ in 0..22 {
+        t += 0.02;
+        let _ = step(t, AppView::Debug, win, &mut palette, &mut dbg);
+    }
+    dbg.show_right_drawer = true;
+    for _ in 0..4 {
+        t += 0.016;
+        let _ = step(t, AppView::Debug, win, &mut palette, &mut dbg);
+    }
+    switch_view(&ctx, &mut active_view, AppView::Terminal, &mut dbg);
+    for _ in 0..22 {
+        t += 0.02;
+        let _ = step(t, active_view, win, &mut palette, &mut dbg);
+    }
+    switch_view(&ctx, &mut active_view, AppView::Debug, &mut dbg);
+    for f in 0..24 {
+        t += 0.016;
+        let _ = step(t, active_view, win, &mut palette, &mut dbg);
+        assert!(
+            (dbg.right_drawer_width - 444.0).abs() < 0.01,
+            "mid-open tab switch polluted right_drawer_width at frame {f}: {}",
+            dbg.right_drawer_width
+        );
+        assert!(
+            (dbg.last_right_drawer_rect.width() - base_right_w).abs() < 1.0,
+            "mid-open tab switch distorted right drawer card at frame {f}: {}",
+            dbg.last_right_drawer_rect.width()
+        );
+        assert!(
+            (dbg.last_center_pane_rect.width() - base_center_w).abs() < 1.0,
+            "mid-open tab switch distorted center pane at frame {f}: {}",
+            dbg.last_center_pane_rect.width()
+        );
+    }
+
+    // 3. Auto-Reply tab (tab 1) + collapsed left sidebar + tab switch back to Debug
+    dbg.right_drawer_tab = 1;
+    dbg.sidebar_collapsed = true;
+    for _ in 0..22 {
+        t += 0.02;
+        let _ = step(t, AppView::Debug, win, &mut palette, &mut dbg);
+    }
+    let collapsed_left_w = dbg.last_left_sidebar_rect.width();
+    assert!((collapsed_left_w - 54.0).abs() < 1.0);
+    switch_view(&ctx, &mut active_view, AppView::Tools, &mut dbg);
+    for _ in 0..20 {
+        t += 0.02;
+        let _ = step(t, active_view, win, &mut palette, &mut dbg);
+    }
+    switch_view(&ctx, &mut active_view, AppView::Debug, &mut dbg);
+    for f in 0..24 {
+        t += 0.016;
+        let _ = step(t, active_view, win, &mut palette, &mut dbg);
+        assert!((dbg.last_left_sidebar_rect.width() - 54.0).abs() < 1.0, "frame {f}");
+        assert!((dbg.last_right_drawer_rect.width() - base_right_w).abs() < 1.0, "frame {f}");
+    }
+
+    // 4. Oversized right_drawer_width is dynamically clamped so center pane keeps >= 540px on 1360w
+    dbg.sidebar_collapsed = false;
+    dbg.right_drawer_width = 700.0;
+    for _ in 0..22 {
+        t += 0.02;
+        let _ = step(t, AppView::Debug, win, &mut palette, &mut dbg);
+    }
+    assert!(
+        dbg.last_center_pane_rect.width() >= 538.0,
+        "center pane must remain >= 540px even when right drawer requests 700px, got {}",
+        dbg.last_center_pane_rect.width()
+    );
+    assert!(
+        dbg.last_right_drawer_rect.width() <= 540.0,
+        "right drawer must be dynamically clamped on 1360px window, got {}",
+        dbg.last_right_drawer_rect.width()
+    );
+
+    // 5. Right drawer closed + tab switch back keeps center pane full width and zero idle repaints
+    dbg.show_right_drawer = false;
+    for _ in 0..22 {
+        t += 0.02;
+        let _ = step(t, AppView::Debug, win, &mut palette, &mut dbg);
+    }
+    switch_view(&ctx, &mut active_view, AppView::Chart, &mut dbg);
+    for _ in 0..20 {
+        t += 0.02;
+        let _ = step(t, active_view, win, &mut palette, &mut dbg);
+    }
+    switch_view(&ctx, &mut active_view, AppView::Debug, &mut dbg);
+    for _ in 0..24 {
+        t += 0.016;
+        let _ = step(t, active_view, win, &mut palette, &mut dbg);
+    }
+    assert!(
+        dbg.last_center_pane_rect.width() >= 1070.0,
+        "center pane must fill width when drawer closed, got {}",
+        dbg.last_center_pane_rect.width()
+    );
+    for _ in 0..6 {
+        t += 0.05;
+        let _ = step(t, active_view, win, &mut palette, &mut dbg);
+    }
+    let (still_anim, repainting) = step(t + 0.1, active_view, win, &mut palette, &mut dbg);
+    assert!(!still_anim && !repainting, "must settle with zero idle repaints");
+}

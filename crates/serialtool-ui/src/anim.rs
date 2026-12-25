@@ -422,6 +422,13 @@ pub fn animate_scalar(
     val
 }
 
+/// Immediately snap an existing `animate_scalar` entry to `value` and mark it settled
+/// (zero pending repaints). Used when leaving a view mid-animation (matching WPF v1.8.5
+/// `ApplyToolsPanelStateImmediate` / `ApplySidebarCollapsedStateImmediate`).
+pub fn snap_scalar(ctx: &Context, id: Id, value: f32) {
+    ctx.data_mut(|d| d.insert_temp(id, ScalarAnim::settled(value)));
+}
+
 /// Animate a boolean state (`0.0` ↔ `1.0`) with separate on/off durations (`CubicEase EaseOut`),
 /// matching v1.8.5 `ToggleSwitchBehavior` (e.g., `0.18s` on / `0.16s` off, zero first-frame bounce).
 #[must_use]

@@ -194,6 +194,8 @@ pub fn draw_template_studio_view(
 
     // 2. Left 248px template list card
     egui::Panel::left("tpl_studio_list_panel")
+        .resizable(false)
+        .show_separator_line(false)
         .exact_size(258.0)
         .frame(
             egui::Frame::new().fill(bg).inner_margin(Margin {

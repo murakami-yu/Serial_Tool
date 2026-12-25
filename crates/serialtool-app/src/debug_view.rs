@@ -931,7 +931,10 @@ pub struct DebugViewState {
     pub conn_form_heights: [f32; 3],
     pub last_sidebar_card_width: f32,
     pub last_conn_card_rect: Rect,
+    pub last_left_sidebar_rect: Rect,
+    pub last_center_pane_rect: Rect,
     pub last_right_drawer_rect: Rect,
+    pub view_transitioning: bool,
     pub sidebar_anim_start_sec: Option<f64>,
     pub sidebar_anim_target_collapsed: bool,
     pub sidebar_anim_initialized: bool,
@@ -1007,7 +1010,10 @@ impl DebugViewState {
             conn_form_heights: [204.0, 168.0, 198.0],
             last_sidebar_card_width: 0.0,
             last_conn_card_rect: Rect::NOTHING,
+            last_left_sidebar_rect: Rect::NOTHING,
+            last_center_pane_rect: Rect::NOTHING,
             last_right_drawer_rect: Rect::NOTHING,
+            view_transitioning: false,
             sidebar_anim_start_sec: None,
             sidebar_anim_target_collapsed: false,
             sidebar_anim_initialized: false,
@@ -1593,7 +1599,10 @@ pub fn draw_debug_view(
         EaseKind::CubicOut,
     );
     let sidebar_expand_t = ((left_w - 54.0) / (276.0 - 54.0)).clamp(0.0, 1.0);
-    Panel::left("debug_left_sidebar")
+    let total_w = ui.available_width();
+    let left_resp = Panel::left("debug_left_sidebar")
+        .resizable(false)
+        .show_separator_line(false)
         .exact_size(left_w)
         .frame(
             egui::Frame::new()
@@ -1608,8 +1617,17 @@ pub fn draw_debug_view(
         .show(ui, |ui| {
             draw_left_sidebar(ui, palette, state, templates, sidebar_expand_t, &mut out);
         });
+    state.last_left_sidebar_rect = left_resp.response.rect;
 
-    // 2. Right collapsible drawer (v1.8.5 260ms CubicEase EaseOut width + 28px slide + fade; 0ms in LowPower)
+    // 2. Right collapsible drawer (exact WPF v1.8.5 `ToolsColDef`: default 444px, min 404px,
+    //    dynamically clamped so center pane always keeps >= 540px on normal / >= 440px on narrow
+    //    windows; single-source-of-truth `state.right_drawer_width` with explicit 6px `FramesSplitter`
+    //    instead of egui's opaque `PanelState`, eliminating width drift/corruption across tab switches!)
+    const RIGHT_DRAWER_DEFAULT_W: f32 = 444.0;
+    const RIGHT_DRAWER_MIN_W: f32 = 404.0;
+    const RIGHT_DRAWER_MAX_CAP: f32 = 560.0;
+    const SPLITTER_W: f32 = 6.0;
+
     let drawer_t = animate_scalar(
         ui.ctx(),
         Id::NULL.with("debug_right_drawer_t"),
@@ -1619,80 +1637,122 @@ pub fn draw_debug_view(
     );
     let drawer_visible = state.show_right_drawer || drawer_t > 0.005;
     if drawer_visible {
-        let target_w = state.right_drawer_width.clamp(340.0, 580.0);
-        let settled_open = state.show_right_drawer && drawer_t >= 0.995;
-        if settled_open {
-            let panel_resp = Panel::right("debug_right_drawer")
-                .resizable(true)
-                .default_size(target_w)
-                .size_range(340.0..=580.0)
-                .frame(
-                    egui::Frame::new()
-                        .fill(palette.color32(idx::MAIN_BG))
-                        .inner_margin(Margin {
-                            left: 4,
-                            right: 8,
-                            top: 8,
-                            bottom: 8,
-                        }),
-                )
-                .show(ui, |ui| {
-                    draw_right_drawer(ui, palette, state, &mut out);
-                });
-            let measured_w = panel_resp.response.rect.width();
-            if measured_w >= 340.0 && measured_w <= 580.0 {
-                state.right_drawer_width = measured_w;
-            }
-        } else {
-            let cur_w = (target_w * drawer_t).max(1.0);
-            let slide_x = (1.0 - drawer_t) * 28.0;
-            let op = if state.show_right_drawer {
-                lerp_f32(0.25, 1.0, drawer_t)
-            } else {
-                lerp_f32(0.20, 1.0, 1.0 - quad_ease_in(1.0 - drawer_t))
-            };
-            Panel::right("debug_right_drawer")
-                .exact_size(cur_w)
-                .frame(
-                    egui::Frame::new()
-                        .fill(palette.color32(idx::MAIN_BG))
-                        .inner_margin(Margin {
-                            left: 4,
-                            right: 8,
-                            top: 8,
-                            bottom: 8,
-                        }),
-                )
-                .show(ui, |ui| {
-                    let (clip_r, _) =
-                        ui.allocate_exact_size(ui.available_size().max(vec2(1.0, 1.0)), Sense::hover());
-                    let locked_r = Rect::from_min_size(
-                        Pos2::new(clip_r.left() + slide_x, clip_r.top()),
-                        vec2((target_w - 12.0).max(200.0), clip_r.height().max(0.0)),
-                    );
-                    let _ = paint_clipped_child(
-                        ui,
-                        "right_drawer_slide_host",
-                        clip_r,
-                        locked_r,
-                        op,
-                        false,
-                        |ui| {
-                            draw_right_drawer(ui, palette, state, &mut out);
-                        },
-                    );
-                });
+        let center_min = if total_w >= 1180.0 { 540.0 } else { 440.0 };
+        let max_right_w =
+            (total_w - left_w - center_min - SPLITTER_W).clamp(RIGHT_DRAWER_MIN_W, RIGHT_DRAWER_MAX_CAP);
+        if !state.right_drawer_width.is_finite() {
+            state.right_drawer_width = RIGHT_DRAWER_DEFAULT_W;
         }
+        let target_w = state.right_drawer_width.clamp(RIGHT_DRAWER_MIN_W, max_right_w);
+        let settled_open = state.show_right_drawer && drawer_t >= 0.995;
+        let cur_w = if settled_open {
+            target_w
+        } else {
+            (target_w * drawer_t).max(1.0)
+        };
+        let slide_x = if settled_open {
+            0.0
+        } else {
+            (1.0 - drawer_t) * 28.0
+        };
+        let op = if settled_open {
+            1.0
+        } else if state.show_right_drawer {
+            lerp_f32(0.25, 1.0, drawer_t)
+        } else {
+            lerp_f32(0.20, 1.0, 1.0 - quad_ease_in(1.0 - drawer_t))
+        };
+
+        Panel::right("debug_right_drawer")
+            .resizable(false)
+            .show_separator_line(false)
+            .exact_size(cur_w)
+            .frame(
+                egui::Frame::new()
+                    .fill(palette.color32(idx::MAIN_BG))
+                    .inner_margin(Margin {
+                        left: 0,
+                        right: 8,
+                        top: 8,
+                        bottom: 8,
+                    }),
+            )
+            .show(ui, |ui| {
+                let (clip_r, _) =
+                    ui.allocate_exact_size(ui.available_size().max(vec2(1.0, 1.0)), Sense::empty());
+                let locked_r = Rect::from_min_size(
+                    Pos2::new(clip_r.left() + slide_x, clip_r.top()),
+                    vec2((target_w - 8.0).max(200.0), clip_r.height().max(0.0)),
+                );
+                let _ = paint_clipped_child(
+                    ui,
+                    "right_drawer_slide_host",
+                    clip_r,
+                    locked_r,
+                    op,
+                    false,
+                    |ui| {
+                        draw_right_drawer(ui, palette, state, &mut out);
+                    },
+                );
+            });
+
+        // Explicit 6px WPF-style `FramesSplitter` (disabled during view/drawer slide transitions!)
+        Panel::right("debug_right_drawer_splitter")
+            .resizable(false)
+            .show_separator_line(false)
+            .exact_size(SPLITTER_W)
+            .frame(egui::Frame::new().fill(palette.color32(idx::MAIN_BG)))
+            .show(ui, |ui| {
+                let splitter_sense = if settled_open && !state.view_transitioning {
+                    Sense::click_and_drag()
+                } else {
+                    Sense::empty()
+                };
+                let (sr, sresp) =
+                    ui.allocate_exact_size(ui.available_size().max(vec2(SPLITTER_W, 1.0)), splitter_sense);
+                if settled_open && !state.view_transitioning {
+                    let active = sresp.hovered() || sresp.dragged();
+                    if active {
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+                        let bar_h = (sr.height() * 0.24).clamp(48.0, 140.0);
+                        let bar_r = Rect::from_center_size(sr.center(), vec2(2.5, bar_h));
+                        ui.painter().rect_filled(
+                            bar_r,
+                            CornerRadius::same(2),
+                            if sresp.dragged() {
+                                palette.color32(idx::ACCENT)
+                            } else {
+                                palette.color32(idx::CONTROL_BORDER)
+                            },
+                        );
+                    }
+                    if sresp.dragged() {
+                        let dx = sresp.drag_delta().x;
+                        if dx.is_finite() && dx.abs() > 0.0 {
+                            state.right_drawer_width =
+                                (target_w - dx).clamp(RIGHT_DRAWER_MIN_W, max_right_w);
+                        }
+                    }
+                    if sresp.double_clicked() {
+                        state.right_drawer_width =
+                            RIGHT_DRAWER_DEFAULT_W.clamp(RIGHT_DRAWER_MIN_W, max_right_w);
+                    }
+                    let _ = sresp.on_hover_text("左右拖动调整宽度 · 双击还原默认宽度");
+                }
+            });
+    } else {
+        state.last_right_drawer_rect = Rect::NOTHING;
     }
 
     // 3. Center area: Rx high-throughput viewer + Bottom AGY Tx composer
-    egui::CentralPanel::default()
+    let center_resp = egui::CentralPanel::default()
         .frame(
             egui::Frame::new()
                 .fill(palette.color32(idx::MAIN_BG))
                 .inner_margin(Margin {
                     left: 4,
-                    right: if drawer_visible { 4 } else { 8 },
+                    right: if drawer_visible { 0 } else { 8 },
                     top: 8,
                     bottom: 8,
                 }),
@@ -1719,6 +1779,7 @@ pub fn draw_debug_view(
                 },
             );
         });
+    state.last_center_pane_rect = center_resp.response.rect;
 
     // QuickColorPopover for TX / RX color buttons in Card 3 (`rxcfg`)
     if let Some(picked) =
@@ -5132,19 +5193,29 @@ fn draw_right_drawer_tab_body(
     tab_idx: usize,
 ) {
     if tab_idx == 0 {
-                // Exact single-row Multi-Frame Table matching `01_debug_expanded.png` 1:1!
-                let avail_w = (ui.available_width() - 16.0).max(320.0);
-                let col_idx_w = 22.0;
-                let col_hex_w = 34.0;
-                let col_period_w = 58.0;
-                let col_cyc_w = 36.0;
-                let col_send_w = 28.0;
-                let col_del_w = 24.0;
+                // Exact single-row Multi-Frame Table matching WPF v1.8.5 (`MainWindow.xaml` 404..560px):
+                // Account for `TextEdit` horizontal frame padding (~10px × 3) + vertical scrollbar gutter
+                // so all 8 columns fit cleanly inside the drawer with zero right-edge clipping!
+                let avail_w = (ui.available_width() - 16.0 - 6.0).max(340.0);
+                let col_idx_w = 20.0;
+                let col_hex_w = 30.0;
+                let col_period_w = 46.0; // rendered ~56px with TextEdit padding
+                let col_cyc_w = 34.0;
+                let col_send_w = 26.0;
+                let col_del_w = 22.0;
                 let spacing_total = 4.0 * 7.0;
-                let fixed_sum = col_idx_w + col_hex_w + col_period_w + col_cyc_w + col_send_w + col_del_w + spacing_total;
+                let textedit_pad_total = 10.0 * 3.0;
+                let fixed_sum = col_idx_w
+                    + col_hex_w
+                    + col_period_w
+                    + col_cyc_w
+                    + col_send_w
+                    + col_del_w
+                    + spacing_total
+                    + textedit_pad_total;
                 let flex = (avail_w - fixed_sum).max(120.0);
-                let col_note_w = (flex * 0.36).clamp(58.0, 96.0);
-                let col_content_w = (flex - col_note_w).max(80.0);
+                let col_note_w = (flex * 0.34).clamp(52.0, 92.0);
+                let col_content_w = (flex - col_note_w).max(68.0);
 
                 // Fixed table header
                 egui::Frame::new()
@@ -5168,10 +5239,10 @@ fn draw_right_drawer_tab_body(
                                 );
                             };
                             hdr(ui, col_idx_w, "#", true);
-                            hdr(ui, col_content_w, "内容", false);
-                            hdr(ui, col_note_w, "备注", true);
+                            hdr(ui, col_content_w + 10.0, "内容", false);
+                            hdr(ui, col_note_w + 10.0, "备注", true);
                             hdr(ui, col_hex_w, "HEX", true);
-                            hdr(ui, col_period_w, "周期 ms", true);
+                            hdr(ui, col_period_w + 10.0, "周期 ms", true);
                             hdr(ui, col_cyc_w, "循环", true);
                         });
                     });

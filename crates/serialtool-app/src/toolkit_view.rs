@@ -262,6 +262,8 @@ pub fn draw_toolkit_view(
 
     // Left fixed-width 244px navigation card (`06_toolkit.png`)
     egui::Panel::left("toolkit_nav_rail")
+        .resizable(false)
+        .show_separator_line(false)
         .exact_size(244.0)
         .frame(
             egui::Frame::new().fill(bg).inner_margin(Margin {
