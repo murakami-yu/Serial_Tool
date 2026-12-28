@@ -98,6 +98,7 @@ pub struct TitleBarProps<'a> {
 /// User actions emitted by `draw_title_bar`.
 #[derive(Debug, Clone, Default)]
 pub struct TitleBarOutput {
+    pub open_ultra: bool,
     pub next_view: Option<AppView>,
     pub toggle_right_drawer: bool,
     pub toggle_flyout: Option<ActiveFlyout>,
@@ -147,16 +148,13 @@ pub fn draw_title_bar(
             let mut interactive_rects: Vec<Rect> = Vec::with_capacity(10);
 
             let avail_w = full_rect.width();
-            let show_subtitle = avail_w >= 1040.0;
+            let show_subtitle = avail_w >= 1190.0;
             let show_tools_text = avail_w >= 960.0;
 
             // 1) Left brand stack (`IcoAppS1` + `IcoAppS1Arrows` 23×23 + title + subtitle)
             let left_rect = Rect::from_min_max(
                 full_rect.min,
-                Pos2::new(
-                    (full_rect.left() + 340.0).min(full_rect.center().x - 210.0),
-                    full_rect.bottom(),
-                ),
+                Pos2::new(full_rect.center().x - 205.0, full_rect.bottom()),
             );
             ui.scope_builder(egui::UiBuilder::new().max_rect(left_rect), |ui| {
                 ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
@@ -183,6 +181,23 @@ pub fn draw_title_bar(
                                 .color(palette.color32(idx::MUTED)),
                         );
                     }
+                    ui.add_space(5.0);
+                    let ultra = ui
+                        .add_sized(
+                            vec2(99.0, 29.0),
+                            egui::Button::new(
+                                RichText::new("Ultra Mode")
+                                    .size(13.0)
+                                    .strong()
+                                    .color(palette.color32(idx::TINT_TEXT)),
+                            )
+                            .fill(palette.color32(idx::TINT_BG))
+                            .stroke(Stroke::NONE)
+                            .corner_radius(8),
+                        )
+                        .on_hover_text("打开独立多设备监控窗口");
+                    interactive_rects.push(ultra.rect);
+                    out.open_ultra = ultra.clicked();
                 });
             });
 

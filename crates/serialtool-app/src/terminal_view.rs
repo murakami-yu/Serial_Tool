@@ -3540,7 +3540,7 @@ fn draw_rtt_connect_modal(
     }
 }
 
-fn draw_host_key_confirm_modal(
+pub(crate) fn draw_host_key_confirm_modal(
     ctx: &Context,
     palette: &Palette52,
     state: &mut TerminalWorkspaceState,

@@ -119,3 +119,9 @@ pub trait BusBackend: Send + Sync {
 pub trait TerminalResizeExt {
     fn resize(&self, cols: u16, rows: u16);
 }
+
+/// All connections and the silent-frame timer must use the same time origin.
+pub(crate) fn capture_epoch() -> std::time::Instant {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    *START.get_or_init(std::time::Instant::now)
+}

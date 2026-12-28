@@ -77,7 +77,20 @@ cargo test -p serialtool-backends --test category_c_tests hardware_com4_cancella
 - 默认采用 `glow`（OpenGL）渲染后端与 `opt-level = "s"` + `lto = true` + `strip = "symbols"` 优化配置，单文件体积约 14 MB。
 - 可通过 `scripts/publish.local.ps1`（已加入 `.gitignore`）或 `-FeedbackEndpointUrl` / `-FeedbackAppKey` 注入内建 Cloudflare Workers 诊断直传地址与客户端密钥。
 
-## 5. 目录结构
+## 5. 多设备验证和官方镜像
+
+用独立临时 `--config-dir` 验证 Ultra Mode。设备 1 继续使用原有配置文件，设备 2～4 的参数、所有设备的别名和分屏布局保存在同目录的 `ultra.json`。使用 `cargo test --locked -p serialtool-app ultra::` 回放拖拽、调节分隔条、发送目标与日志回看。手工联调时可分别连接四个 TCP 回环服务，关闭并重开监控窗，再断开其中一路，检查其他三路仍可独立发送。
+
+正式版 GitHub Release 上传并复核附件后，使用 Windows PowerShell、GitHub CLI 和 OpenSSH 同步镜像。SSH 别名 `ai-vps` 应在本机或中转机上可用。若走中转机，在本机设置环境变量 `SERIALTOOL_VPS_JUMP` 或传入 `-JumpHost`。目标 Linux 服务器需要 Python 3 和支持 `renameat2(RENAME_EXCHANGE)` 的文件系统。
+
+```powershell
+./scripts/deploy-vps.ps1 -App serial-tool -SerialToolVersion 1.9.1
+./scripts/deploy-vps.ps1 -App serial-tool -SerialToolVersion 1.9.1 -VerifyOnly
+```
+
+脚本校验本地单文件与 GitHub 正式版附件的大小和 SHA-256，读取发布说明生成更新清单。服务端在同一文件系统内准备完整目录并原子交换，校验失败会回滚。最后从公网重新下载校验。`-VerifyOnly` 仅检查已发布版本，不修改服务器文件。
+
+## 6. 目录结构
 
 | 目录 / 文件 | 内容 |
 |---|---|
@@ -90,6 +103,6 @@ cargo test -p serialtool-backends --test category_c_tests hardware_com4_cancella
 | `tools/serialtool-cli/` | 串口扫描、基准测试与升级演练无头 CLI |
 | `fixtures/config_v185/` | v1.8.5 脱敏配置兼容测试夹具（11 份 JSON） |
 | `server/` | Cloudflare Workers 免登录日志与反馈直传中转服务端 |
-| `scripts/` | 单文件发布脚本 `publish.ps1` 与辅助脚本 |
+| `scripts/` | 单文件打包、官方镜像发布和辅助脚本 |
 | `Docs/` | 架构设计、帧解析指导与界面决策文档 |
 | `legacy/` | 早期原型代码归档（不纳入当前 Cargo Workspace 构建） |

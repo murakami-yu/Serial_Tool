@@ -8,6 +8,8 @@
 //! - Win11 DWM rounded corners/dark mode/border color, Snap Layouts `HTMAXBUTTON`, `WM_DEVICECHANGE` 300ms debounced refresh & AutoReconnect
 //! - 300ms debounced `ConfigStorage` persistence & `CrashLogger` 5s UI heartbeat.
 
+mod devices;
+
 use std::collections::VecDeque;
 use std::fs::File;
 use std::io::BufWriter;
@@ -15,31 +17,32 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use crate::terminal_view::TerminalSessionTab;
+use crate::ultra::{Ultra, UltraAction, WorkspaceLayout};
 use bytes::Bytes;
 use chrono::Local;
 use crossbeam_channel::{Receiver, bounded};
 use egui::{Color32, Context, Key, Margin, Ui, ViewportCommand};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serialtool_backends::{
     BackendError, BackgroundSession, SerialLineParams, SerialParity, SerialPortConfig,
     SerialStopBits, SessionCommand, SessionFrameNotice, SessionKey, SessionLogger,
     SessionLoggerConfig, SshConfig, TcpConfig,
 };
+use serialtool_core::config::{AutoReplyDto, FieldPlotDto, SendFrameDto};
 use serialtool_core::config::{KNOWN_HOSTS_FILE_NAME, UiSettingsFile};
 use serialtool_core::diagnostics::{DiagnosticEnvironmentInfo, PrivacyRedactionOptions};
 use serialtool_core::framing::{AutoReplyRule, FrameTemplate, MultiFrameParser};
 use serialtool_core::text_decode::TextEncodingMode;
 use serialtool_core::{TxLineEnding, UartWaveDecoder, build_tx_payload};
 use serialtool_platform::app_log::AppLogger;
-use serialtool_platform::crash_logger::{
-    UiHeartbeat, is_crash_test_enabled, record_clean_exit,
-};
+use serialtool_platform::crash_logger::{UiHeartbeat, is_crash_test_enabled, record_clean_exit};
 use serialtool_platform::diagnostic_client::DiagnosticServiceConfig;
 use serialtool_platform::paths::{ConfigStorage, StorageRoots};
 use serialtool_platform::process_metrics::current_process_memory;
 use serialtool_platform::self_update::{
-    MigrationGuard, UpdateStartupArgs, is_in_place_update_allowed,
-    save_verified_fallback_update, spawn_single_file_update_helper,
+    MigrationGuard, UpdateStartupArgs, is_in_place_update_allowed, save_verified_fallback_update,
+    spawn_single_file_update_helper,
 };
 use serialtool_platform::update_service::UpdateEndpoints;
 use serialtool_platform::{
@@ -67,9 +70,7 @@ use crate::support_flyout::{SupportFlyoutState, draw_support_flyout};
 use crate::template_view::{TemplateStudioState, draw_template_studio_view};
 use crate::terminal_view::{TerminalWorkspaceState, draw_terminal_view};
 use crate::toolkit_view::{ToolkitViewState, draw_toolkit_view};
-use crate::update_flyout::{
-    ActiveSessionSummary, UpdateFlyoutState, draw_update_flyout,
-};
+use crate::update_flyout::{ActiveSessionSummary, UpdateFlyoutState, draw_update_flyout};
 
 pub struct AppLaunchOptions {
     pub roots: StorageRoots,
@@ -165,54 +166,15 @@ const QA_M3_STEPS: &[(&str, AppView, ActiveFlyout, usize, usize)] = &[
     ("10_hostkey_modal.png", AppView::Terminal, ActiveFlyout::None, 11, 0),
 ];
 
-pub struct SerialToolApp {
-    process_start: Instant,
-    startup_args: UpdateStartupArgs,
-    migration_guard: Option<MigrationGuard>,
-    storage: ConfigStorage,
-    ui_settings_raw: UiSettingsFile,
-    app_log: Option<Arc<AppLogger>>,
-    crash_dir: PathBuf,
-    ui_heartbeat: UiHeartbeat,
-
-    first_frame_recorded: bool,
-    cold_start_ms: f64,
-    idle_ws_mib: f64,
-    idle_priv_mib: f64,
-
-    // Platform hooks
-    #[cfg(windows)]
-    hwnd_raw: isize,
-    #[cfg(windows)]
-    hook_state: Arc<WindowHookState>,
-    #[cfg(windows)]
-    _subclass_guard: Option<WindowSubclassGuard>,
-    last_device_change_seq: u64,
-    dwm_rounded_ok: bool,
-    dwm_dark_ok: bool,
-    dwm_border_ok: bool,
-    wndproc_installed: bool,
-
-    // Shell state
-    active_view: AppView,
-    flyout_ctrl: FlyoutController,
-    is_maximized: bool,
-    terminal_cjk_loaded: bool,
-    fonts_report: LoadedFontsReport,
-    palette: Palette52,
-    perf: PerformanceProfile,
-    palette_flyout_state: PaletteFlyoutState,
-    update_flyout: UpdateFlyoutState,
-    support_flyout: SupportFlyoutState,
-
-    // Domain states
-    debug: DebugViewState,
-    terminal: TerminalWorkspaceState,
+/// A slot owns its I/O and all per-device presentation state. Layout order is unrelated to identity.
+pub(crate) struct DeviceSession {
+    pub slot: usize,
+    pub alias: String,
+    pub debug: DebugViewState,
+    pub endpoint: String,
+    pub serial_port: Option<String>,
     chart: ChartViewState,
-    templates: Vec<FrameTemplate>,
-    template_studio: TemplateStudioState,
-    toolkit: ToolkitViewState,
-    frame_parser: MultiFrameParser,
+    frame_parser: Option<MultiFrameParser>,
 
     // Live main connection & session logger
     connect_mgr: MainConnectManager,
@@ -226,85 +188,63 @@ pub struct SerialToolApp {
     last_cyclic_tx: Instant,
     last_auto_reconnect_try: Instant,
     auto_reconnect_target_port: Option<String>,
-
-    // Debounced 300ms config save timers
-    dirty_ui_since: Option<Instant>,
-    dirty_frames_since: Option<Instant>,
-    dirty_replies_since: Option<Instant>,
-    dirty_plots_since: Option<Instant>,
-    dirty_sessions_since: Option<Instant>,
-    dirty_rtt_since: Option<Instant>,
-    dirty_templates_since: Option<Instant>,
-    dirty_tools_since: Option<Instant>,
-    dirty_update_since: Option<Instant>,
-    dirty_feedback_since: Option<Instant>,
-
-    // Automated QA screenshot & Spike bench runners
-    qa_runner: Option<QaScreenshotRunner>,
-    bench_phase: BenchPhase,
-    bench_phase_start: Instant,
-    bench_wave_decoder: UartWaveDecoder,
-    bench_wave_state: WaveformViewState,
-    bench_wave_frame_ms: Vec<f64>,
-    bench_stream_frames: usize,
-    bench_stream_bytes: u64,
-    bench_png_ms: f64,
-    last_frame_instant: Instant,
-    frame_times_ms: VecDeque<f64>,
 }
 
-impl SerialToolApp {
-    pub fn new(
-        cc: &eframe::CreationContext<'_>,
-        process_start: Instant,
-        opts: AppLaunchOptions,
-    ) -> Self {
-        let storage = ConfigStorage::new(opts.roots.clone());
-        let ui_settings_raw = storage.load_ui_settings().value;
-        let templates = storage.load_frame_templates().value;
-        let send_frames = storage.load_send_frames().value;
-        let auto_replies = storage.load_auto_replies().value;
-        let field_plots = storage.load_field_plots().value;
-        let saved_sessions = storage.load_terminal_sessions().value;
-        let rtt_last = storage.load_rtt_last().value;
-        let tools_settings = storage.load_tools_settings().value;
-        let update_settings = storage.load_update_settings().value;
-        let feedback_settings = storage.load_feedback_settings().value;
+struct ParkedDevice {
+    session: Box<DeviceSession>,
+    monitor: Box<TerminalSessionTab>,
+}
 
-        let mut perf = PerformanceProfile::probe_current_host();
-        perf.set_mode(parse_mode(ui_settings_raw.performance_mode.as_deref()));
+#[derive(Serialize, Deserialize, Default)]
+#[serde(default)]
+struct SavedDevice {
+    settings: UiSettingsFile,
+    frames: Vec<SendFrameDto>,
+    replies: Vec<AutoReplyDto>,
+    plots: Vec<FieldPlotDto>,
+}
 
-        let palette = Palette52::from_ui_settings(&ui_settings_raw);
-        let fonts_report = load_system_fonts_with_custom(&cc.egui_ctx, &palette.ui_font_family);
-        palette.apply_to_ctx_with_perf(&cc.egui_ctx, Some(&perf));
+#[derive(Serialize, Deserialize, Default)]
+#[serde(default)]
+struct SavedWorkspace {
+    layout: WorkspaceLayout,
+    aliases: Vec<String>,
+    // Slot 1 continues to use the original configuration files.
+    extra: Vec<SavedDevice>,
+}
 
-        let mut dwm_rounded_ok = false;
-        let mut dwm_dark_ok = false;
-        let mut dwm_border_ok = false;
-        let mut wndproc_installed = false;
+const ULTRA_FILE: &str = "ultra.json";
 
-        #[cfg(windows)]
-        let hwnd_raw = extract_hwnd(cc);
-        #[cfg(windows)]
-        let hook_state = Arc::new(WindowHookState::new());
-        #[cfg(windows)]
-        let subclass_guard = if hwnd_raw != 0 {
-            dwm_rounded_ok = dwm::enable_rounded_corners(hwnd_raw);
-            let bg = palette.get(idx::MAIN_BG);
-            let bd = palette.get(idx::BORDER);
-            let (d_ok, b_ok) =
-                dwm::apply_theme_attributes(hwnd_raw, [bg.r, bg.g, bg.b], [bd.r, bd.g, bd.b, bd.a]);
-            dwm_dark_ok = d_ok;
-            dwm_border_ok = b_ok;
-            let guard = WindowSubclassGuard::install(hwnd_raw, Arc::clone(&hook_state));
-            wndproc_installed = guard.is_some();
-            guard
-        } else {
-            None
-        };
+impl DeviceSession {
+    #[cfg(test)]
+    pub(crate) fn test_slot(slot: usize) -> Box<Self> {
+        Self::new(
+            slot,
+            &UiSettingsFile::default(),
+            vec![],
+            vec![],
+            vec![],
+            &[],
+            &std::env::temp_dir(),
+            vec![],
+            MainConnectManager::new(),
+        )
+    }
 
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        slot: usize,
+        ui_settings_raw: &UiSettingsFile,
+        send_frames: Vec<SendFrameDto>,
+        auto_replies: Vec<AutoReplyDto>,
+        field_plots: Vec<FieldPlotDto>,
+        templates: &[FrameTemplate],
+        logs_dir: &Path,
+        ports: Vec<serialtool_platform::EnumeratedPort>,
+        connect_mgr: MainConnectManager,
+    ) -> Box<Self> {
         // Initialize DebugViewState from ui_settings.json (honoring persisted custom SessionLogDir if set)
-        let default_session_log_dir = opts.roots.logs_dir.join("sessions");
+        let default_session_log_dir = logs_dir.join("sessions");
         let initial_session_log_dir = ui_settings_raw
             .session_log_dir
             .as_deref()
@@ -313,17 +253,22 @@ impl SerialToolApp {
             .map(PathBuf::from)
             .unwrap_or_else(|| default_session_log_dir.clone());
         let default_log_path = initial_session_log_dir.join(format!(
-            "session_{}.log",
-            Local::now().format("%Y%m%d_%H%M%S")
+            "session_{}{}.log",
+            Local::now().format("%Y%m%d_%H%M%S"),
+            if slot == 0 {
+                String::new()
+            } else {
+                format!("_D{}", slot + 1)
+            }
         ));
         let mut debug = DebugViewState::new(default_log_path);
-        debug.ports = enumerate_serial_ports();
+        debug.ports = ports;
         debug.conn_type_index = ui_settings_raw.conn_type_index.unwrap_or(0).clamp(0, 2) as usize;
         debug.selected_port_name = ui_settings_raw
             .selected_port_name
             .clone()
             .filter(|n| !n.is_empty())
-            .or_else(|| debug.ports.first().map(|p| p.port_name.clone()))
+            .or_else(|| debug.ports.get(slot).map(|p| p.port_name.clone()))
             .unwrap_or_default();
         let baud = ui_settings_raw
             .baud
@@ -419,6 +364,232 @@ impl SerialToolApp {
         );
         chart.set_field_plots(field_plots);
 
+        let frame_parser = MultiFrameParser::new(templates.to_vec()).ok();
+
+        Box::new(Self {
+            slot,
+            serial_port: None,
+            alias: String::new(),
+            endpoint: String::new(),
+            debug,
+            chart,
+            frame_parser,
+            connect_mgr,
+            main_transport: MainTransport::None,
+            bg_session: None,
+            ui_notice_rx: None,
+            session_gen: 0,
+            session_logger: None,
+            last_serial_params,
+            last_signal_poll: Instant::now(),
+            last_cyclic_tx: Instant::now(),
+            last_auto_reconnect_try: Instant::now(),
+            auto_reconnect_target_port: None,
+        })
+    }
+
+    fn store_settings(&self, s: &mut UiSettingsFile, session_log_dir_opt: Option<String>) {
+        s.conn_type_index = Some(self.debug.conn_type_index as i64);
+        s.selected_port_name = if self.debug.selected_port_name.is_empty() {
+            None
+        } else {
+            Some(self.debug.selected_port_name.clone())
+        };
+        s.baud = Some(self.debug.baud_combo.baud_value.to_string());
+        s.data_bits = Some(i64::from(self.debug.data_bits));
+        s.parity_index = Some(self.debug.parity_idx as i64);
+        s.stop_bits_index = Some(self.debug.stop_bits_idx as i64);
+        s.tcp_host = Some(self.debug.tcp_host.clone());
+        s.tcp_port = self.debug.tcp_port.trim().parse::<i64>().ok();
+        s.tcp_timeout_ms = self.debug.tcp_timeout_ms.trim().parse::<i64>().ok();
+        s.ssh_host = Some(self.debug.ssh_host.clone());
+        s.ssh_port = self.debug.ssh_port.trim().parse::<i64>().ok();
+        s.ssh_user = Some(self.debug.ssh_user.clone());
+        s.ssh_auth_index = Some(self.debug.ssh_auth_index as i64);
+        s.ssh_key_path = Some(self.debug.ssh_key_path.clone());
+        s.show_hex = Some(self.debug.rx_model.show_hex);
+        s.rx_encoding_mode_index = Some(match self.debug.rx_model.encoding_mode {
+            TextEncodingMode::Auto => 0,
+            TextEncodingMode::Utf8 => 1,
+            TextEncodingMode::Gbk => 2,
+        });
+        s.rx_timeout_ms = Some(i64::from(self.debug.rx_timeout_ms));
+        s.tx_hex_mode = Some(self.debug.tx_is_hex);
+        s.tx_line_ending_index = Some(self.debug.tx_line_ending_idx as i64);
+        s.tx_cyclic = Some(self.debug.tx_cyclic);
+        s.tx_period_ms = Some(i64::from(self.debug.tx_period_ms));
+        s.auto_reconnect = Some(self.debug.auto_reconnect);
+        s.send_history = Some(self.debug.send_history.clone());
+        s.sidebar_collapsed = Some(self.debug.sidebar_collapsed);
+        s.sidebar_card_order = Some(self.debug.sidebar_card_order.clone());
+        s.show_frames_panel = Some(self.debug.show_right_drawer);
+        if self.debug.right_drawer_width.is_finite() && self.debug.right_drawer_width >= 320.0 {
+            s.tools_panel_width =
+                Some((f64::from(self.debug.right_drawer_width) * 10.0).round() / 10.0);
+        }
+        if self.debug.composer_height.is_finite() && self.debug.composer_height >= 100.0 {
+            s.composer_height = Some((f64::from(self.debug.composer_height) * 10.0).round() / 10.0);
+        }
+        if self.debug.multi_frame_content_weight.is_finite()
+            && self.debug.multi_frame_content_weight > 0.05
+        {
+            s.multi_frame_content_weight =
+                Some((f64::from(self.debug.multi_frame_content_weight) * 1000.0).round() / 1000.0);
+        }
+        if self.debug.multi_frame_note_weight.is_finite()
+            && self.debug.multi_frame_note_weight > 0.05
+        {
+            s.multi_frame_note_weight =
+                Some((f64::from(self.debug.multi_frame_note_weight) * 1000.0).round() / 1000.0);
+        }
+        s.wave_follow = Some(self.chart.wave_follow);
+        s.field_follow = Some(self.chart.field_follow);
+        s.wave_window_sec = Some(self.chart.wave_window_sec);
+        s.field_window_sec = Some(self.chart.field_window_sec);
+        s.wave_decode_baud = Some(i64::from(self.chart.wave_decode_baud));
+        s.wave_hex_mode = Some(self.chart.wave_hex_mode);
+        s.session_log_dir = session_log_dir_opt;
+    }
+}
+
+pub struct SerialToolApp {
+    process_start: Instant,
+    startup_args: UpdateStartupArgs,
+    migration_guard: Option<MigrationGuard>,
+    storage: ConfigStorage,
+    ui_settings_raw: UiSettingsFile,
+    app_log: Option<Arc<AppLogger>>,
+    crash_dir: PathBuf,
+    ui_heartbeat: UiHeartbeat,
+
+    first_frame_recorded: bool,
+    cold_start_ms: f64,
+    idle_ws_mib: f64,
+    idle_priv_mib: f64,
+
+    // Platform hooks
+    #[cfg(windows)]
+    hwnd_raw: isize,
+    #[cfg(windows)]
+    hook_state: Arc<WindowHookState>,
+    #[cfg(windows)]
+    _subclass_guard: Option<WindowSubclassGuard>,
+    last_device_change_seq: u64,
+    dwm_rounded_ok: bool,
+    dwm_dark_ok: bool,
+    dwm_border_ok: bool,
+    wndproc_installed: bool,
+
+    // Shell state
+    active_view: AppView,
+    flyout_ctrl: FlyoutController,
+    is_maximized: bool,
+    terminal_cjk_loaded: bool,
+    fonts_report: LoadedFontsReport,
+    palette: Palette52,
+    perf: PerformanceProfile,
+    palette_flyout_state: PaletteFlyoutState,
+    update_flyout: UpdateFlyoutState,
+    support_flyout: SupportFlyoutState,
+
+    // Domain states
+    device: Box<DeviceSession>,
+    parked: Vec<ParkedDevice>,
+    ultra: Ultra,
+    terminal: TerminalWorkspaceState,
+
+    templates: Vec<FrameTemplate>,
+    template_studio: TemplateStudioState,
+    toolkit: ToolkitViewState,
+    // Debounced 300ms config save timers
+    dirty_ui_since: Option<Instant>,
+    dirty_frames_since: Option<Instant>,
+    dirty_replies_since: Option<Instant>,
+    dirty_plots_since: Option<Instant>,
+    dirty_sessions_since: Option<Instant>,
+    dirty_rtt_since: Option<Instant>,
+    dirty_templates_since: Option<Instant>,
+    dirty_tools_since: Option<Instant>,
+    dirty_update_since: Option<Instant>,
+    dirty_feedback_since: Option<Instant>,
+
+    // Automated QA screenshot & Spike bench runners
+    qa_runner: Option<QaScreenshotRunner>,
+    bench_phase: BenchPhase,
+    bench_phase_start: Instant,
+    bench_wave_decoder: UartWaveDecoder,
+    bench_wave_state: WaveformViewState,
+    bench_wave_frame_ms: Vec<f64>,
+    bench_stream_frames: usize,
+    bench_stream_bytes: u64,
+    bench_png_ms: f64,
+    last_frame_instant: Instant,
+    frame_times_ms: VecDeque<f64>,
+}
+
+impl SerialToolApp {
+    pub fn new(
+        cc: &eframe::CreationContext<'_>,
+        process_start: Instant,
+        opts: AppLaunchOptions,
+    ) -> Self {
+        let storage = ConfigStorage::new(opts.roots.clone());
+        let ui_settings_raw = storage.load_ui_settings().value;
+        let templates = storage.load_frame_templates().value;
+        let send_frames = storage.load_send_frames().value;
+        let auto_replies = storage.load_auto_replies().value;
+        let field_plots = storage.load_field_plots().value;
+        let saved_sessions = storage.load_terminal_sessions().value;
+        let rtt_last = storage.load_rtt_last().value;
+        let tools_settings = storage.load_tools_settings().value;
+        let update_settings = storage.load_update_settings().value;
+        let feedback_settings = storage.load_feedback_settings().value;
+
+        let mut perf = PerformanceProfile::probe_current_host();
+        perf.set_mode(parse_mode(ui_settings_raw.performance_mode.as_deref()));
+
+        let palette = Palette52::from_ui_settings(&ui_settings_raw);
+        let fonts_report = load_system_fonts_with_custom(&cc.egui_ctx, &palette.ui_font_family);
+        palette.apply_to_ctx_with_perf(&cc.egui_ctx, Some(&perf));
+
+        let mut dwm_rounded_ok = false;
+        let mut dwm_dark_ok = false;
+        let mut dwm_border_ok = false;
+        let mut wndproc_installed = false;
+
+        #[cfg(windows)]
+        let hwnd_raw = extract_hwnd(cc);
+        #[cfg(windows)]
+        let hook_state = Arc::new(WindowHookState::new());
+        #[cfg(windows)]
+        let subclass_guard = if hwnd_raw != 0 {
+            dwm_rounded_ok = dwm::enable_rounded_corners(hwnd_raw);
+            let bg = palette.get(idx::MAIN_BG);
+            let bd = palette.get(idx::BORDER);
+            let (d_ok, b_ok) =
+                dwm::apply_theme_attributes(hwnd_raw, [bg.r, bg.g, bg.b], [bd.r, bd.g, bd.b, bd.a]);
+            dwm_dark_ok = d_ok;
+            dwm_border_ok = b_ok;
+            let guard = WindowSubclassGuard::install(hwnd_raw, Arc::clone(&hook_state));
+            wndproc_installed = guard.is_some();
+            guard
+        } else {
+            None
+        };
+
+        let ports = enumerate_serial_ports();
+        let device = DeviceSession::new(
+            0,
+            &ui_settings_raw,
+            send_frames,
+            auto_replies,
+            field_plots,
+            &templates,
+            &opts.roots.logs_dir,
+            ports,
+            MainConnectManager::new(),
+        );
+
         // Initialize TerminalWorkspaceState
         let known_hosts_path = opts.roots.config_dir.join(KNOWN_HOSTS_FILE_NAME);
         let terminal = TerminalWorkspaceState::new(
@@ -428,9 +599,6 @@ impl SerialToolApp {
             saved_sessions,
             rtt_last,
         );
-
-        let frame_parser = MultiFrameParser::new(templates.clone())
-            .unwrap_or_else(|_| MultiFrameParser::new(Vec::new()).expect("empty parser"));
 
         let qa_runner = opts.qa_screenshots_dir.map(|out_dir| QaScreenshotRunner {
             out_dir,
@@ -466,10 +634,15 @@ impl SerialToolApp {
 
         let built_in_ep = env!("SERIALTOOL_FEEDBACK_ENDPOINT").trim();
         let built_in_key = env!("SERIALTOOL_FEEDBACK_APP_KEY").trim();
-        let mut session_log_dirs = vec![
-            default_session_log_dir.clone(),
-            opts.roots.logs_dir.clone(),
-        ];
+        let default_session_log_dir = opts.roots.logs_dir.join("sessions");
+        let initial_session_log_dir = device
+            .debug
+            .log_path
+            .parent()
+            .unwrap_or(&default_session_log_dir)
+            .to_path_buf();
+        let mut session_log_dirs =
+            vec![default_session_log_dir.clone(), opts.roots.logs_dir.clone()];
         if !initial_session_log_dir
             .to_string_lossy()
             .eq_ignore_ascii_case(&default_session_log_dir.to_string_lossy())
@@ -564,24 +737,13 @@ impl SerialToolApp {
             palette_flyout_state,
             update_flyout,
             support_flyout,
-            debug,
+            device,
+            parked: Vec::new(),
+            ultra: Ultra::default(),
             terminal,
-            chart,
             templates,
             template_studio,
             toolkit,
-            frame_parser,
-            connect_mgr: MainConnectManager::new(),
-            main_transport: MainTransport::None,
-            bg_session: None,
-            ui_notice_rx: None,
-            session_gen: 0,
-            session_logger: None,
-            last_serial_params,
-            last_signal_poll: Instant::now(),
-            last_cyclic_tx: Instant::now(),
-            last_auto_reconnect_try: Instant::now(),
-            auto_reconnect_target_port: None,
             dirty_ui_since: None,
             dirty_frames_since: None,
             dirty_replies_since: None,
@@ -622,11 +784,18 @@ impl SerialToolApp {
     }
 
     fn refresh_ports(&mut self) {
-        self.debug.ports = enumerate_serial_ports();
-        if self.debug.selected_port_name.is_empty()
-            && let Some(first) = self.debug.ports.first()
+        self.device.debug.ports = enumerate_serial_ports();
+        for other in &mut self.parked {
+            other
+                .session
+                .debug
+                .ports
+                .clone_from(&self.device.debug.ports);
+        }
+        if self.device.debug.selected_port_name.is_empty()
+            && let Some(first) = self.device.debug.ports.first()
         {
-            self.debug.selected_port_name = first.port_name.clone();
+            self.device.debug.selected_port_name = first.port_name.clone();
         }
     }
 
@@ -647,100 +816,21 @@ impl SerialToolApp {
         }
         let debounce = Duration::from_millis(300);
 
-        if let Some(since) = self.dirty_ui_since
-            && (force || since.elapsed() >= debounce)
+        if [
+            self.dirty_ui_since,
+            self.dirty_frames_since,
+            self.dirty_replies_since,
+            self.dirty_plots_since,
+        ]
+        .into_iter()
+        .flatten()
+        .any(|t| force || t.elapsed() >= debounce)
         {
+            self.save_devices();
             self.dirty_ui_since = None;
-            let cur_log_dir = self.resolved_session_log_dir();
-            let session_log_dir_opt = if self.is_default_session_log_dir(&cur_log_dir) {
-                None
-            } else {
-                Some(cur_log_dir.display().to_string())
-            };
-            let s = &mut self.ui_settings_raw;
-            self.palette.write_to_ui_settings(s);
-            s.performance_mode = Some(format_mode(self.perf.mode()).to_owned());
-            s.conn_type_index = Some(self.debug.conn_type_index as i64);
-            s.selected_port_name = if self.debug.selected_port_name.is_empty() {
-                None
-            } else {
-                Some(self.debug.selected_port_name.clone())
-            };
-            s.baud = Some(self.debug.baud_combo.baud_value.to_string());
-            s.data_bits = Some(i64::from(self.debug.data_bits));
-            s.parity_index = Some(self.debug.parity_idx as i64);
-            s.stop_bits_index = Some(self.debug.stop_bits_idx as i64);
-            s.tcp_host = Some(self.debug.tcp_host.clone());
-            s.tcp_port = self.debug.tcp_port.trim().parse::<i64>().ok();
-            s.tcp_timeout_ms = self.debug.tcp_timeout_ms.trim().parse::<i64>().ok();
-            s.ssh_host = Some(self.debug.ssh_host.clone());
-            s.ssh_port = self.debug.ssh_port.trim().parse::<i64>().ok();
-            s.ssh_user = Some(self.debug.ssh_user.clone());
-            s.ssh_auth_index = Some(self.debug.ssh_auth_index as i64);
-            s.ssh_key_path = Some(self.debug.ssh_key_path.clone());
-            s.show_hex = Some(self.debug.rx_model.show_hex);
-            s.rx_encoding_mode_index = Some(match self.debug.rx_model.encoding_mode {
-                TextEncodingMode::Auto => 0,
-                TextEncodingMode::Utf8 => 1,
-                TextEncodingMode::Gbk => 2,
-            });
-            s.rx_timeout_ms = Some(i64::from(self.debug.rx_timeout_ms));
-            s.tx_hex_mode = Some(self.debug.tx_is_hex);
-            s.tx_line_ending_index = Some(self.debug.tx_line_ending_idx as i64);
-            s.tx_cyclic = Some(self.debug.tx_cyclic);
-            s.tx_period_ms = Some(i64::from(self.debug.tx_period_ms));
-            s.auto_reconnect = Some(self.debug.auto_reconnect);
-            s.send_history = Some(self.debug.send_history.clone());
-            s.sidebar_collapsed = Some(self.debug.sidebar_collapsed);
-            s.sidebar_card_order = Some(self.debug.sidebar_card_order.clone());
-            s.show_frames_panel = Some(self.debug.show_right_drawer);
-            if self.debug.right_drawer_width.is_finite() && self.debug.right_drawer_width >= 320.0 {
-                s.tools_panel_width =
-                    Some((f64::from(self.debug.right_drawer_width) * 10.0).round() / 10.0);
-            }
-            if self.debug.composer_height.is_finite() && self.debug.composer_height >= 100.0 {
-                s.composer_height =
-                    Some((f64::from(self.debug.composer_height) * 10.0).round() / 10.0);
-            }
-            if self.debug.multi_frame_content_weight.is_finite()
-                && self.debug.multi_frame_content_weight > 0.05
-            {
-                s.multi_frame_content_weight =
-                    Some((f64::from(self.debug.multi_frame_content_weight) * 1000.0).round() / 1000.0);
-            }
-            if self.debug.multi_frame_note_weight.is_finite()
-                && self.debug.multi_frame_note_weight > 0.05
-            {
-                s.multi_frame_note_weight =
-                    Some((f64::from(self.debug.multi_frame_note_weight) * 1000.0).round() / 1000.0);
-            }
-            s.wave_follow = Some(self.chart.wave_follow);
-            s.field_follow = Some(self.chart.field_follow);
-            s.wave_window_sec = Some(self.chart.wave_window_sec);
-            s.field_window_sec = Some(self.chart.field_window_sec);
-            s.wave_decode_baud = Some(i64::from(self.chart.wave_decode_baud));
-            s.wave_hex_mode = Some(self.chart.wave_hex_mode);
-            s.session_log_dir = session_log_dir_opt;
-            let _ = self.storage.save_ui_settings(s);
-        }
-
-        if let Some(since) = self.dirty_frames_since
-            && (force || since.elapsed() >= debounce)
-        {
             self.dirty_frames_since = None;
-            let _ = self.storage.save_send_frames(&self.debug.send_frames);
-        }
-        if let Some(since) = self.dirty_replies_since
-            && (force || since.elapsed() >= debounce)
-        {
             self.dirty_replies_since = None;
-            let _ = self.storage.save_auto_replies(&self.debug.auto_replies);
-        }
-        if let Some(since) = self.dirty_plots_since
-            && (force || since.elapsed() >= debounce)
-        {
             self.dirty_plots_since = None;
-            let _ = self.storage.save_field_plots(&self.chart.field_plots);
         }
         if let Some(since) = self.dirty_sessions_since
             && (force || since.elapsed() >= debounce)
@@ -788,27 +878,109 @@ impl SerialToolApp {
 
     // ---------- Main Connection Lifecycle (Non-blocking & Cancellable: Serial / TCP / SSH) ----------
 
+    fn tick_device(&mut self, ctx: &Context) -> bool {
+        let mut need_repaint = self.poll_pending_connect(ctx);
+        need_repaint |= self.drain_main_notices();
+        // Periodic AutoReconnect retry if target port already returned
+        if self.device.debug.auto_reconnect
+            && !self.device.debug.is_connected
+            && !self.device.debug.is_connecting
+            && self.device.debug.conn_type_index == 0
+            && self.device.last_auto_reconnect_try.elapsed() >= Duration::from_secs(2)
+        {
+            self.device.last_auto_reconnect_try = Instant::now();
+            if let Some(ref target) = self.device.auto_reconnect_target_port.clone() {
+                self.refresh_ports();
+                if self
+                    .device
+                    .debug
+                    .ports
+                    .iter()
+                    .any(|p| p.port_name.eq_ignore_ascii_case(target))
+                {
+                    self.device.debug.selected_port_name = target.clone();
+                    self.connect_main(ctx);
+                }
+            }
+        }
+
+        // 4. Signal line polling (CTS/DSR) at PerformanceProfile interval
+        if self.device.debug.is_connected
+            && self.device.last_signal_poll.elapsed()
+                >= Duration::from_millis(self.perf.stats_interval_ms())
+        {
+            self.device.last_signal_poll = Instant::now();
+            if let MainTransport::Serial(ref sb) = self.device.main_transport {
+                let (cts, dsr) = sb.signals();
+                self.device.debug.cts_state = cts;
+                self.device.debug.dsr_state = dsr;
+            }
+            if let Some(ref logger) = self.device.session_logger {
+                self.device.debug.log_stats = logger.stats();
+            }
+        }
+
+        // 5. Cyclic composer TX
+        if self.device.debug.is_connected
+            && self.device.debug.tx_cyclic
+            && self.device.last_cyclic_tx.elapsed()
+                >= Duration::from_millis(u64::from(self.device.debug.tx_period_ms.max(10)))
+        {
+            self.device.last_cyclic_tx = Instant::now();
+            if let Ok(payload) = build_tx_payload(
+                &self.device.debug.tx_input,
+                self.device.debug.tx_is_hex,
+                TxLineEnding::from_index(self.device.debug.tx_line_ending_idx as i64),
+            ) && !payload.is_empty()
+            {
+                self.send_main_payload(Bytes::from(payload), None);
+                need_repaint = true;
+            }
+        }
+
+        if self.device.debug.is_connecting
+            || self.device.debug.is_connected
+            || (self.device.debug.auto_reconnect
+                && self.device.auto_reconnect_target_port.is_some())
+        {
+            let interval = if self.device.debug.is_connected && self.device.debug.tx_cyclic {
+                u64::from(self.device.debug.tx_period_ms.clamp(10, 100))
+            } else {
+                120
+            };
+            ctx.request_repaint_after(Duration::from_millis(interval));
+        }
+        need_repaint
+    }
+
     fn connect_main(&mut self, ctx: &Context) {
-        let req = match self.debug.conn_type_index {
+        let req = match self.device.debug.conn_type_index {
             0 => {
                 let params = SerialLineParams {
-                    baud_rate: self.debug.baud_combo.baud_value,
-                    data_bits: self.debug.data_bits,
-                    parity: parity_from_idx(self.debug.parity_idx),
-                    stop_bits: stop_bits_from_idx(self.debug.stop_bits_idx),
+                    baud_rate: self.device.debug.baud_combo.baud_value,
+                    data_bits: self.device.debug.data_bits,
+                    parity: parity_from_idx(self.device.debug.parity_idx),
+                    stop_bits: stop_bits_from_idx(self.device.debug.stop_bits_idx),
                 };
                 MainConnectRequest::Serial {
                     cfg: SerialPortConfig {
-                        port_name: self.debug.selected_port_name.clone(),
+                        port_name: self.device.debug.selected_port_name.clone(),
                         params,
                     },
-                    rts: self.debug.rts_enabled,
-                    dtr: self.debug.dtr_enabled,
+                    rts: self.device.debug.rts_enabled,
+                    dtr: self.device.debug.dtr_enabled,
                 }
             }
             1 => {
-                let port = self.debug.tcp_port.trim().parse::<u16>().unwrap_or(8899);
+                let port = self
+                    .device
+                    .debug
+                    .tcp_port
+                    .trim()
+                    .parse::<u16>()
+                    .unwrap_or(8899);
                 let timeout_ms = self
+                    .device
                     .debug
                     .tcp_timeout_ms
                     .trim()
@@ -816,30 +988,40 @@ impl SerialToolApp {
                     .unwrap_or(3000)
                     .clamp(200, 30_000);
                 MainConnectRequest::Tcp {
-                    cfg: TcpConfig::with_timeout(self.debug.tcp_host.trim(), port, timeout_ms),
+                    cfg: TcpConfig::with_timeout(
+                        self.device.debug.tcp_host.trim(),
+                        port,
+                        timeout_ms,
+                    ),
                 }
             }
             _ => {
-                let port = self.debug.ssh_port.trim().parse::<u16>().unwrap_or(22);
+                let port = self
+                    .device
+                    .debug
+                    .ssh_port
+                    .trim()
+                    .parse::<u16>()
+                    .unwrap_or(22);
                 MainConnectRequest::Ssh {
                     cfg: SshConfig {
-                        host: self.debug.ssh_host.trim().to_owned(),
+                        host: self.device.debug.ssh_host.trim().to_owned(),
                         port,
-                        username: self.debug.ssh_user.trim().to_owned(),
-                        password: if self.debug.ssh_auth_index == 0 {
-                            Some(self.debug.ssh_password.clone())
+                        username: self.device.debug.ssh_user.trim().to_owned(),
+                        password: if self.device.debug.ssh_auth_index == 0 {
+                            Some(self.device.debug.ssh_password.clone())
                         } else {
                             None
                         },
-                        key_file_path: if self.debug.ssh_auth_index == 1 {
-                            Some(PathBuf::from(self.debug.ssh_key_path.trim()))
+                        key_file_path: if self.device.debug.ssh_auth_index == 1 {
+                            Some(PathBuf::from(self.device.debug.ssh_key_path.trim()))
                         } else {
                             None
                         },
-                        key_passphrase: if self.debug.ssh_auth_index == 1
-                            && !self.debug.ssh_key_passphrase.is_empty()
+                        key_passphrase: if self.device.debug.ssh_auth_index == 1
+                            && !self.device.debug.ssh_key_passphrase.is_empty()
                         {
-                            Some(self.debug.ssh_key_passphrase.clone())
+                            Some(self.device.debug.ssh_key_passphrase.clone())
                         } else {
                             None
                         },
@@ -854,13 +1036,31 @@ impl SerialToolApp {
 
         // Validate parameters and same-port draining guard BEFORE tearing down any existing session
         if let Err(err) = req.validate() {
-            self.debug.hot_hint = Some((err, true));
+            self.device.debug.hot_hint = Some((err, true));
             return;
         }
         if let Some(port) = req.serial_port_name()
-            && self.connect_mgr.draining_ports().is_draining(port)
+            && let Some(other) = self.parked.iter().find(|p| {
+                let d = &p.session;
+                (d.debug.is_connected || d.debug.is_connecting)
+                    && d.serial_port
+                        .as_deref()
+                        .is_some_and(|name| name.trim().eq_ignore_ascii_case(port.trim()))
+            })
         {
-            self.debug.hot_hint = Some((
+            self.device.debug.hot_hint = Some((
+                format!("{} 已由设备 {} 使用", port, other.session.slot + 1),
+                true,
+            ));
+            if let Some(old) = &self.device.serial_port {
+                self.device.debug.selected_port_name.clone_from(old);
+            }
+            return;
+        }
+        if let Some(port) = req.serial_port_name()
+            && self.device.connect_mgr.draining_ports().is_draining(port)
+        {
+            self.device.debug.hot_hint = Some((
                 format!(
                     "{} 上一次连接仍在等待系统驱动释放，请稍候重试或切换其他串口",
                     port.trim()
@@ -871,35 +1071,40 @@ impl SerialToolApp {
         }
 
         self.disconnect_main(false);
-        self.session_gen += 1;
+        self.device.serial_port = req.serial_port_name().map(str::to_owned);
+        if self.device.auto_reconnect_target_port != self.device.serial_port {
+            self.device.auto_reconnect_target_port = None;
+        }
+        self.device.endpoint = req.target_label();
+        self.device.session_gen += 1;
         let key = SessionKey {
-            id: 1,
-            generation: self.session_gen,
+            id: self.session_id(),
+            generation: self.device.session_gen,
         };
 
         let wake_ctx = ctx.clone();
-        match self.connect_mgr.start_connect(
+        match self.device.connect_mgr.start_connect(
             key,
             req,
             Arc::new(move || wake_ctx.request_repaint()),
         ) {
             Ok(target_label) => {
-                self.debug.is_connected = false;
-                self.debug.is_connecting = true;
-                self.debug.connecting_target = target_label.clone();
-                self.debug.connecting_since = Some(Instant::now());
-                self.debug.hot_hint = Some((format!("正在连接 {target_label}..."), false));
+                self.device.debug.is_connected = false;
+                self.device.debug.is_connecting = true;
+                self.device.debug.connecting_target = target_label.clone();
+                self.device.debug.connecting_since = Some(Instant::now());
+                self.device.debug.hot_hint = Some((format!("正在连接 {target_label}..."), false));
                 if let Some(ref log) = self.app_log {
                     log.info(&format!("MainConn Connecting: {target_label}"));
                 }
                 ctx.request_repaint();
             }
             Err(err) => {
-                self.debug.is_connecting = false;
-                self.debug.is_connected = false;
-                self.debug.connecting_target.clear();
-                self.debug.connecting_since = None;
-                self.debug.hot_hint = Some((err, true));
+                self.device.debug.is_connecting = false;
+                self.device.debug.is_connected = false;
+                self.device.debug.connecting_target.clear();
+                self.device.debug.connecting_since = None;
+                self.device.debug.hot_hint = Some((err, true));
             }
         }
     }
@@ -907,12 +1112,13 @@ impl SerialToolApp {
     fn cancel_pending_connect(&mut self) {
         // Manually aborting ALWAYS disarms auto-reconnect so an accidentally selected
         // Bluetooth port is never silently re-dialed!
-        self.auto_reconnect_target_port = None;
-        self.terminal.dismiss_host_key_for_session(1);
+        self.device.auto_reconnect_target_port = None;
+        self.terminal
+            .dismiss_host_key_for_session(self.session_id());
 
-        let cancelled_target = self.connect_mgr.cancel_active().or_else(|| {
-            if self.debug.is_connecting {
-                Some(self.debug.connecting_target.clone())
+        let cancelled_target = self.device.connect_mgr.cancel_active().or_else(|| {
+            if self.device.debug.is_connecting {
+                Some(self.device.debug.connecting_target.clone())
             } else {
                 None
             }
@@ -921,17 +1127,17 @@ impl SerialToolApp {
             return;
         };
 
-        self.debug.is_connecting = false;
-        self.debug.is_connected = false;
-        self.debug.connecting_target.clear();
-        self.debug.connecting_since = None;
+        self.device.debug.is_connecting = false;
+        self.device.debug.is_connected = false;
+        self.device.debug.connecting_target.clear();
+        self.device.debug.connecting_since = None;
         let msg = if target.is_empty() {
             "已手动取消连接".to_owned()
         } else {
             format!("已手动取消连接（{target}）")
         };
-        self.debug.hot_hint = Some((msg.clone(), false));
-        self.debug.rx_model.push_record(
+        self.device.debug.hot_hint = Some((msg.clone(), false));
+        self.device.debug.rx_model.push_record(
             RxLineKind::System,
             Bytes::new(),
             Some(msg.clone()),
@@ -944,13 +1150,13 @@ impl SerialToolApp {
     }
 
     fn poll_pending_connect(&mut self, ctx: &Context) -> bool {
-        let Some(outcome) = self.connect_mgr.poll() else {
+        let Some(outcome) = self.device.connect_mgr.poll() else {
             return false;
         };
 
-        self.debug.is_connecting = false;
-        self.debug.connecting_since = None;
-        self.debug.connecting_target.clear();
+        self.device.debug.is_connecting = false;
+        self.device.debug.connecting_since = None;
+        self.device.debug.connecting_target.clear();
 
         match outcome.result {
             Ok(est) => {
@@ -962,32 +1168,30 @@ impl SerialToolApp {
                         bus,
                         est.ev_rx,
                         notice_tx,
-                        self.debug.rx_timeout_ms,
+                        self.device.debug.rx_timeout_ms,
                         Some(Arc::new(move || wake_ctx.request_repaint())),
                     );
-                    self.bg_session = Some(session);
+                    self.device.bg_session = Some(session);
                     self.sync_auto_reply_rules_to_session();
                 }
                 if let Some(params) = est.serial_params {
-                    self.last_serial_params = params;
+                    self.device.last_serial_params = params;
                 }
-                if let Some(port_name) = est.serial_port_name {
-                    self.auto_reconnect_target_port = Some(port_name);
-                }
-                self.main_transport = est.transport;
-                self.ui_notice_rx = Some(notice_rx);
-                self.debug.is_connected = true;
-                self.debug.connected_since = Some(Instant::now());
-                let badge = self.debug.main_link_badge();
+                self.device.auto_reconnect_target_port = est.serial_port_name;
+                self.device.main_transport = est.transport;
+                self.device.ui_notice_rx = Some(notice_rx);
+                self.device.debug.is_connected = true;
+                self.device.debug.connected_since = Some(Instant::now());
+                let badge = self.device.debug.main_link_badge();
                 let display_badge = if badge.is_empty() {
                     outcome.target_label
                 } else {
                     badge
                 };
-                self.debug.hot_hint = Some((format!("已连接：{display_badge}"), false));
+                self.device.debug.hot_hint = Some((format!("已连接：{display_badge}"), false));
                 self.terminal
                     .set_main_monitor_connected(true, &display_badge);
-                self.debug.rx_model.push_record(
+                self.device.debug.rx_model.push_record(
                     RxLineKind::System,
                     Bytes::new(),
                     Some(format!("已连接 {display_badge}")),
@@ -999,11 +1203,11 @@ impl SerialToolApp {
                 }
             }
             Err(BackendError::Cancelled) => {
-                self.debug.is_connected = false;
+                self.device.debug.is_connected = false;
             }
             Err(err) => {
-                self.debug.is_connected = false;
-                self.debug.hot_hint = Some((err.to_string(), true));
+                self.device.debug.is_connected = false;
+                self.device.debug.hot_hint = Some((err.to_string(), true));
                 if let Some(ref log) = self.app_log {
                     log.warn(&format!("MainConn Failed: {err}"), None);
                 }
@@ -1013,29 +1217,34 @@ impl SerialToolApp {
     }
 
     fn disconnect_main(&mut self, clear_reconnect_target: bool) {
+        self.close_connection(clear_reconnect_target, "连接已断开".into());
+    }
+
+    fn close_connection(&mut self, clear_reconnect_target: bool, message: String) {
         if clear_reconnect_target {
-            self.auto_reconnect_target_port = None;
+            self.device.auto_reconnect_target_port = None;
         }
-        let _ = self.connect_mgr.cancel_active();
-        self.terminal.dismiss_host_key_for_session(1);
-        self.debug.is_connecting = false;
-        self.debug.connecting_since = None;
-        self.debug.connecting_target.clear();
-        if let Some(bg) = self.bg_session.take() {
+        let _ = self.device.connect_mgr.cancel_active();
+        self.terminal
+            .dismiss_host_key_for_session(self.session_id());
+        self.device.debug.is_connecting = false;
+        self.device.debug.connecting_since = None;
+        self.device.debug.connecting_target.clear();
+        if let Some(bg) = self.device.bg_session.take() {
             bg.shutdown();
         }
-        self.main_transport.close();
-        self.main_transport = MainTransport::None;
-        self.ui_notice_rx = None;
-        if self.debug.is_connected {
-            self.debug.is_connected = false;
-            self.debug.connected_since = None;
-            self.debug.rx_rate_bps = 0.0;
+        self.device.main_transport.close();
+        self.device.main_transport = MainTransport::None;
+        self.device.ui_notice_rx = None;
+        if self.device.debug.is_connected {
+            self.device.debug.is_connected = false;
+            self.device.debug.connected_since = None;
+            self.device.debug.rx_rate_bps = 0.0;
             self.terminal.set_main_monitor_connected(false, "");
-            self.debug.rx_model.push_record(
+            self.device.debug.rx_model.push_record(
                 RxLineKind::System,
                 Bytes::new(),
-                Some("连接已断开".into()),
+                Some(message),
                 None,
                 self.perf.rx_max_lines(),
             );
@@ -1043,30 +1252,31 @@ impl SerialToolApp {
     }
 
     fn apply_live_serial_reconfig(&mut self) {
-        let MainTransport::Serial(ref sb) = self.main_transport else {
+        let MainTransport::Serial(ref sb) = self.device.main_transport else {
             return;
         };
         let next = SerialLineParams {
-            baud_rate: self.debug.baud_combo.baud_value,
-            data_bits: self.debug.data_bits,
-            parity: parity_from_idx(self.debug.parity_idx),
-            stop_bits: stop_bits_from_idx(self.debug.stop_bits_idx),
+            baud_rate: self.device.debug.baud_combo.baud_value,
+            data_bits: self.device.debug.data_bits,
+            parity: parity_from_idx(self.device.debug.parity_idx),
+            stop_bits: stop_bits_from_idx(self.device.debug.stop_bits_idx),
         };
         match sb.update_parameters(next) {
             Ok(()) => {
-                self.last_serial_params = next;
-                let badge = self.debug.main_link_badge();
+                self.device.last_serial_params = next;
+                let badge = self.device.debug.main_link_badge();
                 self.terminal.set_main_monitor_connected(true, &badge);
-                self.debug.hot_hint = Some((format!("参数已实时生效：{badge}"), false));
+                self.device.endpoint.clone_from(&badge);
+                self.device.debug.hot_hint = Some((format!("参数已实时生效：{badge}"), false));
             }
             Err(err) => {
                 // Roll back UI controls cleanly to last accepted parameters
-                let prev = self.last_serial_params;
-                self.debug.baud_combo.sync_external(prev.baud_rate);
-                self.debug.data_bits = prev.data_bits;
-                self.debug.parity_idx = idx_from_parity(prev.parity);
-                self.debug.stop_bits_idx = idx_from_stop_bits(prev.stop_bits);
-                self.debug.hot_hint = Some((err.to_string(), true));
+                let prev = self.device.last_serial_params;
+                self.device.debug.baud_combo.sync_external(prev.baud_rate);
+                self.device.debug.data_bits = prev.data_bits;
+                self.device.debug.parity_idx = idx_from_parity(prev.parity);
+                self.device.debug.stop_bits_idx = idx_from_stop_bits(prev.stop_bits);
+                self.device.debug.hot_hint = Some((err.to_string(), true));
             }
         }
     }
@@ -1074,7 +1284,7 @@ impl SerialToolApp {
     fn apply_live_port_switch(&mut self, ctx: &Context, new_port: &str) {
         // Route port switching through the non-blocking cancellable connect flow so selecting
         // an offline Bluetooth virtual COM port while connected never freezes the UI thread!
-        self.debug.selected_port_name = new_port.to_owned();
+        self.device.debug.selected_port_name = new_port.to_owned();
         self.connect_main(ctx);
     }
 
@@ -1082,45 +1292,51 @@ impl SerialToolApp {
         if payload.is_empty() {
             return;
         }
-        let Some(ref bg) = self.bg_session else {
-            self.debug.hot_hint = Some(("请先打开连接再发送数据".into(), true));
+        let Some(ref bg) = self.device.bg_session else {
+            self.device.debug.hot_hint = Some(("请先打开连接再发送数据".into(), true));
             return;
         };
-        bg.send_command(SessionCommand::SendManual {
-            data: payload.clone(),
-            label: record_label.unwrap_or("TX").to_owned(),
-        });
-        self.debug.total_tx_bytes += payload.len() as u64;
-        self.debug.rx_model.push_record(
+        if !self.device.debug.is_connected
+            || !bg.try_send_command(SessionCommand::SendManual {
+                data: payload.clone(),
+                label: record_label.unwrap_or("TX").to_owned(),
+            })
+        {
+            self.device.debug.hot_hint = Some(("连接已断开或发送队列已满".into(), true));
+            return;
+        }
+        self.device.debug.total_tx_bytes += payload.len() as u64;
+        self.device.debug.rx_model.push_record(
             RxLineKind::Tx,
             payload.clone(),
             record_label.map(ToOwned::to_owned),
             None,
             self.perf.rx_max_lines(),
         );
-        self.chart.record_uart_bytes(
+        self.device.chart.record_uart_bytes(
             false,
             &payload,
-            self.debug.baud_combo.baud_value as i32,
+            self.device.debug.baud_combo.baud_value as i32,
             self.perf.chart_max_wave_points(),
         );
-        if let Some(ref logger) = self.session_logger {
+        if let Some(ref logger) = self.device.session_logger {
             let line = format!(
                 "[{}] TX: {}\r\n",
                 Local::now().format("%H:%M:%S%.3f"),
                 serialtool_core::hex::encode(&payload)
             );
             logger.enqueue(Bytes::from(line));
-            self.debug.log_stats = logger.stats();
+            self.device.debug.log_stats = logger.stats();
         }
     }
 
     fn sync_auto_reply_rules_to_session(&self) {
-        let Some(ref bg) = self.bg_session else {
+        let Some(ref bg) = self.device.bg_session else {
             return;
         };
-        let rules: Vec<AutoReplyRule> = if self.debug.auto_reply_master_enabled {
-            self.debug
+        let rules: Vec<AutoReplyRule> = if self.device.debug.auto_reply_master_enabled {
+            self.device
+                .debug
                 .auto_replies
                 .iter()
                 .filter(|r| r.enabled)
@@ -1151,30 +1367,34 @@ impl SerialToolApp {
     }
 
     fn toggle_session_logger(&mut self) {
-        if let Some(logger) = self.session_logger.take() {
-            self.debug.log_stats = logger.close();
-            self.debug.log_active = false;
-            self.debug.hot_hint = Some((
+        if let Some(logger) = self.device.session_logger.take() {
+            self.device.debug.log_stats = logger.close();
+            self.device.debug.log_active = false;
+            self.device.debug.hot_hint = Some((
                 format!(
                     "会话日志已停止（共写入 {} B）",
-                    self.debug.log_stats.written_bytes
+                    self.device.debug.log_stats.written_bytes
                 ),
                 false,
             ));
         } else {
-            match SessionLogger::open(&self.debug.log_path, true, SessionLoggerConfig::default()) {
+            match SessionLogger::open(
+                &self.device.debug.log_path,
+                true,
+                SessionLoggerConfig::default(),
+            ) {
                 Ok(logger) => {
-                    self.debug.log_stats = logger.stats();
-                    self.session_logger = Some(logger);
-                    self.debug.log_active = true;
-                    self.debug.hot_hint = Some((
-                        format!("开始记录会话日志：{}", self.debug.log_path.display()),
+                    self.device.debug.log_stats = logger.stats();
+                    self.device.session_logger = Some(logger);
+                    self.device.debug.log_active = true;
+                    self.device.debug.hot_hint = Some((
+                        format!("开始记录会话日志：{}", self.device.debug.log_path.display()),
                         false,
                     ));
                 }
                 Err(err) => {
-                    self.debug.log_active = false;
-                    self.debug.hot_hint = Some((format!("打开会话日志失败：{err}"), true));
+                    self.device.debug.log_active = false;
+                    self.device.debug.hot_hint = Some((format!("打开会话日志失败：{err}"), true));
                 }
             }
         }
@@ -1182,31 +1402,50 @@ impl SerialToolApp {
 
     fn drain_main_notices(&mut self) -> bool {
         let mut notices = Vec::new();
-        if let Some(ref rx) = self.ui_notice_rx {
+        let mut ended = false;
+        let budget = Duration::from_micros(6000 / (1 + self.parked.len() as u64));
+        if let Some(ref rx) = self.device.ui_notice_rx {
             let start = Instant::now();
-            while start.elapsed() < Duration::from_millis(10) {
+            while notices.len() < 256 && start.elapsed() < budget {
                 match rx.try_recv() {
                     Ok(n) => notices.push(n),
-                    Err(_) => break,
+                    Err(crossbeam_channel::TryRecvError::Empty) => break,
+                    Err(crossbeam_channel::TryRecvError::Disconnected) => {
+                        ended = true;
+                        break;
+                    }
                 }
             }
         }
         let got_any = !notices.is_empty();
         let max_lines = self.perf.rx_max_lines();
         let max_wave_pts = self.perf.chart_max_wave_points();
-        let main_baud = self.debug.baud_combo.baud_value as i32;
+        let main_baud = self.device.debug.baud_combo.baud_value as i32;
 
         for n in notices {
+            if n.key.id != self.session_id() || n.key.generation != self.device.session_gen {
+                continue;
+            }
             if n.is_tx {
                 // Auto-reply sent from background session (manual TX is already recorded on submit)
                 if n.label.starts_with("AUTO") {
-                    self.debug.total_tx_bytes += n.bytes.len() as u64;
+                    self.device.debug.total_tx_bytes += n.bytes.len() as u64;
                     let rule_name = n.label.trim_start_matches("AUTO:").trim();
-                    if let Some(pos) = self.debug.auto_replies.iter().position(|r| r.name == rule_name) {
-                        self.debug.auto_reply_hits.resize(self.debug.auto_replies.len(), 0);
-                        self.debug.auto_reply_hits[pos] += 1;
+                    if let Some(pos) = self
+                        .device
+                        .debug
+                        .auto_replies
+                        .iter()
+                        .position(|r| r.name == rule_name)
+                    {
+                        self.device
+                            .debug
+                            .auto_reply_hits
+                            .resize(self.device.debug.auto_replies.len(), 0);
+                        self.device.debug.auto_reply_hits[pos] += 1;
                     }
-                    self.debug.rx_model.push_record(
+                    self.device.debug.rx_model.push_at(
+                        n.captured,
                         RxLineKind::AutoReply,
                         n.bytes,
                         Some(format!("[自动应答 {rule_name}]")),
@@ -1217,55 +1456,48 @@ impl SerialToolApp {
                 continue;
             }
 
-            if n.label.starts_with("DISCONNECTED") {
-                let reason = n.label.trim_start_matches("DISCONNECTED:").trim().to_owned();
-                self.debug.is_connected = false;
-                self.terminal.set_main_monitor_connected(false, "");
-                self.debug.hot_hint = Some((format!("连接已断开：{reason}"), true));
-                self.debug.rx_model.push_record(
-                    RxLineKind::System,
-                    Bytes::new(),
-                    Some(format!("连接断开：{reason}")),
-                    None,
-                    max_lines,
-                );
-                continue;
-            }
-
             let data = n.bytes;
             if data.is_empty() {
                 continue;
             }
-            self.debug.total_rx_bytes += data.len() as u64;
+            self.device.debug.total_rx_bytes += data.len() as u64;
             self.terminal.feed_main_monitor(&data);
             self.terminal.notify_main_frame_complete(&data);
-            self.chart
+            self.device
+                .chart
                 .record_uart_bytes(true, &data, main_baud, max_wave_pts);
 
-            if let Some(ref logger) = self.session_logger {
-                let line = if self.debug.rx_model.show_hex {
+            if let Some(ref logger) = self.device.session_logger {
+                let line = if self.device.debug.rx_model.show_hex {
                     format!(
                         "[{}] RX: {}\r\n",
-                        Local::now().format("%H:%M:%S%.3f"),
+                        (Local::now() - n.captured.elapsed()).format("%H:%M:%S%.3f"),
                         serialtool_core::hex::encode(&data)
                     )
                 } else {
                     let txt = serialtool_core::text_decode::to_display_with(
                         &data,
-                        self.debug.rx_model.encoding_mode,
+                        self.device.debug.rx_model.encoding_mode,
                         true,
                     );
-                    format!("[{}] RX: {}\r\n", Local::now().format("%H:%M:%S%.3f"), txt)
+                    format!(
+                        "[{}] RX: {}\r\n",
+                        (Local::now() - n.captured.elapsed()).format("%H:%M:%S%.3f"),
+                        txt
+                    )
                 };
                 logger.enqueue(Bytes::from(line));
-                self.debug.log_stats = logger.stats();
+                self.device.debug.log_stats = logger.stats();
             }
 
-            if !self.debug.rx_model.paused {
-                if self.debug.parse_enabled {
-                    let parsed = self.frame_parser.feed(&data);
+            if !self.device.debug.rx_model.paused {
+                if self.device.debug.parse_enabled
+                    && let Some(parser) = &mut self.device.frame_parser
+                {
+                    let parsed = parser.feed(&data);
                     if parsed.is_empty() {
-                        self.debug.rx_model.push_record(
+                        self.device.debug.rx_model.push_at(
+                            n.captured,
                             RxLineKind::Rx,
                             data,
                             None,
@@ -1275,49 +1507,69 @@ impl SerialToolApp {
                     } else {
                         for f in parsed {
                             if f.ok {
-                                self.debug.frame_ok_count += 1;
-                                self.chart.record_parsed_frame(&f);
+                                self.device.debug.frame_ok_count += 1;
+                                self.device.chart.record_parsed_frame(&f);
                             } else {
-                                self.debug.frame_err_count += 1;
+                                self.device.debug.frame_err_count += 1;
                             }
-                            self.debug.rx_model.push_parsed_frame(&f, None, max_lines);
+                            self.device
+                                .debug
+                                .rx_model
+                                .push_parsed_at(n.captured, &f, None, max_lines);
                         }
                     }
                 } else {
-                    self.debug
-                        .rx_model
-                        .push_record(RxLineKind::Rx, data, None, None, max_lines);
+                    self.device.debug.rx_model.push_at(
+                        n.captured,
+                        RxLineKind::Rx,
+                        data,
+                        None,
+                        None,
+                        max_lines,
+                    );
                 }
             }
         }
-        got_any
+        // The session worker owns the only sender. A closed channel is reliable
+        // even when its bounded display queue was full at disconnect time.
+        if ended {
+            let message = self
+                .device
+                .bg_session
+                .as_ref()
+                .and_then(|bg| bg.metrics().last_error)
+                .map_or_else(|| "连接已断开".to_owned(), |e| format!("连接已断开：{e}"));
+            self.close_connection(false, message.clone());
+            self.device.debug.hot_hint = Some((message, true));
+        }
+        got_any || ended
     }
 
     fn seed_qa_demo_content(&mut self) {
         // Seed View 1 Debug with realistic TX / RX / Parsed frames so screenshots look authentic
-        self.debug.rx_model.clear();
-        self.debug.rx_model.push_record(
+        self.device.debug.rx_model.clear();
+        self.device.debug.rx_model.push_record(
             RxLineKind::System,
             Bytes::new(),
             Some("已连接 COM4 · 115200 (USB-SERIAL CH340)".into()),
             None,
             2000,
         );
-        self.debug.rx_model.push_record(
+        self.device.debug.rx_model.push_record(
             RxLineKind::Tx,
             Bytes::from_static(b"AT+VER?\r\n"),
             None,
             None,
             2000,
         );
-        self.debug.rx_model.push_record(
+        self.device.debug.rx_model.push_record(
             RxLineKind::Rx,
             Bytes::from_static(b"+VER: STM32-ENV-NODE v2.4.1\r\nOK\r\n"),
             None,
             None,
             2000,
         );
-        self.debug.rx_model.push_record(
+        self.device.debug.rx_model.push_record(
             RxLineKind::Tx,
             Bytes::from_static(b"AT+READ_ENV=1\r\n"),
             None,
@@ -1334,47 +1586,47 @@ impl SerialToolApp {
             payload_offset: 5,
             payload_length: 4,
         };
-        self.debug.rx_model.push_parsed_frame(
+        self.device.debug.rx_model.push_parsed_frame(
             &sample_frame,
             Some("温度=25.36 °C · 湿度=52.40 %RH"),
             2000,
         );
-        self.debug.rx_model.push_record(
+        self.device.debug.rx_model.push_record(
             RxLineKind::AutoReply,
             Bytes::from_static(b"ACK_OK\r\n"),
             Some("[自动应答 ACK]".into()),
             None,
             2000,
         );
-        self.debug.total_rx_bytes = 1284;
-        self.debug.total_tx_bytes = 256;
-        self.debug.frame_ok_count = 42;
-        self.debug.frame_err_count = 0;
-        self.debug.tx_input = "AA 55 01 81 00 02 7D".into();
-        self.debug.tx_is_hex = true;
-        if self.debug.send_frames.is_empty() {
-            self.debug.send_frames = serialtool_core::config::default_send_frames();
+        self.device.debug.total_rx_bytes = 1284;
+        self.device.debug.total_tx_bytes = 256;
+        self.device.debug.frame_ok_count = 42;
+        self.device.debug.frame_err_count = 0;
+        self.device.debug.tx_input = "AA 55 01 81 00 02 7D".into();
+        self.device.debug.tx_is_hex = true;
+        if self.device.debug.send_frames.is_empty() {
+            self.device.debug.send_frames = serialtool_core::config::default_send_frames();
         }
-        if let Some(f0) = self.debug.send_frames.get_mut(0) {
+        if let Some(f0) = self.device.debug.send_frames.get_mut(0) {
             f0.content = "AA 55 01 81 00 02 7D".into();
             f0.note = "读取温湿度".into();
             f0.is_hex = true;
         }
-        if let Some(f1) = self.debug.send_frames.get_mut(1) {
+        if let Some(f1) = self.device.debug.send_frames.get_mut(1) {
             f1.content = "AT+VER?".into();
             f1.note = "查询固件版本".into();
             f1.is_hex = false;
         }
 
         // Seed View 3 Chart with dual-channel UART waveform + 3-channel Field Plot
-        self.chart.seed_demo_data();
+        self.device.chart.seed_demo_data();
         // Zoom onto the first TX request + RX response burst so BOTH blue RX & orange TX
         // waves with decoded HEX byte boxes and bit markers shine clearly in QA capture!
-        self.chart.wave_t_min = 0.00045;
-        self.chart.wave_t_max = 0.00225;
-        self.chart.wave_follow = false;
-        if let Some(first_rx) = self.chart.rx_decoded.first() {
-            self.chart.wave_highlight_span = Some((
+        self.device.chart.wave_t_min = 0.00045;
+        self.device.chart.wave_t_max = 0.00225;
+        self.device.chart.wave_follow = false;
+        if let Some(first_rx) = self.device.chart.rx_decoded.first() {
+            self.device.chart.wave_highlight_span = Some((
                 true,
                 first_rx.start_sec,
                 first_rx.start_sec + first_rx.bit_sec * 10.0,
@@ -1424,14 +1676,15 @@ impl SerialToolApp {
             if frames_in_step == 1 {
                 self.active_view = AppView::Debug;
                 self.flyout_ctrl.set_active_flyout(ActiveFlyout::None);
-                self.debug.sidebar_collapsed = false;
-                self.debug.conn_type_index = 0;
+                self.device.debug.sidebar_collapsed = false;
+                self.device.debug.conn_type_index = 0;
                 if step == 0 {
-                    self.debug.is_connected = false;
-                    self.debug.is_connecting = true;
-                    self.debug.connecting_target = "COM7 (蓝牙虚拟串口) · 115200".into();
-                    self.debug.connecting_since = Some(Instant::now() - Duration::from_millis(2400));
-                    self.debug.hot_hint =
+                    self.device.debug.is_connected = false;
+                    self.device.debug.is_connecting = true;
+                    self.device.debug.connecting_target = "COM7 (蓝牙虚拟串口) · 115200".into();
+                    self.device.debug.connecting_since =
+                        Some(Instant::now() - Duration::from_millis(2400));
+                    self.device.debug.hot_hint =
                         Some(("正在连接 COM7 (蓝牙虚拟串口) · 115200...".into(), false));
                 } else {
                     self.cancel_pending_connect();
@@ -1469,9 +1722,9 @@ impl SerialToolApp {
             if first_frame {
                 self.active_view = AppView::Debug;
                 self.flyout_ctrl.set_active_flyout(ActiveFlyout::None);
-                self.debug.show_right_drawer = true;
-                self.debug.conn_type_index = conn_idx;
-                self.debug.right_drawer_tab = drawer_tab;
+                self.device.debug.show_right_drawer = true;
+                self.device.debug.conn_type_index = conn_idx;
+                self.device.debug.right_drawer_tab = drawer_tab;
             }
             if !waiting && step_elapsed >= Duration::from_millis(wait_ms) {
                 if let Some(ref mut qa) = self.qa_runner {
@@ -1552,7 +1805,7 @@ impl SerialToolApp {
             }
         } else {
             if view == AppView::Chart {
-                self.chart.active_tab = sub_a;
+                self.device.chart.active_tab = sub_a;
             }
             if flyout == ActiveFlyout::Palette {
                 self.palette_flyout_state.main_tab = sub_b;
@@ -1691,8 +1944,8 @@ impl SerialToolApp {
             AppView::Template => "模板",
             AppView::Tools => "工具",
         };
-        let conn = if self.debug.is_connected {
-            self.debug.main_link_badge()
+        let conn = if self.device.debug.is_connected {
+            self.device.debug.main_link_badge()
         } else {
             "未连接".into()
         };
@@ -1724,17 +1977,22 @@ impl SerialToolApp {
             .iter()
             .filter(|t| t.live_logger.is_some())
             .count();
-        let active_cyclic_timers = usize::from(self.debug.tx_cyclic)
-            + self
-                .debug
-                .send_frames
-                .iter()
-                .filter(|f| f.is_cyclic)
-                .count();
+        let active_cyclic_timers = self
+            .sessions()
+            .map(|d| {
+                usize::from(d.debug.tx_cyclic)
+                    + d.debug.send_frames.iter().filter(|f| f.is_cyclic).count()
+            })
+            .sum();
+        let links: Vec<_> = self
+            .sessions()
+            .filter(|d| d.debug.is_connected || d.debug.is_connecting)
+            .map(|d| d.debug.main_link_badge())
+            .collect();
         ActiveSessionSummary {
-            main_connected: self.debug.is_connected,
-            main_link_label: self.debug.main_link_badge(),
-            main_logging: self.debug.log_active,
+            main_connected: !links.is_empty(),
+            main_link_label: links.join(" / "),
+            main_logging: self.sessions().any(|d| d.debug.log_active),
             active_cyclic_timers,
             active_terminal_count,
             active_terminal_log_count,
@@ -1789,16 +2047,12 @@ impl SerialToolApp {
         }
 
         // Flush configs & logs, stop cyclic timers, and cleanly release all ports/sessions BEFORE spawning helper
-        self.debug.tx_cyclic = false;
-        for f in &mut self.debug.send_frames {
+        self.device.debug.tx_cyclic = false;
+        for f in &mut self.device.debug.send_frames {
             f.is_cyclic = false;
         }
         self.flush_dirty_configs(true);
-        if let Some(logger) = self.session_logger.take() {
-            let _ = logger.close();
-            self.debug.log_active = false;
-        }
-        self.disconnect_main(true);
+        self.shutdown_devices();
         self.terminal.dispose_all_for_exit();
 
         match spawn_single_file_update_helper(
@@ -1868,22 +2122,19 @@ impl eframe::App for SerialToolApp {
                 self.palette_flyout_state.custom_font_size_open =
                     self.flyout_ctrl.is_nested_font_menu_open();
             } else if self.active_view == AppView::Debug
-                && self.debug.is_connecting
-                && !self.debug.rx_model.find_open
-                && !self.debug.quick_color_pop.open
-                && !self.debug.filter_help_open
-                && !self.debug.tx_history_open
-                && !self.debug.baud_combo.is_open
+                && self.device.debug.is_connecting
+                && !self.device.debug.rx_model.find_open
+                && !self.device.debug.quick_color_pop.open
+                && !self.device.debug.filter_help_open
+                && !self.device.debug.tx_history_open
+                && !self.device.debug.baud_combo.is_open
             {
                 self.cancel_pending_connect();
             }
         }
 
         // 2. Drain pending connect results, live main connection, terminal tabs, update & support workers
-        let mut need_repaint = self.poll_pending_connect(ctx);
-        if self.drain_main_notices() {
-            need_repaint = true;
-        }
+        let mut need_repaint = false;
         if self.terminal.pump_all() {
             need_repaint = true;
         }
@@ -1926,78 +2177,12 @@ impl eframe::App for SerialToolApp {
             {
                 self.last_device_change_seq = seq;
                 self.refresh_ports();
-                if self.debug.auto_reconnect
-                    && !self.debug.is_connected
-                    && !self.debug.is_connecting
-                    && self.debug.conn_type_index == 0
-                    && let Some(ref target) = self.auto_reconnect_target_port.clone()
-                    && self
-                        .debug
-                        .ports
-                        .iter()
-                        .any(|p| p.port_name.eq_ignore_ascii_case(target))
-                {
-                    self.debug.selected_port_name = target.clone();
-                    self.connect_main(ctx);
-                }
                 need_repaint = true;
             }
         }
 
-        // Periodic AutoReconnect retry if target port already returned
-        if self.debug.auto_reconnect
-            && !self.debug.is_connected
-            && !self.debug.is_connecting
-            && self.debug.conn_type_index == 0
-            && self.last_auto_reconnect_try.elapsed() >= Duration::from_secs(2)
-        {
-            self.last_auto_reconnect_try = Instant::now();
-            if let Some(ref target) = self.auto_reconnect_target_port.clone() {
-                self.refresh_ports();
-                if self
-                    .debug
-                    .ports
-                    .iter()
-                    .any(|p| p.port_name.eq_ignore_ascii_case(target))
-                {
-                    self.debug.selected_port_name = target.clone();
-                    self.connect_main(ctx);
-                }
-            }
-        }
-
-        // 4. Signal line polling (CTS/DSR) at PerformanceProfile interval
-        if self.debug.is_connected
-            && self.last_signal_poll.elapsed()
-                >= Duration::from_millis(self.perf.stats_interval_ms())
-        {
-            self.last_signal_poll = Instant::now();
-            if let MainTransport::Serial(ref sb) = self.main_transport {
-                let (cts, dsr) = sb.signals();
-                self.debug.cts_state = cts;
-                self.debug.dsr_state = dsr;
-            }
-            if let Some(ref logger) = self.session_logger {
-                self.debug.log_stats = logger.stats();
-            }
-        }
-
-        // 5. Cyclic composer TX
-        if self.debug.is_connected
-            && self.debug.tx_cyclic
-            && self.last_cyclic_tx.elapsed() >= Duration::from_millis(u64::from(self.debug.tx_period_ms.max(10)))
-        {
-            self.last_cyclic_tx = Instant::now();
-            if let Ok(payload) = build_tx_payload(
-                &self.debug.tx_input,
-                self.debug.tx_is_hex,
-                TxLineEnding::from_index(self.debug.tx_line_ending_idx as i64),
-            ) && !payload.is_empty()
-            {
-                self.send_main_payload(Bytes::from(payload), None);
-                need_repaint = true;
-            }
-        }
+        // Every slot is serviced, including hidden panes and a closed Ultra window.
+        self.for_each_device(|app| need_repaint |= app.tick_device(ctx));
 
         // 6. Alt+1..5 view switcher shortcuts
         if ctx.input(|i| i.modifiers.alt) {
@@ -2060,19 +2245,19 @@ impl eframe::App for SerialToolApp {
         set_animations_enabled(&ctx, self.perf.animations_enabled() && !static_qa);
 
         // 1. Custom Frameless Title Bar
-        let link_badge = self.debug.main_link_badge();
+        let link_badge = self.device.debug.main_link_badge();
         let active_flyout = self.flyout_ctrl.active_flyout();
         let tb_props = TitleBarProps {
             version_str: env!("SERIALTOOL_RELEASE_LABEL"),
             active_view: self.active_view,
             active_flyout,
             is_maximized: self.is_maximized,
-            is_connected: self.debug.is_connected,
-            is_connecting: self.debug.is_connecting,
-            is_logging: self.debug.log_active,
+            is_connected: self.device.debug.is_connected,
+            is_connecting: self.device.debug.is_connecting,
+            is_logging: self.device.debug.log_active,
             main_link_badge: &link_badge,
-            show_right_drawer: self.debug.show_right_drawer,
-            has_bg_activity: self.debug.has_background_activity(),
+            show_right_drawer: self.device.debug.show_right_drawer,
+            has_bg_activity: self.device.debug.has_background_activity(),
             has_unread_crash: self.support_flyout.has_unread_crash(),
             has_update_available: self.update_flyout.has_update_badge(),
         };
@@ -2085,11 +2270,14 @@ impl eframe::App for SerialToolApp {
         if let Some(next_v) = tb_out.next_view {
             self.set_active_view(&ctx, next_v);
         }
+        if tb_out.open_ultra {
+            self.open_ultra(&ctx);
+        }
         if tb_out.jump_to_debug {
             self.set_active_view(&ctx, AppView::Debug);
         }
         if tb_out.toggle_right_drawer {
-            self.debug.show_right_drawer = !self.debug.show_right_drawer;
+            self.device.debug.show_right_drawer = !self.device.debug.show_right_drawer;
             self.mark_ui_dirty();
         }
         if let Some(f) = tb_out.toggle_flyout {
@@ -2108,6 +2296,8 @@ impl eframe::App for SerialToolApp {
         if tb_out.close {
             ctx.send_viewport_cmd(ViewportCommand::Close);
         }
+
+        self.device_bar(ui);
 
         // Lazy-load dedicated SimSun terminal CJK font on first TerminalView visit
         // (keeps startup idle working set ~18 MiB leaner while preserving v1.8.5 Cascadia+SimSun!)
@@ -2149,12 +2339,12 @@ impl eframe::App for SerialToolApp {
 
                 let render_active_view = |app: &mut Self, ui: &mut Ui| match app.active_view {
                     AppView::Debug => {
-                        app.debug.view_transitioning = view_animating;
+                        app.device.debug.view_transitioning = view_animating;
                         let dbg_out = draw_debug_view(
                             ui,
                             &mut app.palette,
                             &app.perf,
-                            &mut app.debug,
+                            &mut app.device.debug,
                             &app.templates,
                         );
                         app.handle_debug_output(&ctx, dbg_out);
@@ -2177,9 +2367,9 @@ impl eframe::App for SerialToolApp {
                                     ui,
                                     &app.palette,
                                     &app.perf,
-                                    &mut app.chart,
-                                    app.debug.baud_combo.baud_value,
-                                    app.debug.parse_enabled,
+                                    &mut app.device.chart,
+                                    app.device.debug.baud_combo.baud_value,
+                                    app.device.debug.parse_enabled,
                                     &app.templates,
                                 );
                                 app.handle_chart_output(chart_out);
@@ -2193,10 +2383,7 @@ impl eframe::App for SerialToolApp {
                             &mut app.template_studio,
                         );
                         if tpl_out.templates_changed {
-                            app.frame_parser = MultiFrameParser::new(app.templates.clone())
-                                .unwrap_or_else(|_| {
-                                    MultiFrameParser::new(Vec::new()).expect("empty parser")
-                                });
+                            app.rebuild_parsers();
                             app.dirty_templates_since.get_or_insert_with(Instant::now);
                         }
                         if tpl_out.save_and_return {
@@ -2230,7 +2417,11 @@ impl eframe::App for SerialToolApp {
                 let opacity = if view_animating { view_op } else { 1.0 };
                 let _ = paint_clipped_child(
                     ui,
-                    ("main_view_slot", self.active_view as usize),
+                    (
+                        "main_view_slot",
+                        self.active_view as usize,
+                        self.device.slot,
+                    ),
                     fixed_r,
                     shifted_rect,
                     opacity,
@@ -2257,8 +2448,11 @@ impl eframe::App for SerialToolApp {
                     };
                 }
                 if pal_out.perf_changed {
-                    self.terminal
-                        .sync_scrollback_limit(self.perf.terminal_scrollback());
+                    let limit = self.perf.terminal_scrollback();
+                    self.terminal.sync_scrollback_limit(limit);
+                    for other in &mut self.parked {
+                        other.monitor.sync_scrollback_limit(limit);
+                    }
                 }
                 if pal_out.palette_changed || pal_out.perf_changed {
                     self.palette.apply_to_ctx_with_perf(&ctx, Some(&self.perf));
@@ -2352,14 +2546,19 @@ impl eframe::App for SerialToolApp {
             }
             ActiveFlyout::None => {}
         }
+        if self.active_view != AppView::Terminal {
+            crate::terminal_view::draw_host_key_confirm_modal(
+                &ctx,
+                &self.palette,
+                &mut self.terminal,
+            );
+        }
+        self.show_ultra(&ctx);
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.flush_dirty_configs(true);
-        if let Some(logger) = self.session_logger.take() {
-            let _ = logger.close();
-        }
-        self.disconnect_main(true);
+        self.shutdown_devices();
         // CRITICAL: ConPTY Loader Lock exit guard — wait bounded on main thread before LdrShutdownProcess!
         self.terminal.dispose_all_for_exit();
         self.ui_heartbeat.stop();
@@ -2388,7 +2587,8 @@ impl SerialToolApp {
     }
 
     fn resolved_session_log_dir(&self) -> PathBuf {
-        self.debug
+        self.device
+            .debug
             .log_path
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
@@ -2410,11 +2610,11 @@ impl SerialToolApp {
 
         self.palette_flyout_state.session_log_dir = dir_str.clone();
         self.palette_flyout_state.session_log_is_default = is_def;
-        self.palette_flyout_state.session_log_active = self.debug.log_active;
+        self.palette_flyout_state.session_log_active = self.device.debug.log_active;
 
         self.support_flyout.session_log_dir = dir_str;
         self.support_flyout.session_log_is_default = is_def;
-        self.support_flyout.session_log_active = self.debug.log_active;
+        self.support_flyout.session_log_active = self.device.debug.log_active;
 
         if !self.support_flyout.service_cfg.session_log_dirs.iter().any(|p| {
             p.to_string_lossy()
@@ -2427,6 +2627,7 @@ impl SerialToolApp {
 
     fn apply_session_log_dir(&mut self, new_dir: PathBuf) {
         let file_name = self
+            .device
             .debug
             .log_path
             .file_name()
@@ -2434,17 +2635,15 @@ impl SerialToolApp {
             .filter(|s| !s.is_empty())
             .map(ToOwned::to_owned)
             .unwrap_or_else(|| format!("session_{}.log", Local::now().format("%Y%m%d_%H%M%S")));
-        self.debug.log_path = new_dir.join(file_name);
-        if self.debug.log_active {
+        self.device.debug.log_path = new_dir.join(file_name);
+        if self.device.debug.log_active {
             self.toggle_session_logger();
             self.toggle_session_logger();
         }
         self.mark_ui_dirty();
         self.sync_session_log_dir_to_flyouts();
-        self.debug.hot_hint = Some((
-            format!("会话日志目录已更新：{}", new_dir.display()),
-            false,
-        ));
+        self.device.debug.hot_hint =
+            Some((format!("会话日志目录已更新：{}", new_dir.display()), false));
     }
 
     fn set_active_view(&mut self, ctx: &Context, next: AppView) {
@@ -2455,23 +2654,37 @@ impl SerialToolApp {
             // Match WPF v1.8.5 SwitchActiveView: close transient Debug popovers and snap any
             // in-flight sidebar/drawer width animations before leaving Debug so returning never
             // sees stale mid-flight sizes.
-            self.debug.baud_combo.close();
-            self.debug.quick_color_pop.open = false;
-            self.debug.filter_help_open = false;
-            self.debug.tx_history_open = false;
+            self.device.debug.baud_combo.close();
+            self.device.debug.quick_color_pop.open = false;
+            self.device.debug.filter_help_open = false;
+            self.device.debug.tx_history_open = false;
             snap_scalar(
                 ctx,
                 egui::Id::NULL.with("debug_right_drawer_t"),
-                if self.debug.show_right_drawer { 1.0 } else { 0.0 },
+                if self.device.debug.show_right_drawer {
+                    1.0
+                } else {
+                    0.0
+                },
             );
             snap_scalar(
                 ctx,
                 egui::Id::NULL.with("debug_sidebar_width"),
-                if self.debug.sidebar_collapsed { 54.0 } else { 276.0 },
+                if self.device.debug.sidebar_collapsed {
+                    54.0
+                } else {
+                    276.0
+                },
             );
         }
         self.active_view = next;
         self.sync_dwm_colors();
+    }
+
+    fn rebuild_parsers(&mut self) {
+        self.for_each_device(|app| {
+            app.device.frame_parser = MultiFrameParser::new(app.templates.clone()).ok();
+        });
     }
 
     fn handle_debug_output(&mut self, ctx: &Context, out: crate::debug_view::DebugViewOutput) {
@@ -2482,9 +2695,9 @@ impl SerialToolApp {
             self.cancel_pending_connect();
         }
         if out.toggle_connect {
-            if self.debug.is_connected {
+            if self.device.debug.is_connected {
                 self.disconnect_main(true);
-            } else if self.debug.is_connecting {
+            } else if self.device.debug.is_connecting {
                 self.cancel_pending_connect();
             } else {
                 self.connect_main(ctx);
@@ -2496,34 +2709,34 @@ impl SerialToolApp {
         if let Some(new_port) = out.live_switch_port {
             self.apply_live_port_switch(ctx, &new_port);
         }
-        if out.live_hot_switch_endpoint && self.debug.is_connected {
+        if out.live_hot_switch_endpoint && self.device.debug.is_connected {
             self.connect_main(ctx);
         }
         if out.rts_dtr_changed
-            && let MainTransport::Serial(ref sb) = self.main_transport
+            && let MainTransport::Serial(ref sb) = self.device.main_transport
         {
-            let _ = sb.set_rts(self.debug.rts_enabled);
-            let _ = sb.set_dtr(self.debug.dtr_enabled);
+            let _ = sb.set_rts(self.device.debug.rts_enabled);
+            let _ = sb.set_dtr(self.device.debug.dtr_enabled);
         }
         if out.rx_timeout_changed
-            && let Some(ref bg) = self.bg_session
+            && let Some(ref bg) = self.device.bg_session
         {
-            bg.send_command(SessionCommand::SetRxTimeoutMs(self.debug.rx_timeout_ms));
+            bg.send_command(SessionCommand::SetRxTimeoutMs(
+                self.device.debug.rx_timeout_ms,
+            ));
         }
-        if out.parse_toggled && self.debug.parse_enabled {
-            self.frame_parser = MultiFrameParser::new(self.templates.clone())
-                .unwrap_or_else(|_| MultiFrameParser::new(Vec::new()).expect("empty parser"));
+        if out.parse_toggled && self.device.debug.parse_enabled {
+            self.device.frame_parser = MultiFrameParser::new(self.templates.clone()).ok();
         }
         if let Some(ti) = out.template_enabled_toggled
             && let Some(t) = self.templates.get_mut(ti)
         {
             t.enabled = !t.enabled;
-            self.frame_parser = MultiFrameParser::new(self.templates.clone())
-                .unwrap_or_else(|_| MultiFrameParser::new(Vec::new()).expect("empty parser"));
+            self.rebuild_parsers();
             self.dirty_templates_since.get_or_insert_with(Instant::now);
         }
         if out.close_right_drawer {
-            self.debug.show_right_drawer = false;
+            self.device.debug.show_right_drawer = false;
             self.mark_ui_dirty();
         }
         if out.palette_changed {
@@ -2539,6 +2752,7 @@ impl SerialToolApp {
         }
         if out.browse_log_path {
             let def_name = self
+                .device
                 .debug
                 .log_path
                 .file_name()
@@ -2549,11 +2763,14 @@ impl SerialToolApp {
                 "选择会话日志保存位置",
                 def_name,
                 "log",
-                &[("日志文件 (*.log;*.txt)", "*.log;*.txt"), ("所有文件 (*.*)", "*.*")],
-                self.debug.log_path.parent(),
+                &[
+                    ("日志文件 (*.log;*.txt)", "*.log;*.txt"),
+                    ("所有文件 (*.*)", "*.*"),
+                ],
+                self.device.debug.log_path.parent(),
             ) {
-                self.debug.log_path = chosen;
-                if self.debug.log_active {
+                self.device.debug.log_path = chosen;
+                if self.device.debug.log_active {
                     self.toggle_session_logger();
                     self.toggle_session_logger();
                 }
@@ -2572,30 +2789,14 @@ impl SerialToolApp {
                 None,
             )
         {
-            self.debug.ssh_key_path = chosen.display().to_string();
+            self.device.debug.ssh_key_path = chosen.display().to_string();
             self.mark_ui_dirty();
         }
-        if out.send_composer_now {
-            match build_tx_payload(
-                &self.debug.tx_input,
-                self.debug.tx_is_hex,
-                TxLineEnding::from_index(self.debug.tx_line_ending_idx as i64),
-            ) {
-                Ok(bytes) if !bytes.is_empty() => {
-                    let txt = self.debug.tx_input.clone();
-                    let is_hex = self.debug.tx_is_hex;
-                    self.debug.push_send_history(&txt, is_hex);
-                    self.send_main_payload(Bytes::from(bytes), None);
-                    self.mark_ui_dirty();
-                }
-                Ok(_) => {}
-                Err(err) => {
-                    self.debug.hot_hint = Some((err.to_string(), true));
-                }
-            }
+        if out.send_composer_now && self.device.debug.is_connected {
+            self.send_composer();
         }
         if let Some(idx_f) = out.send_multi_frame_idx
-            && let Some(frame) = self.debug.send_frames.get(idx_f).cloned()
+            && let Some(frame) = self.device.debug.send_frames.get(idx_f).cloned()
         {
             match build_tx_payload(&frame.content, frame.is_hex, TxLineEnding::None) {
                 Ok(bytes) if !bytes.is_empty() => {
@@ -2608,7 +2809,7 @@ impl SerialToolApp {
                 }
                 Ok(_) => {}
                 Err(err) => {
-                    self.debug.hot_hint = Some((err.to_string(), true));
+                    self.device.debug.hot_hint = Some((err.to_string(), true));
                 }
             }
         }
@@ -2621,6 +2822,26 @@ impl SerialToolApp {
         }
         if out.settings_changed {
             self.mark_ui_dirty();
+        }
+    }
+
+    fn send_composer(&mut self) {
+        match build_tx_payload(
+            &self.device.debug.tx_input,
+            self.device.debug.tx_is_hex,
+            TxLineEnding::from_index(self.device.debug.tx_line_ending_idx as i64),
+        ) {
+            Ok(bytes) if !bytes.is_empty() => {
+                let txt = self.device.debug.tx_input.clone();
+                let is_hex = self.device.debug.tx_is_hex;
+                self.device.debug.push_send_history(&txt, is_hex);
+                self.send_main_payload(Bytes::from(bytes), None);
+                self.mark_ui_dirty();
+            }
+            Ok(_) => {}
+            Err(err) => {
+                self.device.debug.hot_hint = Some((err.to_string(), true));
+            }
         }
     }
 
@@ -2690,9 +2911,8 @@ impl SerialToolApp {
 
     fn handle_chart_output(&mut self, out: serialtool_ui::ChartViewOutput) {
         if out.enable_parse_requested {
-            self.debug.parse_enabled = true;
-            self.frame_parser = MultiFrameParser::new(self.templates.clone())
-                .unwrap_or_else(|_| MultiFrameParser::new(Vec::new()).expect("empty parser"));
+            self.device.debug.parse_enabled = true;
+            self.device.frame_parser = MultiFrameParser::new(self.templates.clone()).ok();
         }
         if out.settings_changed {
             self.mark_ui_dirty();
@@ -2703,7 +2923,11 @@ impl SerialToolApp {
         if out.export_csv_requested {
             let def_name = format!(
                 "serialtool_{}_{}.csv",
-                if self.chart.active_tab == 0 { "wave" } else { "field" },
+                if self.device.chart.active_tab == 0 {
+                    "wave"
+                } else {
+                    "field"
+                },
                 Local::now().format("%Y%m%d_%H%M%S")
             );
             if let Some(path) = pick_save_file(
@@ -2714,13 +2938,14 @@ impl SerialToolApp {
                 &[("CSV 表格 (*.csv)", "*.csv")],
                 Some(&self.storage.roots().logs_dir),
             ) {
-                let csv = self.chart.build_csv_for_active_tab();
+                let csv = self.device.chart.build_csv_for_active_tab();
                 match std::fs::write(&path, csv) {
                     Ok(()) => {
-                        self.chart.last_status_msg = Some(format!("已导出 CSV：{}", path.display()));
+                        self.device.chart.last_status_msg =
+                            Some(format!("已导出 CSV：{}", path.display()));
                     }
                     Err(err) => {
-                        self.chart.last_status_msg = Some(format!("导出 CSV 失败：{err}"));
+                        self.device.chart.last_status_msg = Some(format!("导出 CSV 失败：{err}"));
                     }
                 }
             }
@@ -2728,7 +2953,11 @@ impl SerialToolApp {
         if out.export_png_requested {
             let def_name = format!(
                 "serialtool_{}_{}.png",
-                if self.chart.active_tab == 0 { "wave" } else { "field" },
+                if self.device.chart.active_tab == 0 {
+                    "wave"
+                } else {
+                    "field"
+                },
                 Local::now().format("%Y%m%d_%H%M%S")
             );
             if let Some(path) = pick_save_file(
@@ -2739,15 +2968,13 @@ impl SerialToolApp {
                 &[("PNG 图片 (*.png)", "*.png")],
                 Some(&self.storage.roots().logs_dir),
             ) {
-                match self.chart.export_active_png(&self.palette, &path) {
+                match self.device.chart.export_active_png(&self.palette, &path) {
                     Ok(ms) => {
-                        self.chart.last_status_msg = Some(format!(
-                            "已导出 2x PNG（{ms:.1} ms）：{}",
-                            path.display()
-                        ));
+                        self.device.chart.last_status_msg =
+                            Some(format!("已导出 2x PNG（{ms:.1} ms）：{}", path.display()));
                     }
                     Err(err) => {
-                        self.chart.last_status_msg = Some(format!("导出 PNG 失败：{err}"));
+                        self.device.chart.last_status_msg = Some(format!("导出 PNG 失败：{err}"));
                     }
                 }
             }

@@ -85,6 +85,7 @@ pub struct RxVisualRow {
 /// Raw stored Rx record before visual line projection (allows instant Text<->HEX & encoding switches!).
 #[derive(Debug, Clone)]
 pub struct RxRecord {
+    pub captured: Instant,
     pub id: u64,
     pub kind: RxLineKind,
     pub timestamp_str: String,
@@ -199,10 +200,32 @@ impl DebugRxModel {
         parsed_ranges: Option<ParsedFrameByteRanges>,
         max_lines: usize,
     ) {
+        self.push_at(
+            Instant::now(),
+            kind,
+            raw_bytes,
+            meta_text,
+            parsed_ranges,
+            max_lines,
+        );
+    }
+
+    pub fn push_at(
+        &mut self,
+        captured: Instant,
+        kind: RxLineKind,
+        raw_bytes: Bytes,
+        meta_text: Option<String>,
+        parsed_ranges: Option<ParsedFrameByteRanges>,
+        max_lines: usize,
+    ) {
         let id = self.next_id;
         self.next_id += 1;
-        let ts = Local::now().format("%H:%M:%S%.3f").to_string();
+        let ts = (Local::now() - captured.elapsed())
+            .format("%H:%M:%S%.3f")
+            .to_string();
         self.records.push_back(RxRecord {
+            captured,
             id,
             kind,
             timestamp_str: ts,
@@ -217,7 +240,22 @@ impl DebugRxModel {
         self.dirty = true;
     }
 
-    pub fn push_parsed_frame(&mut self, frame: &ParsedFrame, summary: Option<&str>, max_lines: usize) {
+    pub fn push_parsed_frame(
+        &mut self,
+        frame: &ParsedFrame,
+        summary: Option<&str>,
+        max_lines: usize,
+    ) {
+        self.push_parsed_at(Instant::now(), frame, summary, max_lines);
+    }
+
+    pub fn push_parsed_at(
+        &mut self,
+        captured: Instant,
+        frame: &ParsedFrame,
+        summary: Option<&str>,
+        max_lines: usize,
+    ) {
         let ranges = ParsedFrameByteRanges::from_frame(frame);
         let mut meta = format!("[{}]", frame.template_name);
         if frame.ok {
@@ -235,7 +273,8 @@ impl DebugRxModel {
                 &frame.error
             });
         }
-        self.push_record(
+        self.push_at(
+            captured,
             if frame.ok {
                 RxLineKind::ParsedOk
             } else {

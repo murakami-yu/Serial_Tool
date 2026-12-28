@@ -80,7 +80,7 @@ impl TcpBackend {
         Self {
             inner: Mutex::new(None),
             events_tx,
-            epoch: Instant::now(),
+            epoch: crate::capture_epoch(),
             next_req_id: AtomicU64::new(1),
         }
     }

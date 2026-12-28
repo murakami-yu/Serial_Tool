@@ -329,7 +329,7 @@ impl SerialBackend {
         Self {
             inner: Mutex::new(None),
             events_tx,
-            epoch: Instant::now(),
+            epoch: crate::capture_epoch(),
             next_req_id: AtomicU64::new(1),
             rts_state: AtomicBool::new(false),
             dtr_state: AtomicBool::new(false),

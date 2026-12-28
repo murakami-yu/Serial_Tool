@@ -287,7 +287,7 @@ impl SshBackend {
             known_hosts,
             challenge_hook: Mutex::new(None),
             active_generation: Arc::new(AtomicU64::new(0)),
-            epoch: Instant::now(),
+            epoch: crate::capture_epoch(),
             next_req_id: AtomicU64::new(1),
             prompt_timeout: HOST_KEY_PROMPT_TIMEOUT,
         }

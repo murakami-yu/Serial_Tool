@@ -155,6 +155,7 @@ pub struct EstablishedMainConn {
 }
 
 struct PendingConnect {
+    key: SessionKey,
     generation: u64,
     target_label: String,
     cancel: ConnectCancelToken,
@@ -171,6 +172,14 @@ pub struct MainConnectManager {
 }
 
 impl MainConnectManager {
+    pub fn sharing_ports(&self) -> Self {
+        Self {
+            draining_ports: self.draining_ports.clone(),
+            pending: None,
+            generation: 0,
+        }
+    }
+
     #[must_use]
     pub fn new() -> Self {
         Self::default()
@@ -329,6 +338,7 @@ impl MainConnectManager {
             .map_err(|e| format!("无法启动后台连接线程：{e}"))?;
 
         self.pending = Some(PendingConnect {
+            key,
             generation,
             target_label: target_label.clone(),
             cancel,
@@ -391,6 +401,7 @@ impl MainConnectManager {
             .map_err(|e| e.to_string())?;
 
         self.pending = Some(PendingConnect {
+            key,
             generation,
             target_label,
             cancel: cancel.clone(),
@@ -432,14 +443,11 @@ impl MainConnectManager {
             }
             Err(crossbeam_channel::TryRecvError::Empty) => None,
             Err(crossbeam_channel::TryRecvError::Disconnected) => {
-                let target_label = self.pending.take().map_or_default(|p| p.target_label);
+                let pending = self.pending.take()?;
                 Some(MainConnectOutcome {
                     generation: self.generation,
-                    key: SessionKey {
-                        id: 1,
-                        generation: self.generation,
-                    },
-                    target_label,
+                    key: pending.key,
+                    target_label: pending.target_label,
                     result: Err(BackendError::Cancelled),
                 })
             }

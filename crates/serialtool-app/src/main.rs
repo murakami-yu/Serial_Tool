@@ -1,6 +1,7 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod app;
+mod ultra;
 mod connect_manager;
 mod debug_view;
 mod flyout_guard;

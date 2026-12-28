@@ -360,6 +360,8 @@ fn flush_writer(writer: &mut BufWriter<File>, stats: &Mutex<LoggerStats>) {
 /// Completed frame notice delivered from background session to UI/subscribers (non-blocking display copy).
 #[derive(Debug, Clone)]
 pub struct SessionFrameNotice {
+    /// Acquisition time of the first chunk, independent of UI polling and frame timeout.
+    pub captured: Instant,
     pub key: SessionKey,
     pub seq: u64,
     pub is_tx: bool,
@@ -476,6 +478,11 @@ impl BackgroundSession {
         self.cmd_tx.send(cmd).is_ok()
     }
 
+    /// Manual sends must not stall other devices if a single queue is saturated.
+    pub fn try_send_command(&self, cmd: SessionCommand) -> bool {
+        self.cmd_tx.try_send(cmd).is_ok()
+    }
+
     #[must_use]
     pub fn metrics(&self) -> SessionMetrics {
         self.metrics
@@ -485,7 +492,7 @@ impl BackgroundSession {
     }
 
     pub fn shutdown(mut self) -> SessionMetrics {
-        let _ = self.cmd_tx.send(SessionCommand::Shutdown);
+        let _ = self.cmd_tx.try_send(SessionCommand::Shutdown);
         self.running.store(false, Ordering::SeqCst);
         if let Some(w) = self.worker.take() {
             let _ = w.join();
@@ -521,7 +528,7 @@ fn run_session_loop(
             cb();
         }
     };
-    let epoch = Instant::now();
+    let epoch = crate::capture_epoch();
     let mut assembler = RxTimeoutAssembler::new(rx_timeout_ms, 65_536);
     let mut rules: Vec<AutoReplyRule> = Vec::new();
     let mut pending_replies: VecDeque<PendingReply> = VecDeque::new();
@@ -649,6 +656,7 @@ fn run_session_loop(
                         for f in ready_frames {
                             handle_assembled_frame(
                                 current_key,
+                                epoch + Duration::from_micros(f.first_mono_us),
                                 Bytes::from(f.bytes),
                                 &mut seq,
                                 &mut rules,
@@ -678,12 +686,24 @@ fn run_session_loop(
                         wake();
                     }
                     BackendEvent::Disconnected { reason } => {
-                        assembler.reset();
-                        pending_replies.clear();
+                        if let Some(frame) = assembler.poll_flush(u64::MAX) {
+                            handle_assembled_frame(
+                                current_key,
+                                epoch + Duration::from_micros(frame.first_mono_us),
+                                Bytes::from(frame.bytes),
+                                &mut seq,
+                                &mut rules,
+                                &mut pending_replies,
+                                logger.as_ref(),
+                                &ui_notice_tx,
+                                &metrics,
+                            );
+                        }
                         if let Ok(mut m) = metrics.lock() {
                             m.last_error = Some(reason);
                         }
                         wake();
+                        break;
                     }
                     BackendEvent::Warning(w) => {
                         if let Ok(mut m) = metrics.lock() {
@@ -702,6 +722,7 @@ fn run_session_loop(
         if let Some(frame) = assembler.poll_flush(now_us) {
             handle_assembled_frame(
                 current_key,
+                epoch + Duration::from_micros(frame.first_mono_us),
                 Bytes::from(frame.bytes),
                 &mut seq,
                 &mut rules,
@@ -749,6 +770,7 @@ fn run_session_loop(
 #[allow(clippy::too_many_arguments)]
 fn handle_assembled_frame(
     key: SessionKey,
+    captured: Instant,
     frame_bytes: Bytes,
     seq: &mut u64,
     rules: &mut [AutoReplyRule],
@@ -791,6 +813,7 @@ fn handle_assembled_frame(
     // Best-effort non-blocking UI notice (display budget never blocks background framing/logging)
     if ui_notice_tx
         .try_send(SessionFrameNotice {
+            captured,
             key,
             seq: cur_seq,
             is_tx: false,
@@ -824,6 +847,7 @@ fn dispatch_write(
                 log.enqueue(Bytes::from(line));
             }
             let _ = ui_notice_tx.try_send(SessionFrameNotice {
+                captured: Instant::now(),
                 key,
                 seq: cur_seq,
                 is_tx: true,
@@ -886,6 +910,53 @@ mod tests {
             Ok(1)
         }
         fn close(&self) {}
+    }
+
+    #[test]
+    fn disconnect_flushes_last_chunk_before_display_channel_closes() {
+        let (ev_tx, ev_rx) = bounded(4);
+        let (ui_tx, ui_rx) = bounded(1);
+        let key = SessionKey {
+            id: 3,
+            generation: 7,
+        };
+        let backend = Arc::new(MockBackend {
+            tag: "Device3",
+            writes: Arc::new(Mutex::new(vec![])),
+            fail_writes: false,
+            events_tx: ev_tx.clone(),
+        });
+        let session = BackgroundSession::spawn(key, backend, ev_rx, ui_tx, 5000);
+        let epoch = crate::capture_epoch();
+        let mono_us = epoch.elapsed().as_micros() as u64;
+        let data = Bytes::from_static(b"last");
+        ev_tx
+            .send(SessionEvent {
+                key,
+                event: BackendEvent::Data(TimedChunk {
+                    wall_time: SystemTime::now(),
+                    mono_us,
+                    data: data.clone(),
+                }),
+            })
+            .unwrap();
+        ev_tx
+            .send(SessionEvent {
+                key,
+                event: BackendEvent::Disconnected {
+                    reason: "EOF".into(),
+                },
+            })
+            .unwrap();
+        let last = ui_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(last.key, key);
+        assert_eq!(last.captured, epoch + Duration::from_micros(mono_us));
+        assert_eq!(last.bytes, data);
+        assert!(matches!(
+            ui_rx.recv_timeout(Duration::from_secs(2)),
+            Err(crossbeam_channel::RecvTimeoutError::Disconnected)
+        ));
+        assert_eq!(session.shutdown().last_error.as_deref(), Some("EOF"));
     }
 
     #[test]
