@@ -84,11 +84,13 @@ cargo test -p serialtool-backends --test category_c_tests hardware_com4_cancella
 正式版 GitHub Release 上传并复核附件后，使用 Windows PowerShell、GitHub CLI 和 OpenSSH 同步镜像。SSH 别名 `ai-vps` 应在本机或中转机上可用。若走中转机，在本机设置环境变量 `SERIALTOOL_VPS_JUMP` 或传入 `-JumpHost`。目标 Linux 服务器需要 Python 3 和支持 `renameat2(RENAME_EXCHANGE)` 的文件系统。
 
 ```powershell
-./scripts/deploy-vps.ps1 -App serial-tool -SerialToolVersion 1.9.1
-./scripts/deploy-vps.ps1 -App serial-tool -SerialToolVersion 1.9.1 -VerifyOnly
+./scripts/deploy-vps.ps1 -App serial-tool -SerialToolVersion 1.9.2
+./scripts/deploy-vps.ps1 -App serial-tool -SerialToolVersion 1.9.2 -VerifyOnly
 ```
 
 脚本校验本地单文件与 GitHub 正式版附件的大小和 SHA-256，读取发布说明生成更新清单。服务端在同一文件系统内准备完整目录并原子交换，校验失败会回滚。最后从公网重新下载校验。`-VerifyOnly` 仅检查已发布版本，不修改服务器文件。
+
+打包与窗口图标都使用 `assets/app.ico`。替换图标时保留 16、32、48、256 像素的透明图层。验证时检查文件图标、主窗与 Ultra Mode 窗口的任务栏和 Alt+Tab 图标，关闭后重新打开监控窗再复查。
 
 ## 6. 目录结构
 

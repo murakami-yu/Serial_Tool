@@ -31,6 +31,35 @@ use serialtool_platform::self_update::{
 
 use crate::app::{AppLaunchOptions, SerialToolApp};
 
+/// Use one decoded copy of the EXE artwork across all native windows.
+/// egui compares icon pointers when a viewport is updated on each frame.
+fn app_viewport() -> egui::ViewportBuilder {
+    static ICON: std::sync::LazyLock<Arc<egui::IconData>> = std::sync::LazyLock::new(|| {
+        let rgba = image::load_from_memory_with_format(
+            include_bytes!("../../../assets/app.ico"),
+            image::ImageFormat::Ico,
+        )
+        .expect("valid Serial Tool icon")
+        .into_rgba8();
+        Arc::new(egui::IconData {
+            width: rgba.width(),
+            height: rgba.height(),
+            rgba: rgba.into_raw(),
+        })
+    });
+    egui::ViewportBuilder::default().with_icon(Arc::clone(&ICON))
+}
+
+#[test]
+fn native_windows_share_the_full_size_serial_tool_icon() {
+    let main = app_viewport().icon.unwrap();
+    let monitor = app_viewport().icon.unwrap();
+    assert!(Arc::ptr_eq(&main, &monitor));
+    assert_eq!((main.width, main.height), (256, 256));
+    assert_eq!(main.rgba.len(), 256 * 256 * 4);
+    assert!(main.rgba.chunks_exact(4).any(|pixel| pixel[3] == 255));
+}
+
 fn parse_extra_cli_flag(args: &[String], flag: &str) -> Option<PathBuf> {
     let mut i = 0;
     while i < args.len() {
@@ -123,7 +152,7 @@ fn main() {
     }
 
     let native_options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
+        viewport: app_viewport()
             .with_title(format!("Serial Tool v{release_label}"))
             .with_inner_size([1360.0, 820.0])
             .with_min_inner_size([960.0, 620.0])

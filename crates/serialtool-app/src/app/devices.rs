@@ -255,7 +255,7 @@ impl SerialToolApp {
             .unwrap_or(egui::vec2(1360., 960.));
         let action = ctx.show_viewport_immediate(
             id,
-            egui::ViewportBuilder::default()
+            crate::app_viewport()
                 .with_title(format!(
                     "Ultra Mode · Serial Tool v{}",
                     env!("SERIALTOOL_RELEASE_LABEL")

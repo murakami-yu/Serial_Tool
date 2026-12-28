@@ -4,7 +4,7 @@ Windows 10/11 专用通用串口与多协议调试工具，基于纯 Rust 原生
 
 发行版为免安装自包含单文件程序（`SerialTool.exe`，约 15 MB），零外部运行时依赖，兼容 v1.8.5 全部配置文件，双击即用。
 
-**当前公开版本：v1.9.1** · [官方高速镜像下载 (Windows x64)](https://app.cor2m4tes.com/serial-tool/latest/SerialTool.exe) · [GitHub Releases 下载](https://github.com/murakami-yu/Serial_Tool/releases/download/v1.9.1/SerialTool.exe) · [版本说明](https://github.com/murakami-yu/Serial_Tool/releases/tag/v1.9.1) · [构建说明](BUILDING.md)
+**当前公开版本：v1.9.2** · [官方高速镜像下载 (Windows x64)](https://app.cor2m4tes.com/serial-tool/latest/SerialTool.exe) · [GitHub Releases 下载](https://github.com/murakami-yu/Serial_Tool/releases/download/v1.9.2/SerialTool.exe) · [版本说明](https://github.com/murakami-yu/Serial_Tool/releases/tag/v1.9.2) · [构建说明](BUILDING.md)
 
 ## 功能
 

@@ -15,6 +15,7 @@
 | `windows` | 0.101.0 | MIT OR Apache-2.0 | `serialtool-platform`、`serialtool-backends` | Microsoft 官方 Win32/COM 绑定（SetupAPI、DCB、`CancelSynchronousIo`、ConPTY、DWM、WndProc、`IFileOpenDialog`、`dbghelp`） |
 | `tiny-skia` | 0.11 | BSD-3-Clause | `serialtool-ui` | 2D 矢量路径反走样栅格化（58 枚细线矢量图标与高分 PNG 波形导出） |
 | `fontdb` | 0.23 | MIT OR Apache-2.0 | `serialtool-ui` | 本机系统字体发现与按需加载（零内嵌字体二进制） |
+| `image` | 0.25 | MIT OR Apache-2.0 | `serialtool-app` | 从应用 ICO 文件解码主窗和 Ultra Mode 共用的图标 |
 | `png` | 0.17 | MIT OR Apache-2.0 | `serialtool-ui`、`serialtool-app` | 波形/曲线 2x 高清 PNG 导出与截图编码 |
 | `crossbeam-channel` | 0.5 | MIT OR Apache-2.0 | `serialtool-backends`、`serialtool-platform`、`serialtool-app` | 后台会话 actor、日志落盘与跨线程事件通道 |
 | `socket2` | 0.5 | MIT OR Apache-2.0 | `serialtool-backends` | TCP `TCP_NODELAY` 与 KeepAlive 套接字参数配置 |

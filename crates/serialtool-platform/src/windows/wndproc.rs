@@ -19,6 +19,28 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 const SUBCLASS_ID: usize = 0x5354_1900; // "ST 1.9.0"
 const DBT_DEVNODES_CHANGED: usize = 0x0007;
+
+/// winit only assigns ICON_SMALL to secondary windows. Supply their large
+/// taskbar / Alt+Tab icon through the process-local window class as well.
+pub fn set_window_class_icon(hwnd_raw: isize) {
+    use windows::Win32::Foundation::HINSTANCE;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GCLP_HICON, GWLP_HINSTANCE, GetWindowLongPtrW, LoadIconW, SetClassLongPtrW,
+    };
+    use windows::core::PCWSTR;
+
+    let hwnd = HWND(hwnd_raw as *mut c_void);
+    // SAFETY: called on the UI thread with the main window alive. winres
+    // set_icon uses resource ID 1. LoadIconW returns a shared, module-owned icon.
+    unsafe {
+        let module = GetWindowLongPtrW(hwnd, GWLP_HINSTANCE);
+        if module != 0
+            && let Ok(icon) = LoadIconW(Some(HINSTANCE(module as *mut c_void)), PCWSTR(1 as _))
+        {
+            SetClassLongPtrW(hwnd, GCLP_HICON, icon.0 as isize);
+        }
+    }
+}
 const DBT_DEVICEARRIVAL: usize = 0x8000;
 const DBT_DEVICEREMOVECOMPLETE: usize = 0x8004;
 

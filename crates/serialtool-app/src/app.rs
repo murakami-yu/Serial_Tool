@@ -563,6 +563,7 @@ impl SerialToolApp {
         let hook_state = Arc::new(WindowHookState::new());
         #[cfg(windows)]
         let subclass_guard = if hwnd_raw != 0 {
+            serialtool_platform::windows::wndproc::set_window_class_icon(hwnd_raw);
             dwm_rounded_ok = dwm::enable_rounded_corners(hwnd_raw);
             let bg = palette.get(idx::MAIN_BG);
             let bd = palette.get(idx::BORDER);

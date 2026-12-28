@@ -38,9 +38,7 @@ fn main() {
     #[cfg(target_os = "windows")]
     {
         let mut res = winres::WindowsResource::new();
-        if std::path::Path::new("../../assets/app.ico").exists() {
-            res.set_icon("../../assets/app.ico");
-        }
+        res.set_icon("../../assets/app.ico");
         res.set_manifest_file("app.manifest");
         res.set("ProductName", "Serial Tool");
         res.set("FileDescription", "Serial Tool — 通用串口与协议调试工具");
@@ -48,9 +46,7 @@ fn main() {
         res.set("FileVersion", &pkg_ver);
         res.set("OriginalFilename", "SerialTool.exe");
         res.set("InternalName", "SerialTool");
-        if let Err(err) = res.compile() {
-            println!("cargo:warning=winres compile failed: {err}");
-        }
+        res.compile().expect("embed Serial Tool icon, manifest and version resources");
     }
 }
 

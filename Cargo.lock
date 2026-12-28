@@ -4284,7 +4284,7 @@ dependencies = [
 
 [[package]]
 name = "serialtool-app"
-version = "1.9.1"
+version = "1.9.2"
 dependencies = [
  "alacritty_terminal",
  "bytes",
@@ -4293,6 +4293,7 @@ dependencies = [
  "eframe",
  "egui",
  "encoding_rs",
+ "image",
  "png 0.17.16",
  "raw-window-handle",
  "serde",
@@ -4309,7 +4310,7 @@ dependencies = [
 
 [[package]]
 name = "serialtool-backends"
-version = "1.9.1"
+version = "1.9.2"
 dependencies = [
  "base64 0.22.1",
  "bytes",
@@ -4330,7 +4331,7 @@ dependencies = [
 
 [[package]]
 name = "serialtool-cli"
-version = "1.9.1"
+version = "1.9.2"
 dependencies = [
  "bytes",
  "clap",
@@ -4346,7 +4347,7 @@ dependencies = [
 
 [[package]]
 name = "serialtool-core"
-version = "1.9.1"
+version = "1.9.2"
 dependencies = [
  "base64 0.22.1",
  "encoding_rs",
@@ -4363,7 +4364,7 @@ dependencies = [
 
 [[package]]
 name = "serialtool-platform"
-version = "1.9.1"
+version = "1.9.2"
 dependencies = [
  "bytes",
  "chrono",
@@ -4385,7 +4386,7 @@ dependencies = [
 
 [[package]]
 name = "serialtool-ui"
-version = "1.9.1"
+version = "1.9.2"
 dependencies = [
  "egui",
  "fontdb",

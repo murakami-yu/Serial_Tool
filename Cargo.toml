@@ -10,7 +10,7 @@ members = [
 ]
 
 [workspace.package]
-version = "1.9.1"
+version = "1.9.2"
 edition = "2024"
 rust-version = "1.95"
 
@@ -30,6 +30,7 @@ serialtool-ui = { path = "crates/serialtool-ui" }
 # --- GUI & Rendering (aligned with Lyra: egui 0.38, fontdb 0.23, tiny-skia 0.11, windows 0.101.0) ---
 egui = "0.38"
 eframe = { version = "0.38", default-features = false }
+image = { version = "0.25", default-features = false, features = ["ico"] }
 fontdb = "0.23"
 tiny-skia = "0.11"
 png = "0.17"
