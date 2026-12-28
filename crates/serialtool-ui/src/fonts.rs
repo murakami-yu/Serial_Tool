@@ -160,6 +160,17 @@ fn build_font_definitions_inner(
         let key = format!("{key_prefix}_{matched}");
         let mut data = FontData::from_owned(bytes);
         data.index = face_index;
+        // Fit both axes to the physical pixel grid without disabling antialiasing.
+        // Keep the shaper's advances, including the terminal's fixed cell width.
+        #[cfg(windows)]
+        {
+            use egui::epaint::text::{HintingTarget, SmoothHinting};
+            data.tweak.hinting_target = HintingTarget::Smooth(SmoothHinting {
+                light: false,
+                symmetric_rendering: false,
+                preserve_linear_metrics: false,
+            });
+        }
         fonts.font_data.insert(key.clone(), Arc::new(data));
         if let fontdb::Source::File(path) = source {
             file_cache.insert((path, face_index), key.clone());

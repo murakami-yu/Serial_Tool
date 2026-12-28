@@ -31,6 +31,8 @@ pub enum IconId {
     SidebarLeftPaneFill,
     SidebarRight,
     Palette,
+    Pin,
+    Pinned,
     WinMin,
     WinMax,
     WinRestore,
@@ -117,6 +119,8 @@ impl IconId {
         Self::SidebarLeftPaneFill,
         Self::SidebarRight,
         Self::Palette,
+        Self::Pin,
+        Self::Pinned,
         Self::WinMin,
         Self::WinMax,
         Self::WinRestore,
@@ -203,6 +207,8 @@ impl IconId {
             Self::SidebarLeftPaneFill => "M6,4 H9 V20 H6 A2.5,2.5 0 0 1 3.5,17.5 V6.5 A2.5,2.5 0 0 1 6,4 Z",
             Self::SidebarRight => "M6.5,4 H17.5 A3.5,3.5 0 0 1 21,7.5 V16.5 A3.5,3.5 0 0 1 17.5,20 H6.5 A3.5,3.5 0 0 1 3,16.5 V7.5 A3.5,3.5 0 0 1 6.5,4 Z M15,4 V20 M17.5,8.5 H18.5 M17.5,12 H18.5",
             Self::Palette => "M12,3 A9,9 0 1 0 12,21 H13.2 A2.3,2.3 0 0 0 14.8,17.1 A2.2,2.2 0 0 1 16.4,13.4 H18 A3,3 0 0 0 21,10.4 A7.5,7.5 0 0 0 12,3 Z M7.8,11 H7.82 M10.2,7.5 H10.22 M14.5,7.5 H14.52",
+            Self::Pin => "M14,3 L21,10 M15,4 L9,9 H5 L4,10 L14,20 L15,19 V15 L20,9 M9,15 L3,21",
+            Self::Pinned => "M6.5,3 H17.5 M8,3 L7.5,10 L5,13 V15 H19 V13 L16.5,10 L16,3 M12,15 V22",
             Self::WinMin => "M5,12 H19",
             Self::WinMax => "M8,5 H16 A3,3 0 0 1 19,8 V16 A3,3 0 0 1 16,19 H8 A3,3 0 0 1 5,16 V8 A3,3 0 0 1 8,5 Z",
             Self::WinRestore => "M9,7.5 H15.5 A2,2 0 0 1 17.5,9.5 V16 A2,2 0 0 1 15.5,18 H9 A2,2 0 0 1 7,16 V9.5 A2,2 0 0 1 9,7.5 Z M10,7.5 V6.5 A2,2 0 0 1 12,4.5 H17.5 A2,2 0 0 1 19.5,6.5 V12 A2,2 0 0 1 17.5,14",
@@ -312,6 +318,16 @@ fn get_or_rasterize(
     Some(tex)
 }
 
+fn icon_rect(center: Pos2, size: f32, ppp: f32) -> Rect {
+    let side = (size * ppp).round().max(1.0);
+    let left = (center.x * ppp - side * 0.5).round();
+    let top = (center.y * ppp - side * 0.5).round();
+    Rect::from_min_size(
+        Pos2::new(left / ppp, top / ppp),
+        egui::Vec2::splat(side / ppp),
+    )
+}
+
 /// Paint an exact `Themes/Icons.xaml` vector icon centered inside `rect` with `size` points and `tint`.
 pub fn paint_icon(ui: &Ui, center: Pos2, size: f32, icon: IconId, tint: Color32) {
     paint_icon_stroke(ui, center, size, icon, tint, 1.65);
@@ -326,12 +342,14 @@ pub fn paint_icon_stroke(
     tint: Color32,
     stroke_24: f32,
 ) {
-    let ppp = ui.ctx().pixels_per_point().max(1.0);
-    // Rasterize at 2× native DPI (clamped 16..128px) for ultra-crisp anti-aliased edges
-    let px = ((size * ppp * 1.5).round() as u16).clamp(16, 128);
+    let ppp = ui.ctx().pixels_per_point();
+    let rect = icon_rect(center, size, ppp);
+    // Exact 2:1 filtering avoids a second fractional resampling at 125% / 150% DPI.
+    let px = ((rect.width() * ppp).round() as u16)
+        .saturating_mul(2)
+        .clamp(2, 256);
     let stroke_q10 = (stroke_24 * 10.0).round().clamp(8.0, 40.0) as u16;
     if let Some(tex) = get_or_rasterize(ui.ctx(), icon, px, stroke_q10) {
-        let rect = Rect::from_center_size(center, egui::vec2(size, size));
         ui.painter().image(
             tex.id(),
             rect,
@@ -715,6 +733,22 @@ fn vec_angle(ux: f32, uy: f32, vx: f32, vy: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn icon_bounds_snap_at_fractional_display_scales() {
+        for ppp in [1.0, 1.25, 1.5, 1.75, 2.0] {
+            for size in [12.5, 14., 15., 23.] {
+                let center = Pos2::new(45.23, 71.3);
+                let rect = icon_rect(center, size, ppp);
+                for point in [rect.min, rect.max] {
+                    let pixel = point * ppp;
+                    assert!((pixel.x - pixel.x.round()).abs() < 0.001);
+                    assert!((pixel.y - pixel.y.round()).abs() < 0.001);
+                }
+                assert!((rect.center() - center).length() * ppp <= 0.71);
+            }
+        }
+    }
 
     #[test]
     fn all_58_icons_parse_and_rasterize_cleanly() {

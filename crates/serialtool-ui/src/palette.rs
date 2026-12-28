@@ -568,6 +568,12 @@ impl Palette52 {
             Visuals::light()
         };
         v.dark_mode = is_dark;
+        // Render each glyph at a consistent pixel phase, especially in hex dumps.
+        v.text_options.subpixel_binning = false;
+        if !is_dark {
+            v.text_options.color_transfer_function =
+                egui::epaint::FontColorTransferFunction::Gamma(0.88);
+        }
         v.window_fill = self.color32(idx::POP_BG);
         v.panel_fill = self.color32(idx::MAIN_BG);
         v.faint_bg_color = self.color32(idx::SUB_CARD);

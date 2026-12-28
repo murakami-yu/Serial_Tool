@@ -5,6 +5,7 @@ struct Harness {
     ctx: Context,
     palette: Palette52,
     monitor: Ultra,
+    enabled: usize,
     slots: [Box<DeviceSession>; 4],
 }
 
@@ -14,9 +15,10 @@ impl Harness {
             ctx: Context::default(),
             palette: Palette52::from_ui_settings(&Default::default()),
             monitor: Ultra::default(),
+            enabled: count,
             slots: std::array::from_fn(DeviceSession::test_slot),
         };
-        app.monitor.layout.count = count;
+        app.monitor.layout.count = count.max(2);
         app.frame(vec![]);
         app.frame(vec![]);
         app
@@ -31,7 +33,9 @@ impl Harness {
         let mut action = UltraAction::None;
         let mut output = self.ctx.run_ui(input, |ui| {
             let mut devices = self.slots.each_mut().map(|slot| slot.as_mut());
-            action = self.monitor.show(ui, &self.palette, &mut devices, 0);
+            action = self
+                .monitor
+                .show(ui, &self.palette, &mut devices[..self.enabled], 0, None);
         });
         output.textures_delta.clear();
         action
@@ -100,7 +104,7 @@ fn divider_drag_is_one_undo_step_and_does_not_change_other_layouts() {
 }
 
 #[test]
-fn swapped_pane_routes_debug_and_quick_send_to_its_own_slot() {
+fn swapped_pane_routes_setup_and_quick_send_to_its_own_slot() {
     let mut app = Harness::new(4);
     app.slots[1].debug.is_connected = true;
     app.slots[1].debug.tx_input = "TEMP?".to_owned();
@@ -108,10 +112,57 @@ fn swapped_pane_routes_debug_and_quick_send_to_its_own_slot() {
     assert!(app.grip(1).left() < app.grip(0).left());
     let debug = app.grip(1).right_center() + vec2(45., 0.);
     app.button(debug, true);
-    assert!(matches!(app.button(debug, false), UltraAction::Debug(1)));
-    let send = pos2(debug.x, app.grip(2).top() - 40.);
+    assert!(matches!(
+        app.button(debug, false),
+        UltraAction::Configure(1)
+    ));
+    let delete = debug + vec2(70., 0.);
+    app.button(delete, true);
+    assert!(matches!(app.button(delete, false), UltraAction::Remove(1)));
+    let send = pos2(delete.x, app.grip(2).top() - 40.);
     app.button(send, true);
     assert!(matches!(app.button(send, false), UltraAction::Send(1)));
+}
+
+#[test]
+fn remaining_panes_keep_their_device_numbers_after_middle_removal() {
+    let mut app = Harness::new(4);
+    app.slots[1..].rotate_left(1);
+    app.enabled = 3;
+    app.monitor.show_count(3);
+    let last = &mut app.slots[2];
+    last.debug.is_connected = true;
+    last.debug.tx_input = "TEMP?".to_owned();
+    last.debug.rx_model.push_record(
+        RxLineKind::Rx,
+        bytes::Bytes::from_static(b"ok"),
+        None,
+        None,
+        200,
+    );
+    app.frame(vec![]);
+    app.frame(vec![]);
+    let debug = app.grip(3).right_center() + vec2(45., 0.);
+    app.button(debug, true);
+    assert!(matches!(
+        app.button(debug, false),
+        UltraAction::Configure(3)
+    ));
+    let stamp = app.grip(3).left_bottom() + vec2(17., 17.);
+    app.button(stamp, true);
+    app.button(stamp, false);
+    let frozen = app.monitor.frozen.as_ref().unwrap();
+    assert_eq!(frozen.anchor.device, 3);
+    assert_eq!(frozen.records[3].len(), 1);
+    assert!(frozen.records[1].is_empty());
+    app.monitor.merged = true;
+    app.frame(vec![]);
+    app.monitor.merged = false;
+    app.frame(vec![]);
+    app.drag(app.grip(3).center(), app.grip(0).center());
+    assert!(app.grip(3).top() < app.grip(0).top());
+    app.drag(app.grip(3).center(), app.grip(0).left_center());
+    assert!(app.grip(3).left() < app.grip(0).left());
 }
 
 #[test]
@@ -145,4 +196,34 @@ fn review_freezes_data_and_uses_closest_record_within_100_ms() {
     app.monitor.close();
     assert!(app.monitor.frozen.is_none());
     assert_eq!(app.slots[1].debug.rx_model.records.len(), 3);
+}
+
+#[test]
+fn one_device_can_review_before_another_is_enabled() {
+    let mut app = Harness::new(1);
+    assert!(
+        app.ctx
+            .read_response(Id::unique(("ultra-grip", 1usize)))
+            .is_none()
+    );
+    app.slots[0].debug.rx_model.push_record(
+        RxLineKind::Rx,
+        bytes::Bytes::from_static(b"one"),
+        None,
+        None,
+        200,
+    );
+    app.frame(vec![]);
+    let stamp = pos2(40., 100.);
+    app.button(stamp, true);
+    app.button(stamp, false);
+    let snapshot = app.monitor.frozen.as_ref().unwrap();
+    assert_eq!(snapshot.records[0].len(), 1);
+    assert!(snapshot.records[1..].iter().all(Vec::is_empty));
+    app.enabled = 2;
+    app.monitor.show_count(2);
+    app.frame(vec![]);
+    app.frame(vec![]);
+    assert!(app.monitor.frozen.is_none());
+    assert!(app.grip(0).right() < app.grip(1).left());
 }

@@ -9,6 +9,7 @@
 //! - 300ms debounced `ConfigStorage` persistence & `CrashLogger` 5s UI heartbeat.
 
 mod devices;
+pub(crate) mod transition;
 
 use std::collections::VecDeque;
 use std::fs::File;
@@ -18,7 +19,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::terminal_view::TerminalSessionTab;
-use crate::ultra::{Ultra, UltraAction, WorkspaceLayout};
+use crate::ultra::{MAX_DEVICES, Ultra, UltraAction, WorkspaceLayout};
 use bytes::Bytes;
 use chrono::Local;
 use crossbeam_channel::{Receiver, bounded};
@@ -268,7 +269,9 @@ impl DeviceSession {
             .selected_port_name
             .clone()
             .filter(|n| !n.is_empty())
-            .or_else(|| debug.ports.get(slot).map(|p| p.port_name.clone()))
+            .or_else(|| {
+                debug.ports.first().filter(|_| slot == 0).map(|p| p.port_name.clone())
+            })
             .unwrap_or_default();
         let baud = ui_settings_raw
             .baud
@@ -484,6 +487,7 @@ pub struct SerialToolApp {
     active_view: AppView,
     flyout_ctrl: FlyoutController,
     is_maximized: bool,
+    is_pinned: bool,
     terminal_cjk_loaded: bool,
     fonts_report: LoadedFontsReport,
     palette: Palette52,
@@ -495,7 +499,10 @@ pub struct SerialToolApp {
     // Domain states
     device: Box<DeviceSession>,
     parked: Vec<ParkedDevice>,
+    pending_device_removal: Option<usize>,
+    saved_workspace: SavedWorkspace,
     ultra: Ultra,
+    mode_transition: Option<transition::ModeTransition>,
     terminal: TerminalWorkspaceState,
 
     templates: Vec<FrameTemplate>,
@@ -563,6 +570,7 @@ impl SerialToolApp {
         let hook_state = Arc::new(WindowHookState::new());
         #[cfg(windows)]
         let subclass_guard = if hwnd_raw != 0 {
+            opts.ui_heartbeat.set_window(hwnd_raw);
             serialtool_platform::windows::wndproc::set_window_class_icon(hwnd_raw);
             dwm_rounded_ok = dwm::enable_rounded_corners(hwnd_raw);
             let bg = palette.get(idx::MAIN_BG);
@@ -579,7 +587,7 @@ impl SerialToolApp {
         };
 
         let ports = enumerate_serial_ports();
-        let device = DeviceSession::new(
+        let mut device = DeviceSession::new(
             0,
             &ui_settings_raw,
             send_frames,
@@ -590,6 +598,10 @@ impl SerialToolApp {
             ports,
             MainConnectManager::new(),
         );
+
+        let saved_workspace = SavedWorkspace::load(&storage);
+        device.alias = saved_workspace.aliases.first().cloned().unwrap_or_default();
+        let ultra = Ultra::from_layout(saved_workspace.layout.clone());
 
         // Initialize TerminalWorkspaceState
         let known_hosts_path = opts.roots.config_dir.join(KNOWN_HOSTS_FILE_NAME);
@@ -692,6 +704,8 @@ impl SerialToolApp {
 
         let mut palette_flyout_state = PaletteFlyoutState::default();
         palette_flyout_state.sync_from_palette(&palette);
+        palette_flyout_state.ultra_effect =
+            serialtool_ui::UltraEffect::from_key(ui_settings_raw.ultra_transition.as_deref());
         let init_dir_str = initial_session_log_dir.display().to_string();
         let init_is_default = initial_session_log_dir
             .to_string_lossy()
@@ -731,6 +745,7 @@ impl SerialToolApp {
             active_view: AppView::Debug,
             flyout_ctrl: FlyoutController::new(),
             is_maximized: false,
+            is_pinned: false,
             terminal_cjk_loaded: false,
             fonts_report,
             palette,
@@ -740,7 +755,10 @@ impl SerialToolApp {
             support_flyout,
             device,
             parked: Vec::new(),
-            ultra: Ultra::default(),
+            pending_device_removal: None,
+            saved_workspace,
+            ultra,
+            mode_transition: Default::default(),
             terminal,
             templates,
             template_studio,
@@ -769,10 +787,18 @@ impl SerialToolApp {
         }
     }
 
+    fn window_bg_index(&self) -> usize {
+        if self.ultra.open {
+            idx::MAIN_BG
+        } else {
+            self.active_view.bg_token_index()
+        }
+    }
+
     fn sync_dwm_colors(&mut self) {
         #[cfg(windows)]
         if self.hwnd_raw != 0 {
-            let bg = self.palette.get(self.active_view.bg_token_index());
+            let bg = self.palette.get(self.window_bg_index());
             let bd = self.palette.get(idx::BORDER);
             let (d_ok, b_ok) = dwm::apply_theme_attributes(
                 self.hwnd_raw,
@@ -793,7 +819,8 @@ impl SerialToolApp {
                 .ports
                 .clone_from(&self.device.debug.ports);
         }
-        if self.device.debug.selected_port_name.is_empty()
+        if self.device.slot == 0
+            && self.device.debug.selected_port_name.is_empty()
             && let Some(first) = self.device.debug.ports.first()
         {
             self.device.debug.selected_port_name = first.port_name.clone();
@@ -957,6 +984,10 @@ impl SerialToolApp {
     fn connect_main(&mut self, ctx: &Context) {
         let req = match self.device.debug.conn_type_index {
             0 => {
+                if self.device.debug.selected_port_name.is_empty() {
+                    self.device.debug.hot_hint = Some(("请先选择串口".into(), true));
+                    return;
+                }
                 let params = SerialLineParams {
                     baud_rate: self.device.debug.baud_combo.baud_value,
                     data_bits: self.device.debug.data_bits,
@@ -2092,7 +2123,7 @@ impl eframe::App for SerialToolApp {
         // Match active view's exact opaque background so translucent surfaces (BarBg, separators,
         // popups) NEVER composite against eframe's near-black default rgb(12,12,12) backbuffer!
         self.palette
-            .color32(self.active_view.bg_token_index())
+            .color32(self.window_bg_index())
             .to_normalized_gamma_f32()
     }
 
@@ -2112,7 +2143,7 @@ impl eframe::App for SerialToolApp {
                 panic!("CONTROLLED_CRASH_TEST: Ctrl+Alt+F12 triggered under --enable-crash-test");
             }
             if ctrl_alt_shift_f12 {
-                // Intentionally stall UI thread >15s so the 5s CrashWatchdog writes hang .log + .dmp
+                // Stall the message loop long enough for a text-only hang report.
                 std::thread::sleep(Duration::from_secs(18));
             }
         }
@@ -2122,6 +2153,11 @@ impl eframe::App for SerialToolApp {
             if self.flyout_ctrl.on_escape() {
                 self.palette_flyout_state.custom_font_size_open =
                     self.flyout_ctrl.is_nested_font_menu_open();
+            } else if self.ultra.open {
+                // Escape dismisses the device editor, never leaves monitoring.
+                if self.pending_device_removal.is_none() && !egui::Popup::is_any_open(ctx) {
+                    self.close_ultra_editor(ctx);
+                }
             } else if self.active_view == AppView::Debug
                 && self.device.debug.is_connecting
                 && !self.device.debug.rx_model.find_open
@@ -2182,11 +2218,11 @@ impl eframe::App for SerialToolApp {
             }
         }
 
-        // Every slot is serviced, including hidden panes and a closed Ultra window.
+        // Every slot is serviced even when its pane is hidden.
         self.for_each_device(|app| need_repaint |= app.tick_device(ctx));
 
         // 6. Alt+1..5 view switcher shortcuts
-        if ctx.input(|i| i.modifiers.alt) {
+        if !self.ultra.open && ctx.input(|i| i.modifiers.alt) {
             for (k, v) in [
                 (Key::Num1, AppView::Debug),
                 (Key::Num2, AppView::Terminal),
@@ -2245,14 +2281,26 @@ impl eframe::App for SerialToolApp {
         let static_qa = self.qa_runner.as_ref().is_some_and(|q| !q.anim_mode);
         set_animations_enabled(&ctx, self.perf.animations_enabled() && !static_qa);
 
+        let animate_modes = self.perf.animations_enabled() && !static_qa;
+        if !animate_modes || self.mode_transition.as_mut().is_some_and(|a| !a.advance(&ctx)) {
+            self.mode_transition = None;
+        }
+
         // 1. Custom Frameless Title Bar
         let link_badge = self.device.debug.main_link_badge();
         let active_flyout = self.flyout_ctrl.active_flyout();
         let tb_props = TitleBarProps {
+            ultra_mode: self.ultra.open,
+            ultra_slide: self.mode_transition.as_ref().map_or(
+                if self.ultra.open { 1. } else { 0. },
+                transition::ModeTransition::control_slide,
+            ),
+            device_number: (!self.parked.is_empty()).then_some(self.device.slot + 1),
             version_str: env!("SERIALTOOL_RELEASE_LABEL"),
             active_view: self.active_view,
             active_flyout,
             is_maximized: self.is_maximized,
+            is_pinned: self.is_pinned,
             is_connected: self.device.debug.is_connected,
             is_connecting: self.device.debug.is_connecting,
             is_logging: self.device.debug.log_active,
@@ -2271,9 +2319,6 @@ impl eframe::App for SerialToolApp {
         if let Some(next_v) = tb_out.next_view {
             self.set_active_view(&ctx, next_v);
         }
-        if tb_out.open_ultra {
-            self.open_ultra(&ctx);
-        }
         if tb_out.jump_to_debug {
             self.set_active_view(&ctx, AppView::Debug);
         }
@@ -2290,6 +2335,16 @@ impl eframe::App for SerialToolApp {
         if tb_out.minimize {
             ctx.send_viewport_cmd(ViewportCommand::Minimized(true));
         }
+        if tb_out.toggle_pin {
+            self.is_pinned = !self.is_pinned;
+            let level = if self.is_pinned {
+                egui::WindowLevel::AlwaysOnTop
+            } else {
+                egui::WindowLevel::Normal
+            };
+            ctx.send_viewport_cmd(ViewportCommand::WindowLevel(level));
+            ctx.request_repaint();
+        }
         if tb_out.toggle_maximize {
             self.is_maximized = !self.is_maximized;
             ctx.send_viewport_cmd(ViewportCommand::Maximized(self.is_maximized));
@@ -2298,8 +2353,266 @@ impl eframe::App for SerialToolApp {
             ctx.send_viewport_cmd(ViewportCommand::Close);
         }
 
-        self.device_bar(ui);
+        if let Some(anchor) = &tb_out.device_menu {
+            self.device_menu(anchor);
+        }
 
+        // During the short transition only the title bar remains interactive.
+        // A new command must always operate on the live view. Device I/O keeps
+        // running in logic() even on frames that reuse both workspaces.
+        if tb_out.toggle_ultra
+            || tb_out.device_menu.as_ref().is_some_and(egui::Response::clicked)
+            || tb_out.toggle_flyout.is_some()
+            || tb_out.toggle_right_drawer
+        {
+            self.mode_transition = None;
+        }
+        let cached = self.mode_transition.as_ref().is_some_and(|a| a.can_replay(ui));
+        let mut body = None;
+        if !cached {
+            body = (animate_modes && (tb_out.toggle_ultra || self.mode_transition.is_some()))
+                .then(|| transition::Body::begin(ui));
+            if self.ultra.open {
+                self.show_ultra(ui, body.as_mut());
+            } else {
+                self.show_main_views(ui);
+            }
+        }
+        if tb_out.toggle_ultra {
+            let enter = !self.ultra.open;
+            self.mode_transition = body.and_then(|body| {
+                transition::ModeTransition::capture(
+                    ui, body, enter, self.palette_flyout_state.ultra_effect,
+                )
+            });
+            self.change_mode(&ctx, enter);
+        } else if let Some(anim) = &mut self.mode_transition
+            && !anim.paint(ui, body, &self.palette)
+        {
+            self.mode_transition = None;
+        }
+
+        // 3. Active Flyout (strictly mutually exclusive via FlyoutController)
+        match self.flyout_ctrl.active_flyout() {
+            ActiveFlyout::Palette => {
+                self.sync_session_log_dir_to_flyouts();
+                let prior_effect = self.palette_flyout_state.ultra_effect;
+                let pal_out = draw_palette_flyout(
+                    &ctx,
+                    &mut self.palette,
+                    &mut self.perf,
+                    &mut self.palette_flyout_state,
+                );
+                if self.palette_flyout_state.ultra_effect != prior_effect {
+                    self.mark_ui_dirty();
+                }
+                if pal_out.font_family_changed {
+                    self.fonts_report = if self.terminal_cjk_loaded {
+                        load_system_fonts_with_terminal_cjk(&ctx, &self.palette.ui_font_family)
+                    } else {
+                        load_system_fonts_with_custom(&ctx, &self.palette.ui_font_family)
+                    };
+                }
+                if pal_out.perf_changed {
+                    let limit = self.perf.terminal_scrollback();
+                    self.terminal.sync_scrollback_limit(limit);
+                    for other in &mut self.parked {
+                        other.monitor.sync_scrollback_limit(limit);
+                    }
+                }
+                if pal_out.palette_changed || pal_out.perf_changed {
+                    self.palette.apply_to_ctx_with_perf(&ctx, Some(&self.perf));
+                    self.sync_dwm_colors();
+                    self.mark_ui_dirty();
+                }
+                if pal_out.open_logs_dir {
+                    let _ = open_directory_in_explorer(&self.storage.roots().logs_dir);
+                }
+                if pal_out.open_session_log_dir {
+                    let _ = open_directory_in_explorer(&self.resolved_session_log_dir());
+                }
+                if pal_out.change_session_log_dir {
+                    let cur_dir = self.resolved_session_log_dir();
+                    if let Some(chosen_dir) = pick_folder(
+                        self.hwnd_for_dialog(),
+                        "选择会话日志存放目录",
+                        Some(&cur_dir),
+                    ) {
+                        self.apply_session_log_dir(chosen_dir);
+                    }
+                }
+                if pal_out.close_requested {
+                    self.flyout_ctrl.close_all();
+                }
+            }
+            ActiveFlyout::Update => {
+                let activity = self.build_active_session_summary();
+                let upd_out =
+                    draw_update_flyout(&ctx, &self.palette, &mut self.update_flyout, &activity);
+                if upd_out.settings_changed {
+                    self.dirty_update_since.get_or_insert_with(Instant::now);
+                }
+                if upd_out.trigger_check {
+                    self.update_flyout.trigger_check(&ctx, true);
+                }
+                if upd_out.trigger_download {
+                    self.update_flyout.trigger_download(&ctx);
+                }
+                if upd_out.confirm_restart_update {
+                    self.execute_restart_update(&ctx);
+                }
+                if let Some(url) = upd_out.open_release_url {
+                    Self::open_external_url(&url);
+                }
+                if upd_out.close_requested {
+                    self.flyout_ctrl.close_all();
+                }
+            }
+            ActiveFlyout::Support => {
+                self.sync_session_log_dir_to_flyouts();
+                let env_info = self.build_environment_info();
+                let sup_out =
+                    draw_support_flyout(&ctx, &self.palette, &mut self.support_flyout, &env_info);
+                if sup_out.settings_changed {
+                    self.dirty_feedback_since.get_or_insert_with(Instant::now);
+                }
+                if sup_out.open_logs_dir {
+                    let _ = open_directory_in_explorer(&self.storage.roots().logs_dir);
+                }
+                if sup_out.open_session_log_dir {
+                    let _ = open_directory_in_explorer(&self.resolved_session_log_dir());
+                }
+                if sup_out.test_health_requested {
+                    self.support_flyout.trigger_health_check(&ctx);
+                }
+                if sup_out.export_zip_requested {
+                    let def_name = format!(
+                        "SerialTool_Diag_{}.zip",
+                        Local::now().format("%Y%m%d_%H%M%S")
+                    );
+                    if let Some(path) = pick_save_file(
+                        self.hwnd_for_dialog(),
+                        "导出脱敏诊断包",
+                        &def_name,
+                        "zip",
+                        &[("ZIP 诊断包 (*.zip)", "*.zip")],
+                        None,
+                    ) {
+                        self.support_flyout.export_offline_zip(&env_info, &path);
+                    }
+                }
+                if sup_out.submit_logs_requested {
+                    self.support_flyout.trigger_submit_logs(&ctx, env_info);
+                } else if sup_out.submit_feedback_requested {
+                    self.support_flyout.trigger_submit_feedback(&ctx, env_info);
+                }
+                if sup_out.close_requested {
+                    self.flyout_ctrl.close_all();
+                }
+            }
+            ActiveFlyout::None => {}
+        }
+        if self.ultra.open || self.active_view != AppView::Terminal {
+            crate::terminal_view::draw_host_key_confirm_modal(
+                &ctx,
+                &self.palette,
+                &mut self.terminal,
+            );
+        }
+    }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.flush_dirty_configs(true);
+        self.shutdown_devices();
+        // CRITICAL: ConPTY Loader Lock exit guard — wait bounded on main thread before LdrShutdownProcess!
+        self.terminal.dispose_all_for_exit();
+        self.ui_heartbeat.stop();
+        record_clean_exit(&self.crash_dir);
+        if let Some(ref log) = self.app_log {
+            log.info("Serial Tool exited cleanly");
+            log.flush(Duration::from_millis(500));
+        }
+    }
+}
+
+impl SerialToolApp {
+    fn hwnd_for_dialog(&self) -> isize {
+        #[cfg(windows)]
+        {
+            self.hwnd_raw
+        }
+        #[cfg(not(windows))]
+        {
+            0
+        }
+    }
+
+    fn default_session_log_dir(&self) -> PathBuf {
+        self.storage.roots().logs_dir.join("sessions")
+    }
+
+    fn resolved_session_log_dir(&self) -> PathBuf {
+        self.device
+            .debug
+            .log_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| self.default_session_log_dir())
+    }
+
+    fn is_default_session_log_dir(&self, dir: &Path) -> bool {
+        let def = self.default_session_log_dir();
+        dir.to_string_lossy()
+            .trim_end_matches(['\\', '/'])
+            .eq_ignore_ascii_case(def.to_string_lossy().trim_end_matches(['\\', '/']))
+    }
+
+    fn sync_session_log_dir_to_flyouts(&mut self) {
+        let dir = self.resolved_session_log_dir();
+        let is_def = self.is_default_session_log_dir(&dir);
+        let dir_str = dir.display().to_string();
+
+        self.palette_flyout_state.session_log_dir = dir_str.clone();
+        self.palette_flyout_state.session_log_is_default = is_def;
+        self.palette_flyout_state.session_log_active = self.device.debug.log_active;
+
+        self.support_flyout.session_log_dir = dir_str;
+        self.support_flyout.session_log_is_default = is_def;
+        self.support_flyout.session_log_active = self.device.debug.log_active;
+
+        if !self.support_flyout.service_cfg.session_log_dirs.iter().any(|p| {
+            p.to_string_lossy()
+                .trim_end_matches(['\\', '/'])
+                .eq_ignore_ascii_case(dir.to_string_lossy().trim_end_matches(['\\', '/']))
+        }) {
+            self.support_flyout.service_cfg.session_log_dirs.insert(0, dir);
+        }
+    }
+
+    fn apply_session_log_dir(&mut self, new_dir: PathBuf) {
+        let file_name = self
+            .device
+            .debug
+            .log_path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| format!("session_{}.log", Local::now().format("%Y%m%d_%H%M%S")));
+        self.device.debug.log_path = new_dir.join(file_name);
+        if self.device.debug.log_active {
+            self.toggle_session_logger();
+            self.toggle_session_logger();
+        }
+        self.mark_ui_dirty();
+        self.sync_session_log_dir_to_flyouts();
+        self.device.debug.hot_hint =
+            Some((format!("会话日志目录已更新：{}", new_dir.display()), false));
+    }
+
+    fn show_main_views(&mut self, ui: &mut Ui) {
+        let ctx = ui.ctx().clone();
         // Lazy-load dedicated SimSun terminal CJK font on first TerminalView visit
         // (keeps startup idle working set ~18 MiB leaner while preserving v1.8.5 Cascadia+SimSun!)
         if self.active_view == AppView::Terminal && !self.terminal_cjk_loaded {
@@ -2430,227 +2743,13 @@ impl eframe::App for SerialToolApp {
                     |ui| render_active_view(self, ui),
                 );
             });
-
-        // 3. Active Flyout (strictly mutually exclusive via FlyoutController)
-        match self.flyout_ctrl.active_flyout() {
-            ActiveFlyout::Palette => {
-                self.sync_session_log_dir_to_flyouts();
-                let pal_out = draw_palette_flyout(
-                    &ctx,
-                    &mut self.palette,
-                    &mut self.perf,
-                    &mut self.palette_flyout_state,
-                );
-                if pal_out.font_family_changed {
-                    self.fonts_report = if self.terminal_cjk_loaded {
-                        load_system_fonts_with_terminal_cjk(&ctx, &self.palette.ui_font_family)
-                    } else {
-                        load_system_fonts_with_custom(&ctx, &self.palette.ui_font_family)
-                    };
-                }
-                if pal_out.perf_changed {
-                    let limit = self.perf.terminal_scrollback();
-                    self.terminal.sync_scrollback_limit(limit);
-                    for other in &mut self.parked {
-                        other.monitor.sync_scrollback_limit(limit);
-                    }
-                }
-                if pal_out.palette_changed || pal_out.perf_changed {
-                    self.palette.apply_to_ctx_with_perf(&ctx, Some(&self.perf));
-                    self.sync_dwm_colors();
-                    self.mark_ui_dirty();
-                }
-                if pal_out.open_logs_dir {
-                    let _ = open_directory_in_explorer(&self.storage.roots().logs_dir);
-                }
-                if pal_out.open_session_log_dir {
-                    let _ = open_directory_in_explorer(&self.resolved_session_log_dir());
-                }
-                if pal_out.change_session_log_dir {
-                    let cur_dir = self.resolved_session_log_dir();
-                    if let Some(chosen_dir) = pick_folder(
-                        self.hwnd_for_dialog(),
-                        "选择会话日志存放目录",
-                        Some(&cur_dir),
-                    ) {
-                        self.apply_session_log_dir(chosen_dir);
-                    }
-                }
-                if pal_out.close_requested {
-                    self.flyout_ctrl.close_all();
-                }
-            }
-            ActiveFlyout::Update => {
-                let activity = self.build_active_session_summary();
-                let upd_out =
-                    draw_update_flyout(&ctx, &self.palette, &mut self.update_flyout, &activity);
-                if upd_out.settings_changed {
-                    self.dirty_update_since.get_or_insert_with(Instant::now);
-                }
-                if upd_out.trigger_check {
-                    self.update_flyout.trigger_check(&ctx, true);
-                }
-                if upd_out.trigger_download {
-                    self.update_flyout.trigger_download(&ctx);
-                }
-                if upd_out.confirm_restart_update {
-                    self.execute_restart_update(&ctx);
-                }
-                if let Some(url) = upd_out.open_release_url {
-                    Self::open_external_url(&url);
-                }
-                if upd_out.close_requested {
-                    self.flyout_ctrl.close_all();
-                }
-            }
-            ActiveFlyout::Support => {
-                self.sync_session_log_dir_to_flyouts();
-                let env_info = self.build_environment_info();
-                let sup_out =
-                    draw_support_flyout(&ctx, &self.palette, &mut self.support_flyout, &env_info);
-                if sup_out.settings_changed {
-                    self.dirty_feedback_since.get_or_insert_with(Instant::now);
-                }
-                if sup_out.open_logs_dir {
-                    let _ = open_directory_in_explorer(&self.storage.roots().logs_dir);
-                }
-                if sup_out.open_session_log_dir {
-                    let _ = open_directory_in_explorer(&self.resolved_session_log_dir());
-                }
-                if sup_out.test_health_requested {
-                    self.support_flyout.trigger_health_check(&ctx);
-                }
-                if sup_out.export_zip_requested {
-                    let def_name = format!(
-                        "SerialTool_Diag_{}.zip",
-                        Local::now().format("%Y%m%d_%H%M%S")
-                    );
-                    if let Some(path) = pick_save_file(
-                        self.hwnd_for_dialog(),
-                        "导出脱敏诊断包",
-                        &def_name,
-                        "zip",
-                        &[("ZIP 诊断包 (*.zip)", "*.zip")],
-                        None,
-                    ) {
-                        self.support_flyout.export_offline_zip(&env_info, &path);
-                    }
-                }
-                if sup_out.submit_logs_requested {
-                    self.support_flyout.trigger_submit_logs(&ctx, env_info);
-                } else if sup_out.submit_feedback_requested {
-                    self.support_flyout.trigger_submit_feedback(&ctx, env_info);
-                }
-                if sup_out.close_requested {
-                    self.flyout_ctrl.close_all();
-                }
-            }
-            ActiveFlyout::None => {}
-        }
-        if self.active_view != AppView::Terminal {
-            crate::terminal_view::draw_host_key_confirm_modal(
-                &ctx,
-                &self.palette,
-                &mut self.terminal,
-            );
-        }
-        self.show_ultra(&ctx);
-    }
-
-    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
-        self.flush_dirty_configs(true);
-        self.shutdown_devices();
-        // CRITICAL: ConPTY Loader Lock exit guard — wait bounded on main thread before LdrShutdownProcess!
-        self.terminal.dispose_all_for_exit();
-        self.ui_heartbeat.stop();
-        record_clean_exit(&self.crash_dir);
-        if let Some(ref log) = self.app_log {
-            log.info("Serial Tool exited cleanly");
-            log.flush(Duration::from_millis(500));
-        }
-    }
-}
-
-impl SerialToolApp {
-    fn hwnd_for_dialog(&self) -> isize {
-        #[cfg(windows)]
-        {
-            self.hwnd_raw
-        }
-        #[cfg(not(windows))]
-        {
-            0
-        }
-    }
-
-    fn default_session_log_dir(&self) -> PathBuf {
-        self.storage.roots().logs_dir.join("sessions")
-    }
-
-    fn resolved_session_log_dir(&self) -> PathBuf {
-        self.device
-            .debug
-            .log_path
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .map(Path::to_path_buf)
-            .unwrap_or_else(|| self.default_session_log_dir())
-    }
-
-    fn is_default_session_log_dir(&self, dir: &Path) -> bool {
-        let def = self.default_session_log_dir();
-        dir.to_string_lossy()
-            .trim_end_matches(['\\', '/'])
-            .eq_ignore_ascii_case(def.to_string_lossy().trim_end_matches(['\\', '/']))
-    }
-
-    fn sync_session_log_dir_to_flyouts(&mut self) {
-        let dir = self.resolved_session_log_dir();
-        let is_def = self.is_default_session_log_dir(&dir);
-        let dir_str = dir.display().to_string();
-
-        self.palette_flyout_state.session_log_dir = dir_str.clone();
-        self.palette_flyout_state.session_log_is_default = is_def;
-        self.palette_flyout_state.session_log_active = self.device.debug.log_active;
-
-        self.support_flyout.session_log_dir = dir_str;
-        self.support_flyout.session_log_is_default = is_def;
-        self.support_flyout.session_log_active = self.device.debug.log_active;
-
-        if !self.support_flyout.service_cfg.session_log_dirs.iter().any(|p| {
-            p.to_string_lossy()
-                .trim_end_matches(['\\', '/'])
-                .eq_ignore_ascii_case(dir.to_string_lossy().trim_end_matches(['\\', '/']))
-        }) {
-            self.support_flyout.service_cfg.session_log_dirs.insert(0, dir);
-        }
-    }
-
-    fn apply_session_log_dir(&mut self, new_dir: PathBuf) {
-        let file_name = self
-            .device
-            .debug
-            .log_path
-            .file_name()
-            .and_then(|s| s.to_str())
-            .filter(|s| !s.is_empty())
-            .map(ToOwned::to_owned)
-            .unwrap_or_else(|| format!("session_{}.log", Local::now().format("%Y%m%d_%H%M%S")));
-        self.device.debug.log_path = new_dir.join(file_name);
-        if self.device.debug.log_active {
-            self.toggle_session_logger();
-            self.toggle_session_logger();
-        }
-        self.mark_ui_dirty();
-        self.sync_session_log_dir_to_flyouts();
-        self.device.debug.hot_hint =
-            Some((format!("会话日志目录已更新：{}", new_dir.display()), false));
     }
 
     fn set_active_view(&mut self, ctx: &Context, next: AppView) {
         if self.active_view == next {
             return;
         }
+        self.mode_transition = None;
         if self.active_view == AppView::Debug {
             // Match WPF v1.8.5 SwitchActiveView: close transient Debug popovers and snap any
             // in-flight sidebar/drawer width animations before leaving Debug so returning never

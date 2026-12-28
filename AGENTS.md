@@ -6,9 +6,15 @@
 
 - 每次启动新改动或重新规划前，必须先读取 Git 状态（`git status -sb`、`git log -n 5 --oneline`、`git tag --sort=-v:refname`）并核对根 `Cargo.toml` 中 `[workspace.package]` 的当前 `version`，确认工作区分支、最新提交与版本号后再规划执行，严禁基于过时上下文误判版本或覆盖外部新提交。
 
-## 每版改动交付闭环（强制）
+## 发布前必须获得用户明确同意
 
-每次完成一版改动，并通过构建（`cargo build --workspace --locked` + `cargo build --workspace --release --locked` 零错误、零警告）、单元测试（`cargo test --workspace --locked` 全绿）与实机验证后，**必须完整执行以下发布闭环**：
+- **每个版本都须单独获得用户明确的发布授权**，包括修订版、预发布版和正式版。指定版本号、同意实现、要求修复或打包测试、验收通过及以前版本的发布授权，均不代表同意发布本次版本。
+- 默认完成本地开发、构建和测试后交给用户试用。未经授权，不自动递增正式版本号、改写公开下载信息、为发布推送主分支、创建或推送版本标签、发布 GitHub Release、更新官方镜像或在线更新清单。用户单独要求的本地打包、提交或推送仅按指定范围执行。
+- **主版本或次版本升级**尤其需要明确确认目标版本和发布范围。请求发布确认时，说明主要变更、兼容性影响和验证结果。授权范围不清时先询问，等待明确答复。
+
+## 获得本次发布授权后的交付流程
+
+仅在用户明确同意发布本次版本，且工作区构建（`cargo build --workspace --locked` 和 `cargo build --workspace --release --locked` 零错误、零警告）、单元测试（`cargo test --workspace --locked` 全绿）与实机验证均通过后，按授权范围执行以下流程。
 
 1. **升级版本号与文档**
    - 按三级语义版本规范递增根 `Cargo.toml` 中 `[workspace.package].version`（`主.次.修订`，即 `M.x.y`）：

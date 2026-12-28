@@ -127,7 +127,7 @@ fn m1_app_log_daily_rolling_and_flush() {
 }
 
 #[test]
-fn m1_crash_logger_writes_report_rotates_max_5_dumps_and_flag() {
+fn m1_crash_logger_keeps_only_the_latest_compact_dump_and_preserves_other_files() {
     let _guard = CRASH_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let dir = tempfile::tempdir().unwrap();
     let crash_dir = dir.path().join("crash");
@@ -138,18 +138,31 @@ fn m1_crash_logger_writes_report_rotates_max_5_dumps_and_flag() {
     assert!(!configure_crash_test_flag(&["--normal".into()]));
     assert!(!is_crash_test_enabled());
 
-    // Create 7 dummy dumps -> cleanup_old_dumps keeps at most MAX_DUMP_FILES (5)
+    // Simulate a legacy directory with several old dumps and one oversized file.
     for i in 0..7 {
         fs::write(crash_dir.join(format!("crash_20261224_00000{i}_test.dmp")), b"DMP").unwrap();
         thread::sleep(Duration::from_millis(15));
     }
+    let oversized = crash_dir.join("crash_20261224_000007_UI_线程挂起.dmp");
+    fs::File::create(&oversized).unwrap().set_len(9 * 1024 * 1024).unwrap();
+    let log = oversized.with_extension("log");
+    fs::write(&log, "report").unwrap();
     cleanup_old_dumps(&crash_dir);
+    assert!(!oversized.exists());
+    assert!(crash_dir.join("crash_20261224_000006_test.dmp").exists());
+    assert_eq!(fs::read_to_string(&log).unwrap(), "report");
     let remaining = fs::read_dir(&crash_dir)
         .unwrap()
         .flatten()
         .filter(|e| e.path().extension().is_some_and(|x| x == "dmp"))
         .count();
     assert_eq!(remaining, MAX_DUMP_FILES);
+    assert_eq!(remaining, 1);
+    let unrelated = crash_dir.join("manual.dmp");
+    fs::write(&unrelated, b"DMP").unwrap();
+    cleanup_old_dumps(&crash_dir);
+    assert!(unrelated.exists());
+    assert!(crash_dir.join("crash_20261224_000006_test.dmp").exists());
 
     let report = write_crash_report_to_dir(
         Some(&crash_dir),
@@ -179,7 +192,7 @@ fn m1_crash_watchdog_detects_hang_and_logs_recovery() {
         2,
     );
 
-    // Wait > 2 cycles without beating -> triggers hang log + dump
+    // A sustained stall creates a text report, never a binary dump.
     thread::sleep(Duration::from_millis(180));
     // Beat once -> triggers recovery line append
     hb.beat();
@@ -197,6 +210,8 @@ fn m1_crash_watchdog_detects_hang_and_logs_recovery() {
     let txt = fs::read_to_string(&logs[0]).unwrap();
     assert!(txt.contains("UI 线程挂起"));
     assert!(txt.contains("UI 线程恢复响应"));
+    assert!(!logs[0].with_extension("dmp").exists());
+    assert!(!txt.contains(".dmp"));
 }
 
 // ============================================================================

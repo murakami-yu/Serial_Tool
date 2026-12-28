@@ -41,7 +41,7 @@ pub use palette::{
     idx, pick_high_contrast_badge_colors, relative_luminance, rgb_to_hsv,
 };
 pub use palette_flyout::{
-    PaletteFlyoutOutput, PaletteFlyoutState, draw_palette_flyout,
+    PaletteFlyoutOutput, PaletteFlyoutState, UltraEffect, draw_palette_flyout,
 };
 pub use performance::{
     LOW_CPU_CORE_THRESHOLD, LOW_MEMORY_THRESHOLD_BYTES, MIN_FULL_GPU_RENDER_TIER, PerformanceMode,

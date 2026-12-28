@@ -1,4 +1,4 @@
-//! Native multi-device monitor. The UI borrows slot state, and emits commands with
+//! In-window multi-device monitor. The UI borrows slot state, and emits commands with
 //! stable slot indices. Moving a tile never moves a transport or an editor.
 mod layout;
 #[cfg(test)]
@@ -12,13 +12,16 @@ use egui::{
 pub(crate) use layout::WorkspaceLayout;
 use layout::{GAP, Tree, Zone, presets, target, zones};
 use serialtool_core::{TxLineEnding, build_tx_payload};
-use serialtool_ui::{Palette52, idx};
+use serialtool_ui::{IconId, Palette52, idx, paint_icon};
 use std::time::Instant;
 
+pub(crate) const MAX_DEVICES: usize = 4;
+
 pub(crate) enum UltraAction {
+    Add,
     None,
-    Close,
-    Debug(usize),
+    Configure(usize),
+    Remove(usize),
     Send(usize),
 }
 
@@ -72,8 +75,7 @@ struct Snapshot {
 #[derive(Default)]
 pub(crate) struct Ultra {
     pub open: bool,
-    pub focus: bool,
-    pub renaming: bool,
+    pub configuring: Option<usize>,
     pub dirty: bool,
     pub layout: WorkspaceLayout,
     undo: [Vec<Tree>; 3],
@@ -84,13 +86,56 @@ pub(crate) struct Ultra {
     frozen: Option<Snapshot>,
     locate: bool,
 }
+fn pane_action(
+    ui: &mut Ui,
+    rect: Rect,
+    p: &Palette52,
+    text: &str,
+    icon: Option<IconId>,
+    fg: usize,
+    bg: usize,
+) -> egui::Response {
+    let label = if icon.is_some() { "" } else { text };
+    let response = ui.place(
+        rect,
+        Button::new(RichText::new(label).size(12.).color(p.color32(fg)))
+            .fill(p.color32(bg))
+            .stroke(Stroke::NONE)
+            .corner_radius(7),
+    );
+    if let Some(icon) = icon {
+        paint_icon(ui, rect.center(), 16., icon, p.color32(fg));
+    }
+    response
+}
+
 fn log_rows(d: &DeviceSession) -> impl Iterator<Item = &RxRecord> {
     let records = &d.debug.rx_model.records;
     records.iter().skip(records.len().saturating_sub(4096))
 }
 impl Ultra {
+    pub fn from_layout(mut layout: WorkspaceLayout) -> Self {
+        // Retain the split ratios for each preset but never use them to activate devices.
+        layout.count = 2;
+        Self {
+            layout,
+            ..Self::default()
+        }
+    }
+
+    pub fn show_count(&mut self, count: usize) {
+        self.layout.count = count.clamp(2, MAX_DEVICES);
+        self.picked = None;
+        self.drag = None;
+        self.dirty = true;
+        self.merged = false;
+        self.frozen = None;
+        self.locate = true;
+    }
+
     pub fn close(&mut self) {
         self.open = false;
+        self.configuring = None;
         self.merged = false;
         self.locate = true;
         self.drag = None;
@@ -115,14 +160,22 @@ impl Ultra {
     fn dock(&mut self, from: usize, to: usize, z: Zone) {
         self.replace(self.layout.current().dock(from, to, z));
     }
-    fn toolbar(&mut self, ui: &mut Ui, p: &Palette52, devices: &[&mut DeviceSession]) {
+    fn toolbar(
+        &mut self,
+        ui: &mut Ui,
+        p: &Palette52,
+        devices: &[&mut DeviceSession],
+        action: &mut UltraAction,
+    ) {
         ui.horizontal(|ui| {
-            ui.label(
-                RichText::new("Ultra Mode")
-                    .strong()
-                    .size(17.)
-                    .color(p.color32(idx::TEXT)),
-            );
+            if ui.available_width() >= 760. {
+                ui.label(
+                    RichText::new("Ultra Mode")
+                        .strong()
+                        .size(17.)
+                        .color(p.color32(idx::TEXT)),
+                );
+            }
             let online = devices.iter().filter(|d| d.debug.is_connected).count();
             ui.label(
                 RichText::new(format!("{online} 台在线"))
@@ -130,16 +183,26 @@ impl Ultra {
                     .color(p.color32(idx::MUTED)),
             );
             ui.add_space(6.);
-            for (n, label) in [(2, "两台"), (3, "三台"), (4, "四台")] {
-                if ui.selectable_label(self.layout.count == n, label).clicked() {
-                    self.layout.count = n;
-                    self.picked = None;
-                    self.drag = None;
-                    self.dirty = true;
-                    self.merged = false;
-                    self.frozen = None;
-                    ui.ctx().request_repaint();
+            if devices.len() > 2 {
+                for (n, label) in [(2, "两台"), (3, "三台"), (4, "四台")] {
+                    if n <= devices.len()
+                        && ui.selectable_label(self.layout.count == n, label).clicked()
+                    {
+                        self.show_count(n);
+                        ui.ctx().request_repaint();
+                    }
                 }
+            }
+            if devices.len() < MAX_DEVICES
+                && ui
+                    .button("＋ 添加设备")
+                    .on_hover_text("添加一台设备并在右侧配置连接")
+                    .clicked()
+            {
+                *action = UltraAction::Add;
+            }
+            if devices.len() == 1 {
+                return;
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if ui
@@ -188,17 +251,17 @@ impl Ultra {
         });
         if let Some(from) = self.picked {
             ui.horizontal(|ui| {
-                ui.label(format!("设备 {} →", from + 1));
+                ui.label(format!("设备 {} →", devices[from].slot + 1));
                 egui::ComboBox::from_id_salt("ultra-target")
                     .width(80.)
-                    .selected_text(format!("设备 {}", self.beside + 1))
+                    .selected_text(format!("设备 {}", devices[self.beside].slot + 1))
                     .show_ui(ui, |ui| {
-                        for id in 0..self.layout.count {
+                        for (id, device) in devices.iter().take(self.layout.count).enumerate() {
                             if id != from {
                                 ui.selectable_value(
                                     &mut self.beside,
                                     id,
-                                    format!("设备 {}", id + 1),
+                                    format!("设备 {}", device.slot + 1),
                                 );
                             }
                         }
@@ -221,10 +284,9 @@ impl Ultra {
                 let added: u64 = devices
                     .iter()
                     .take(self.layout.count)
-                    .enumerate()
-                    .map(|(i, d)| {
+                    .map(|d| {
                         let latest = d.debug.rx_model.records.back().map_or(0, |r| r.id);
-                        latest.saturating_sub(frozen.records[i].last().map_or(0, |r| r.id))
+                        latest.saturating_sub(frozen.records[d.slot].last().map_or(0, |r| r.id))
                     })
                     .sum();
                 ui.colored_label(
@@ -238,9 +300,13 @@ impl Ultra {
             } else {
                 ui.colored_label(p.color32(idx::OK), "● 实时");
                 ui.label(
-                    RichText::new("拖动标题排版 · 点击时间戳同步回看")
-                        .color(p.color32(idx::MUTED))
-                        .size(12.),
+                    RichText::new(if devices.len() == 1 {
+                        "添加设备后可分屏对照 · 点击时间戳回看"
+                    } else {
+                        "拖动标题排版 · 点击时间戳同步回看"
+                    })
+                    .color(p.color32(idx::MUTED))
+                    .size(12.),
                 );
             }
             let hidden = devices
@@ -260,6 +326,7 @@ impl Ultra {
         p: &Palette52,
         devices: &mut [&mut DeviceSession],
         active: usize,
+        body: Option<&mut crate::app::transition::Body>,
     ) -> UltraAction {
         let mut action = UltraAction::None;
         let mut pin = None;
@@ -270,14 +337,18 @@ impl Ultra {
                     .inner_margin(Margin::symmetric(12, 9)),
             )
             .show(ui, |ui| {
-                self.toolbar(ui, p, devices);
+                if let Some(body) = body {
+                    body.toolbar(ui, |ui| self.toolbar(ui, p, devices, &mut action));
+                } else {
+                    self.toolbar(ui, p, devices, &mut action);
+                }
                 ui.add_space(7.);
                 let mut area = ui.available_rect_before_wrap();
                 let footer = area.with_min_y(area.bottom() - 29.);
                 area.max.y -= 34.;
                 let mut bar = ui.new_child(UiBuilder::new().max_rect(footer));
                 self.footer(&mut bar, p, devices);
-                let count = self.layout.count;
+                let count = self.layout.count.min(devices.len());
                 let anchor = self.frozen.as_ref().map(|s| s.anchor);
                 let locate = std::mem::take(&mut self.locate);
                 if self.merged {
@@ -303,12 +374,16 @@ impl Ultra {
                         anchor,
                         locate,
                         true,
-                        |i| &devices[i].debug,
+                        |slot| &devices.iter().find(|d| d.slot == slot).unwrap().debug,
                     );
                 } else {
                     let mut tiles = vec![];
                     let mut start_resize = false;
-                    let before = self.layout.current().clone();
+                    let before = if count == 1 {
+                        Tree::Leaf(0)
+                    } else {
+                        self.layout.current().clone()
+                    };
                     let min = before.min_size();
                     let mut host = ui.new_child(UiBuilder::new().id_salt("tiles").max_rect(area));
                     host.set_clip_rect(area);
@@ -318,28 +393,34 @@ impl Ultra {
                         .show(&mut host, |ui| {
                             let size = area.size().max(min);
                             let (r, _) = ui.allocate_exact_size(size, Sense::empty());
-                            split(
-                                ui,
-                                p,
-                                self.layout.current_mut(),
-                                r,
-                                1,
-                                &mut tiles,
-                                &mut start_resize,
-                            );
-                            if start_resize {
-                                self.checkpoint(before.clone());
+                            if count == 1 {
+                                tiles.push((0, r));
+                            } else {
+                                split(
+                                    ui,
+                                    p,
+                                    self.layout.current_mut(),
+                                    r,
+                                    1,
+                                    &mut tiles,
+                                    &mut start_resize,
+                                );
+                                if start_resize {
+                                    self.checkpoint(before.clone());
+                                }
+                                if self.layout.current() != &before {
+                                    self.dirty = true
+                                }
                             }
-                            if self.layout.current() != &before {
-                                self.dirty = true
-                            }
-                            for &(slot, rect) in &tiles {
-                                let d = &mut *devices[slot];
+                            // The layout has consecutive tile indices. Device slots can have gaps.
+                            for &(tile, rect) in &tiles {
+                                let d = &mut *devices[tile];
+                                let slot = d.slot;
                                 let mut pane = ui.new_child(
                                     UiBuilder::new().id_salt(("device", slot)).max_rect(rect),
                                 );
                                 pane.shrink_clip_rect(rect);
-                                let border = if slot == active || self.picked == Some(slot) {
+                                let border = if slot == active || self.picked == Some(tile) {
                                     idx::ACCENT
                                 } else {
                                     idx::BORDER
@@ -353,10 +434,40 @@ impl Ultra {
                                 );
                                 let inner = rect.shrink2(vec2(9., 7.));
                                 let header = inner.with_max_y(inner.top() + 28.);
-                                let back = header.with_min_x(header.right() - 82.);
+                                let compact = header.width() < 268.;
+                                let icon_only = header.width() < 184.;
+                                let remove_width = if compact { 28. } else { 46. };
+                                let configure_width = if icon_only {
+                                    28.
+                                } else if compact {
+                                    66.
+                                } else {
+                                    82.
+                                };
+                                let mut right = header.right();
+                                if slot != 0 {
+                                    let remove = header.with_min_x(right - remove_width);
+                                    right = remove.left() - 6.;
+                                    if pane_action(
+                                        &mut pane,
+                                        remove,
+                                        p,
+                                        "删除",
+                                        compact.then_some(IconId::Trash),
+                                        idx::ERR,
+                                        idx::DANGER_BG,
+                                    )
+                                    .on_hover_text(format!("删除{}", d.title()))
+                                    .clicked()
+                                    {
+                                        action = UltraAction::Remove(slot);
+                                    }
+                                }
+                                let configure =
+                                    header.with_max_x(right).with_min_x(right - configure_width);
                                 let grip = Rect::from_min_max(
                                     header.min,
-                                    pos2(back.left() - 4., header.bottom()),
+                                    pos2(configure.left() - 4., header.bottom()),
                                 );
                                 let color = if d.debug.is_connected {
                                     idx::OK
@@ -370,13 +481,15 @@ impl Ultra {
                                     3.5,
                                     p.color32(color),
                                 );
-                                for x in [1., 5.] {
-                                    for y in [-5., 0., 5.] {
-                                        pane.painter().circle_filled(
-                                            grip.left_center() + vec2(x, y),
-                                            1.15,
-                                            p.color32(idx::MUTED),
-                                        );
+                                if count > 1 {
+                                    for x in [1., 5.] {
+                                        for y in [-5., 0., 5.] {
+                                            pane.painter().circle_filled(
+                                                grip.left_center() + vec2(x, y),
+                                                1.15,
+                                                p.color32(idx::MUTED),
+                                            );
+                                        }
                                     }
                                 }
                                 let text = Rect::from_min_max(grip.min + vec2(24., 0.), grip.max);
@@ -389,50 +502,50 @@ impl Ultra {
                                         FontId::proportional(13.),
                                         p.color32(idx::TEXT),
                                     );
-                                let handle = pane
-                                    .interact(
-                                        grip,
-                                        Id::unique(("ultra-grip", slot)),
-                                        Sense::click_and_drag(),
-                                    )
-                                    .on_hover_cursor(CursorIcon::Grab)
-                                    .on_hover_text(format!(
-                                        "{}\n拖动标题或单击选择停靠位置",
-                                        d.description()
-                                    ));
-                                if handle.drag_started() {
-                                    self.drag = Some((
-                                        slot,
-                                        ui.input(|i| i.pointer.press_origin())
-                                            .unwrap_or(grip.center()),
-                                    ));
-                                    self.picked = None;
-                                }
-                                if handle.clicked() {
-                                    if let Some(prev) = self.picked.take() {
-                                        if prev != slot {
-                                            self.dock(prev, slot, Zone::Swap);
+                                if count > 1 {
+                                    let handle = pane
+                                        .interact(
+                                            grip,
+                                            Id::unique(("ultra-grip", slot)),
+                                            Sense::click_and_drag(),
+                                        )
+                                        .on_hover_cursor(CursorIcon::Grab)
+                                        .on_hover_text(format!(
+                                            "{}\n拖动标题或单击选择停靠位置",
+                                            d.description()
+                                        ));
+                                    if handle.drag_started() {
+                                        self.drag = Some((
+                                            tile,
+                                            ui.input(|i| i.pointer.press_origin())
+                                                .unwrap_or(grip.center()),
+                                        ));
+                                        self.picked = None;
+                                    }
+                                    if handle.clicked() {
+                                        if let Some(prev) = self.picked.take() {
+                                            if prev != tile {
+                                                self.dock(prev, tile, Zone::Swap);
+                                            }
+                                        } else {
+                                            self.picked = Some(tile);
+                                            self.beside = if tile == 0 { 1 } else { 0 };
                                         }
-                                    } else {
-                                        self.picked = Some(slot);
-                                        self.beside = if slot == 0 { 1 } else { 0 };
                                     }
                                 }
-                                if pane
-                                    .place(
-                                        back,
-                                        Button::new(
-                                            RichText::new("回到调试 ↗")
-                                                .size(12.)
-                                                .color(p.color32(idx::TINT_TEXT)),
-                                        )
-                                        .fill(p.color32(idx::TINT_BG))
-                                        .stroke(Stroke::NONE)
-                                        .corner_radius(7),
-                                    )
-                                    .clicked()
+                                if pane_action(
+                                    &mut pane,
+                                    configure,
+                                    p,
+                                    "配置连接",
+                                    icon_only.then_some(IconId::Sliders),
+                                    idx::TINT_TEXT,
+                                    idx::TINT_BG,
+                                )
+                                .on_hover_text(format!("配置设备 {} 的连接", slot + 1))
+                                .clicked()
                                 {
-                                    action = UltraAction::Debug(slot);
+                                    action = UltraAction::Configure(slot);
                                 }
                                 let input = inner.with_min_y(inner.bottom() - 32.);
                                 let body = Rect::from_min_max(
@@ -460,7 +573,7 @@ impl Ultra {
                                         } else if d.debug.is_connected {
                                             "等待数据"
                                         } else {
-                                            "点击「回到调试」配置连接"
+                                            "点击「配置连接」选择端口或网络地址"
                                         },
                                         FontId::proportional(12.),
                                         p.color32(idx::MUTED),
@@ -518,7 +631,13 @@ impl Ultra {
             } else {
                 self.frozen = Some(Snapshot {
                     anchor,
-                    records: std::array::from_fn(|i| log_rows(devices[i]).cloned().collect()),
+                    records: std::array::from_fn(|i| {
+                        devices
+                            .iter()
+                            .find(|d| d.slot == i)
+                            .map(|d| log_rows(d).cloned().collect())
+                            .unwrap_or_default()
+                    }),
                 });
             }
             self.locate = true;

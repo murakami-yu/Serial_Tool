@@ -81,6 +81,26 @@ pub fn segmented_control_icons(
     item_min_width: f32,
     accent_active_icon: bool,
 ) -> bool {
+    segmented_control_with_menu(
+        ui, palette, id_salt, items, selected, height, item_min_width, accent_active_icon, None,
+    )
+    .0
+}
+
+/// Optionally reserve a chevron and return the corresponding button as a popup anchor.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn segmented_control_with_menu(
+    ui: &mut Ui,
+    palette: &Palette52,
+    id_salt: impl egui::AsIdSalt,
+    items: &[(Option<IconId>, &str)],
+    selected: &mut usize,
+    height: f32,
+    item_min_width: f32,
+    accent_active_icon: bool,
+    menu: Option<usize>,
+) -> (bool, Option<Response>) {
+    let mut menu_response = None;
     let mut changed = false;
     let trough_fill = palette.color32(idx::SEG_BG);
     let active_fill = palette.color32(idx::SEG_ACTIVE);
@@ -144,6 +164,9 @@ pub fn segmented_control_icons(
                             if resp.clicked() && *selected != i {
                                 *selected = i;
                                 changed = true;
+                            }
+                            if menu == Some(i) {
+                                menu_response = Some(resp.clone());
                             }
                             slots.push((rect, resp));
                         }
@@ -236,8 +259,18 @@ pub fn segmented_control_icons(
                                         .size()
                                         .x
                                 });
-                                let content_w = icon_sz + icon_gap + text_w;
+                                let arrow_w = if menu == Some(i) { 15.0 } else { 0.0 };
+                                let content_w = icon_sz + icon_gap + text_w + arrow_w;
                                 let start_x = rect.center().x - content_w * 0.5;
+                                if menu == Some(i) {
+                                    paint_icon(
+                                        ui,
+                                        Pos2::new(start_x + content_w - 6.0, rect.center().y),
+                                        15.0,
+                                        IconId::ChevronDown,
+                                        fg,
+                                    );
+                                }
                                 let icon_tint = if accent_active_icon {
                                     let sel_t = animate_bool_cubic(
                                         ui.ctx(),
@@ -279,7 +312,7 @@ pub fn segmented_control_icons(
             });
     });
 
-    changed
+    (changed, menu_response)
 }
 
 /// iOS-style toggle switch (`ToggleSwitchStyle`: 38×22, `SwOn` / `SwOff` + white thumb with subtle shadow).

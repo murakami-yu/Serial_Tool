@@ -150,6 +150,8 @@ pub struct UiSettingsFile {
     pub ui_font_size: Option<String>,
     pub performance_mode: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub ultra_transition: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub session_log_dir: Option<String>,
 
     /// Preserves unknown future keys without clobbering any of the known fields above.
@@ -266,6 +268,7 @@ impl UiSettingsFile {
             ui_font_family: Some(String::new()),
             ui_font_size: Some(String::new()),
             performance_mode: Some("auto".to_string()),
+            ultra_transition: None,
             session_log_dir: None,
             extra: BTreeMap::new(),
         }

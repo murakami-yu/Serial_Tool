@@ -1,6 +1,6 @@
 //! Crash & UI-hang diagnostic logger (`Logs/crash/crash_yyyyMMdd_HHmmss_<kind>.log` + `.dmp`):
 //! - `panic::set_hook` + Win32 `SetUnhandledExceptionFilter`
-//! - `dbghelp.dll` `MiniDumpWriteDump` (dynamically loaded; keeps max 5 `.dmp` files)
+//! - Keep one compact minidump for crashes. A UI stall only produces a text report.
 //! - UI 5s heartbeat watchdog with 8s sleep-jump guard & 3 consecutive missed cycles
 //! - `session.log` startup/exit markers and `--enable-crash-test` support
 
@@ -19,7 +19,8 @@ use crate::app_log::global_app_log;
 pub const WATCHDOG_POLL_MS: u64 = 5_000;
 pub const SLEEP_JUMP_THRESHOLD_MS: u64 = 8_000;
 pub const CONSECUTIVE_MISSED_THRESHOLD: u32 = 3;
-pub const MAX_DUMP_FILES: usize = 5;
+pub const MAX_DUMP_FILES: usize = 1;
+pub const MAX_DUMP_BYTES: u64 = 8 * 1024 * 1024;
 
 static CRASH_DIR: OnceLock<PathBuf> = OnceLock::new();
 static APP_VERSION: OnceLock<String> = OnceLock::new();
@@ -32,6 +33,8 @@ static CRASH_TEST_ENABLED: AtomicBool = AtomicBool::new(false);
 pub struct UiHeartbeat {
     last_beat_epoch_ms: Arc<AtomicU64>,
     stopped: Arc<AtomicBool>,
+    #[cfg(windows)]
+    window: Arc<std::sync::atomic::AtomicIsize>,
 }
 
 impl UiHeartbeat {
@@ -40,6 +43,8 @@ impl UiHeartbeat {
         Self {
             last_beat_epoch_ms: Arc::new(AtomicU64::new(now_epoch_ms())),
             stopped: Arc::new(AtomicBool::new(false)),
+            #[cfg(windows)]
+            window: Arc::default(),
         }
     }
 
@@ -51,6 +56,40 @@ impl UiHeartbeat {
 
     pub fn stop(&self) {
         self.stopped.store(true, Ordering::SeqCst);
+    }
+
+    #[cfg(windows)]
+    pub fn set_window(&self, hwnd: isize) {
+        self.window.store(hwnd, Ordering::Release);
+    }
+
+    // egui sleeps when nothing changes. Probe the message loop from the watchdog
+    // thread without forcing frames or waiting indefinitely on a blocked UI.
+    fn window_responds(&self) -> bool {
+        #[cfg(windows)]
+        {
+            use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+            use windows::Win32::UI::WindowsAndMessaging::{
+                SMTO_ABORTIFHUNG, SMTO_BLOCK, SendMessageTimeoutW, WM_NULL,
+            };
+            let hwnd = self.window.load(Ordering::Acquire);
+            if hwnd != 0 {
+                // WM_NULL passes no pointers and has no window-side effects.
+                let sent = unsafe {
+                    SendMessageTimeoutW(
+                        HWND(hwnd as _),
+                        WM_NULL,
+                        WPARAM(0),
+                        LPARAM(0),
+                        SMTO_ABORTIFHUNG | SMTO_BLOCK,
+                        250,
+                        None,
+                    )
+                };
+                return sent.0 != 0;
+            }
+        }
+        false
     }
 
     #[must_use]
@@ -88,6 +127,7 @@ pub fn is_crash_test_enabled() -> bool {
 pub fn install_crash_logger(logs_dir: &Path, app_version: &str) -> PathBuf {
     let crash_dir = logs_dir.join("crash");
     let _ = fs::create_dir_all(&crash_dir);
+    cleanup_old_dumps(&crash_dir);
     let _ = CRASH_DIR.set(crash_dir.clone());
     let _ = APP_VERSION.set(app_version.to_string());
 
@@ -118,7 +158,7 @@ pub fn record_clean_exit(crash_dir: &Path) {
     write_session_marker(crash_dir, "正常退出");
 }
 
-/// Spawn UI hang watchdog thread (`5s` poll, `8s` sleep-jump guard, `3` consecutive stalls -> dump).
+/// Report a sustained UI stall once per process, then log recovery.
 pub fn spawn_ui_watchdog(
     crash_dir: PathBuf,
     heartbeat: UiHeartbeat,
@@ -131,7 +171,7 @@ pub fn spawn_ui_watchdog(
         .spawn(move || {
             let mut missed = 0u32;
             let mut last_seen_beat = heartbeat.last_beat_ms();
-            let mut hang_dumped = false;
+            let mut hang_reported = false;
             let mut recovered_logged = false;
             let mut last_report: Option<PathBuf> = None;
 
@@ -157,10 +197,14 @@ pub fn spawn_ui_watchdog(
                 }
 
                 let cur_beat = heartbeat.last_beat_ms();
-                if cur_beat != last_seen_beat {
+                let responsive = cur_beat != last_seen_beat || heartbeat.window_responds();
+                if heartbeat.is_stopped() {
+                    break;
+                }
+                if responsive {
                     last_seen_beat = cur_beat;
                     missed = 0;
-                    if hang_dumped && !recovered_logged {
+                    if hang_reported && !recovered_logged {
                         recovered_logged = true;
                         if let Some(ref p) = last_report {
                             let line = format!(
@@ -172,18 +216,17 @@ pub fn spawn_ui_watchdog(
                     }
                 } else {
                     missed += 1;
-                    if missed >= missed_threshold && !hang_dumped {
-                        hang_dumped = true;
+                    if missed >= missed_threshold && !hang_reported {
+                        hang_reported = true;
                         recovered_logged = false;
                         let approx_secs = (missed as u64) * poll_interval.as_secs().max(1);
-                        let kind = format!(
-                            "UI 线程挂起（连续 {missed} 周期 / ~{approx_secs}s 无响应）"
-                        );
+                        let kind =
+                            format!("UI 线程挂起（连续 {missed} 周期 / ~{approx_secs}s 无响应）");
                         last_report = write_crash_report_to_dir(
                             Some(&crash_dir),
                             &kind,
-                            "看门狗检出 UI 线程长时间无响应，转储中含全部线程栈，查 UI 主线程等待点即死锁位置",
-                            true,
+                            "界面长时间无响应，已记录发生时间。卡顿诊断仅保存文字日志。",
+                            false,
                             false,
                         );
                     }
@@ -230,7 +273,7 @@ pub fn write_crash_report_to_dir(
         let host = std::env::var("COMPUTERNAME").unwrap_or_else(|_| "unknown".into());
 
         let report = format!(
-            "时间: {}\n类型: {}\n机器: {} / Windows {}\n运行时: Rust {}\n版本: {}\n进程: PID {}，工作目录 {}\n\n===== 异常全文 =====\n{}\n\n请将本文件与同名 .dmp 一并发回诊断；.dmp 可用 Visual Studio / WinDbg 打开查看全部线程栈。\n",
+            "时间: {}\n类型: {}\n机器: {} / Windows {}\n运行时: Rust {}\n版本: {}\n进程: PID {}，工作目录 {}\n\n===== 异常全文 =====\n{}\n",
             Local::now().format("%Y-%m-%d %H:%M:%S%.3f"),
             kind,
             host,
@@ -244,7 +287,10 @@ pub fn write_crash_report_to_dir(
         let _ = fs::write(&log_path, report.as_bytes());
 
         if let Some(app_log) = global_app_log() {
-            app_log.error(&format!("崩溃诊断已写入 {}（{kind}）", log_path.display()), None);
+            app_log.error(
+                &format!("崩溃诊断已写入 {}（{kind}）", log_path.display()),
+                None,
+            );
             app_log.flush(Duration::from_millis(500));
         }
 
@@ -288,33 +334,42 @@ pub fn write_crash_report_to_dir(
     result
 }
 
-/// Cleanup old `.dmp` files keeping at most `MAX_DUMP_FILES` (5) newest dumps.
+/// Only rotate files named by this logger, never arbitrary user dumps.
 pub fn cleanup_old_dumps(crash_dir: &Path) {
     let Ok(entries) = fs::read_dir(crash_dir) else {
         return;
     };
-    let mut dumps: Vec<(SystemTime, PathBuf)> = entries
+    let mut dumps: Vec<_> = entries
         .flatten()
         .filter_map(|e| {
             let p = e.path();
-            if p.extension()
-                .and_then(|s| s.to_str())
-                .is_some_and(|ext| ext.eq_ignore_ascii_case("dmp"))
+            let stem = p
+                .file_name()?
+                .to_str()?
+                .strip_prefix("crash_")?
+                .strip_suffix(".dmp")?;
+            let (date, rest) = stem.split_once('_')?;
+            let (time, kind) = rest.split_once('_')?;
+            if date.len() != 8
+                || time.len() != 6
+                || kind.is_empty()
+                || !date.bytes().chain(time.bytes()).all(|b| b.is_ascii_digit())
+                || !e.file_type().ok()?.is_file()
             {
-                let mtime = e
-                    .metadata()
-                    .ok()
-                    .and_then(|m| m.modified().ok())
-                    .unwrap_or(SystemTime::UNIX_EPOCH);
-                Some((mtime, p))
-            } else {
-                None
+                return None;
             }
+            let meta = e.metadata().ok()?;
+            Some((meta.modified().ok()?, p, meta.len()))
         })
         .collect();
-    dumps.sort_by(|a, b| b.0.cmp(&a.0));
-    for (_, stale) in dumps.into_iter().skip(MAX_DUMP_FILES) {
-        let _ = fs::remove_file(stale);
+    dumps.sort_unstable_by(|a, b| b.cmp(a));
+    let mut kept = 0;
+    for (_, path, size) in dumps {
+        if size > MAX_DUMP_BYTES || kept >= MAX_DUMP_FILES {
+            let _ = fs::remove_file(path);
+        } else {
+            kept += 1;
+        }
     }
 }
 
@@ -404,16 +459,16 @@ fn try_write_minidump(dmp_path: &Path) -> Result<(), String> {
 
     let lib = unsafe { Library::new("dbghelp.dll") }
         .map_err(|e| format!("加载 dbghelp.dll 失败: {e}"))?;
-    let func: libloading::Symbol<'_, FnMiniDumpWriteDump> = unsafe { lib.get(b"MiniDumpWriteDump\0") }
-        .map_err(|e| format!("查找 MiniDumpWriteDump 失败: {e}"))?;
+    let func: libloading::Symbol<'_, FnMiniDumpWriteDump> =
+        unsafe { lib.get(b"MiniDumpWriteDump\0") }
+            .map_err(|e| format!("查找 MiniDumpWriteDump 失败: {e}"))?;
 
-    // WithDataSegs | WithHandleData | WithUnloadedModules | WithIndirectlyReferencedMemory | WithProcessThreadData | WithThreadInfo
-    const FULL_DUMP_TYPE: u32 =
-        0x0000_0001 | 0x0000_0004 | 0x0000_0020 | 0x0000_0040 | 0x0000_0100 | 0x0000_1000;
-    // Fallback without WithHandleData/WithIndirectlyReferencedMemory when concurrent thread/handle churn causes ERROR_PARTIAL_COPY
-    const FALLBACK_DUMP_TYPE: u32 = 0x0000_0001 | 0x0000_0020 | 0x0000_0100 | 0x0000_1000;
+    // Thread stacks and module list suffice for triage. Avoid process data
+    // segments, handles and indirectly referenced memory (tens of MiB).
+    const THREAD_INFO: u32 = 0x0000_1000;
+    const NORMAL: u32 = 0;
     let proc = unsafe { GetCurrentProcess() };
-    for &dump_type in &[FULL_DUMP_TYPE, FALLBACK_DUMP_TYPE, 0x0000_1000] {
+    for dump_type in [THREAD_INFO, NORMAL] {
         let file = fs::File::create(dmp_path).map_err(|e| format!("创建转储文件失败: {e}"))?;
         let ok = unsafe {
             func(
@@ -427,6 +482,10 @@ fn try_write_minidump(dmp_path: &Path) -> Result<(), String> {
             )
         };
         if ok != 0 {
+            let size = file.metadata().map_err(|e| e.to_string())?.len();
+            if size > MAX_DUMP_BYTES {
+                return Err("转储超过 8 MB，仅保留文字报告".into());
+            }
             return Ok(());
         }
     }

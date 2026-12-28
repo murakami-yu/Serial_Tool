@@ -2,6 +2,36 @@
 use super::*;
 use serialtool_platform::paths::{backup_corrupt, write_text_atomic};
 
+impl SavedWorkspace {
+    pub(super) fn load(storage: &ConfigStorage) -> Self {
+        let path = storage.read_path(ULTRA_FILE);
+        let mut cfg = std::fs::read(&path)
+            .ok()
+            .and_then(|raw| {
+                let parsed = serde_json::from_slice::<Self>(&raw).ok();
+                if parsed.is_none() {
+                    let _ = backup_corrupt(&path);
+                }
+                parsed
+            })
+            .unwrap_or_default();
+        cfg.layout.validate();
+        cfg
+    }
+
+    fn update_alias(&mut self, slot: usize, alias: &str) {
+        self.aliases
+            .resize_with(self.aliases.len().max(slot + 1), String::new);
+        self.aliases[slot] = alias.to_owned();
+    }
+
+    fn set_extra(&mut self, slot: usize, profile: SavedDevice) {
+        self.extra
+            .resize_with(self.extra.len().max(slot), Default::default);
+        self.extra[slot - 1] = profile;
+    }
+}
+
 impl SerialToolApp {
     pub(super) fn session_id(&self) -> u64 {
         self.device.slot as u64 + 1
@@ -41,6 +71,7 @@ impl SerialToolApp {
         let mut s = self.ui_settings_raw.clone();
         self.palette.write_to_ui_settings(&mut s);
         s.performance_mode = Some(format_mode(self.perf.mode()).to_owned());
+        s.ultra_transition = Some(self.palette_flyout_state.ultra_effect.key().to_owned());
         self.device_settings(primary, &mut s);
         let _ = self.storage.save_ui_settings(&s);
         if self.dirty_frames_since.is_some() {
@@ -52,106 +83,154 @@ impl SerialToolApp {
         if self.dirty_plots_since.is_some() {
             let _ = self.storage.save_field_plots(&primary.chart.field_plots);
         }
-        if !self.parked.is_empty() {
-            let mut workspace = SavedWorkspace {
-                layout: self.ultra.layout.clone(),
-                ..Default::default()
-            };
-            let mut devices: Vec<_> = self.sessions().collect();
-            devices.sort_by_key(|d| d.slot);
-            for d in devices {
-                workspace.aliases.push(d.alias.clone());
-                if d.slot == 0 {
-                    continue;
+        if !self.parked.is_empty()
+            || !primary.alias.is_empty()
+            || !self.saved_workspace.aliases.is_empty()
+        {
+            // Overwrite only active profiles. A previous four-pane workspace may
+            // still contain settings for devices the user hasn't enabled today.
+            let mut workspace = std::mem::take(&mut self.saved_workspace);
+            workspace.layout = self.ultra.layout.clone();
+            for d in self.sessions() {
+                workspace.update_alias(d.slot, &d.alias);
+                if d.slot > 0 {
+                    let mut settings = UiSettingsFile::default();
+                    self.device_settings(d, &mut settings);
+                    workspace.set_extra(
+                        d.slot,
+                        SavedDevice {
+                            settings,
+                            frames: d.debug.send_frames.clone(),
+                            replies: d.debug.auto_replies.clone(),
+                            plots: d.chart.field_plots.clone(),
+                        },
+                    );
                 }
-                let mut settings = UiSettingsFile::default();
-                self.device_settings(d, &mut settings);
-                workspace.extra.push(SavedDevice {
-                    settings,
-                    frames: d.debug.send_frames.clone(),
-                    replies: d.debug.auto_replies.clone(),
-                    plots: d.chart.field_plots.clone(),
-                });
             }
             if let Ok(text) = serde_json::to_string_pretty(&workspace)
                 && let Err(err) = write_text_atomic(&self.storage.write_path(ULTRA_FILE), &text)
             {
                 self.device.debug.hot_hint = Some((format!("监控配置保存失败：{err}"), true));
             }
+            self.saved_workspace = workspace;
         }
         self.ui_settings_raw = s;
     }
 
-    fn init_slots(&mut self) {
-        if !self.parked.is_empty() {
+    fn fresh_profile(&self) -> SavedDevice {
+        let mut profile = SavedDevice {
+            frames: serialtool_core::config::default_send_frames(),
+            replies: serialtool_core::config::default_auto_replies(),
+            plots: serialtool_core::config::default_field_plots(),
+            ..Default::default()
+        };
+        profile.settings.session_log_dir =
+            Some(self.resolved_session_log_dir().display().to_string());
+        profile
+    }
+
+    fn add_device(&mut self, ctx: &Context) {
+        let Some(slot) = (1..MAX_DEVICES).find(|&i| !self.sessions().any(|d| d.slot == i)) else {
+            return;
+        };
+        let profile = self
+            .saved_workspace
+            .extra
+            .get_mut(slot - 1)
+            .map(std::mem::take)
+            .unwrap_or_else(|| self.fresh_profile());
+        let mut session = DeviceSession::new(
+            slot,
+            &profile.settings,
+            profile.frames,
+            profile.replies,
+            profile.plots,
+            &self.templates,
+            &self.storage.roots().logs_dir,
+            self.device.debug.ports.clone(),
+            self.device.connect_mgr.sharing_ports(),
+        );
+        session.alias = self
+            .saved_workspace
+            .aliases
+            .get(slot)
+            .cloned()
+            .unwrap_or_default();
+        let mut monitor = Box::new(TerminalSessionTab::new_main_monitor(
+            self.perf.terminal_scrollback(),
+        ));
+        monitor.id = slot as u64 + 1;
+        self.parked.push(ParkedDevice { session, monitor });
+        self.ultra.show_count(self.parked.len() + 1);
+        if self.ultra.open {
+            self.edit_ultra_device(ctx, slot);
+        } else {
+            self.select_device(ctx, slot);
+        }
+        self.mark_ui_dirty();
+    }
+
+    fn remove_device(&mut self, ctx: &Context, slot: usize) {
+        if slot == 0 {
             return;
         }
-        let path = self.storage.read_path(ULTRA_FILE);
-        let mut cfg = std::fs::read(&path)
-            .ok()
-            .and_then(|raw| {
-                let parsed = serde_json::from_slice::<SavedWorkspace>(&raw).ok();
-                if parsed.is_none() {
-                    let _ = backup_corrupt(&path);
-                }
-                parsed
-            })
-            .unwrap_or_default();
-        cfg.layout.validate();
-        self.ultra.layout = cfg.layout;
-        self.device.alias = cfg.aliases.first().cloned().unwrap_or_default();
-        let mut profiles = cfg.extra.into_iter();
-        for slot in 1..4 {
-            let profile = profiles.next().unwrap_or_else(|| {
-                let mut profile = SavedDevice {
-                    frames: serialtool_core::config::default_send_frames(),
-                    replies: serialtool_core::config::default_auto_replies(),
-                    plots: serialtool_core::config::default_field_plots(),
-                    ..Default::default()
-                };
-                profile.settings.session_log_dir =
-                    Some(self.resolved_session_log_dir().display().to_string());
-                profile.settings.selected_port_name = self
-                    .device
-                    .debug
-                    .ports
-                    .iter()
-                    .find(|port| {
-                        !self.sessions().any(|d| {
-                            d.debug
-                                .selected_port_name
-                                .eq_ignore_ascii_case(&port.port_name)
-                        })
-                    })
-                    .map(|port| port.port_name.clone());
-                profile
-            });
-            let mut session = DeviceSession::new(
-                slot,
-                &profile.settings,
-                profile.frames,
-                profile.replies,
-                profile.plots,
-                &self.templates,
-                &self.storage.roots().logs_dir,
-                self.device.debug.ports.clone(),
-                self.device.connect_mgr.sharing_ports(),
-            );
-            session.alias = cfg.aliases.get(slot).cloned().unwrap_or_default();
-            let mut monitor = Box::new(TerminalSessionTab::new_main_monitor(
-                self.perf.terminal_scrollback(),
-            ));
-            monitor.id = slot as u64 + 1;
-            self.parked.push(ParkedDevice { session, monitor });
+        if self.ultra.configuring == Some(slot) {
+            self.close_ultra_editor(ctx);
+        }
+        if self.device.slot == slot {
+            self.select_device(ctx, 0);
+        }
+        let Some(i) = self.parked.iter().position(|p| p.session.slot == slot) else {
+            return;
+        };
+        // Run the normal teardown with the matching monitor and connection selected.
+        self.swap_device(i);
+        self.shutdown_device();
+        self.swap_device(i);
+        self.parked.swap_remove(i);
+
+        // Keep the slot numbers of live connections and dormant profiles stable.
+        if self.saved_workspace.extra.len() > slot
+            || self.saved_workspace.aliases.len() > slot + 1
+            || self.sessions().any(|s| s.slot > slot)
+        {
+            self.saved_workspace.update_alias(slot, "");
+            self.saved_workspace.set_extra(slot, self.fresh_profile());
+        } else {
+            self.saved_workspace.aliases.truncate(slot);
+            self.saved_workspace.extra.truncate(slot - 1);
+        }
+        self.ultra
+            .show_count(self.ultra.layout.count.min(self.parked.len() + 1));
+        self.mark_ui_dirty();
+        ctx.request_repaint();
+    }
+
+    pub(super) fn change_mode(&mut self, ctx: &Context, enter: bool) {
+        self.flyout_ctrl.close_all();
+        egui::Popup::close_all(ctx);
+        ctx.memory_mut(|m| m.stop_text_input());
+        self.pending_device_removal = None;
+        if enter {
+            self.open_ultra(ctx);
+        } else {
+            self.close_ultra_editor(ctx);
+            self.ultra.close();
+            self.sync_dwm_colors();
+            ctx.request_repaint();
         }
     }
 
     pub(super) fn open_ultra(&mut self, ctx: &Context) {
-        self.init_slots();
         self.ultra.open = true;
-        self.ultra.layout.count = self.ultra.layout.count.max(self.device.slot + 1);
-        self.ultra.focus = true;
-        self.mark_ui_dirty();
+        let position = self
+            .sessions()
+            .filter(|s| s.slot < self.device.slot)
+            .count();
+        if position >= self.ultra.layout.count {
+            self.ultra.show_count(position + 1);
+        }
+        self.sync_dwm_colors();
         ctx.request_repaint();
     }
 
@@ -164,160 +243,343 @@ impl SerialToolApp {
             debug.tx_history_open = false;
             self.terminal.pending_multiline_paste = None;
             self.swap_device(i);
-            self.ultra.renaming = false;
             ctx.memory_mut(|m| m.stop_text_input());
         }
         self.flyout_ctrl.close_all();
-        self.set_active_view(ctx, AppView::Debug);
+        if !self.ultra.open {
+            self.set_active_view(ctx, AppView::Debug);
+        }
         ctx.request_repaint();
     }
 
-    pub(super) fn device_bar(&mut self, ui: &mut Ui) {
-        if self.parked.is_empty() || self.active_view != AppView::Debug {
-            return;
+    // None while waiting, Some(false) on cancellation, Some(true) only on explicit confirmation.
+    fn removal_prompt(&self, ui: &mut Ui, d: &DeviceSession) -> Option<bool> {
+        ui.strong(format!("删除设备 {}？", d.slot + 1));
+        ui.label(d.title());
+        if d.debug.is_connected || d.debug.is_connecting {
+            ui.colored_label(self.palette.color32(idx::ERR), "该设备的连接将立即断开。");
         }
-        let ctx = ui.ctx().clone();
-        let mut selected = None;
-        egui::Panel::top("device_selector")
-            .exact_size(37.)
-            .frame(
-                egui::Frame::new()
-                    .fill(self.palette.color32(idx::MAIN_BG))
-                    .inner_margin(Margin::symmetric(12, 3)),
+        ui.label("将清除配置和草稿，保留已保存的日志。");
+        ui.add_space(4.);
+        ui.horizontal(|ui| {
+            if serialtool_ui::widgets::danger_button(
+                ui,
+                &self.palette,
+                "确认删除",
+                egui::vec2(98., 30.),
             )
-            .show(ui, |ui| {
-                ui.horizontal_centered(|ui| {
-                    let w = ((ui.available_width() - 218.) / 4.).clamp(96., 248.);
-                    for slot in 0..4 {
-                        let d = self.sessions().find(|d| d.slot == slot).unwrap();
-                        let dot = if d.debug.is_connected {
-                            "●"
-                        } else if d.debug.is_connecting {
-                            "…"
-                        } else {
-                            "○"
-                        };
-                        let name = d.title();
-                        let text = format!("{dot}  {name}");
-                        if ui
-                            .add_sized(
-                                [w, 28.],
-                                egui::Button::new(text)
-                                    .selected(self.device.slot == slot)
-                                    .truncate(),
-                            )
-                            .on_hover_text(d.description())
-                            .clicked()
-                        {
-                            selected = Some(slot);
-                        }
-                    }
-                    let rename = ui.button("设备名称").clicked();
-                    if rename {
-                        self.ultra.renaming = !self.ultra.renaming;
-                    }
-                    if self.ultra.renaming {
-                        let edit = ui.add(
-                            egui::TextEdit::singleline(&mut self.device.alias)
-                                .desired_width(95.)
-                                .hint_text("自定义名称")
-                                .char_limit(18),
-                        );
-                        if rename {
-                            edit.request_focus();
-                        }
-                        if edit.changed() {
-                            self.mark_ui_dirty()
-                        }
-                        if edit.lost_focus() {
-                            self.ultra.renaming = false;
-                        }
-                    }
-                })
+            .clicked()
+            {
+                Some(true)
+            } else if ui
+                .add_sized([76., 30.], egui::Button::new("取消"))
+                .clicked()
+            {
+                Some(false)
+            } else {
+                None
+            }
+        })
+        .inner
+    }
+
+    fn ultra_removal_prompt(&mut self, ctx: &Context, slot: usize) {
+        let response = egui::Modal::new(egui::Id::unique(("ultra_remove", slot)))
+            .frame(
+                egui::Frame::popup(&ctx.global_style())
+                    .fill(self.palette.get(idx::POP_BG).opaque().to_color32())
+                    .inner_margin(Margin::same(18))
+                    .corner_radius(12),
+            )
+            .show(ctx, |ui| {
+                ui.set_width(302.);
+                ui.spacing_mut().item_spacing.y = 8.;
+                let Some(device) = self.sessions().find(|d| d.slot == slot && slot != 0) else {
+                    return Some(false);
+                };
+                self.removal_prompt(ui, device)
             });
-        if let Some(slot) = selected {
-            self.select_device(&ctx, slot);
+        if response.inner.is_some() || response.should_close() {
+            self.pending_device_removal = None;
+            if response.inner == Some(true) {
+                self.remove_device(ctx, slot);
+            }
+            ctx.request_repaint();
         }
     }
 
-    pub(super) fn show_ultra(&mut self, ctx: &Context) {
-        if !self.ultra.open {
-            return;
+    pub(super) fn device_menu(&mut self, anchor: &egui::Response) {
+        if anchor.clicked() {
+            self.flyout_ctrl.close_all();
+            self.pending_device_removal = None;
         }
-        let id = egui::ViewportId::from_hash_of("serial-tool-ultra");
-        let active = self.device.slot;
+        let mut picked = None;
+        let mut add = false;
+        let mut remove = None;
+        let mut pending = self.pending_device_removal;
+        let frame = egui::Frame::menu(&anchor.ctx.global_style())
+            .fill(self.palette.get(idx::POP_BG).opaque().to_color32())
+            .inner_margin(Margin::same(8));
+        let popup = egui::Popup::menu(anchor)
+            .frame(frame)
+            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+            .gap(6.0)
+            .width(296.)
+            .show(|ui| {
+                ui.spacing_mut().item_spacing.y = 4.;
+                ui.spacing_mut().button_padding.x = 7.;
+                if let Some(slot) = pending
+                    && let Some(d) = self.sessions().find(|d| d.slot == slot)
+                {
+                    if let Some(confirmed) = self.removal_prompt(ui, d) {
+                        pending = None;
+                        if confirmed {
+                            remove = Some(slot);
+                            ui.close();
+                        }
+                    }
+                    return;
+                }
+                let count = self.parked.len() + 1;
+                let mut sessions: Vec<_> = self.sessions().collect();
+                sessions.sort_by_key(|d| d.slot);
+                for d in sessions {
+                    let (color, state) = if d.debug.is_connected {
+                        (idx::OK, "已连接")
+                    } else if d.debug.is_connecting {
+                        (idx::WARN, "连接中")
+                    } else {
+                        (idx::MUTED, "未连接")
+                    };
+                    let selected = d.slot == self.device.slot;
+                    let label =
+                        egui::RichText::new(d.title()).color(self.palette.color32(idx::TEXT));
+                    ui.horizontal(|ui| {
+                        let width = ui.available_width();
+                        let button_width = if count == 1 {
+                            width
+                        } else {
+                            width - ui.spacing().item_spacing.x - 44.
+                        };
+                        let response = ui
+                            .add_sized(
+                                [button_width, 32.],
+                                egui::Button::new(label)
+                                    .right_text(
+                                        egui::RichText::new(state)
+                                            .size(11.5)
+                                            .color(self.palette.color32(color)),
+                                    )
+                                    .selected(selected)
+                                    .truncate(),
+                            )
+                            .on_hover_text(format!("设备 {}\n{}", d.slot + 1, d.description()));
+                        if response.clicked() {
+                            picked = Some(d.slot);
+                            ui.close();
+                        }
+                        if d.slot != 0
+                            && ui
+                                .add_sized(
+                                    [44., 32.],
+                                    egui::Button::new(
+                                        egui::RichText::new("删除")
+                                            .size(12.)
+                                            .color(self.palette.color32(idx::ERR)),
+                                    )
+                                    .frame(false),
+                                )
+                                .on_hover_text(format!("删除设备 {}", d.slot + 1))
+                                .clicked()
+                        {
+                            pending = Some(d.slot);
+                        }
+                    });
+                }
+                ui.separator();
+                if count < MAX_DEVICES {
+                    if ui
+                        .button(
+                            egui::RichText::new("＋  添加设备")
+                                .color(self.palette.color32(idx::ACCENT)),
+                        )
+                        .clicked()
+                    {
+                        add = true;
+                        ui.close();
+                    }
+                } else {
+                    ui.weak("已启用 4 台设备");
+                }
+                ui.separator();
+                ui.label(format!("设备 {} 的名称", self.device.slot + 1));
+                let edit = ui.add(
+                    egui::TextEdit::singleline(&mut self.device.alias)
+                        .id_salt(("device-name", self.device.slot))
+                        .align(egui::Align2::LEFT_CENTER)
+                        .hint_text("自定义名称")
+                        .char_limit(18),
+                );
+                if edit.changed() {
+                    self.mark_ui_dirty();
+                }
+                if edit.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+                    ui.close();
+                }
+            });
+        self.pending_device_removal = popup.and(pending);
+        if let Some(slot) = remove {
+            self.remove_device(&anchor.ctx, slot);
+        } else if add {
+            self.add_device(&anchor.ctx);
+        } else if let Some(slot) = picked {
+            self.select_device(&anchor.ctx, slot);
+        }
+    }
+
+    // Temporarily bind the target to the existing connection and send handlers.
+    // The main view's selection and its pinned terminal are restored before drawing.
+    fn with_device(&mut self, slot: usize, f: impl FnOnce(&mut Self)) {
+        if slot == self.device.slot {
+            f(self);
+        } else if let Some(i) = self.parked.iter().position(|d| d.session.slot == slot) {
+            self.swap_device(i);
+            f(self);
+            self.swap_device(i);
+        }
+    }
+
+    pub(super) fn close_ultra_editor(&mut self, ctx: &Context) {
+        if let Some(slot) = self.ultra.configuring.take() {
+            self.with_device(slot, |app| app.device.debug.baud_combo.close());
+            ctx.memory_mut(|m| m.stop_text_input());
+            ctx.request_repaint();
+        }
+    }
+
+    fn edit_ultra_device(&mut self, ctx: &Context, slot: usize) {
+        self.close_ultra_editor(ctx);
+        self.ultra.configuring = Some(slot);
+        ctx.request_repaint();
+    }
+
+    fn ultra_editor(&mut self, ui: &mut Ui, slot: usize) {
+        let ctx = ui.ctx().clone();
+        let mut close = false;
+        let mut out = crate::debug_view::DebugViewOutput::default();
+        egui::Panel::right("ultra_connection")
+            .exact_size(296.)
+            .resizable(false)
+            .frame(
+                egui::Frame::new()
+                    .fill(self.palette.color32(idx::PANEL))
+                    .inner_margin(Margin::same(14)),
+            )
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.strong(format!("设备 {} · 连接配置", slot + 1));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        close = ui.button("收起").clicked();
+                    });
+                });
+                ui.separator();
+                egui::ScrollArea::vertical()
+                    .id_salt(("ultra_form", slot))
+                    .show(ui, |ui| {
+                        ui.push_id(("ultra_device", slot), |ui| {
+                            ui.label("设备名称");
+                            out.settings_changed = ui
+                                .add(
+                                    egui::TextEdit::singleline(&mut self.device.alias)
+                                        .align(egui::Align2::LEFT_CENTER)
+                                        .desired_width(ui.available_width())
+                                        .char_limit(18)
+                                        .hint_text(format!("设备 {}", slot + 1)),
+                                )
+                                .changed();
+                            ui.add_space(10.);
+                            let d = &mut self.device.debug;
+                            crate::debug_view::draw_conn_card_body(ui, &self.palette, d, &mut out);
+                            ui.add_space(6.);
+                            if let Some((msg, err)) = &d.hot_hint {
+                                ui.colored_label(
+                                    self.palette
+                                        .color32(if *err { idx::ERR } else { idx::MUTED }),
+                                    msg,
+                                );
+                            }
+                        });
+                    });
+            });
+        self.handle_debug_output(&ctx, out);
+        if close {
+            self.close_ultra_editor(&ctx);
+        }
+    }
+
+    pub(super) fn show_ultra(&mut self, ui: &mut Ui, body: Option<&mut transition::Body>) {
+        if let Some(slot) = self.ultra.configuring {
+            self.with_device(slot, |app| app.ultra_editor(ui, slot));
+        }
+        let active = self.ultra.configuring.unwrap_or(self.device.slot);
         let mut slots: Vec<_> = std::iter::once(self.device.as_mut())
             .chain(self.parked.iter_mut().map(|p| p.session.as_mut()))
             .collect();
         slots.sort_by_key(|s| s.slot);
-        let screen = ctx
-            .input(|i| i.viewport().monitor_size)
-            .unwrap_or(egui::vec2(1360., 960.));
-        let action = ctx.show_viewport_immediate(
-            id,
-            crate::app_viewport()
-                .with_title(format!(
-                    "Ultra Mode · Serial Tool v{}",
-                    env!("SERIALTOOL_RELEASE_LABEL")
-                ))
-                .with_inner_size([
-                    (screen.x - 80.).clamp(620., 1160.),
-                    (screen.y - 110.).clamp(540., 820.),
-                ])
-                .with_min_inner_size([620., 540.]),
-            |ui, _| {
-                if ui.input(|i| i.viewport().close_requested()) {
-                    return UltraAction::Close;
-                }
-                self.ultra.show(ui, &self.palette, &mut slots, active)
-            },
-        );
-        if std::mem::take(&mut self.ultra.focus) {
-            ctx.send_viewport_cmd_to(id, ViewportCommand::Minimized(false));
-            ctx.send_viewport_cmd_to(id, ViewportCommand::Focus);
+        let action = self.ultra.show(ui, &self.palette, &mut slots, active, body);
+        if let Some(slot) = self.ultra.configuring
+            && !slots
+                .iter()
+                .take(self.ultra.layout.count)
+                .any(|d| d.slot == slot)
+        {
+            self.close_ultra_editor(ui.ctx());
         }
         if std::mem::take(&mut self.ultra.dirty) {
             self.mark_ui_dirty();
         }
-        self.handle_ultra_action(ctx, action);
+        self.handle_ultra_action(ui.ctx(), action);
+        if let Some(slot) = self.pending_device_removal {
+            self.ultra_removal_prompt(ui.ctx(), slot);
+        }
     }
 
     fn handle_ultra_action(&mut self, ctx: &Context, action: UltraAction) {
         match action {
             UltraAction::None => {}
-            UltraAction::Close => {
-                self.ultra.close();
+            UltraAction::Add => self.add_device(ctx),
+            UltraAction::Configure(slot) => self.edit_ultra_device(ctx, slot),
+            UltraAction::Remove(slot) => {
+                self.flyout_ctrl.close_all();
+                egui::Popup::close_all(ctx);
+                ctx.memory_mut(|m| m.stop_text_input());
+                self.pending_device_removal = Some(slot);
                 ctx.request_repaint();
             }
-            UltraAction::Debug(slot) => {
-                self.select_device(ctx, slot);
-                ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, ViewportCommand::Minimized(false));
-                ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, ViewportCommand::Focus);
-            }
             UltraAction::Send(slot) => {
-                let parked = self.parked.iter().position(|d| d.session.slot == slot);
-                if let Some(i) = parked {
-                    self.swap_device(i);
-                }
-                if self.device.slot == slot && self.device.debug.is_connected {
-                    self.send_composer();
-                }
-                if let Some(i) = parked {
-                    self.swap_device(i);
-                }
+                self.with_device(slot, |app| {
+                    if app.device.debug.is_connected {
+                        app.send_composer();
+                    }
+                });
                 ctx.request_repaint();
             }
         }
     }
 
+    fn shutdown_device(&mut self) {
+        if let Some(logger) = self.device.session_logger.take() {
+            let _ = logger.close();
+            self.device.debug.log_active = false;
+        }
+        self.disconnect_main(true);
+        self.terminal.tabs[0].stop_live_log();
+    }
+
     pub(super) fn shutdown_devices(&mut self) {
-        self.for_each_device(|app| {
-            if let Some(logger) = app.device.session_logger.take() {
-                let _ = logger.close();
-                app.device.debug.log_active = false;
-            }
-            app.disconnect_main(true);
-            app.terminal.tabs[0].stop_live_log();
-        });
+        self.for_each_device(Self::shutdown_device);
     }
 }
+
+#[cfg(test)]
+mod tests;

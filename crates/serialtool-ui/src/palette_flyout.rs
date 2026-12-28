@@ -33,9 +33,57 @@ const CUSTOM_FONT_SIZES: &[u32] = &[
     9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24,
 ];
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum UltraEffect {
+    #[default]
+    Particles,
+    Slide,
+    Fade,
+    Zoom,
+    Blinds,
+}
+
+impl UltraEffect {
+    pub const ALL: [Self; 5] = [
+        Self::Particles,
+        Self::Slide,
+        Self::Fade,
+        Self::Zoom,
+        Self::Blinds,
+    ];
+
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Particles => "particles",
+            Self::Slide => "slide",
+            Self::Fade => "fade",
+            Self::Zoom => "zoom",
+            Self::Blinds => "blinds",
+        }
+    }
+
+    pub fn from_key(key: Option<&str>) -> Self {
+        Self::ALL
+            .into_iter()
+            .find(|v| Some(v.key()) == key)
+            .unwrap_or_default()
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Particles => "粒子消散",
+            Self::Slide => "滑入滑出",
+            Self::Fade => "淡入淡出",
+            Self::Zoom => "缩放过渡",
+            Self::Blinds => "百叶窗",
+        }
+    }
+}
+
 /// Persistent UI state for `PaletteFlyout`.
 #[derive(Debug, Clone)]
 pub struct PaletteFlyoutState {
+    pub ultra_effect: UltraEffect,
     pub main_tab: usize, // 0 = 外观预设, 1 = 精细调色
     pub category_idx: usize,
     pub selected_token_idx: usize,
@@ -62,6 +110,7 @@ pub struct PaletteFlyoutState {
 impl Default for PaletteFlyoutState {
     fn default() -> Self {
         let mut s = Self {
+            ultra_effect: UltraEffect::default(),
             main_tab: 0,
             category_idx: 0,
             selected_token_idx: 0,
@@ -361,6 +410,7 @@ pub fn draw_palette_flyout(
                                 palette.reset_current_theme();
                                 palette.ui_font_size.clear();
                                 palette.ui_font_family.clear();
+                                state.ultra_effect = UltraEffect::default();
                                 state.sync_from_palette(palette);
                                 out.palette_changed = true;
                                 out.font_family_changed = true;
@@ -421,18 +471,18 @@ fn draw_presets_tab(
                 }
             }
         });
-        ui.add_space(7.0);
+        ui.add_space(4.0);
     }
 
     // 2. 8 Accent Color Rings
-    ui.add_space(4.0);
+    ui.add_space(2.0);
     ui.label(
         RichText::new("强调色")
             .size(11.5)
             .strong()
             .color(palette.color32(idx::MUTED)),
     );
-    ui.add_space(4.0);
+    ui.add_space(2.0);
     let cur_accent = palette.get(idx::ACCENT).opaque();
     ui.horizontal(|ui| {
         let step_w = (ui.available_width() / 8.0).max(28.0);
@@ -481,7 +531,7 @@ fn draw_presets_tab(
     });
 
     // 3. Global UI Font Size (`12 | 默认 | 14 | 16 | 其他 ∨`, matching 07_palette_presets.png)
-    ui.add_space(10.0);
+    ui.add_space(4.0);
     ui.horizontal(|ui| {
         ui.label(
             RichText::new("界面字号")
@@ -503,7 +553,7 @@ fn draw_presets_tab(
             );
         });
     });
-    ui.add_space(4.0);
+    ui.add_space(2.0);
     let mut fs_sel = FONT_SIZE_PRESETS
         .iter()
         .position(|(_, v)| *v == palette.ui_font_size.trim())
@@ -565,8 +615,29 @@ fn draw_presets_tab(
             });
     }
 
-    // 4. Performance Mode (`自动 | 标准 | 省电`)
-    ui.add_space(10.0);
+    ui.add_space(4.0);
+    // 4. Ultra Mode transition
+    ui.horizontal(|ui| {
+        ui.label(
+            RichText::new("Ultra Mode 切换效果")
+                .size(11.5)
+                .strong()
+                .color(palette.color32(idx::MUTED)),
+        );
+        if !perf.animations_enabled() {
+            ui.weak("动效已暂停");
+        }
+    });
+    ui.add_space(2.0);
+    let labels = UltraEffect::ALL.map(UltraEffect::label);
+    let mut index = state.ultra_effect as usize;
+    let width = ((ui.available_width() - 14.0) / labels.len() as f32).floor();
+    if segmented_control(ui, palette, "ultra_effect", &labels, &mut index, 28.0, width) {
+        state.ultra_effect = UltraEffect::ALL[index];
+    }
+
+    // 5. Performance Mode (`自动 | 标准 | 省电`)
+    ui.add_space(4.0);
     ui.horizontal(|ui| {
         ui.label(
             RichText::new("性能")
@@ -582,7 +653,7 @@ fn draw_presets_tab(
             );
         });
     });
-    ui.add_space(4.0);
+    ui.add_space(2.0);
     let mut perf_idx = perf.mode() as usize;
     let p_item_w = ((ui.available_width() - 8.0) / 3.0).max(80.0);
     if segmented_control(
@@ -605,7 +676,7 @@ fn draw_presets_tab(
         }
     }
 
-    // 5. Session Log Directory (always visible even when left `会话日志` toggle is OFF!)
+    // 6. Session Log Directory (always visible even when left `会话日志` toggle is OFF!)
     if !state.session_log_dir.trim().is_empty() {
         ui.add_space(10.0);
         let section_resp = ui.vertical(|ui| {

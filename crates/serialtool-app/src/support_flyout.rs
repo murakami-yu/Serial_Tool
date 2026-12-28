@@ -19,7 +19,7 @@ use serialtool_platform::diagnostic_client::{
     DiagnosticLogInventory, DiagnosticServiceConfig, DiagnosticSupportService, UnreadCrashSummary,
 };
 use serialtool_ui::{
-    ButtonKind, IconId, Palette52, animate_directional_switch, animate_entrance,
+    ButtonKind, EaseKind, IconId, Palette52, animate_entrance, animate_scalar, paint_clipped_child,
     borderless_icon_btn, icon_text_button, idx, ios_switch_xs, paint_icon, pill_badge,
     rounded_checkbox, segmented_control_icons,
 };
@@ -551,184 +551,226 @@ pub fn draw_support_flyout(
                     );
                     ui.add_space(9.0);
 
-                    // Scrollable body
-                    let footer_reserve = if state.active_tab == 0 { 104.0 } else { 58.0 };
-                    ScrollArea::vertical()
-                        .id_salt("support_body_scroll")
-                        .max_height((max_h - footer_reserve - 88.0).max(200.0))
-                        .auto_shrink([false, true])
-                        .show(ui, |ui| {
-                            ui.set_width(ui.available_width());
-                            let (_tab_dx, tab_op, _) = animate_directional_switch(
-                                ui.ctx(),
-                                Id::NULL.with("support_tab_transition"),
-                                state.active_tab,
-                                20.0,
-                                0.18,
-                                0.16,
-                            );
-                            ui.multiply_opacity(tab_op);
-                            if state.active_tab == 0 {
-                                draw_logs_tab(ui, palette, state, &preview_md, redact_cnt, &mut out);
-                            } else {
-                                draw_feedback_tab(ui, palette, state);
-                            }
-                        });
-
-                    // Inline busy or result status banner
-                    if let Some(ref busy) = state.busy_label {
-                        ui.add_space(6.0);
-                        ui.label(
-                            RichText::new(busy)
-                                .size(11.5)
-                                .color(palette.color32(idx::TINT_TEXT)),
+                    // Both pages share a single position, including their footers. Reversing
+                    // a slide keeps the two pages adjacent and the outer frame stationary.
+                    let pos = animate_scalar(
+                        ui.ctx(),
+                        ui.scope_id().with("support_tab_position"),
+                        state.active_tab as f32,
+                        0.24,
+                        EaseKind::CubicOut,
+                    );
+                    let moving = pos != state.active_tab as f32;
+                    let height = ui.available_height().clamp(158.0, 680.0);
+                    let (viewport, _) = ui.allocate_exact_size(vec2(inner_w, height), Sense::hover());
+                    let dpi = ui.ctx().pixels_per_point();
+                    let stride = inner_w + 12.0;
+                    let opacity = ui.opacity();
+                    for tab in 0..=1 {
+                        let dx = ((tab as f32 - pos) * stride * dpi).round() / dpi;
+                        let page = viewport.translate(vec2(dx, 0.0));
+                        let clip = viewport.intersect(page);
+                        if !clip.is_positive() {
+                            continue;
+                        }
+                        let _ = paint_clipped_child(
+                            ui,
+                            ("support_page", tab),
+                            clip,
+                            page,
+                            1.0,
+                            moving,
+                            |ui| {
+                                // Keep moving controls inert without dimming their contents.
+                                ui.set_opacity(opacity);
+                                egui::Panel::bottom("support_actions")
+                                    .frame(egui::Frame::NONE)
+                                    .show_separator_line(false)
+                                    .show(ui, |ui| {
+                                        draw_support_actions(
+                                            ui, palette, state, env, tab, &preview_md, &mut out,
+                                        );
+                                    });
+                                ScrollArea::vertical()
+                                    .id_salt("support_body_scroll")
+                                    .auto_shrink([false, false])
+                                    .show(ui, |ui| {
+                                        ui.set_width(ui.available_width());
+                                        if tab == 0 {
+                                            draw_logs_tab(ui, palette, state, &preview_md, redact_cnt, &mut out);
+                                        } else {
+                                            draw_feedback_tab(ui, palette, state);
+                                        }
+                                    });
+                            },
                         );
-                    } else if let Some((ref msg, is_err)) = state.status_banner {
-                        ui.add_space(6.0);
-                        egui::Frame::new()
-                            .fill(palette.color32(if is_err {
-                                idx::DANGER_BG
-                            } else {
-                                idx::OK_BG
-                            }))
-                            .corner_radius(CornerRadius::same(9))
-                            .inner_margin(Margin::symmetric(9, 6))
-                            .show(ui, |ui| {
-                                ui.set_width(ui.available_width());
-                                ui.horizontal(|ui| {
-                                    let (ir, _) =
-                                        ui.allocate_exact_size(vec2(14.0, 14.0), Sense::hover());
-                                    paint_icon(
-                                        ui,
-                                        ir.center(),
-                                        13.5,
-                                        if is_err {
-                                            IconId::Warn
-                                        } else {
-                                            IconId::CheckCircle
-                                        },
-                                        palette.color32(if is_err { idx::ERR } else { idx::OK }),
-                                    );
-                                    ui.label(
-                                        RichText::new(msg).size(11.5).color(if is_err {
-                                            palette.color32(idx::ERR)
-                                        } else {
-                                            palette.ok_text_color()
-                                        }),
-                                    );
-                                });
-                            });
-                    }
-
-                    // Fixed bottom divider & action footer matching `10_support_flyout.png` 1:1
-                    ui.add_space(8.0);
-                    ui.separator();
-                    ui.add_space(7.0);
-
-                    if state.active_tab == 0 {
-                        // Row 1: Secondary ghost links (`复制摘要` | `打开日志目录`)
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 4.0;
-                            if icon_text_button(
-                                ui,
-                                palette,
-                                ButtonKind::Ghost,
-                                Some(IconId::Copy),
-                                "复制摘要",
-                                vec2(82.0, 26.0),
-                            )
-                            .clicked()
-                            {
-                                ui.ctx().copy_text(preview_md.clone());
-                                state.status_banner =
-                                    Some(("已复制脱敏诊断摘要到剪贴板".into(), false));
-                            }
-                            if icon_text_button(
-                                ui,
-                                palette,
-                                ButtonKind::Ghost,
-                                Some(IconId::Folder),
-                                "打开日志目录",
-                                vec2(104.0, 26.0),
-                            )
-                            .clicked()
-                            {
-                                out.open_logs_dir = true;
-                            }
-                        });
-                        ui.add_space(6.0);
-                        // Row 2: 50/50 split (`导出诊断包 (.zip)` Subtle | `一键提交日志` Primary)
-                        let half_w = ((inner_w - 8.0) * 0.5).max(120.0);
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 8.0;
-                            if icon_text_button(
-                                ui,
-                                palette,
-                                ButtonKind::Subtle,
-                                Some(IconId::Export),
-                                "导出诊断包 (.zip)",
-                                vec2(half_w, 32.0),
-                            )
-                            .clicked()
-                            {
-                                out.export_zip_requested = true;
-                            }
-                            if icon_text_button(
-                                ui,
-                                palette,
-                                ButtonKind::Primary,
-                                Some(IconId::PaperPlane),
-                                "一键提交日志",
-                                vec2(half_w, 32.0),
-                            )
-                            .clicked()
-                            {
-                                out.submit_logs_requested = true;
-                            }
-                        });
-                    } else {
-                        ui.horizontal(|ui| {
-                            if icon_text_button(
-                                ui,
-                                palette,
-                                ButtonKind::Ghost,
-                                Some(IconId::Copy),
-                                "复制 Markdown",
-                                vec2(118.0, 30.0),
-                            )
-                            .clicked()
-                            {
-                                let fb_draft = state.build_feedback_draft();
-                                let (md, _) = DiagnosticReportBuilder::build_feedback_markdown(
-                                    &fb_draft,
-                                    env,
-                                    Some(&PrivacyRedactionOptions::default()),
-                                );
-                                ui.ctx().copy_text(md);
-                                state.status_banner =
-                                    Some(("已复制反馈 Markdown 到剪贴板".into(), false));
-                            }
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                if icon_text_button(
-                                    ui,
-                                    palette,
-                                    ButtonKind::Primary,
-                                    Some(IconId::PaperPlane),
-                                    "提交反馈",
-                                    vec2(108.0, 31.0),
-                                )
-                                .clicked()
-                                {
-                                    out.submit_feedback_requested = true;
-                                }
-                            });
-                        });
                     }
                 });
         });
 
     state.last_flyout_rect = Some(area_resp.response.rect);
     out
+}
+
+fn draw_support_actions(
+    ui: &mut Ui,
+    palette: &Palette52,
+    state: &mut SupportFlyoutState,
+    env: &DiagnosticEnvironmentInfo,
+    tab: usize,
+    preview_md: &str,
+    out: &mut SupportFlyoutOutput,
+) {
+    let inner_w = ui.available_width();
+    // Inline busy or result status banner
+    if let Some(ref busy) = state.busy_label {
+        ui.add_space(6.0);
+        ui.label(
+            RichText::new(busy)
+                .size(11.5)
+                .color(palette.color32(idx::TINT_TEXT)),
+        );
+    } else if let Some((ref msg, is_err)) = state.status_banner {
+        ui.add_space(6.0);
+        egui::Frame::new()
+            .fill(palette.color32(if is_err {
+                idx::DANGER_BG
+            } else {
+                idx::OK_BG
+            }))
+            .corner_radius(CornerRadius::same(9))
+            .inner_margin(Margin::symmetric(9, 6))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    let (ir, _) =
+                        ui.allocate_exact_size(vec2(14.0, 14.0), Sense::hover());
+                    paint_icon(
+                        ui,
+                        ir.center(),
+                        13.5,
+                        if is_err {
+                            IconId::Warn
+                        } else {
+                            IconId::CheckCircle
+                        },
+                        palette.color32(if is_err { idx::ERR } else { idx::OK }),
+                    );
+                    ui.label(
+                        RichText::new(msg).size(11.5).color(if is_err {
+                            palette.color32(idx::ERR)
+                        } else {
+                            palette.ok_text_color()
+                        }),
+                    );
+                });
+            });
+    }
+
+    // Fixed bottom divider & action footer matching `10_support_flyout.png` 1:1
+    ui.add_space(8.0);
+    ui.separator();
+    ui.add_space(7.0);
+
+    if tab == 0 {
+        // Row 1: Secondary ghost links (`复制摘要` | `打开日志目录`)
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            if icon_text_button(
+                ui,
+                palette,
+                ButtonKind::Ghost,
+                Some(IconId::Copy),
+                "复制摘要",
+                vec2(82.0, 26.0),
+            )
+            .clicked()
+            {
+                ui.ctx().copy_text(preview_md.to_owned());
+                state.status_banner =
+                    Some(("已复制脱敏诊断摘要到剪贴板".into(), false));
+            }
+            if icon_text_button(
+                ui,
+                palette,
+                ButtonKind::Ghost,
+                Some(IconId::Folder),
+                "打开日志目录",
+                vec2(104.0, 26.0),
+            )
+            .clicked()
+            {
+                out.open_logs_dir = true;
+            }
+        });
+        ui.add_space(6.0);
+        // Row 2: 50/50 split (`导出诊断包 (.zip)` Subtle | `一键提交日志` Primary)
+        let half_w = ((inner_w - 8.0) * 0.5).max(120.0);
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            if icon_text_button(
+                ui,
+                palette,
+                ButtonKind::Subtle,
+                Some(IconId::Export),
+                "导出诊断包 (.zip)",
+                vec2(half_w, 32.0),
+            )
+            .clicked()
+            {
+                out.export_zip_requested = true;
+            }
+            if icon_text_button(
+                ui,
+                palette,
+                ButtonKind::Primary,
+                Some(IconId::PaperPlane),
+                "一键提交日志",
+                vec2(half_w, 32.0),
+            )
+            .clicked()
+            {
+                out.submit_logs_requested = true;
+            }
+        });
+    } else {
+        ui.horizontal(|ui| {
+            if icon_text_button(
+                ui,
+                palette,
+                ButtonKind::Ghost,
+                Some(IconId::Copy),
+                "复制 Markdown",
+                vec2(118.0, 30.0),
+            )
+            .clicked()
+            {
+                let fb_draft = state.build_feedback_draft();
+                let (md, _) = DiagnosticReportBuilder::build_feedback_markdown(
+                    &fb_draft,
+                    env,
+                    Some(&PrivacyRedactionOptions::default()),
+                );
+                ui.ctx().copy_text(md);
+                state.status_banner =
+                    Some(("已复制反馈 Markdown 到剪贴板".into(), false));
+            }
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if icon_text_button(
+                    ui,
+                    palette,
+                    ButtonKind::Primary,
+                    Some(IconId::PaperPlane),
+                    "提交反馈",
+                    vec2(108.0, 31.0),
+                )
+                .clicked()
+                {
+                    out.submit_feedback_requested = true;
+                }
+            });
+        });
+    }
 }
 
 fn draw_server_config_drawer(

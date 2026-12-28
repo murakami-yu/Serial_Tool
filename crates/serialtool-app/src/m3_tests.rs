@@ -188,6 +188,61 @@ fn d_flyout_11_cross_anchor_pointer_down_does_not_suppress_different_target() {
 }
 
 #[test]
+fn support_pages_slide_both_ways_without_moving_the_flyout_or_losing_drafts() {
+    let ctx = egui::Context::default();
+    let palette = Palette52::default();
+    let dir = tempfile::tempdir().unwrap();
+    let mut state = SupportFlyoutState::new(
+        FeedbackSettingsData::default(),
+        make_test_diag_cfg(dir.path(), None, None),
+        "test".into(),
+    );
+    state.log_title = "log draft".into();
+    state.fb_title = "feedback draft".into();
+    let env = sample_env_info();
+    let mut render = |time, tab| {
+        state.active_tab = tab;
+        let input = egui::RawInput {
+            time: Some(time),
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1360., 820.))),
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(input, |ui| {
+            let actions = draw_support_flyout(ui.ctx(), &palette, &mut state, &env);
+            assert!(!actions.submit_logs_requested && !actions.submit_feedback_requested);
+        });
+        out.textures_delta.clear();
+        let x = |label| out.shapes.iter().find_map(|s| match &s.shape {
+            egui::Shape::Text(text) if text.galley.text() == label => Some(text.pos.x),
+            _ => None,
+        });
+        (state.last_flyout_rect.unwrap(), x("一键提交日志"), x("反馈类型"))
+    };
+    render(0., 0);
+    render(0.1, 0);
+    let (rect, logs, _) = render(0.4, 0);
+    render(0.5, 1);
+    let (mid, leaving, entering) = render(0.55, 1);
+    assert_eq!(mid, rect);
+    assert!(leaving.unwrap() < logs.unwrap() - 40.);
+    let (end, _, feedback) = render(0.8, 1);
+    assert_eq!(end, rect);
+    assert!(entering.unwrap() > feedback.unwrap() + 40.);
+    render(0.9, 0);
+    let (back, _, sliding_out) = render(0.95, 0);
+    assert_eq!(back, rect);
+    assert!(sliding_out.unwrap() > feedback.unwrap() + 40.);
+    let (_, _, reversed) = render(0.95, 1);
+    assert_eq!(reversed, sliding_out);
+    serialtool_ui::set_animations_enabled(&ctx, false);
+    let (_, snapped, hidden) = render(0.96, 0);
+    assert_eq!(snapped, logs);
+    assert_eq!(hidden, None);
+    assert_eq!(state.log_title, "log draft");
+    assert_eq!(state.fb_title, "feedback draft");
+}
+
+#[test]
 fn d_flyout_12_headless_views_4_5_and_update_support_flyouts_render_cleanly() {
     let ctx = egui::Context::default();
     let palette = Palette52::default();
@@ -800,7 +855,8 @@ fn b_diag_16_export_zip_dump_toggle_and_crash_test_end_to_end() {
     let dmp_path = log_path.with_extension("dmp");
     assert!(dmp_path.exists(), "MiniDumpWriteDump must generate .dmp alongside .log");
 
-    // 3. Simulate fast UI hang watchdog trigger (3 missed cycles -> hang report + .dmp)
+    assert!(dmp_path.metadata().unwrap().len() <= serialtool_platform::crash_logger::MAX_DUMP_BYTES);
+    // 3. A subsequent UI stall must leave the original crash dump alone.
     let hb = UiHeartbeat::new();
     let wd = spawn_ui_watchdog(
         crash_dir.clone(),
@@ -819,7 +875,8 @@ fn b_diag_16_export_zip_dump_toggle_and_crash_test_end_to_end() {
     let cfg = make_test_diag_cfg(dir.path(), None, None);
     let sup = SupportFlyoutState::new(FeedbackSettingsData::default(), cfg.clone(), "1.9.0".into());
     assert!(sup.has_unread_crash(), "next launch MUST display unread crash badge!");
-    assert!(!sup.inventory.crash_dumps.is_empty());
+    assert_eq!(sup.inventory.crash_dumps.len(), 1);
+    assert!(dmp_path.exists());
 
     let svc = DiagnosticSupportService::new(cfg).unwrap();
     let zip_with_dmp = dir.path().join("with_dmp.zip");
@@ -2152,10 +2209,14 @@ fn debug_tab_switch_back_preserves_three_column_layout_and_right_drawer_width() 
         let mut out = ctx.run_ui(raw, |ui| {
             let badge = st.main_link_badge();
             let tb = TitleBarProps {
+                ultra_mode: false,
+                ultra_slide: 0.,
+                device_number: None,
                 version_str: "1.9.0-rc.1",
                 active_view: view,
                 active_flyout: ActiveFlyout::None,
                 is_maximized: false,
+                is_pinned: false,
                 is_connected: false,
                 is_connecting: false,
                 is_logging: false,

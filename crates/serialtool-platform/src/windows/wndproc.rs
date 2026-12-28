@@ -3,18 +3,21 @@
 //!    with 300ms debounce;
 //! 2. `WM_NCHITTEST` returning `HTMAXBUTTON` over the custom titlebar maximize button so
 //!    Windows 11 natively displays Snap Layouts on hover, plus `WM_NCLBUTTONDOWN`/`UP`
-//!    interception to prevent legacy system button repainting.
+//!    interception to prevent legacy system button repainting;
+//! 3. Exact client bounds for the frameless main window.
 
 use std::ffi::c_void;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::ScreenToClient;
 use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{
-    HTMAXBUTTON, WM_DEVICECHANGE, WM_NCDESTROY, WM_NCHITTEST, WM_NCLBUTTONDOWN, WM_NCLBUTTONUP,
+    HTMAXBUTTON, NCCALCSIZE_PARAMS, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+    SWP_NOZORDER, SetWindowPos, WM_DEVICECHANGE, WM_NCCALCSIZE, WM_NCDESTROY, WM_NCHITTEST,
+    WM_NCLBUTTONDOWN, WM_NCLBUTTONUP,
 };
 
 const SUBCLASS_ID: usize = 0x5354_1900; // "ST 1.9.0"
@@ -138,17 +141,25 @@ impl WindowSubclassGuard {
         if hwnd_raw == 0 {
             return None;
         }
+        let hwnd = HWND(hwnd_raw as *mut c_void);
         let raw_ptr = Arc::into_raw(state);
         let ok = unsafe {
-            SetWindowSubclass(
-                HWND(hwnd_raw as *mut c_void),
-                Some(subclass_proc),
-                SUBCLASS_ID,
-                raw_ptr as usize,
-            )
-            .as_bool()
+            SetWindowSubclass(hwnd, Some(subclass_proc), SUBCLASS_ID, raw_ptr as usize).as_bool()
         };
         if ok {
+            // winit has already calculated the initial client area before the app is created.
+            // Recalculate once, without moving, resizing or activating the window.
+            let _ = unsafe {
+                SetWindowPos(
+                    hwnd,
+                    None,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_FRAMECHANGED | SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER,
+                )
+            };
             Some(Self {
                 hwnd_raw,
                 state_ptr: raw_ptr,
@@ -175,6 +186,20 @@ impl Drop for WindowSubclassGuard {
     }
 }
 
+// winit 0.30's undecorated shadow offsets both vertical bounds by one physical
+// pixel. The client then overhangs the window, and Windows resamples every row.
+// Keep the top row non-client so DWM can round the corners and draw the shadow,
+// but stop at the actual bottom edge. Leave maximized and native insets intact.
+fn align_client_rect(outer: RECT, client: &mut RECT) {
+    if outer.left == client.left
+        && outer.right == client.right
+        && outer.top.checked_add(1) == Some(client.top)
+        && outer.bottom.checked_add(1) == Some(client.bottom)
+    {
+        client.bottom = outer.bottom;
+    }
+}
+
 unsafe extern "system" fn subclass_proc(
     hwnd: HWND,
     msg: u32,
@@ -192,12 +217,25 @@ unsafe extern "system" fn subclass_proc(
     if ref_data != 0 {
         let state = unsafe { &*(ref_data as *const WindowHookState) };
         match msg {
+            WM_NCCALCSIZE if wparam.0 != 0 && lparam.0 != 0 => {
+                // SAFETY: with TRUE wParam, Win32 supplies writable NCCALCSIZE_PARAMS
+                // for this call. Do not hold a reference while the next handler runs.
+                let params = lparam.0 as *mut NCCALCSIZE_PARAMS;
+                let outer = unsafe { (*params).rgrc[0] };
+                let result = unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) };
+                if result.0 == 0 {
+                    align_client_rect(outer, unsafe { &mut (*params).rgrc[0] });
+                }
+                return result;
+            }
             WM_DEVICECHANGE => {
                 if matches!(
                     wparam.0,
                     DBT_DEVNODES_CHANGED | DBT_DEVICEARRIVAL | DBT_DEVICEREMOVECOMPLETE
                 ) {
-                    state.last_device_change_ms.store(now_epoch_ms(), Ordering::Release);
+                    state
+                        .last_device_change_ms
+                        .store(now_epoch_ms(), Ordering::Release);
                     state.device_change_seq.fetch_add(1, Ordering::AcqRel);
                 }
             }
@@ -235,4 +273,69 @@ fn now_epoch_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_millis() as u64)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn frameless_shadow_does_not_push_client_below_window() {
+        // Include fractional scaling, odd sizes, and a monitor above the primary.
+        for (y, width, height) in [(76, 2040, 1230), (-1340, 1701, 1025), (0, 1360, 820)] {
+            let outer = RECT {
+                left: 76,
+                top: y,
+                right: 76 + width,
+                bottom: y + height,
+            };
+            let mut client = RECT {
+                top: y + 1,
+                bottom: y + height + 1,
+                ..outer
+            };
+            align_client_rect(outer, &mut client);
+            assert_eq!(
+                client,
+                RECT {
+                    top: outer.top + 1,
+                    ..outer
+                }
+            );
+            assert_eq!(client.bottom - client.top, height - 1);
+        }
+    }
+
+    #[test]
+    fn maximized_work_area_and_native_insets_are_unchanged() {
+        let outer = RECT {
+            left: -12,
+            top: -12,
+            right: 2572,
+            bottom: 1380,
+        };
+        for expected in [
+            outer,
+            RECT {
+                left: 0,
+                top: 0,
+                right: 2560,
+                bottom: 1368,
+            },
+            RECT {
+                top: outer.top + 1,
+                ..outer
+            },
+            RECT {
+                left: 0,
+                top: outer.top + 1,
+                bottom: outer.bottom + 1,
+                ..outer
+            },
+        ] {
+            let mut client = expected;
+            align_client_rect(outer, &mut client);
+            assert_eq!(client, expected);
+        }
+    }
 }

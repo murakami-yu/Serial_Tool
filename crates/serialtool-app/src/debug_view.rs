@@ -2930,7 +2930,7 @@ fn draw_collapsible_card_body(
     }
 }
 
-fn draw_conn_card_body(
+pub(crate) fn draw_conn_card_body(
     ui: &mut Ui,
     palette: &Palette52,
     state: &mut DebugViewState,
@@ -2966,7 +2966,7 @@ fn draw_conn_card_body(
     let conn_idx = state.conn_type_index.min(2);
     let slide = animate_dual_cross_slide(
         ui.ctx(),
-        Id::NULL.with("debug_conn_form_dual_slide"),
+        ui.scope_id().with("debug_conn_form_dual_slide"),
         conn_idx,
         travel,
         0.72,
@@ -2978,7 +2978,7 @@ fn draw_conn_card_body(
     let target_h = state.conn_form_heights[conn_idx].max(168.0);
     let cur_h = animate_scalar(
         ui.ctx(),
-        Id::NULL.with("debug_conn_form_host_h"),
+        ui.scope_id().with("debug_conn_form_host_h"),
         target_h,
         0.22,
         EaseKind::CubicOut,
@@ -3086,7 +3086,8 @@ fn draw_conn_form_slot(
                     .ports
                     .iter()
                     .position(|p| p.port_name.eq_ignore_ascii_case(&state.selected_port_name))
-                    .unwrap_or(0);
+                    // A missing selection must stay distinct from the first available port.
+                    .unwrap_or(state.ports.len());
                 let disp = state
                     .ports
                     .get(cur_port_idx)
@@ -3097,7 +3098,7 @@ fn draw_conn_form_slot(
                     palette,
                     "serial_port_combo",
                     disp,
-                    "未检测到串口",
+                    if port_labels.is_empty() { "未检测到串口" } else { "请选择串口" },
                     &port_labels,
                     &mut cur_port_idx,
                     combo_w,
@@ -3419,7 +3420,7 @@ fn draw_conn_form_slot(
             let auth_travel = (auth_w * 0.34).clamp(48.0, 96.0);
             let auth_slide = animate_dual_cross_slide(
                 ui.ctx(),
-                Id::NULL.with("debug_ssh_auth_dual_slide"),
+                ui.scope_id().with("debug_ssh_auth_dual_slide"),
                 auth_idx,
                 auth_travel,
                 0.72,
@@ -3484,7 +3485,7 @@ fn draw_conn_form_slot(
             let auth_h = if auth_idx == 1 { 82.0 } else { 52.0 };
             let anim_auth_h = animate_scalar(
                 ui.ctx(),
-                Id::NULL.with("debug_ssh_auth_h"),
+                ui.scope_id().with("debug_ssh_auth_h"),
                 auth_h,
                 0.22,
                 EaseKind::CubicOut,
@@ -4059,12 +4060,12 @@ fn draw_rx_card(
         .show(ui, |ui| {
             ui.set_min_size(ui.available_size());
 
-            // Exact 46px single-row Rx header (`01_debug_expanded.png`!)
+            // Keep a single row when there is room for the filter and both actions.
             egui::Frame::new()
                 .fill(Color32::TRANSPARENT)
                 .inner_margin(Margin::symmetric(12, 8))
                 .show(ui, |ui| {
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         // Left: `接收` + `0 行` pill + divider + `文本 | HEX` segmented control
                         ui.label(
                             RichText::new("接收")
@@ -4108,6 +4109,11 @@ fn draw_rx_card(
                             out.settings_changed = true;
                         }
 
+                        // Reserve the minimum usable filter width even with the send drawer open.
+                        if ui.available_rect_before_wrap().width() < 248.0 {
+                            ui.end_row();
+                            ui.set_row_height(30.0);
+                        }
                         // Right group: Clear + Divider + Info help + Elastic 28px rounded Filter Pill
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             if icon_text_button(

@@ -14,7 +14,7 @@ use egui::{
 use crate::anim::{animate_bool_cubic, animate_hover, lerp_color};
 use crate::icons::{IconId, paint_app_logo, paint_icon};
 use crate::palette::{Palette52, idx};
-use crate::widgets::{borderless_icon_btn, segmented_control_icons, status_dot};
+use crate::widgets::{borderless_icon_btn, segmented_control_with_menu, status_dot};
 
 /// Five primary views of Serial Tool v1.9.0 (`Alt+1..5`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -81,10 +81,15 @@ pub enum ActiveFlyout {
 /// Snapshot of state rendered in the title bar.
 #[derive(Debug, Clone)]
 pub struct TitleBarProps<'a> {
+    pub ultra_mode: bool,
+    /// Vertical position of the two sets of commands, from normal (0) to Ultra (1).
+    pub ultra_slide: f32,
     pub version_str: &'a str,
     pub active_view: AppView,
+    pub device_number: Option<usize>,
     pub active_flyout: ActiveFlyout,
     pub is_maximized: bool,
+    pub is_pinned: bool,
     pub is_connected: bool,
     pub is_connecting: bool,
     pub is_logging: bool,
@@ -98,12 +103,14 @@ pub struct TitleBarProps<'a> {
 /// User actions emitted by `draw_title_bar`.
 #[derive(Debug, Clone, Default)]
 pub struct TitleBarOutput {
-    pub open_ultra: bool,
+    pub toggle_ultra: bool,
+    pub device_menu: Option<egui::Response>,
     pub next_view: Option<AppView>,
     pub toggle_right_drawer: bool,
     pub toggle_flyout: Option<ActiveFlyout>,
     pub jump_to_debug: bool,
     pub minimize: bool,
+    pub toggle_pin: bool,
     pub toggle_maximize: bool,
     pub close: bool,
     /// Physical client-area rect `[left, top, right, bottom]` of the maximize button for Win11 Snap Layouts.
@@ -120,7 +127,11 @@ pub fn draw_title_bar(
     let bar_h = 44.0;
     let ctx = ui.ctx().clone();
 
-    let bar_argb = palette.composited_bar_argb(props.active_view.bg_token_index());
+    let bar_argb = palette.composited_bar_argb(if props.ultra_mode {
+        idx::MAIN_BG
+    } else {
+        props.active_view.bg_token_index()
+    });
     let bar_fill = bar_argb.to_color32();
     let sep_col = palette.composited_separator_over(bar_argb);
 
@@ -149,7 +160,21 @@ pub fn draw_title_bar(
 
             let avail_w = full_rect.width();
             let show_subtitle = avail_w >= 1190.0;
-            let show_tools_text = avail_w >= 960.0;
+            let slide = props.ultra_slide.clamp(0., 1.);
+            let offset = (bar_h * slide * ctx.pixels_per_point()).round() / ctx.pixels_per_point();
+            let normal_shift = vec2(0., -offset);
+            let moving = slide > 0. && slide < 1.;
+            // Use child UIs so the painted positions and hit tests agree without
+            // changing the height of the native drag area during the slide.
+            let commands = |ui: &mut Ui, rect: Rect| {
+                let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect));
+                child.shrink_clip_rect(full_rect.with_max_y(sep_y));
+                if moving {
+                    child.disable();
+                    child.set_opacity(1.);
+                }
+                child
+            };
 
             // 1) Left brand stack (`IcoAppS1` + `IcoAppS1Arrows` 23×23 + title + subtitle)
             let left_rect = Rect::from_min_max(
@@ -173,6 +198,11 @@ pub fn draw_title_bar(
                             .strong()
                             .color(palette.color32(idx::TEXT)),
                     );
+                    if slide >= 1. {
+                        return;
+                    }
+                    let rest = ui.available_rect_before_wrap().translate(normal_shift);
+                    let ui = &mut commands(ui, rest);
                     if show_subtitle {
                         ui.add_space(6.0);
                         ui.label(
@@ -183,21 +213,10 @@ pub fn draw_title_bar(
                     }
                     ui.add_space(5.0);
                     let ultra = ui
-                        .add_sized(
-                            vec2(99.0, 29.0),
-                            egui::Button::new(
-                                RichText::new("Ultra Mode")
-                                    .size(13.0)
-                                    .strong()
-                                    .color(palette.color32(idx::TINT_TEXT)),
-                            )
-                            .fill(palette.color32(idx::TINT_BG))
-                            .stroke(Stroke::NONE)
-                            .corner_radius(8),
-                        )
-                        .on_hover_text("打开独立多设备监控窗口");
+                        .add_sized(vec2(99., 29.), mode_button(palette, "Ultra Mode"))
+                        .on_hover_text("切换到多设备监控");
                     interactive_rects.push(ultra.rect);
-                    out.open_ultra = ultra.clicked();
+                    out.toggle_ultra = ultra.clicked();
                 });
             });
 
@@ -278,6 +297,31 @@ pub fn draw_title_bar(
                         Stroke::new(1.0, palette.color32(idx::SEPARATOR)),
                     );
 
+                    // Keep the pin next to the window controls in both modes.
+                    let pin = borderless_icon_btn(
+                        ui,
+                        palette,
+                        if props.is_pinned {
+                            IconId::Pinned
+                        } else {
+                            IconId::Pin
+                        },
+                        30.0,
+                        16.0,
+                        if props.is_pinned {
+                            "取消窗口置顶"
+                        } else {
+                            "窗口置顶"
+                        },
+                        props.is_pinned,
+                        false,
+                    );
+                    pin.widget_info(|| {
+                        egui::WidgetInfo::selected(egui::Role::Button, true, props.is_pinned, "窗口置顶")
+                    });
+                    interactive_rects.push(pin.rect);
+                    out.toggle_pin = pin.clicked();
+
                     // Palette button (30×30)
                     let pal_resp = borderless_icon_btn(
                         ui,
@@ -294,6 +338,15 @@ pub fn draw_title_bar(
                         out.toggle_flyout = Some(ActiveFlyout::Palette);
                     }
 
+                    if slide >= 1. {
+                        return;
+                    }
+                    let rest = ui.available_rect_before_wrap().translate(normal_shift);
+                    let ui = &mut commands(ui, rest);
+                    // Leave room for the center switcher at the minimum window width.
+                    if rest.width() < 102.0 {
+                        ui.spacing_mut().item_spacing.x = 1.0;
+                    }
                     // Update button (30×30 + blue dot if update available)
                     let upd_resp = borderless_icon_btn(
                         ui,
@@ -342,8 +395,11 @@ pub fn draw_title_bar(
 
                     // Debug view: right drawer toggle ("发送工具")
                     if props.active_view == AppView::Debug {
-                        ui.add_space(4.0);
+                        if ui.available_width() >= 36.0 {
+                            ui.add_space(4.0);
+                        }
                         let active = props.show_right_drawer;
+                        let show_tools_text = ui.available_width() >= 88.0;
                         let desired_w = if show_tools_text { 88.0 } else { 32.0 };
                         let (r, resp) =
                             ui.allocate_exact_size(vec2(desired_w, 30.0), Sense::click());
@@ -417,28 +473,43 @@ pub fn draw_title_bar(
             });
 
             // 3) Center 5-view segmented pill switcher WITH exact icons (`WinSwitcher` in AppTitleBar.xaml!)
-            let seg_w = 396.0_f32;
-            let center_x = full_rect.center().x;
-            let seg_rect =
-                Rect::from_center_size(Pos2::new(center_x, full_rect.center().y), vec2(seg_w, 32.0));
-            interactive_rects.push(seg_rect);
-            ui.scope_builder(egui::UiBuilder::new().max_rect(seg_rect), |ui| {
-                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+            if slide < 1. {
+                let seg_rect = Rect::from_center_size(full_rect.center() + normal_shift, vec2(396., 32.));
+                interactive_rects.push(seg_rect);
+                commands(ui, seg_rect).with_layout(Layout::left_to_right(Align::Center), |ui| {
                     let mut idx_sel = props.active_view as usize;
-                    if segmented_control_icons(
+                    let mut items = AppView::NAV_ITEMS;
+                    let debug_label;
+                    if let Some(number) = props.device_number {
+                        debug_label = format!("调试 {number}");
+                        items[0].1 = &debug_label;
+                    }
+                    let (changed, menu) = segmented_control_with_menu(
                         ui,
                         palette,
                         "main_view_switcher",
-                        &AppView::NAV_ITEMS,
+                        &items,
                         &mut idx_sel,
                         31.0,
                         75.0,
                         true,
-                    ) {
+                        Some(AppView::Debug as usize),
+                    );
+                    out.device_menu = menu;
+                    if changed {
                         out.next_view = Some(AppView::from_index(idx_sel));
                     }
                 });
-            });
+            }
+            if slide > 0. {
+                let center = full_rect.center() + vec2(0., bar_h - offset);
+                let rect = Rect::from_center_size(center, vec2(132., 29.));
+                let exit = commands(ui, rect)
+                    .place(rect, mode_button(palette, "退出 Ultra Mode"))
+                    .on_hover_text("返回之前的界面，保持设备连接");
+                interactive_rects.push(exit.rect);
+                out.toggle_ultra |= exit.clicked();
+            }
 
             // 4) Safe empty-space titlebar drag & double-click maximize
             if let Some(pos) = ui.input(|i| i.pointer.interact_pos())
@@ -460,6 +531,13 @@ pub fn draw_title_bar(
         });
 
     out
+}
+
+fn mode_button(palette: &Palette52, label: &'static str) -> egui::Button<'static> {
+    egui::Button::new(RichText::new(label).size(13.).strong().color(palette.color32(idx::TINT_TEXT)))
+        .fill(palette.color32(idx::TINT_BG))
+        .stroke(Stroke::NONE)
+        .corner_radius(8)
 }
 
 fn draw_cross_view_pill(
@@ -502,10 +580,13 @@ fn draw_cross_view_pill(
                 if props.is_logging {
                     status_dot(ui, palette.color32(idx::ERR), 7.0);
                 }
-                ui.label(
-                    RichText::new(text)
-                        .size(11.5)
-                        .color(palette.color32(idx::TEXT)),
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(text)
+                            .size(11.5)
+                            .color(palette.color32(idx::TEXT)),
+                    )
+                    .truncate(),
                 );
             });
         })

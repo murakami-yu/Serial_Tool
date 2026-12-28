@@ -74,23 +74,23 @@ cargo test -p serialtool-backends --test category_c_tests hardware_com4_cancella
 
 - 版本号自动读取自根目录 `Cargo.toml` 中的 `[workspace.package].version`（`-ReleaseLabel` 可覆盖注入编译期 `SERIALTOOL_RELEASE_LABEL` 与输出目录名）。
 - 输出路径为 `dist/v<版本号或标签>/SerialTool.exe`（重复发布同版本号或标签时自动追加 `_yyyyMMdd_HHmmss` 后缀，不覆盖历史产物），并在 `dist/LATEST.txt` 记录最新输出目录。
-- 默认采用 `glow`（OpenGL）渲染后端与 `opt-level = "s"` + `lto = true` + `strip = "symbols"` 优化配置，单文件体积约 14 MB。
+- 默认采用 `glow`（OpenGL）渲染后端与 `opt-level = "s"` + `lto = true` + `strip = "symbols"` 优化配置，单文件体积约 16 MiB。
 - 可通过 `scripts/publish.local.ps1`（已加入 `.gitignore`）或 `-FeedbackEndpointUrl` / `-FeedbackAppKey` 注入内建 Cloudflare Workers 诊断直传地址与客户端密钥。
 
 ## 5. 多设备验证和官方镜像
 
-用独立临时 `--config-dir` 验证 Ultra Mode。设备 1 继续使用原有配置文件，设备 2～4 的参数、所有设备的别名和分屏布局保存在同目录的 `ultra.json`。使用 `cargo test --locked -p serialtool-app ultra::` 回放拖拽、调节分隔条、发送目标与日志回看。手工联调时可分别连接四个 TCP 回环服务，关闭并重开监控窗，再断开其中一路，检查其他三路仍可独立发送。
+用独立临时 `--config-dir` 验证 Ultra Mode。设备 1 继续使用原有配置文件，设备 2～4 的参数、所有设备的别名和分屏布局保存在同目录的 `ultra.json`。使用 `cargo test --locked -p serialtool-app ultra::` 回放拖拽、调节分隔条、发送目标与日志回看。手工联调时，在「调试」下拉菜单和 Ultra Mode 中按需添加设备，分别连接四个 TCP 回环服务。退出再进入 Ultra Mode，确认连接和分屏保持。删除一台新增设备后，检查其余三路仍可独立收发。
 
 正式版 GitHub Release 上传并复核附件后，使用 Windows PowerShell、GitHub CLI 和 OpenSSH 同步镜像。SSH 别名 `ai-vps` 应在本机或中转机上可用。若走中转机，在本机设置环境变量 `SERIALTOOL_VPS_JUMP` 或传入 `-JumpHost`。目标 Linux 服务器需要 Python 3 和支持 `renameat2(RENAME_EXCHANGE)` 的文件系统。
 
 ```powershell
-./scripts/deploy-vps.ps1 -App serial-tool -SerialToolVersion 1.9.2
-./scripts/deploy-vps.ps1 -App serial-tool -SerialToolVersion 1.9.2 -VerifyOnly
+./scripts/deploy-vps.ps1 -App serial-tool -SerialToolVersion 1.9.3
+./scripts/deploy-vps.ps1 -App serial-tool -SerialToolVersion 1.9.3 -VerifyOnly
 ```
 
 脚本校验本地单文件与 GitHub 正式版附件的大小和 SHA-256，读取发布说明生成更新清单。服务端在同一文件系统内准备完整目录并原子交换，校验失败会回滚。最后从公网重新下载校验。`-VerifyOnly` 仅检查已发布版本，不修改服务器文件。
 
-打包与窗口图标都使用 `assets/app.ico`。替换图标时保留 16、32、48、256 像素的透明图层。验证时检查文件图标、主窗与 Ultra Mode 窗口的任务栏和 Alt+Tab 图标，关闭后重新打开监控窗再复查。
+打包与窗口图标都使用 `assets/app.ico`。替换图标时保留 16、32、48、256 像素的透明图层。检查文件图标，以及进出 Ultra Mode 前后的任务栏和 Alt+Tab 图标。切换模式应复用主窗口并保持用户选择的置顶状态。
 
 ## 6. 目录结构
 
