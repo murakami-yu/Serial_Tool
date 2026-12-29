@@ -10,6 +10,7 @@
 //! - Right collapsible drawer with Multi-Frame Send (`send_frames.json`) & Auto-Reply (`auto_reply.json`).
 
 pub(crate) mod context;
+mod rx_selection;
 use context::{LogAction, LogMenu};
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
@@ -37,6 +38,7 @@ use serialtool_core::rx_search::{RxLineMatch, RxSearchOptions, RxTextSearch};
 use serialtool_core::text_decode::{TextEncodingMode, to_display_with};
 use serialtool_platform::EnumeratedPort;
 use serialtool_ui::{
+    input,
     BaudComboBoxState, ButtonKind, EaseKind, IconId, Palette52, PerformanceProfile,
     QuickColorPopoverState, ScalarAnim, animate_bool_cubic, animate_dual_cross_slide,
     animate_entrance, animate_hover, animate_scalar, animate_spin_360, animations_enabled,
@@ -55,6 +57,7 @@ pub enum RxLineKind {
     Tx,
     AutoReply,
     System,
+    ConnectionError,
     ParsedOk,
     ParsedErr,
 }
@@ -752,6 +755,7 @@ pub fn project_record(
         RxLineKind::Tx => "→ ",
         RxLineKind::AutoReply => "» ",
         RxLineKind::System => "• ",
+        RxLineKind::ConnectionError => "! ",
         RxLineKind::Rx | RxLineKind::ParsedOk | RxLineKind::ParsedErr => "← ",
     };
     let ts_part = if show_timestamp {
@@ -764,7 +768,7 @@ pub fn project_record(
     let prefix_chars = prefix.chars().count();
 
     // System message line
-    if rec.kind == RxLineKind::System {
+    if matches!(rec.kind, RxLineKind::System | RxLineKind::ConnectionError) {
         let body = rec
             .meta_text
             .clone()
@@ -978,6 +982,7 @@ pub struct DebugViewState {
     pub connecting_target: String,
     pub connecting_since: Option<Instant>,
     pub hot_hint: Option<(String, bool)>, // (text, is_error)
+    pub serial_open_error: Option<String>,
 
     // Pins
     pub rts_enabled: bool,
@@ -1002,6 +1007,7 @@ pub struct DebugViewState {
     pub rx_model: DebugRxModel,
     pub scroll_to_row: Option<usize>,
     log_menu: LogMenu,
+    rx_selection: rx_selection::RxSelection,
     focus_find: bool,
 
     // Tx composer
@@ -1033,6 +1039,7 @@ pub struct DebugViewState {
     pub log_body_h: f32,
     pub refresh_spin_seq: u64,
     pub conn_form_heights: [f32; 3],
+    ssh_auth_heights: [f32; 2],
     pub last_sidebar_card_width: f32,
     pub last_conn_card_rect: Rect,
     pub last_conn_btn_rect: Rect,
@@ -1052,6 +1059,22 @@ pub struct DebugViewState {
 }
 
 impl DebugViewState {
+    fn clear_serial_error(&mut self) {
+        if let Some(error) = self.serial_open_error.take()
+            && self.hot_hint.as_ref().is_some_and(|(msg, is_error)| *is_error && *msg == error)
+        {
+            self.hot_hint = None;
+        }
+    }
+
+    fn refresh_rx_rows(&mut self) {
+        // Hold the displayed projection while copying, even if the receive ring rolls over.
+        // Ingestion and logging keep running. No second copy of the log is needed.
+        if !self.rx_selection.active() && !self.log_menu.all {
+            self.rx_model.rebuild_if_dirty();
+        }
+    }
+
     #[must_use]
     pub fn new(default_log_path: PathBuf) -> Self {
         Self {
@@ -1086,6 +1109,7 @@ impl DebugViewState {
             connecting_target: String::new(),
             connecting_since: None,
             hot_hint: None,
+            serial_open_error: None,
             rts_enabled: false,
             dtr_enabled: false,
             cts_state: false,
@@ -1102,6 +1126,7 @@ impl DebugViewState {
             rx_model: DebugRxModel::default(),
             scroll_to_row: None,
             log_menu: LogMenu::default(),
+            rx_selection: rx_selection::RxSelection::default(),
             focus_find: false,
             tx_input: String::new(),
             tx_is_hex: false,
@@ -1127,6 +1152,7 @@ impl DebugViewState {
             log_body_h: 128.0,
             refresh_spin_seq: 0,
             conn_form_heights: [204.0, 168.0, 198.0],
+            ssh_auth_heights: [52.0, 88.0],
             last_sidebar_card_width: 0.0,
             last_conn_card_rect: Rect::NOTHING,
             last_conn_btn_rect: Rect::NOTHING,
@@ -1546,7 +1572,7 @@ pub fn draw_debug_view(
     templates: &[FrameTemplate],
 ) -> DebugViewOutput {
     let mut out = DebugViewOutput::default();
-    state.rx_model.rebuild_if_dirty();
+    state.refresh_rx_rows();
 
     // Ctrl+F toggles Find bar
     if ui.input(|i| i.modifiers.ctrl && !i.modifiers.shift && i.key_pressed(Key::F)) {
@@ -2162,7 +2188,7 @@ fn draw_sidebar_contents(
 
     let (mut body_clip_r, _) =
         ui.allocate_exact_size(ui.available_size().max(vec2(1.0, 1.0)), Sense::hover());
-    if is_ultra && !collapsed && expand_t > 0.95
+    if is_ultra && !collapsed && expand_t > 0.95 && state.serial_open_error.is_none()
         && let Some((message, error)) = &state.hot_hint
     {
         let status = body_clip_r.with_min_y(body_clip_r.bottom() - 24.).shrink2(vec2(4., 0.));
@@ -2798,6 +2824,14 @@ fn draw_single_sidebar_card(
                                     "连接中...",
                                     72.0,
                                 )
+                            } else if state.serial_open_error.is_some() {
+                                (
+                                    palette.color32(idx::DANGER_BG),
+                                    palette.color32(idx::ERR),
+                                    palette.color32(idx::ERR),
+                                    "打开失败",
+                                    72.0,
+                                )
                             } else {
                                 (
                                     palette.color32(idx::FILL),
@@ -3022,6 +3056,7 @@ fn draw_conn_card_body(
         seg_w,
     ) && prev_type != state.conn_type_index
     {
+        state.clear_serial_error();
         out.settings_changed = true;
         if state.is_connecting {
             out.cancel_connect = true;
@@ -3132,6 +3167,19 @@ fn draw_conn_card_body(
         )
     };
     state.last_conn_btn_rect = conn_resp.rect;
+    if let Some(error) = &state.serial_open_error {
+        ui.add_space(3.0);
+        egui::Frame::new()
+            .fill(palette.color32(idx::DANGER_BG))
+            .corner_radius(8)
+            .inner_margin(Margin::symmetric(8, 6))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.add(egui::Label::new(
+                    RichText::new(error).size(12.0).color(palette.color32(idx::TEXT)),
+                ).wrap());
+            });
+    }
     if conn_resp.clicked() {
         if state.is_connecting {
             out.cancel_connect = true;
@@ -3181,9 +3229,10 @@ fn draw_conn_form_slot(
                 ) && let Some(p) = state.ports.get(cur_port_idx)
                 {
                     state.selected_port_name = p.port_name.clone();
+                    state.clear_serial_error();
                     out.settings_changed = true;
                     if state.is_connected {
-                        out.live_switch_port = Some(p.port_name.clone());
+                        out.live_switch_port = Some(state.selected_port_name.clone());
                     }
                 }
                 let (ref_r, ref_resp) = ui.allocate_exact_size(vec2(30.0, 30.0), Sense::click());
@@ -3357,10 +3406,8 @@ fn draw_conn_form_slot(
             // TCP form matching MainWindow.xaml
             ui.label(RichText::new("服务器地址").size(11.5).color(palette.color32(idx::MUTED)));
             let r1 = ui.add(
-                egui::TextEdit::singleline(&mut state.tcp_host)
+                input::mono(&mut state.tcp_host)
                     .desired_width(ui.available_width())
-                    .align(Align2::LEFT_CENTER)
-                    .font(FontId::new(12.0, FontFamily::Monospace))
                     .hint_text("127.0.0.1 / 192.168.1.100"),
             );
             ui.add_space(6.0);
@@ -3371,10 +3418,8 @@ fn draw_conn_form_slot(
                     ui.set_width(half);
                     ui.label(RichText::new("端口").size(11.5).color(palette.color32(idx::MUTED)));
                     let r2 = ui.add(
-                        egui::TextEdit::singleline(&mut state.tcp_port)
-                            .desired_width(half)
-                            .align(Align2::LEFT_CENTER)
-                            .font(FontId::new(12.0, FontFamily::Monospace)),
+                        input::mono(&mut state.tcp_port)
+                            .desired_width(half),
                     );
                     if r2.lost_focus() && (r2.changed() || ui.input(|i| i.key_pressed(Key::Enter))) {
                         out.settings_changed = true;
@@ -3387,10 +3432,8 @@ fn draw_conn_form_slot(
                     ui.set_width(half);
                     ui.label(RichText::new("超时 (ms)").size(11.5).color(palette.color32(idx::MUTED)));
                     let r3 = ui.add(
-                        egui::TextEdit::singleline(&mut state.tcp_timeout_ms)
-                            .desired_width(half)
-                            .align(Align2::LEFT_CENTER)
-                            .font(FontId::new(12.0, FontFamily::Monospace)),
+                        input::mono(&mut state.tcp_timeout_ms)
+                            .desired_width(half),
                     );
                     if r3.lost_focus() && (r3.changed() || ui.input(|i| i.key_pressed(Key::Enter))) {
                         out.settings_changed = true;
@@ -3415,8 +3458,9 @@ fn draw_conn_form_slot(
         _ => {
             // SSH form matching MainWindow.xaml (with dual-layer cross-slide for 密码 / 私钥!)
             let total = ui.available_width();
-            let host_w = (total * 0.64).max(110.0);
-            let port_w = (total - host_w - 8.0).max(52.0);
+            // Reserve five port digits and give the rest to the longer host name.
+            let port_w = ((total - 8.0) * 0.28).max(52.0);
+            let host_w = (total - port_w - 8.0).max(110.0);
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 8.0;
                 ui.vertical(|ui| {
@@ -3424,10 +3468,8 @@ fn draw_conn_form_slot(
                     ui.label(RichText::new("主机").size(11.5).color(palette.color32(idx::MUTED)));
                     if ui
                         .add(
-                            egui::TextEdit::singleline(&mut state.ssh_host)
-                                .desired_width(host_w)
-                                .align(Align2::LEFT_CENTER)
-                                .font(FontId::new(12.0, FontFamily::Monospace)),
+                            input::mono(&mut state.ssh_host)
+                                .desired_width(host_w),
                         )
                         .changed()
                     {
@@ -3439,10 +3481,8 @@ fn draw_conn_form_slot(
                     ui.label(RichText::new("端口").size(11.5).color(palette.color32(idx::MUTED)));
                     if ui
                         .add(
-                            egui::TextEdit::singleline(&mut state.ssh_port)
-                                .desired_width(port_w)
-                                .align(Align2::LEFT_CENTER)
-                                .font(FontId::new(12.0, FontFamily::Monospace)),
+                            input::mono(&mut state.ssh_port)
+                                .desired_width(port_w),
                         )
                         .changed()
                     {
@@ -3459,10 +3499,8 @@ fn draw_conn_form_slot(
                     ui.label(RichText::new("用户").size(11.5).color(palette.color32(idx::MUTED)));
                     if ui
                         .add(
-                            egui::TextEdit::singleline(&mut state.ssh_user)
-                                .desired_width(half)
-                                .align(Align2::LEFT_CENTER)
-                                .font(FontId::new(12.0, FontFamily::Monospace)),
+                            input::mono(&mut state.ssh_user)
+                                .desired_width(half),
                         )
                         .changed()
                     {
@@ -3479,7 +3517,7 @@ fn draw_conn_form_slot(
                         &["密码", "私钥"],
                         &mut state.ssh_auth_index,
                         28.0,
-                        (half - 6.0) * 0.5,
+                        (half - 8.0) * 0.5,
                     ) {
                         out.settings_changed = true;
                     }
@@ -3490,7 +3528,7 @@ fn draw_conn_form_slot(
             // Exact v1.8.5 `AnimateSshAuthForm` (MainWindow.xaml.cs:1686-1760):
             // travel=clamp(W*0.34, 48, 96), out=0.72, out 195ms X / 160ms O, in 220ms X / 180ms O
             let auth_idx = if state.ssh_auth_index == 1 { 1 } else { 0 };
-            let auth_w = ui.available_width().max(160.0);
+            let auth_w = total;
             let auth_travel = (auth_w * 0.34).clamp(48.0, 96.0);
             let auth_slide = animate_dual_cross_slide(
                 ui.ctx(),
@@ -3524,7 +3562,7 @@ fn draw_conn_form_slot(
                                 egui::TextEdit::singleline(&mut st.ssh_key_path)
                                     .hint_text("id_ed25519…")
                                     .align(Align2::LEFT_CENTER)
-                                    .desired_width((ui.available_width() - 32.0).max(100.0)),
+                                    .desired_width((auth_w - 28.0 - ui.spacing().item_spacing.x).max(100.0)),
                             )
                             .changed()
                         {
@@ -3556,7 +3594,7 @@ fn draw_conn_form_slot(
                 }
             };
 
-            let auth_h = if auth_idx == 1 { 82.0 } else { 52.0 };
+            let auth_h = state.ssh_auth_heights[auth_idx];
             let anim_auth_h = animate_scalar(
                 ui.ctx(),
                 ui.scope_id().with("debug_ssh_auth_h"),
@@ -3569,7 +3607,7 @@ fn draw_conn_form_slot(
                 let mut dummy_o = DebugViewOutput::default();
                 let out_r = Rect::from_min_size(
                     Pos2::new(clip_r.left() + out_x, clip_r.top()),
-                    vec2(auth_w, 96.0),
+                    vec2(auth_w, state.ssh_auth_heights[out_i]),
                 );
                 let _ = paint_clipped_child(
                     ui,
@@ -3583,9 +3621,9 @@ fn draw_conn_form_slot(
             }
             let in_r = Rect::from_min_size(
                 Pos2::new(clip_r.left() + auth_slide.in_x, clip_r.top()),
-                vec2(auth_w, 96.0),
+                vec2(auth_w, auth_h),
             );
-            let _ = paint_clipped_child(
+            let (_, content) = paint_clipped_child(
                 ui,
                 ("ssh_auth_slot", auth_idx),
                 clip_r,
@@ -3594,6 +3632,12 @@ fn draw_conn_form_slot(
                 false,
                 |ui| draw_auth_pane(ui, state, out, auth_idx),
             );
+            // Password and private-key fields have different natural heights at each font size.
+            let measured = content.height().ceil() + 2.0;
+            if (measured - auth_h).abs() > 1.0 {
+                state.ssh_auth_heights[auth_idx] = measured;
+                ui.ctx().request_repaint();
+            }
         }
     }
 }
@@ -3813,10 +3857,8 @@ fn draw_rxcfg_card_body(
         let mut t_str = state.rx_timeout_ms.to_string();
         if ui
             .add(
-                egui::TextEdit::singleline(&mut t_str)
-                    .desired_width(input_w)
-                    .align(Align2::CENTER_CENTER)
-                    .font(FontId::new(12.0, FontFamily::Monospace)),
+                input::centered(&mut t_str)
+                    .desired_width(input_w),
             )
             .changed()
             && let Ok(v) = t_str.trim().parse::<u32>()
@@ -4507,7 +4549,7 @@ fn draw_rx_card(
                 ui.separator();
             }
 
-            state.rx_model.rebuild_if_dirty();
+            state.refresh_rx_rows();
 
             // Main Rx log area (takes 100% remaining card height — bottom status bar is now global!)
             let list_h = ui.available_height().max(80.0);
@@ -4517,10 +4559,26 @@ fn draw_rx_card(
             let row_h = (font_size + 7.0).max(20.0);
             let area = ui.interact(
                 ui.available_rect_before_wrap(),
-                ui.scope_id().with("rx-menu"),
-                Sense::focusable_noninteractive(),
+                ui.scope_id().with("debug-rx-log"),
+                Sense::click_and_drag(),
             );
+            let held = state.rx_selection.active() || state.log_menu.all;
             let capture_row = state.log_menu.begin(&area);
+            let primary = egui::PointerButton::Primary;
+            // Freeze the rows on press, before egui's drag threshold. A fast
+            // connection can replace the entire buffer before the first move.
+            let selecting = area.is_pointer_button_down_on() && ui.input(|i| i.pointer.primary_down());
+            let pressed = selecting && ui.input(|i| i.pointer.primary_pressed());
+            let dragging = selecting || area.dragged_by(primary);
+            let released = area.drag_stopped_by(primary);
+            if dragging || released {
+                area.request_focus();
+                state.log_menu.all = false;
+                state.log_menu.selected = None;
+                state.log_menu.row = None;
+            } else if state.log_menu.selected.is_none() {
+                state.rx_selection.clear();
+            }
             state.log_menu.can_scroll_down = false;
 
             if state.rx_model.records.is_empty() {
@@ -4597,6 +4655,9 @@ fn draw_rx_card(
                 );
             } else {
                 let total_rows = state.rx_model.visible_rows.len();
+                if area.hovered() {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::Text);
+                }
                 let viewport_w = ui.available_width().max(120.0);
                 // Estimate horizontal content width so long decoded lines scroll cleanly instead of clipping
                 let max_row_px = state
@@ -4631,6 +4692,30 @@ fn draw_rx_card(
 
                 let scroll = scroll_area.show_rows(ui, row_h, total_rows, |ui, row_range| {
                     ui.set_min_width(max_row_px);
+                    let first = ui.cursor().min;
+                    let text_x = |row: &RxVisualRow| {
+                        let indent = row.continuation_indent.map_or(0, |s| s.chars().count());
+                        first.x + 12.0 + indent as f32 * char_w
+                    };
+                    if (dragging || released) && let Some(pos) = area.interact_pointer_pos() {
+                        let origin = if pressed || !state.rx_selection.active() {
+                            Some(ui.input(|i| i.pointer.press_origin()).unwrap_or(pos))
+                        } else {
+                            None
+                        };
+                        let stride = row_h + ui.spacing().item_spacing.y;
+                        state.rx_selection.update(
+                            origin,
+                            pos,
+                            first.y - row_range.start as f32 * stride,
+                            stride,
+                            &state.rx_model.visible_rows,
+                            |row| {
+                                let job = build_rx_row_layout_job(row, palette, &mono_font);
+                                (text_x(row), ui.painter().layout_job(job))
+                            },
+                        );
+                    }
                     let cur_find = state
                         .rx_model
                         .find_matches
@@ -4663,13 +4748,7 @@ fn draw_rx_card(
                             );
                         }
 
-                        if state.log_menu.all {
-                            painter.rect_filled(rect, 0., palette.color32(idx::TINT_BG));
-                        }
-                        let indent_chars = row
-                            .continuation_indent
-                            .map_or(0, |s| s.chars().count());
-                        let text_origin_x = rect.left() + 12.0 + indent_chars as f32 * char_w;
+                        let text_origin_x = text_x(row);
 
                         for sp in &row.filter_spans {
                             if painted_rects >= max_rects {
@@ -4687,14 +4766,6 @@ fn draw_rx_card(
                             );
                             painted_rects += 1;
                         }
-
-                        let job = build_rx_row_layout_job(row, palette, &mono_font);
-                        let galley = painter.layout_job(job);
-                        painter.galley(
-                            Pos2::new(text_origin_x, rect.top() + 2.0),
-                            galley,
-                            palette.color32(idx::RX),
-                        );
 
                         if !state.rx_model.find_matches.is_empty() && painted_rects < max_rects {
                             for (m_row_idx, m) in &state.rx_model.find_matches {
@@ -4735,12 +4806,22 @@ fn draw_rx_card(
                                 }
                             }
                         }
+                        let mut galley = painter.layout_job(build_rx_row_layout_job(row, palette, &mono_font));
+                        state.rx_selection.paint(r_idx, state.log_menu.all, &mut galley, ui.visuals());
+                        painter.galley(
+                            Pos2::new(text_origin_x, rect.top() + 2.0),
+                            galley,
+                            palette.color32(idx::RX),
+                        );
                     }
                 });
                 state.log_menu.can_scroll_down = scroll.content_size.y
                     - scroll.inner_rect.height() - scroll.state.clamped_offset().y > 1.;
             }
             let model = &mut state.rx_model;
+            if released {
+                state.log_menu.selected = state.rx_selection.text(&model.visible_rows);
+            }
             match state.log_menu.show(
                 &area, palette, !model.visible_rows.is_empty(), Some(model.show_hex), !model.records.is_empty(),
             ) {
@@ -4756,9 +4837,28 @@ fn draw_rx_card(
                     model.set_show_hex(!model.show_hex);
                     out.settings_changed = true;
                 }
-                Some(LogAction::Bottom) => state.scroll_to_row = Some(model.visible_rows.len()),
+                Some(LogAction::Bottom) => {
+                    state.log_menu.all = false;
+                    state.log_menu.selected = None;
+                    model.rebuild_if_dirty();
+                    state.scroll_to_row = Some(model.visible_rows.len());
+                }
                 Some(LogAction::Clear) => model.clear(),
                 None => {}
+            }
+            if !dragging && state.log_menu.selected.is_none() {
+                state.rx_selection.clear();
+            }
+            let holding = state.rx_selection.active() || state.log_menu.all;
+            if held && !holding && model.dirty && model.auto_scroll && !model.paused
+                && !state.log_menu.can_scroll_down && state.scroll_to_row.is_none()
+            {
+                // Resolve the new bottom before show_rows computes the next visible range.
+                model.rebuild_if_dirty();
+                state.scroll_to_row = Some(model.visible_rows.len());
+            }
+            if held != holding {
+                ui.ctx().request_repaint();
             }
         });
 
@@ -4891,7 +4991,7 @@ fn build_rx_row_layout_job(
         RxLineKind::Tx => palette.color32(idx::TX),
         RxLineKind::AutoReply => palette.color32(idx::AUTO),
         RxLineKind::System => palette.color32(idx::MUTED),
-        RxLineKind::ParsedErr => palette.color32(idx::ERR),
+        RxLineKind::ParsedErr | RxLineKind::ConnectionError => palette.color32(idx::ERR),
         RxLineKind::Rx | RxLineKind::ParsedOk => palette.color32(idx::RX),
     };
 
@@ -5133,11 +5233,9 @@ pub(crate) fn draw_tx_composer_card(
                         let mut period = state.tx_period_edit.take()
                             .unwrap_or_else(|| state.tx_period_ms.to_string());
                         let edit = ui.add(
-                            egui::TextEdit::singleline(&mut period)
+                            input::centered(&mut period)
                                 .id_salt("tx_period")
-                                .desired_width(if compact { 50. } else { 58. })
-                                .align(Align2::CENTER_CENTER)
-                                .font(FontId::new(12.0, FontFamily::Monospace)),
+                                .desired_width(if compact { 50. } else { 58. }),
                         );
                         if edit.has_focus() {
                             state.tx_period_edit = Some(period);
@@ -5197,7 +5295,6 @@ pub(crate) fn draw_tx_composer_card(
                     bottom: 10,
                 } })
                 .show(ui, |ui| {
-                    let mono = FontId::new(palette.effective_font_size(), FontFamily::Monospace);
                     let hint = if state.tx_is_hex {
                         "输入要发送的 HEX 字节（如 01 03 00 00 00 02 C4 0B）…"
                     } else {
@@ -5210,10 +5307,9 @@ pub(crate) fn draw_tx_composer_card(
                         .min_scrolled_height(edit_h)
                         .max_height(edit_h)
                         .show(ui, |ui| {
-                            egui::TextEdit::multiline(&mut state.tx_input)
+                            input::mono_multiline(&mut state.tx_input)
                                 .id_salt("tx_input")
                                 .frame(egui::Frame::NONE)
-                                .font(mono.clone())
                                 .hint_text(hint)
                                 .desired_width(ui.available_width())
                                 .desired_rows(1)
@@ -5796,10 +5892,8 @@ fn draw_right_drawer_tab_body(
                                     let bad_hex = f.is_hex
                                         && !f.content.trim().is_empty()
                                         && !hex::diagnose(Some(&f.content)).is_valid;
-                                    let mut ed = egui::TextEdit::singleline(&mut f.content)
+                                    let mut ed = input::mono(&mut f.content)
                                         .desired_width(col_content_w)
-                                        .align(Align2::LEFT_CENTER)
-                                        .font(FontId::new(11.5, FontFamily::Monospace))
                                         .hint_text(if f.is_hex { "HEX 字节（如 AA…" } else { "文本指令…" });
                                     if bad_hex {
                                         ed = ed.text_color(palette.color32(idx::ERR));
@@ -5813,6 +5907,7 @@ fn draw_right_drawer_tab_body(
                                         .add(
                                             egui::TextEdit::singleline(&mut f.note)
                                                 .desired_width(col_note_w)
+                                                .margin(Margin::symmetric(4, 3))
                                                 .align(Align2::CENTER_CENTER)
                                                 .hint_text("备注"),
                                         )
@@ -5836,10 +5931,8 @@ fn draw_right_drawer_tab_body(
                                     let mut p_str = f.period_ms.to_string();
                                     if ui
                                         .add(
-                                            egui::TextEdit::singleline(&mut p_str)
-                                                .desired_width(col_period_box_w)
-                                                .align(Align2::CENTER_CENTER)
-                                                .font(FontId::new(11.5, FontFamily::Monospace)),
+                                            input::centered(&mut p_str)
+                                                .desired_width(col_period_box_w),
                                         )
                                         .changed()
                                         && let Ok(v) = p_str.trim().parse::<i32>()
@@ -6054,10 +6147,8 @@ fn draw_right_drawer_tab_body(
                                         ui.label(RichText::new("匹配").size(11.5).color(palette.color32(idx::MUTED)));
                                         if ui
                                             .add(
-                                                egui::TextEdit::singleline(&mut r.match_hex)
+                                                input::mono(&mut r.match_hex)
                                                     .desired_width(ui.available_width())
-                                                    .align(Align2::LEFT_CENTER)
-                                                    .font(FontId::new(11.5, FontFamily::Monospace))
                                                     .hint_text("匹配 HEX（如 AA 55）"),
                                             )
                                             .changed()
@@ -6069,10 +6160,8 @@ fn draw_right_drawer_tab_body(
                                         ui.label(RichText::new("回复").size(11.5).color(palette.color32(idx::MUTED)));
                                         if ui
                                             .add(
-                                                egui::TextEdit::singleline(&mut r.reply_hex)
+                                                input::mono(&mut r.reply_hex)
                                                     .desired_width(ui.available_width())
-                                                    .align(Align2::LEFT_CENTER)
-                                                    .font(FontId::new(11.5, FontFamily::Monospace))
                                                     .hint_text("回复 HEX（如 55 AA 00）"),
                                             )
                                             .changed()
@@ -6085,10 +6174,8 @@ fn draw_right_drawer_tab_body(
                                         let mut d_str = r.delay_ms.to_string();
                                         if ui
                                             .add(
-                                                egui::TextEdit::singleline(&mut d_str)
-                                                    .desired_width(54.0)
-                                                    .align(Align2::CENTER_CENTER)
-                                                    .font(FontId::new(11.5, FontFamily::Monospace)),
+                                                input::centered(&mut d_str)
+                                                    .desired_width(54.0),
                                             )
                                             .changed()
                                             && let Ok(v) = d_str.trim().parse::<i32>()

@@ -9,7 +9,7 @@ fn composing(text: &str, range: Option<std::ops::Range<usize>>) -> Event {
 
 fn focused() -> Workspace {
     let mut ws = Workspace::new();
-    ws.add_ssh(110);
+    ws.add_ssh();
     ws.state.tabs[2].is_connected = true;
     ws.state.tabs[2].focus_requested = true;
     ws.frame(vec![]);

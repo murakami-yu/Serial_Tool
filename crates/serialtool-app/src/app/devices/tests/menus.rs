@@ -52,6 +52,82 @@ fn assert_copied(out: egui::FullOutput, expected: &str) {
 }
 
 #[test]
+fn debug_hex_drag_copies_only_the_selected_bytes_by_keyboard_and_menu() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (mut app, ctx) = test_app(StorageRoots::resolve_for_exe_dir(tmp.path()));
+    app.perf.set_mode(serialtool_ui::PerformanceMode::LowPower);
+    app.device.debug.rx_model.set_show_hex(true);
+    push(&mut app.device, &[0x41, 0x54, 0x2B, 0x4E, 0x41]);
+    render_frame(&mut app, &ctx, vec![]);
+    let frame = render_frame(&mut app, &ctx, vec![]);
+    let row = &app.device.debug.rx_model.visible_rows[0];
+    let start = cursor(&frame, &row.full_text, row.prefix_len + 3);
+    let end = cursor(&frame, &row.full_text, row.prefix_len + 11);
+    drag_text(&mut app, &ctx, start, end);
+    push(&mut app.device, b"NEXT");
+    assert_copied(render_frame(&mut app, &ctx, vec![Event::Copy]), "54 2B 4E");
+    click_at(&mut app, &ctx, start, PointerButton::Secondary);
+    let copy = ui_frame(&mut app, &ctx, vec![], "复制").unwrap();
+    assert_copied(
+        click_at(&mut app, &ctx, copy, PointerButton::Primary),
+        "54 2B 4E",
+    );
+}
+
+#[test]
+fn debug_drag_backwards_preserves_unicode_and_continuation_lines() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (mut app, ctx) = test_app(StorageRoots::resolve_for_exe_dir(tmp.path()));
+    app.perf.set_mode(serialtool_ui::PerformanceMode::LowPower);
+    app.device.debug.rx_model.set_show_timestamp(false);
+    push(&mut app.device, "状态正常\r\n温度 23\r\nREADY".as_bytes());
+    render_frame(&mut app, &ctx, vec![]);
+    let frame = render_frame(&mut app, &ctx, vec![]);
+    let from = cursor(&frame, "READY", 3);
+    let to = cursor(&frame, "← 状态正常", 4);
+    drag_text(&mut app, &ctx, from, to);
+    assert_copied(
+        render_frame(&mut app, &ctx, vec![Event::Copy]),
+        "正常\n温度 23\nREA",
+    );
+    click_at(&mut app, &ctx, from, PointerButton::Primary);
+    assert_copied(render_frame(&mut app, &ctx, vec![Event::Copy]), "READY");
+}
+
+#[test]
+fn debug_selection_survives_eviction_and_deselect_resumes_follow() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (mut app, ctx) = test_app(StorageRoots::resolve_for_exe_dir(tmp.path()));
+    app.perf.set_mode(serialtool_ui::PerformanceMode::LowPower);
+    app.device.debug.rx_model.set_show_timestamp(false);
+    for _ in 0..60 {
+        push(&mut app.device, b"OLD");
+    }
+    push(&mut app.device, b"TARGET");
+    render_frame(&mut app, &ctx, vec![]);
+    let frame = render_frame(&mut app, &ctx, vec![]);
+    let from = cursor(&frame, "← TARGET", 2);
+    let to = cursor(&frame, "← TARGET", 8);
+    render_frame(
+        &mut app,
+        &ctx,
+        vec![Event::PointerMoved(from), primary(from, true)],
+    );
+    for _ in 0..500 {
+        push(&mut app.device, b"INCOMING");
+    }
+    render_frame(&mut app, &ctx, vec![Event::PointerMoved(to)]);
+    push(&mut app.device, b"LATEST");
+    assert_eq!(app.device.debug.rx_model.records.len(), 500);
+    let held = render_frame(&mut app, &ctx, vec![primary(to, false)]);
+    assert_eq!(cursor(&held, "← TARGET", 2), from);
+    assert_copied(render_frame(&mut app, &ctx, vec![Event::Copy]), "TARGET");
+    click_at(&mut app, &ctx, from, PointerButton::Primary);
+    assert!(ui_frame(&mut app, &ctx, vec![], "← LATEST").is_some());
+    assert!(app.device.debug.rx_model.auto_scroll);
+}
+
+#[test]
 fn merged_selection_copies_hex_and_cross_device_text_in_reading_order() {
     let tmp = tempfile::tempdir().unwrap();
     let (mut app, ctx) = test_app(StorageRoots::resolve_for_exe_dir(tmp.path()));

@@ -21,6 +21,7 @@ use serialtool_core::toolkit::{
     UartParityMode, UartTimingCalculator,
 };
 use serialtool_ui::{
+    input,
     ButtonKind, IconId, Palette52, animate_bool_cubic, animate_dual_cross_slide, animate_hover,
     animations_enabled, borderless_icon_btn, eval_toast_anim, icon_text_button, idx, ios_switch_xs,
     lerp_color, paint_clipped_child, paint_icon, pill_badge, rounded_checkbox, scale_alpha,
@@ -700,8 +701,7 @@ fn draw_tool_encoding(
                         if ui
                             .add_sized(
                                 vec2(half_w, 118.0),
-                                egui::TextEdit::multiline(&mut state.enc_text_input)
-                                    .font(FontId::new(12.5, FontFamily::Monospace))
+                                input::mono_multiline(&mut state.enc_text_input)
                                     .margin(Margin::symmetric(10, 8))
                                     .hint_text("输入或粘贴文本，右侧实时同步 HEX..."),
                             )
@@ -745,8 +745,7 @@ fn draw_tool_encoding(
                         if ui
                             .add_sized(
                                 vec2(half_w, 118.0),
-                                egui::TextEdit::multiline(&mut state.enc_hex_input)
-                                    .font(FontId::new(12.5, FontFamily::Monospace))
+                                input::mono_multiline(&mut state.enc_hex_input)
                                     .margin(Margin::symmetric(10, 8))
                                     .hint_text("如 AA 55 0D 0A、0xAA, 0x55 或 const uint8_t buf[] = { 0xAA, 0x55 };"),
                             )
@@ -944,8 +943,7 @@ fn draw_tool_encoding(
             if ui
                 .add_sized(
                     vec2(ui.available_width(), 68.0),
-                    egui::TextEdit::multiline(&mut state.enc_base64_input)
-                        .font(FontId::new(12.5, FontFamily::Monospace))
+                    input::mono_multiline(&mut state.enc_base64_input)
                         .margin(Margin::symmetric(10, 8))
                         .hint_text("实时输出 Base64；也可直接粘贴 Base64 反向解码至上方文本与 HEX..."),
                 )
@@ -1034,11 +1032,10 @@ fn draw_tool_checksum(
         });
         ui.add_space(7.0);
         ui.add(
-            egui::TextEdit::multiline(&mut state.ck_input)
+            input::mono_multiline(&mut state.ck_input)
                 .desired_width(ui.available_width())
                 .desired_rows(3)
                 .margin(Margin::symmetric(10, 7))
-                .font(FontId::new(12.5, FontFamily::Monospace))
                 .hint_text("输入待校验 HEX（支持 0x/逗号/C数组）或文本"),
         );
     });
@@ -1211,7 +1208,7 @@ fn draw_tool_checksum(
                         if ui
                             .add_sized(
                                 vec2(74.0, 26.0),
-                                egui::TextEdit::singleline(&mut poly).font(FontId::monospace(12.0)),
+                                input::mono(&mut poly),
                             )
                             .changed()
                         {
@@ -1222,7 +1219,7 @@ fn draw_tool_checksum(
                         if ui
                             .add_sized(
                                 vec2(74.0, 26.0),
-                                egui::TextEdit::singleline(&mut init).font(FontId::monospace(12.0)),
+                                input::mono(&mut init),
                             )
                             .changed()
                         {
@@ -1233,8 +1230,7 @@ fn draw_tool_checksum(
                         if ui
                             .add_sized(
                                 vec2(74.0, 26.0),
-                                egui::TextEdit::singleline(&mut xor_out)
-                                    .font(FontId::monospace(12.0)),
+                                input::mono(&mut xor_out),
                             )
                             .changed()
                         {
@@ -1437,8 +1433,7 @@ fn draw_tool_bit_register(
                 if ui
                     .add_sized(
                         vec2(input_w, 28.0),
-                        egui::TextEdit::singleline(&mut state.reg_hex_buf)
-                            .font(FontId::monospace(12.5)),
+                        input::mono(&mut state.reg_hex_buf),
                     )
                     .changed()
                 {
@@ -1475,8 +1470,7 @@ fn draw_tool_bit_register(
                 if ui
                     .add_sized(
                         vec2(input_w, 28.0),
-                        egui::TextEdit::singleline(&mut state.reg_dec_buf)
-                            .font(FontId::monospace(12.5)),
+                        input::mono(&mut state.reg_dec_buf),
                     )
                     .changed()
                 {
@@ -1513,8 +1507,7 @@ fn draw_tool_bit_register(
                 if ui
                     .add_sized(
                         vec2(input_w, 28.0),
-                        egui::TextEdit::singleline(&mut state.reg_oct_buf)
-                            .font(FontId::monospace(12.5)),
+                        input::mono(&mut state.reg_oct_buf),
                     )
                     .changed()
                 {
@@ -1551,8 +1544,7 @@ fn draw_tool_bit_register(
                 if ui
                     .add_sized(
                         vec2(input_w, 28.0),
-                        egui::TextEdit::singleline(&mut state.reg_bin_buf)
-                            .font(FontId::monospace(12.0)),
+                        input::mono(&mut state.reg_bin_buf),
                     )
                     .changed()
                 {
@@ -1801,13 +1793,13 @@ fn draw_tool_float_endian(
             ui.label(format!("{byte_len}B HEX 字节:"));
             ui.add_sized(
                 vec2(240.0, 28.0),
-                egui::TextEdit::singleline(&mut state.flt_hex_input).font(FontId::monospace(12.5)),
+                input::mono(&mut state.flt_hex_input),
             );
             ui.separator();
             ui.label("或输入数值编码:");
             ui.add_sized(
                 vec2(140.0, 28.0),
-                egui::TextEdit::singleline(&mut state.flt_num_input).font(FontId::monospace(12.5)),
+                input::mono(&mut state.flt_num_input),
             );
             if icon_text_button(
                 ui,
@@ -2178,8 +2170,7 @@ fn draw_tool_time_ascii(
                     ui.add_sized(vec2(96.0, 26.0), egui::Label::new("Unix 秒 (s)"));
                     ui.add_sized(
                         vec2(280.0, 28.0),
-                        egui::TextEdit::singleline(&mut state.ts_unix_s_buf)
-                            .font(FontId::monospace(12.5)),
+                        input::mono(&mut state.ts_unix_s_buf),
                     );
                     if icon_text_button(
                         ui,
@@ -2204,8 +2195,7 @@ fn draw_tool_time_ascii(
                     ui.add_sized(vec2(96.0, 26.0), egui::Label::new("Unix 毫秒 (ms)"));
                     ui.add_sized(
                         vec2(280.0, 28.0),
-                        egui::TextEdit::singleline(&mut state.ts_unix_ms_buf)
-                            .font(FontId::monospace(12.5)),
+                        input::mono(&mut state.ts_unix_ms_buf),
                     );
                     if icon_text_button(
                         ui,
@@ -2230,8 +2220,7 @@ fn draw_tool_time_ascii(
                     ui.add_sized(vec2(96.0, 26.0), egui::Label::new("日期时间文本"));
                     ui.add_sized(
                         vec2(280.0, 28.0),
-                        egui::TextEdit::singleline(&mut state.ts_dt_buf)
-                            .font(FontId::monospace(12.5)),
+                        input::mono(&mut state.ts_dt_buf),
                     );
                     if icon_text_button(
                         ui,
@@ -2264,8 +2253,7 @@ fn draw_tool_time_ascii(
                     );
                     ui.add_sized(
                         vec2(280.0, 28.0),
-                        egui::TextEdit::singleline(&mut state.ts_bcd_buf)
-                            .font(FontId::monospace(12.5)),
+                        input::mono(&mut state.ts_bcd_buf),
                     );
                     if icon_text_button(
                         ui,
@@ -2540,8 +2528,7 @@ fn draw_tool_modbus_uart(
                 ui.label("起始地址:");
                 ui.add_sized(
                     vec2(84.0, 27.0),
-                    egui::TextEdit::singleline(&mut state.mb_start_addr)
-                        .font(FontId::monospace(12.0)),
+                    input::mono(&mut state.mb_start_addr),
                 );
                 match fc {
                     ModbusFunctionCode::WriteSingleCoil => {
@@ -2552,8 +2539,7 @@ fn draw_tool_modbus_uart(
                         ui.label("写入值:");
                         ui.add_sized(
                             vec2(92.0, 27.0),
-                            egui::TextEdit::singleline(&mut state.mb_single_val)
-                                .font(FontId::monospace(12.0)),
+                            input::mono(&mut state.mb_single_val),
                         );
                     }
                     ModbusFunctionCode::WriteMultipleCoils
@@ -2561,16 +2547,14 @@ fn draw_tool_modbus_uart(
                         ui.label("写入列表:");
                         ui.add_sized(
                             vec2(220.0, 27.0),
-                            egui::TextEdit::singleline(&mut state.mb_multi_vals)
-                                .font(FontId::monospace(12.0)),
+                            input::mono(&mut state.mb_multi_vals),
                         );
                     }
                     _ => {
                         ui.label("数量:");
                         ui.add_sized(
                             vec2(68.0, 27.0),
-                            egui::TextEdit::singleline(&mut state.mb_quantity)
-                                .font(FontId::monospace(12.0)),
+                            input::mono(&mut state.mb_quantity),
                         );
                     }
                 }
@@ -2645,8 +2629,7 @@ fn draw_tool_modbus_uart(
             ui.add_space(5.0);
             ui.add_sized(
                 vec2(ui.available_width(), 30.0),
-                egui::TextEdit::singleline(&mut state.mb_decode_input)
-                    .font(FontId::monospace(12.5))
+                input::mono(&mut state.mb_decode_input)
                     .hint_text("粘贴 Modbus RTU/TCP HEX 帧"),
             );
             ui.add_space(7.0);
@@ -2992,8 +2975,7 @@ fn draw_tool_hardware_net(
                     ui.label("颜色输入（#RRGGBB / R,G,B / 0xRGB565）:");
                     ui.add_sized(
                         vec2(200.0, 28.0),
-                        egui::TextEdit::singleline(&mut state.rgb_input)
-                            .font(FontId::monospace(12.5)),
+                        input::mono(&mut state.rgb_input),
                     );
                 });
                 ui.add_space(10.0);
@@ -3150,8 +3132,7 @@ fn draw_tool_hardware_net(
                             ui.label("ADC 原始码值:");
                             ui.add_sized(
                                 vec2(140.0, 28.0),
-                                egui::TextEdit::singleline(&mut state.adc_raw_buf)
-                                    .font(FontId::monospace(12.5)),
+                                input::mono(&mut state.adc_raw_buf),
                             );
                         });
                         state
@@ -3170,8 +3151,7 @@ fn draw_tool_hardware_net(
                             ui.label("引脚电压 (V):");
                             ui.add_sized(
                                 vec2(140.0, 28.0),
-                                egui::TextEdit::singleline(&mut state.adc_pin_v_buf)
-                                    .font(FontId::monospace(12.5)),
+                                input::mono(&mut state.adc_pin_v_buf),
                             );
                         });
                         state
@@ -3190,8 +3170,7 @@ fn draw_tool_hardware_net(
                             ui.label("分压前输入电压 Vin (V):");
                             ui.add_sized(
                                 vec2(140.0, 28.0),
-                                egui::TextEdit::singleline(&mut state.adc_vin_buf)
-                                    .font(FontId::monospace(12.5)),
+                                input::mono(&mut state.adc_vin_buf),
                             );
                         });
                         if !div_on {
@@ -3283,8 +3262,7 @@ fn draw_tool_hardware_net(
                     ui.label("IPv4:");
                     ui.add_sized(
                         vec2(160.0, 28.0),
-                        egui::TextEdit::singleline(&mut state.ip_input)
-                            .font(FontId::monospace(12.5)),
+                        input::mono(&mut state.ip_input),
                     );
                     ui.label("/");
                     if ui
@@ -3351,8 +3329,7 @@ fn draw_tool_hardware_net(
                     ui.label("MAC:");
                     ui.add_sized(
                         vec2(200.0, 28.0),
-                        egui::TextEdit::singleline(&mut state.mac_input)
-                            .font(FontId::monospace(12.5)),
+                        input::mono(&mut state.mac_input),
                     );
                 });
                 ui.add_space(7.0);

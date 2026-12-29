@@ -70,6 +70,51 @@ fn wrapped_rows_keep_byte_pairs_and_do_not_cover_the_next_record() {
 }
 
 #[test]
+fn connected_serial_paste_stays_in_focused_editor_while_receiving() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (mut app, ctx) = test_app(StorageRoots::resolve_for_exe_dir(tmp.path()));
+    app.perf.set_mode(serialtool_ui::PerformanceMode::LowPower);
+    app.device.debug.is_connected = true;
+    app.device.debug.selected_port_name = "COM_TEST".into();
+    app.device.debug.tx_is_hex = false;
+    click(&mut app, &ctx, "输入要发送的文本");
+    app.device.debug.rx_model.push_record(
+        RxLineKind::Rx,
+        Bytes::from_static(b"INCOMING"),
+        None,
+        None,
+        500,
+    );
+    render_frame(&mut app, &ctx, vec![Event::Paste("AT+名称\nNEXT".into())]);
+    assert_eq!(app.device.debug.tx_input, "AT+名称\nNEXT");
+
+    click(&mut app, &ctx, "过滤 HEX");
+    render_frame(&mut app, &ctx, vec![Event::Paste("INCOMING".into())]);
+    assert_eq!(app.device.debug.rx_model.filter_text, "INCOMING");
+    assert_eq!(app.device.debug.tx_input, "AT+名称\nNEXT");
+
+    let input = ui_frame(&mut app, &ctx, vec![], "AT+名称").unwrap();
+    click_at(&mut app, &ctx, input, PointerButton::Secondary);
+    let paste = ui_frame(&mut app, &ctx, vec![], "粘贴").unwrap();
+    let response = click_at(&mut app, &ctx, paste, PointerButton::Primary);
+    assert!(response.viewport_output.values().any(|view| {
+        view.commands
+            .iter()
+            .any(|cmd| matches!(cmd, egui::ViewportCommand::RequestPaste))
+    }));
+    render_frame(&mut app, &ctx, vec![Event::Paste("PASTED".into())]);
+    assert!(app.device.debug.tx_input.contains("PASTED"));
+    assert_eq!(app.device.debug.rx_model.filter_text, "INCOMING");
+
+    app.device.debug.tx_is_hex = true;
+    app.device.debug.tx_input.clear();
+    click(&mut app, &ctx, "输入要发送的 HEX");
+    render_frame(&mut app, &ctx, vec![Event::Paste("41542b".into())]);
+    assert_eq!(app.device.debug.tx_input, "41 54 2b");
+    assert_eq!(app.device.debug.total_tx_bytes, 0);
+}
+
+#[test]
 fn history_clear_period_and_multiline_draft_belong_to_their_pane() {
     let tmp = tempfile::tempdir().unwrap();
     let (mut app, ctx) = test_app(StorageRoots::resolve_for_exe_dir(tmp.path()));

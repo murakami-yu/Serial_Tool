@@ -12,6 +12,7 @@ use crate::anim::{
     lerp_f32, scale_alpha,
 };
 use crate::icons::{IconId, paint_icon};
+use crate::input;
 use crate::palette::{
     ACCENT_SWATCHES, ARGBColor, PALETTE_CATEGORIES, Palette52, PalettePreset, QUICK_SWATCHES,
     TOKEN_SPECS, builtin_presets, ensure_chromatic_for_hue_pick, hsv_to_argb, idx, rgb_to_hsv,
@@ -1324,11 +1325,9 @@ fn draw_custom_52_tab(
         ui.vertical(|ui| {
             ui.set_width(hex_w);
             let ed = ui.add(
-                egui::TextEdit::singleline(&mut state.hex_buf)
+                input::centered(&mut state.hex_buf)
                     .desired_width(hex_w)
-                    .align(Align2::CENTER_CENTER)
-                    .char_limit(9)
-                    .font(FontId::new(11.5, FontFamily::Monospace)),
+                    .char_limit(9),
             );
             if ed.changed() {
                 let raw = state.hex_buf.clone();
@@ -1354,11 +1353,9 @@ fn draw_custom_52_tab(
             ui.vertical(|ui| {
                 ui.set_width(rgb_w);
                 let ed = ui.add(
-                    egui::TextEdit::singleline(buf)
+                    input::centered(buf)
                         .desired_width(rgb_w)
-                        .align(Align2::CENTER_CENTER)
-                        .char_limit(3)
-                        .font(FontId::new(11.5, FontFamily::Monospace)),
+                        .char_limit(3),
                 );
                 if ed.changed() {
                     rgb_changed = true;

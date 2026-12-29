@@ -656,7 +656,7 @@ impl SerialToolApp {
             opts.startup_args.updated_from.as_deref(),
         );
 
-        let built_in_ep = env!("SERIALTOOL_FEEDBACK_ENDPOINT").trim();
+        let built_in_ep = env!("SERIALTOOL_BUILTIN_FEEDBACK_ENDPOINT").trim();
         let built_in_key = env!("SERIALTOOL_FEEDBACK_APP_KEY").trim();
         let default_session_log_dir = opts.roots.logs_dir.join("sessions");
         let initial_session_log_dir = device
@@ -994,11 +994,42 @@ impl SerialToolApp {
         need_repaint
     }
 
+    fn report_connect_failure(&mut self, port: Option<String>, reason: String) {
+        let debug = &mut self.device.debug;
+        let Some(port) = port else {
+            debug.hot_hint = Some((reason, true));
+            return;
+        };
+        let message = if port.is_empty() || reason.contains(&port) {
+            reason
+        } else {
+            format!("打开 {port} 失败：{reason}")
+        };
+        debug.hot_hint = Some((message.clone(), true));
+        debug.serial_open_error = Some(message.clone());
+        // Keep the error visible in collapsed panes and merged timelines. Automatic
+        // retries of the same failure should not fill the receive buffer.
+        if !debug.rx_model.records.back().is_some_and(|r| {
+            r.kind == RxLineKind::ConnectionError && r.meta_text.as_ref() == Some(&message)
+        }) {
+            debug.rx_model.push_record(
+                RxLineKind::ConnectionError,
+                Bytes::new(),
+                Some(message),
+                None,
+                self.perf.rx_max_lines(),
+            );
+        }
+    }
+
     fn connect_main(&mut self, ctx: &Context) {
+        // Fast validation may return before a worker exists to wake the UI.
+        ctx.request_repaint();
+        self.device.debug.serial_open_error = None;
         let req = match self.device.debug.conn_type_index {
             0 => {
-                if self.device.debug.selected_port_name.is_empty() {
-                    self.device.debug.hot_hint = Some(("请先选择串口".into(), true));
+                if self.device.debug.selected_port_name.trim().is_empty() {
+                    self.report_connect_failure(Some(String::new()), "请先选择串口".into());
                     return;
                 }
                 let params = SerialLineParams {
@@ -1081,7 +1112,7 @@ impl SerialToolApp {
 
         // Validate parameters and same-port draining guard BEFORE tearing down any existing session
         if let Err(err) = req.validate() {
-            self.device.debug.hot_hint = Some((err, true));
+            self.report_connect_failure(req.serial_port_name().map(str::to_owned), err);
             return;
         }
         if let Some(port) = req.serial_port_name()
@@ -1093,10 +1124,10 @@ impl SerialToolApp {
                         .is_some_and(|name| name.trim().eq_ignore_ascii_case(port.trim()))
             })
         {
-            self.device.debug.hot_hint = Some((
-                format!("{} 已由设备 {} 使用", port, other.session.slot + 1),
-                true,
-            ));
+            self.report_connect_failure(
+                Some(port.to_owned()),
+                format!("该串口已由设备 {} 使用", other.session.slot + 1),
+            );
             // Only a live port switch has an active selection to restore.
             if self.device.debug.is_connected && let Some(old) = &self.device.serial_port {
                 self.device.debug.selected_port_name.clone_from(old);
@@ -1106,13 +1137,10 @@ impl SerialToolApp {
         if let Some(port) = req.serial_port_name()
             && self.device.connect_mgr.draining_ports().is_draining(port)
         {
-            self.device.debug.hot_hint = Some((
-                format!(
-                    "{} 上一次连接仍在等待系统驱动释放，请稍候重试或切换其他串口",
-                    port.trim()
-                ),
-                true,
-            ));
+            self.report_connect_failure(
+                Some(port.to_owned()),
+                "上一次连接仍在等待系统驱动释放，请稍后重试或切换其他串口".into(),
+            );
             return;
         }
 
@@ -1143,14 +1171,13 @@ impl SerialToolApp {
                 if let Some(ref log) = self.app_log {
                     log.info(&format!("MainConn Connecting: {target_label}"));
                 }
-                ctx.request_repaint();
             }
             Err(err) => {
                 self.device.debug.is_connecting = false;
                 self.device.debug.is_connected = false;
                 self.device.debug.connecting_target.clear();
                 self.device.debug.connecting_since = None;
-                self.device.debug.hot_hint = Some((err, true));
+                self.report_connect_failure(self.device.serial_port.clone(), err);
             }
         }
     }
@@ -1257,10 +1284,19 @@ impl SerialToolApp {
             }
             Err(BackendError::Cancelled) => {
                 self.device.debug.is_connected = false;
+                // Explicit cancellation removes the pending receiver. Only an
+                // interrupted worker can deliver cancellation to this poll.
+                if let Some(port) = self.device.serial_port.clone() {
+                    self.report_connect_failure(Some(port), "连接意外中止，请检查设备后重试".into());
+                }
             }
             Err(err) => {
                 self.device.debug.is_connected = false;
-                self.device.debug.hot_hint = Some((err.to_string(), true));
+                let reason = match &err {
+                    BackendError::Io(msg) if self.device.serial_port.is_some() => msg.clone(),
+                    _ => err.to_string(),
+                };
+                self.report_connect_failure(self.device.serial_port.clone(), reason);
                 if let Some(ref log) = self.app_log {
                     log.warn(&format!("MainConn Failed: {err}"), None);
                 }

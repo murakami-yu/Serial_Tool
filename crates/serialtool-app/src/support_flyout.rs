@@ -792,7 +792,7 @@ fn draw_server_config_drawer(
                 vec2(ui.available_width(), 28.0),
                 egui::TextEdit::singleline(&mut state.endpoint_input)
                     .align(Align2::LEFT_CENTER)
-                    .hint_text("https://serialtool-intake.cor2m4tes.workers.dev"),
+                    .hint_text(state.service_cfg.built_in_endpoint_url.as_deref().unwrap_or("https://…")),
             );
             ui.add_space(6.0);
             ui.horizontal(|ui| {

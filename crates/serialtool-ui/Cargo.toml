@@ -6,7 +6,8 @@ rust-version.workspace = true
 description = "Pure-Rust egui 0.38 design system, runtime OS CJK fonts, 52-token palette, and 60K-point waveform renderer"
 
 [dependencies]
-egui.workspace = true
+# egui 0.38 exposes its per-widget style provider through this feature.
+egui = { workspace = true, features = ["experimental"] }
 fontdb.workspace = true
 png.workspace = true
 serialtool-core.workspace = true

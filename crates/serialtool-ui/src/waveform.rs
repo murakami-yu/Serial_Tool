@@ -31,6 +31,7 @@ use crate::anim::{
     eval_pulse_anim, paint_clipped_child,
 };
 use crate::icons::{IconId, paint_icon};
+use crate::input;
 use crate::palette::{ARGBColor, Palette52, idx};
 use crate::performance::PerformanceProfile;
 use crate::widgets::{
@@ -2250,10 +2251,8 @@ fn draw_field_tab(
                                     // 5. 命令 HEX
                                     if ui
                                         .add(
-                                            egui::TextEdit::singleline(&mut p.command_hex)
+                                            input::centered(&mut p.command_hex)
                                                 .desired_width(74.0)
-                                                .align(Align2::CENTER_CENTER)
-                                                .font(FontId::new(12.0, FontFamily::Monospace))
                                                 .hint_text("全部"),
                                         )
                                         .changed()
@@ -2266,10 +2265,8 @@ fn draw_field_tab(
                                     let mut off_str = p.offset.to_string();
                                     if ui
                                         .add(
-                                            egui::TextEdit::singleline(&mut off_str)
-                                                .desired_width(54.0)
-                                                .align(Align2::CENTER_CENTER)
-                                                .font(FontId::new(12.0, FontFamily::Monospace)),
+                                            input::centered(&mut off_str)
+                                                .desired_width(54.0),
                                         )
                                         .changed()
                                         && let Ok(v) = off_str.trim().parse::<i32>()
@@ -2355,10 +2352,8 @@ fn draw_field_tab(
                                     let mut scale_str = format!("{}", p.scale);
                                     if ui
                                         .add(
-                                            egui::TextEdit::singleline(&mut scale_str)
-                                                .desired_width(66.0)
-                                                .align(Align2::CENTER_CENTER)
-                                                .font(FontId::new(12.0, FontFamily::Monospace)),
+                                            input::centered(&mut scale_str)
+                                                .desired_width(66.0),
                                         )
                                         .changed()
                                         && let Ok(v) = scale_str.trim().parse::<f64>()

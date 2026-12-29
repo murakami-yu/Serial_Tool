@@ -23,6 +23,8 @@ cargo build --workspace --locked
 cargo build --workspace --release --locked
 ```
 
+应用关闭了 `eframe` 的默认特性，两个渲染后端都需保留 `clipboard`。缺少此特性时，复制粘贴仅能在应用内部使用。可运行 `cargo tree --locked -p serialtool-app -i clipboard-win` 核对 Windows 剪贴板依赖。
+
 直接启动桌面主程序：
 
 ```powershell
@@ -55,9 +57,32 @@ cargo test --workspace --locked
 cargo test -p serialtool-backends --test category_c_tests hardware_com4_cancellable_open_signals_and_close --locked -- --ignored --nocapture
 ```
 
-## 4. 单文件发布
+## 4. 一键发布与本地打包
 
-执行仓库自带发布脚本生成免安装单文件 Release 产物：
+### 双击发布
+
+每个版本单独确认发布范围后，在仓库根目录双击对应入口。启动即执行发布，完成后窗口保留结果。运行前请保存工作并结束正在使用的连接，脚本会请求关闭旧版应用。
+
+| 入口 | 版本 | 发布范围 |
+| --- | --- | --- |
+| [发布预览版.cmd](发布预览版.cmd) | 自动取下一预览序号，如 `1.9.4-preview.10` | GitHub 预发布及 README 预览链接，保留正式版和镜像 |
+| [发布正式版.cmd](发布正式版.cmd) | 使用待发布的工作区版本，已发布时递增修订号 | GitHub Latest、公开下载链接、官方镜像与更新清单 |
+
+需要 Git、已登录且有发布权限的 GitHub CLI、curl 和上述 Rust 环境。正式版还需要第 5 节的 SSH 配置。请在 `main` 上运行，确保工作区只包含本版改动。脚本会提交已跟踪文件和识别到的新源码、文档及入口文件。其他新文件需先核对并手动纳入版本控制。跨主版本或次版本时，明确授权后通过 `-Version X.Y.Z` 指定版本。
+
+脚本根据界面决策记录和提交摘要整理更新说明，也可预先在 `target/release-notes-v<版本号>.md` 写入 2～5 条以 `- ` 开头的 UTF-8 中文要点。加 `-Title "一句话摘要"` 可指定标题。可先在 PowerShell 只读演练两个入口，检查目标及说明。
+
+```powershell
+.\发布预览版.cmd -DryRun
+.\发布正式版.cmd -DryRun
+powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -File .\scripts\test-release.ps1
+```
+
+两个入口都会执行工作区构建、测试、独立临时配置下的界面自检，在检测到 COM4 的 CH340 时执行对应硬件测试。验证后推送主分支，打包并检查版本与提交号，创建标签、上传附件、回下载校验 SHA-256，再同步本机知识库。提交后的发布进度记录在 `target/release-<Preview 或 Stable>.pending.json`。网络中断后保留该文件、源码与构建产物，重新启动同一入口即可续发。遇到源码变化或校验失败时先核对原因。
+
+### 仅在本地打包
+
+以下命令只生成免安装单文件，不提交或上传。
 
 ```powershell
 ./scripts/publish.ps1
@@ -75,7 +100,8 @@ cargo test -p serialtool-backends --test category_c_tests hardware_com4_cancella
 - 版本号自动读取自根目录 `Cargo.toml` 中的 `[workspace.package].version`（`-ReleaseLabel` 可覆盖注入编译期 `SERIALTOOL_RELEASE_LABEL` 与输出目录名）。
 - 输出路径为 `dist/v<版本号或标签>/SerialTool.exe`（重复发布同版本号或标签时自动追加 `_yyyyMMdd_HHmmss` 后缀，不覆盖历史产物），并在 `dist/LATEST.txt` 记录最新输出目录。
 - 默认采用 `glow`（OpenGL）渲染后端与 `opt-level = "s"` + `lto = true` + `strip = "symbols"` 优化配置，单文件体积约 16 MiB。
-- 可通过 `scripts/publish.local.ps1`（已加入 `.gitignore`）或 `-FeedbackEndpointUrl` / `-FeedbackAppKey` 注入内建 Cloudflare Workers 诊断直传地址与客户端密钥。
+- 发布脚本打包的预览版与正式版均会注入 `SERIALTOOL_RELEASE_LABEL`，默认内置官方日志与反馈服务。未指定标签的普通 Cargo 构建保留手动配置方式。
+- 可通过 `-FeedbackEndpointUrl` / `-FeedbackAppKey` 或环境变量 `SERIALTOOL_FEEDBACK_ENDPOINT` / `SERIALTOOL_FEEDBACK_APP_KEY` 覆盖打包配置。本地参数可放在 Git 忽略的 `scripts/publish.local.ps1` 中。用户在应用中保存的自定义地址优先于包内地址。
 
 ## 5. 多设备验证和官方镜像
 

@@ -6,7 +6,7 @@
 
 | 组件 | 版本 | 许可 | 主要所属 crate | 用途 |
 |---|---|---|---|---|
-| `egui` / `eframe` | 0.38 | MIT OR Apache-2.0 | `serialtool-ui`、`serialtool-app` | 即时模式原生桌面界面框架与窗口/渲染宿主（默认 `glow` OpenGL 后端，可选 `wgpu`） |
+| `egui` / `eframe` | 0.38 | MIT OR Apache-2.0 | `serialtool-ui`、`serialtool-app` | 即时模式原生桌面界面框架与窗口/渲染宿主（默认 `glow` OpenGL 后端，可选 `wgpu`，启用 `egui` 的 `experimental` 特性以统一输入框样式，通过 `eframe/clipboard` 接入 Windows 系统剪贴板） |
 | `alacritty_terminal` | 0.26 | Apache-2.0 | `serialtool-app` | VT100/xterm 终端状态机、ANSI 解析与滚回缓冲 |
 | `serial2` | 0.2.41 | BSD-2-Clause | `serialtool-backends` | 串口句柄打开与底层 I/O（配合 Win32 DCB 扩展与 `CancelSynchronousIo` 中断） |
 | `russh` | 0.52 | Apache-2.0 | `serialtool-backends` | 纯 Rust 异步 SSH 客户端（密码、OpenSSH/PEM 私钥、Keyboard-Interactive 认证、TOFU 主机指纹校验与 PTY 交互） |

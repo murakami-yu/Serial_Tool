@@ -16,7 +16,8 @@ alacritty_terminal.workspace = true
 bytes.workspace = true
 chrono.workspace = true
 crossbeam-channel.workspace = true
-eframe = { workspace = true, features = ["default_fonts", "accesskit"] }
+# Without clipboard, egui-winit silently falls back to an app-local string.
+eframe = { workspace = true, features = ["default_fonts", "accesskit", "clipboard"] }
 egui.workspace = true
 image.workspace = true
 png.workspace = true

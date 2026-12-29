@@ -76,9 +76,20 @@ fn entering_ultra_skips_unavailable_and_non_serial_devices() {
             .all(|d| d.session_gen == 0 && !d.debug.is_connecting)
     );
     app.with_device(0, |a| {
-        assert_eq!(a.device.debug.selected_port_name, "COM_MISSING")
+        assert_eq!(a.device.debug.selected_port_name, "COM_MISSING");
+        assert!(
+            a.device
+                .debug
+                .serial_open_error
+                .as_deref()
+                .unwrap()
+                .contains("刷新端口")
+        );
     });
-    app.with_device(1, |a| assert!(a.device.debug.selected_port_name.is_empty()));
+    app.with_device(1, |a| {
+        assert!(a.device.debug.selected_port_name.is_empty());
+        assert!(a.device.debug.serial_open_error.is_none());
+    });
 }
 
 #[test]
@@ -98,6 +109,58 @@ fn entering_ultra_respects_an_existing_port_owner() {
     assert_eq!(app.parked[0].session.debug.selected_port_name, "COM_TEST");
     let (msg, error) = app.parked[0].session.debug.hot_hint.as_ref().unwrap();
     assert!(*error && msg.contains("设备 2"));
+    let msg = msg.clone();
+    app.close_ultra_editor(&ctx);
+    assert!(ui_frame(&mut app, &ctx, vec![], &msg).is_some());
+    assert!(app.device.debug.serial_open_error.is_none());
+}
+
+#[test]
+fn failed_port_open_shows_reason_by_button_and_in_hex_log_until_retried() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (mut app, ctx) = test_app(StorageRoots::resolve_for_exe_dir(tmp.path()));
+    app.perf.set_mode(serialtool_ui::PerformanceMode::LowPower);
+    app.device.debug.rx_model.set_show_hex(true);
+    app.device.debug.selected_port_name = "COM_SERIALTOOL_MISSING".into();
+    for _ in 0..2 {
+        click(&mut app, &ctx, "打开连接");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while app.device.debug.is_connecting && Instant::now() < deadline {
+            app.service_devices(&ctx);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let d = &app.device.debug;
+        assert!(!d.is_connected && !d.is_connecting);
+        let reason = d.serial_open_error.clone().unwrap();
+        assert!(
+            reason.contains("COM_SERIALTOOL_MISSING") && reason.contains("刷新端口"),
+            "{reason}"
+        );
+        assert_eq!(
+            d.rx_model.records.len(),
+            1,
+            "retries should not flood the log"
+        );
+        assert!(ui_frame(&mut app, &ctx, vec![], "打开失败").is_some());
+        let output = render_frame(&mut app, &ctx, vec![]);
+        let button = app.device.debug.last_conn_btn_rect;
+        assert!(
+            output.shapes.iter().any(|s| label_rect(&s.shape, &reason)
+                .is_some_and(|r| r.top() >= button.bottom()
+                    && r.top() < button.bottom() + 24.
+                    && r.right() <= button.right() + 1.)),
+            "error should wrap below the connect button"
+        );
+        assert!(
+            app.device.debug.rx_model.visible_rows[0]
+                .full_text
+                .contains(&reason)
+        );
+    }
+    click(&mut app, &ctx, "打开连接");
+    app.cancel_pending_connect();
+    assert!(app.device.debug.serial_open_error.is_none());
+    assert!(ui_frame(&mut app, &ctx, vec![], "打开失败").is_none());
 }
 
 #[test]
@@ -126,6 +189,26 @@ fn hardware_ultra_opens_com4_and_preserves_it_across_mode_switches() {
     };
     enter_and_wait(&mut app);
     click(&mut app, &ctx, "退出 Ultra Mode");
+    app.device.debug.tx_is_hex = false;
+    click(&mut app, &ctx, "输入要发送的文本");
+    render_frame(&mut app, &ctx, vec![Event::Paste("PASTE ONLY".into())]);
+    assert_eq!(app.device.debug.tx_input, "PASTE ONLY");
+    assert_eq!(app.device.debug.total_tx_bytes, 0);
+    // A separate client must get the actual Windows sharing error, not the
+    // in-app duplicate-port guard. Never send any bytes to the physical device.
+    let second = tempfile::tempdir().unwrap();
+    let (mut other, other_ctx) = test_app(StorageRoots::resolve_for_exe_dir(second.path()));
+    other.device.debug.selected_port_name = "COM4".into();
+    other.connect_main(&other_ctx);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while other.device.debug.is_connecting && Instant::now() < deadline {
+        other.service_devices(&other_ctx);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let reason = other.device.debug.serial_open_error.as_deref().unwrap();
+    assert!(reason.contains("COM4") && reason.contains("占用"), "{reason}");
+    assert!(ui_frame(&mut other, &other_ctx, vec![], "打开失败").is_some());
+    other.shutdown_devices();
     enter_and_wait(&mut app);
     assert_eq!(app.device.session_gen, 1);
     app.disconnect_main(true);

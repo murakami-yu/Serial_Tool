@@ -27,6 +27,17 @@ pub enum BackendErrorKind {
 pub struct BackendErrors;
 
 impl BackendErrors {
+    /// Windows may localize e.g. ERROR_ACCESS_DENIED to just “拒绝访问”.
+    /// Use the OS code for a serial-specific hint and keep the code for diagnostics.
+    pub(crate) fn serial_open(err: &io::Error) -> String {
+        if let Some(code) = err.raw_os_error() {
+            let detail = serial_io_detail(code, &err.to_string());
+            format!("{detail} [Win32 {code}]")
+        } else {
+            Self::format_io(err, "")
+        }
+    }
+
     /// Format a structured backend error into an actionable Chinese user diagnostic.
     #[must_use]
     pub fn format(kind: &BackendErrorKind, context: &str) -> String {
@@ -180,7 +191,15 @@ fn format_win32_or_io(win32: i32, msg: &str) -> String {
     if has_chinese(msg) {
         return msg.to_string();
     }
+    serial_io_detail(win32, msg)
+}
+
+fn serial_io_detail(win32: i32, msg: &str) -> String {
     let lower = msg.to_ascii_lowercase();
+
+    if win32 == 995 {
+        return "系统或驱动中止了串口操作，请检查设备连接后重试".to_string();
+    }
 
     // ERROR_INVALID_PARAMETER (0x57 / 87)
     if win32 == 87 || lower.contains("parameter is incorrect") {
@@ -216,6 +235,10 @@ fn format_win32_or_io(win32: i32, msg: &str) -> String {
         || lower.contains("semaphore timeout")
     {
         return "串口设备通信异常或已断开（请检查 USB 线缆与设备供电后重试）".to_string();
+    }
+
+    if has_chinese(msg) {
+        return msg.to_string();
     }
 
     if lower.contains("wrong file type") {
@@ -289,4 +312,20 @@ fn is_key_context(context: &str, message: &str) -> bool {
 
 fn has_chinese(text: &str) -> bool {
     text.chars().any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c))
+}
+
+#[test]
+fn serial_open_errors_explain_windows_codes_in_any_locale() {
+    for (code, hint) in [
+        (5, "占用"),
+        (32, "占用"),
+        (2, "刷新端口"),
+        (87, "波特率"),
+        (995, "中止"),
+        (1167, "USB"),
+    ] {
+        let message = BackendErrors::serial_open(&io::Error::from_raw_os_error(code));
+        assert!(message.contains(hint), "{message}");
+        assert!(message.contains(&format!("Win32 {code}")));
+    }
 }

@@ -11,6 +11,7 @@
 pub mod anim;
 pub mod fonts;
 pub mod icons;
+pub mod input;
 pub mod palette;
 pub mod palette_flyout;
 pub mod performance;

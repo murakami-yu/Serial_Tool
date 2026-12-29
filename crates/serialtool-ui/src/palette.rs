@@ -532,6 +532,30 @@ impl Palette52 {
         ensure_contrast_color(self.colors[idx::WARN], comp, 4.8).to_color32()
     }
 
+    /// Resolve translucent selection tokens against the field before choosing the glyph color.
+    fn input_selection(&self) -> (ARGBColor, ARGBColor) {
+        let field = blend_over(self.get(idx::INPUT_BG), self.get(idx::PANEL).opaque());
+        let mut fill = blend_over(self.get(idx::SELECTED), field);
+        let text = self.get(idx::TEXT).opaque();
+        if contrast_ratio(fill, field) < 1.55 {
+            let accent = self.get(idx::ACCENT).opaque();
+            fill = mix_rgb(fill, accent, 0.24);
+            if contrast_ratio(fill, field) < 1.55 {
+                fill = ensure_contrast_color(fill, field, 1.55);
+            }
+        }
+        let black = ARGBColor::rgb(0, 0, 0);
+        let white = ARGBColor::rgb(255, 255, 255);
+        let ink = if contrast_ratio(text, fill) >= 4.5 {
+            text
+        } else if contrast_ratio(black, fill) > contrast_ratio(white, fill) {
+            black
+        } else {
+            white
+        };
+        (fill, ink)
+    }
+
     /// Rounded iOS-style primary card container (`Panel` fill + 0.75px `Border` + 14pt radius matching `DesignSystem.xaml`).
     #[must_use]
     pub fn card_frame(&self) -> Frame {
@@ -584,8 +608,10 @@ impl Palette52 {
         v.warn_fg_color = self.color32(idx::WARN);
         v.error_fg_color = self.color32(idx::ERR);
         v.window_stroke = Stroke::new(1.0, self.color32(idx::BORDER));
-        v.selection.bg_fill = self.color32(idx::SELECTED);
-        v.selection.stroke = Stroke::new(1.0, self.color32(idx::ACCENT));
+        let (selection, selected_text) = self.input_selection();
+        v.selection.bg_fill = selection.to_color32();
+        v.selection.stroke = Stroke::new(1.0, selected_text.to_color32());
+        v.text_cursor.stroke = Stroke::new(1.4, self.color32(idx::ACCENT));
 
         v.widgets.noninteractive.bg_fill = self.color32(idx::PANEL);
         v.widgets.noninteractive.weak_bg_fill = self.color32(idx::SUB_CARD);
@@ -663,6 +689,7 @@ impl Palette52 {
         ]
         .into();
         style.text_styles = text_styles;
+        crate::input::install(ctx, &mut style, base_fs);
         style.spacing.item_spacing = vec2(7.0, 5.0);
         style.spacing.button_padding = vec2(9.0, 4.0);
         style.spacing.interact_size.y = (base_fs + 15.0).clamp(24.0, 36.0);
@@ -1530,5 +1557,20 @@ mod tests {
         let c = ARGBColor::parse_hex("#0012AB34").unwrap();
         assert_eq!(c, ARGBColor::argb(0x00, 0x12, 0xAB, 0x34));
         assert_eq!(c.to_hex(), "#0012AB34");
+    }
+
+    #[test]
+    fn selection_stands_out_and_keeps_text_readable_in_every_theme() {
+        for preset in builtin_presets() {
+            let mut p = Palette52::from_preset_name(preset.name);
+            let field = p.get(idx::INPUT_BG);
+            for selected in [p.get(idx::SELECTED), field, p.get(idx::TEXT)] {
+                p.set_token_raw(idx::SELECTED, selected);
+                let (fill, ink) = p.input_selection();
+                assert!(contrast_ratio(field, fill) >= 1.55, "{}", preset.name);
+                assert!(contrast_ratio(ink, fill) >= 4.5, "{}", preset.name);
+                assert_eq!(p.get(idx::SELECTED), selected);
+            }
+        }
     }
 }

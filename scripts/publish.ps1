@@ -81,6 +81,8 @@ try {
     Write-Host "构建 Serial Tool Rust Release: v$pkgLabel (renderer=$Renderer, sha=$gitSha)" -ForegroundColor Cyan
     if (-not [string]::IsNullOrWhiteSpace($resolvedEndpoint)) {
         Write-Host "内置反馈/日志直传地址: $resolvedEndpoint" -ForegroundColor Cyan
+    } else {
+        Write-Host "反馈与日志直传使用默认官方服务" -ForegroundColor Cyan
     }
     if (-not [string]::IsNullOrWhiteSpace($resolvedAppKey)) {
         Write-Host "内置反馈/日志客户端校验密钥: 已配置" -ForegroundColor Cyan

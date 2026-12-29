@@ -351,6 +351,11 @@ impl SerialToolApp {
             .any(|p| p.port_name.eq_ignore_ascii_case(&d.selected_port_name))
         {
             self.connect_main(ctx);
+        } else if !d.selected_port_name.trim().is_empty() {
+            self.report_connect_failure(
+                Some(d.selected_port_name.clone()),
+                "设备不在端口列表中，请检查连接并刷新端口列表".into(),
+            );
         }
     }
 

@@ -46,7 +46,9 @@ impl Workspace {
         frame
     }
 
-    fn add_ssh(&mut self, id: u64) {
+    fn add_ssh(&mut self) -> u64 {
+        // Parallel tests also create PowerShell tabs. Keep all tab hit targets unique.
+        let id = NEXT_TERM_SESSION_ID.fetch_add(1, Ordering::AcqRel);
         let mut tab = TerminalSessionTab::new_base(
             id,
             TerminalTabKind::Ssh,
@@ -63,6 +65,7 @@ impl Workspace {
         tab.disconnect_reason = Some("SSH 会话已关闭".into());
         self.state.tabs.push(tab);
         self.state.active_tab_idx = self.state.tabs.len() - 1;
+        id
     }
 
     fn wait_for(&mut self, predicate: impl Fn(&TerminalSessionTab) -> bool) {
@@ -120,14 +123,14 @@ impl Workspace {
 fn close_buttons_remove_only_the_clicked_tab_and_keep_main_pinned() {
     let mut ws = Workspace::new();
     assert!(ws.state.tabs[1].is_pending_start);
-    ws.add_ssh(110);
-    ws.add_ssh(111);
+    let first = ws.add_ssh();
+    let second = ws.add_ssh();
     ws.click_tab(2, false);
     ws.click_tab(1, true);
     assert_eq!(ws.state.tabs.len(), 3);
-    assert_eq!(ws.state.tabs[ws.state.active_tab_idx].id, 110);
+    assert_eq!(ws.state.tabs[ws.state.active_tab_idx].id, first);
     ws.click_tab(1, true);
-    assert_eq!(ws.state.tabs[ws.state.active_tab_idx].id, 111);
+    assert_eq!(ws.state.tabs[ws.state.active_tab_idx].id, second);
     ws.click_tab(1, true);
     ws.frame(vec![]);
     assert_eq!(ws.state.tabs.len(), 1);
@@ -156,7 +159,7 @@ fn running_powershell_can_be_closed_from_the_tab_strip() {
 #[test]
 fn ssh_canvas_takes_focus_after_connect_and_keeps_navigation_keys() {
     let mut ws = Workspace::new();
-    ws.add_ssh(110);
+    ws.add_ssh();
     let tab = &mut ws.state.tabs[2];
     tab.is_connecting = true;
     let (tx, rx) = bounded(1);
@@ -198,7 +201,7 @@ fn ssh_canvas_takes_focus_after_connect_and_keeps_navigation_keys() {
 #[test]
 fn ssh_echo_fills_the_last_column_before_wrapping_at_each_scale() {
     let mut ws = Workspace::new();
-    ws.add_ssh(110);
+    ws.add_ssh();
     ws.state.tabs[2].is_connected = true;
     ws.state.tabs[2].focus_requested = true;
     for scale in [1., 1.25, 1.5, 2.] {
@@ -250,7 +253,7 @@ fn ssh_echo_fills_the_last_column_before_wrapping_at_each_scale() {
 #[test]
 fn cursor_tracks_long_colored_prompts_wide_characters_and_line_editing() {
     let mut ws = Workspace::new();
-    ws.add_ssh(110);
+    ws.add_ssh();
     ws.state.tabs[2].is_connected = true;
     ws.state.tabs[2].focus_requested = true;
     for scale in [1., 1.25, 1.5, 2.] {

@@ -40,6 +40,7 @@ use serialtool_core::framing::TerminalFrameBreakTracker;
 use serialtool_core::text_decode::{StreamTextDecoder, TextEncodingMode};
 use serialtool_platform::windows::conpty::preferred_shell_command;
 use serialtool_ui::{
+    input,
     ARGBColor, ButtonKind, IconId, Palette52, PerformanceProfile, TERMINAL_FONT_FAMILY,
     borderless_icon_btn, derive_ansi_bright_white, icon_text_button, idx, paint_icon,
     paint_icon_stroke, pick_high_contrast_badge_colors, primary_button, rounded_checkbox,
@@ -3050,15 +3051,13 @@ fn draw_ssh_connect_modal(
                         let host_w = (field_w - 108.0).max(120.0);
                         ui.add_sized(
                             vec2(host_w, 30.0),
-                            egui::TextEdit::singleline(&mut d.host)
+                            input::mono(&mut d.host)
                                 .hint_text("主机 IP 或域名"),
                         );
                         ui.label(RichText::new("端口").color(palette.color32(idx::MUTED)));
                         ui.add_sized(
                             vec2(64.0, 30.0),
-                            egui::TextEdit::singleline(&mut d.port)
-                                .align(Align2::CENTER_CENTER)
-                                .font(FontId::monospace(12.5)),
+                            input::centered(&mut d.port),
                         );
                     });
                     ui.add_space(6.0);
@@ -3074,7 +3073,7 @@ fn draw_ssh_connect_modal(
                         );
                         ui.add_sized(
                             vec2(field_w, 30.0),
-                            egui::TextEdit::singleline(&mut d.user).hint_text("root"),
+                            input::mono(&mut d.user).hint_text("root"),
                         );
                     });
                     ui.add_space(6.0);
@@ -3317,15 +3316,13 @@ fn draw_telnet_connect_modal(
                         let host_w = (field_w - 108.0).max(110.0);
                         ui.add_sized(
                             vec2(host_w, 30.0),
-                            egui::TextEdit::singleline(&mut d.host)
+                            input::mono(&mut d.host)
                                 .hint_text("主机 IP 或域名"),
                         );
                         ui.label(RichText::new("端口").color(palette.color32(idx::MUTED)));
                         ui.add_sized(
                             vec2(64.0, 30.0),
-                            egui::TextEdit::singleline(&mut d.port)
-                                .align(Align2::CENTER_CENTER)
-                                .font(FontId::monospace(12.5)),
+                            input::centered(&mut d.port),
                         );
                     });
 
@@ -3518,8 +3515,7 @@ fn draw_rtt_connect_modal(
                         let dev_w = (field_w - 92.0).max(120.0);
                         ui.add_sized(
                             vec2(dev_w, 30.0),
-                            egui::TextEdit::singleline(&mut d.device)
-                                .font(FontId::monospace(12.5))
+                            input::mono(&mut d.device)
                                 .hint_text("如 nRF52840_xxAA / STM32F407VG"),
                         );
                         styled_combo(
@@ -3578,8 +3574,7 @@ fn draw_rtt_connect_modal(
                         } else {
                             ui.add_sized(
                                 vec2(field_w, 30.0),
-                                egui::TextEdit::singleline(&mut d.selected_sn)
-                                    .font(FontId::monospace(12.5))
+                                input::mono(&mut d.selected_sn)
                                     .hint_text("留空 = 默认 USB 探针"),
                             );
                         }
@@ -3599,9 +3594,7 @@ fn draw_rtt_connect_modal(
                         if ui
                             .add_sized(
                                 vec2(96.0, 30.0),
-                                egui::TextEdit::singleline(&mut spd_s)
-                                    .align(Align2::CENTER_CENTER)
-                                    .font(FontId::monospace(12.5)),
+                                input::centered(&mut spd_s),
                             )
                             .changed()
                             && let Ok(v) = spd_s.trim().parse::<i32>()

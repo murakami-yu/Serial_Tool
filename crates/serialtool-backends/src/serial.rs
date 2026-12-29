@@ -542,10 +542,14 @@ impl SerialBackend {
             let port = match open_fn(&cfg) {
                 Ok(p) => p,
                 Err(e) => {
-                    if cancel.is_cancelled() || e.raw_os_error() == Some(995) {
+                    if cancel.is_cancelled() {
                         return Err(BackendError::Cancelled);
                     }
-                    return Err(BackendError::Io(format!("打开 {} 失败: {e}", cfg.port_name)));
+                    return Err(BackendError::Io(format!(
+                        "打开 {} 失败：{}",
+                        cfg.port_name,
+                        crate::BackendErrors::serial_open(&e),
+                    )));
                 }
             };
             if cancel.is_cancelled() {

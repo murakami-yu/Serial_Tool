@@ -18,6 +18,7 @@ use crate::anim::{
     lerp_f32, scale_alpha,
 };
 use crate::icons::{IconId, paint_app_logo, paint_icon, paint_icon_stroke};
+use crate::input;
 use crate::palette::{
     ARGBColor, Palette52, QUICK_SWATCHES, ensure_chromatic_for_hue_pick, hsv_to_argb, idx,
     rgb_to_hsv,
@@ -1279,10 +1280,8 @@ pub fn inline_baud_combo(
                         );
                         ui.horizontal(|ui| {
                             let ed = ui.add(
-                                egui::TextEdit::singleline(&mut state.custom_input)
-                                    .desired_width((inner_w - 56.0).max(96.0))
-                                    .align(Align2::LEFT_CENTER)
-                                    .font(FontId::new(12.0, FontFamily::Monospace)),
+                                input::mono(&mut state.custom_input)
+                                    .desired_width((inner_w - 56.0).max(96.0)),
                             );
                             let enter = ed.lost_focus()
                                 && ui.input(|inp| inp.key_pressed(Key::Enter));
@@ -1563,10 +1562,8 @@ pub fn draw_quick_color_popover(
                                 .color(palette.color32(idx::MUTED)),
                         );
                         let ed = ui.add(
-                            egui::TextEdit::singleline(&mut state.hex_buf)
-                                .desired_width(ui.available_width())
-                                .align(Align2::LEFT_CENTER)
-                                .font(FontId::new(12.0, FontFamily::Monospace)),
+                            input::mono(&mut state.hex_buf)
+                                .desired_width(ui.available_width()),
                         );
                         if (ed.changed() || (ed.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter))))
                             && let Some(c) = ARGBColor::parse_hex(&state.hex_buf)

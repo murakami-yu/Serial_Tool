@@ -23,6 +23,7 @@ use serialtool_core::framing::{
     FrameField, FrameTemplate, FrameTestResult, FrameTester, PayloadSubField,
 };
 use serialtool_ui::{
+    input,
     ButtonKind, IconId, Palette52, animate_bool_cubic, animate_hover, animate_pulse_seq,
     borderless_icon_btn, icon_text_button, idx, ios_switch, ios_switch_xs, lerp_color, lerp_f32,
     paint_icon, paint_icon_stroke, pill_badge, rounded_checkbox, scale_alpha, segmented_control,
@@ -1101,9 +1102,7 @@ fn draw_boundary_card(
                     if ui
                         .add_sized(
                             vec2(half_hex, 30.0),
-                            egui::TextEdit::singleline(&mut tpl.header)
-                                .align(Align2::CENTER_CENTER)
-                                .font(FontId::new(12.5, FontFamily::Monospace))
+                            input::centered(&mut tpl.header)
                                 .hint_text("如 AA 55"),
                         )
                         .changed()
@@ -1123,9 +1122,7 @@ fn draw_boundary_card(
                         if ui
                             .add_sized(
                                 vec2(half_hex, 30.0),
-                                egui::TextEdit::singleline(&mut s)
-                                    .align(Align2::CENTER_CENTER)
-                                    .font(FontId::new(12.5, FontFamily::Monospace)),
+                                input::centered(&mut s),
                             )
                             .changed()
                             && let Ok(v) = s.trim().parse::<i32>()
@@ -1148,9 +1145,7 @@ fn draw_boundary_card(
                         if ui
                             .add_sized(
                                 vec2(half_hex, 30.0),
-                                egui::TextEdit::singleline(&mut tpl.footer)
-                                    .align(Align2::CENTER_CENTER)
-                                    .font(FontId::new(12.5, FontFamily::Monospace))
+                                input::centered(&mut tpl.footer)
                                     .hint_text("可留空"),
                             )
                             .changed()
@@ -1191,9 +1186,7 @@ fn draw_boundary_card(
                     if ui
                         .add_sized(
                             vec2(max_w, 30.0),
-                            egui::TextEdit::singleline(&mut max_s)
-                                .align(Align2::CENTER_CENTER)
-                                .font(FontId::new(12.5, FontFamily::Monospace)),
+                            input::centered(&mut max_s),
                         )
                         .changed()
                         && let Ok(v) = max_s.trim().parse::<i32>()
@@ -1424,9 +1417,7 @@ fn draw_field_chain_card(
                                                     if ui
                                                         .add_sized(
                                                             vec2(44.0, 26.0),
-                                                            egui::TextEdit::singleline(&mut sz_s)
-                                                                .align(Align2::CENTER_CENTER)
-                                                                .font(FontId::monospace(12.0)),
+                                                            input::centered(&mut sz_s),
                                                         )
                                                         .changed()
                                                         && let Ok(v) = sz_s.trim().parse::<i32>()
@@ -1442,12 +1433,8 @@ fn draw_field_chain_card(
                                                     if ui
                                                         .add_sized(
                                                             vec2(72.0, 26.0),
-                                                            egui::TextEdit::singleline(
-                                                                &mut f.match_hex,
-                                                            )
-                                                            .align(Align2::CENTER_CENTER)
-                                                            .hint_text("任意")
-                                                            .font(FontId::monospace(11.5)),
+                                                            input::centered(&mut f.match_hex)
+                                                                .hint_text("任意"),
                                                         )
                                                         .changed()
                                                     {
@@ -1476,9 +1463,7 @@ fn draw_field_chain_card(
                                                     if ui
                                                         .add_sized(
                                                             vec2(40.0, 26.0),
-                                                            egui::TextEdit::singleline(&mut sz_s)
-                                                                .align(Align2::CENTER_CENTER)
-                                                                .font(FontId::monospace(12.0)),
+                                                            input::centered(&mut sz_s),
                                                         )
                                                         .changed()
                                                         && let Ok(v) = sz_s.trim().parse::<i32>()
@@ -1542,9 +1527,7 @@ fn draw_field_chain_card(
                                                     if ui
                                                         .add_sized(
                                                             vec2(44.0, 26.0),
-                                                            egui::TextEdit::singleline(&mut off_s)
-                                                                .align(Align2::CENTER_CENTER)
-                                                                .font(FontId::monospace(12.0)),
+                                                            input::centered(&mut off_s),
                                                         )
                                                         .changed()
                                                         && let Ok(v) = off_s.trim().parse::<i32>()
@@ -1564,9 +1547,7 @@ fn draw_field_chain_card(
                                                         if ui
                                                             .add_sized(
                                                                 vec2(56.0, 26.0),
-                                                                egui::TextEdit::singleline(&mut ds)
-                                                                    .align(Align2::CENTER_CENTER)
-                                                                    .font(FontId::monospace(12.0)),
+                                                                input::centered(&mut ds),
                                                             )
                                                             .changed()
                                                             && let Ok(v) = ds.trim().parse::<i32>()
@@ -2075,8 +2056,7 @@ fn draw_test_bench_card(
             ui.add_space(8.0);
             ui.add_sized(
                 vec2(ui.available_width(), 32.0),
-                egui::TextEdit::singleline(&mut state.test_input)
-                    .font(FontId::new(12.5, FontFamily::Monospace))
+                input::mono(&mut state.test_input)
                     .margin(Margin::symmetric(10, 6))
                     .hint_text("粘贴或编辑原始报文 HEX（如 AA 55 06 81 ...）实时验证解析与校验和"),
             );

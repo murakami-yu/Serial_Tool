@@ -861,7 +861,7 @@ fn nearest(events: &[(usize, &RxRecord)], anchor: Anchor) -> Option<usize> {
 
 fn record_text(d: &DeviceSession, r: &RxRecord) -> String {
     let raw = &r.raw_bytes;
-    if r.kind == RxLineKind::System {
+    if matches!(r.kind, RxLineKind::System | RxLineKind::ConnectionError) {
         r.meta_text.clone().unwrap_or_default()
     } else if let Some((body, _)) = r.parsed_body(raw, 0) {
         body
@@ -877,7 +877,7 @@ fn direction(kind: RxLineKind) -> (&'static str, usize) {
         RxLineKind::Tx => ("→", idx::TX),
         RxLineKind::AutoReply => ("»", idx::AUTO),
         RxLineKind::System => ("·", idx::MUTED),
-        RxLineKind::ParsedErr => ("!", idx::ERR),
+        RxLineKind::ParsedErr | RxLineKind::ConnectionError => ("!", idx::ERR),
         _ => ("←", idx::RX),
     }
 }

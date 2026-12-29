@@ -521,6 +521,26 @@ fn b_diag_04_feedback_settings_backward_compatible_json_preserves_unknown_fields
 }
 
 #[test]
+fn b_diag_packaged_support_uses_builtin_server_until_overridden() {
+    let label = env!("SERIALTOOL_RELEASE_LABEL");
+    let endpoint = env!("SERIALTOOL_BUILTIN_FEEDBACK_ENDPOINT");
+    if label != env!("CARGO_PKG_VERSION") {
+        assert!(!endpoint.is_empty(), "preview package missing feedback endpoint");
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = make_test_diag_cfg(dir.path(), Some(endpoint.to_owned()), None);
+    let mut support = SupportFlyoutState::new(FeedbackSettingsData::default(), cfg, label.into());
+    let default = support.effective_endpoint();
+    if !endpoint.is_empty() {
+        assert!(default.is_some(), "packaged feedback endpoint must be valid");
+    }
+    support.settings.submission_endpoint_url = Some("https://private.example.com".into());
+    assert_eq!(support.effective_endpoint().as_deref(), Some("https://private.example.com"));
+    support.settings.submission_endpoint_url = None;
+    assert_eq!(support.effective_endpoint(), default);
+}
+
+#[test]
 fn b_diag_05_test_endpoint_reachable_200_success() {
     let rt = tokio::runtime::Runtime::new().unwrap();
     rt.block_on(async {
@@ -586,7 +606,9 @@ fn b_diag_07_submit_logs_direct_multipart_wire_contract_and_builtin_key() {
             include_session_logs: false,
             selected_session_log_paths: Vec::new(),
         };
-        let res = svc.submit_logs_direct(&FeedbackSettingsData::default(), &draft, &sample_env_info()).await;
+        let mut env = sample_env_info();
+        env.app_version = "1.9.4-preview.9".into();
+        let res = svc.submit_logs_direct(&FeedbackSettingsData::default(), &draft, &env).await;
         assert!(res.success);
         assert_eq!(res.issue_number, Some(88));
         assert!(res.bundle_uploaded);
@@ -594,6 +616,7 @@ fn b_diag_07_submit_logs_direct_multipart_wire_contract_and_builtin_key() {
         let reqs = cap.lock().unwrap();
         let raw = &reqs[0];
         assert!(raw.contains("POST /api/v1/logs"));
+        assert!(raw.to_ascii_lowercase().contains("x-serialtool-version: 1.9.4-preview.9"));
         assert!(raw.to_ascii_lowercase().contains("x-serialtool-app-key: builtin-app-key-99"));
         assert!(raw.contains("name=\"metadata\""));
         assert!(raw.contains("name=\"bundle\""));
@@ -628,6 +651,10 @@ fn b_diag_08_host_scoped_app_key_never_leaks_to_third_party_endpoint() {
 
 #[test]
 fn b_diag_09_submit_logs_unconfigured_endpoint_fails_cleanly() {
+    // A runtime override would turn this deliberately unconfigured client into a real uploader.
+    if std::env::var("SERIALTOOL_FEEDBACK_ENDPOINT").is_ok_and(|s| !s.trim().is_empty()) {
+        return;
+    }
     let rt = tokio::runtime::Runtime::new().unwrap();
     rt.block_on(async {
         let dir = tempfile::tempdir().unwrap();
@@ -768,13 +795,16 @@ fn b_diag_13_submit_feedback_direct_json_wire_contract() {
             expected_outcome: "自动提示重连".into(),
             include_environment_info: true,
         };
+        let mut env = sample_env_info();
+        env.app_version = "1.9.4-preview.9".into();
         let res = svc
-            .submit_feedback_direct(&FeedbackSettingsData::default(), &draft, &sample_env_info())
+            .submit_feedback_direct(&FeedbackSettingsData::default(), &draft, &env)
             .await;
         assert!(res.success);
         assert_eq!(res.issue_number, Some(105));
         let raw = &cap.lock().unwrap()[0];
         assert!(raw.contains("POST /api/v1/feedback"));
+        assert!(raw.to_ascii_lowercase().contains("x-serialtool-version: 1.9.4-preview.9"));
         assert!(raw.contains("\"category\":\"BugReport\""));
         assert!(!raw.contains("192.168.88.20"), "IP in feedback MUST be redacted!");
     });
