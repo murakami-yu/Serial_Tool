@@ -6,11 +6,12 @@ Windows 10/11 专用通用串口与多协议调试工具，基于纯 Rust 原生
 
 **当前公开版本：v1.9.3** · [官方高速镜像下载 (Windows x64)](https://app.cor2m4tes.com/serial-tool/latest/SerialTool.exe) · [GitHub Releases 下载](https://github.com/murakami-yu/Serial_Tool/releases/download/v1.9.3/SerialTool.exe) · [版本说明](https://github.com/murakami-yu/Serial_Tool/releases/tag/v1.9.3) · [构建说明](BUILDING.md)
 
-**预览版 [v1.9.4-preview.1](https://github.com/murakami-yu/Serial_Tool/releases/tag/v1.9.4-preview.1)** · [下载 Windows x64 单文件](https://github.com/murakami-yu/Serial_Tool/releases/download/v1.9.4-preview.1/SerialTool.exe) · 也可在应用更新设置中开启「接收预览版」，使用自动或 GitHub 更新源。
+**预览版 [v1.9.4-preview.2](https://github.com/murakami-yu/Serial_Tool/releases/tag/v1.9.4-preview.2)** · [下载 Windows x64 单文件](https://github.com/murakami-yu/Serial_Tool/releases/download/v1.9.4-preview.2/SerialTool.exe) · 也可在应用更新设置中开启「接收预览版」，使用自动或 GitHub 更新源。
 
 ## 功能
 
-- **Ultra Mode 多设备联调**。从顶栏「调试」下拉菜单按需添加、切换、重命名或删除设备。点击「Ultra Mode」在原窗口同屏监控最多 4 台串口、TCP 或 SSH 设备，可直接添加设备、配置连接或删除新增设备。右键窗格日志区可为该设备分别选择接收显示和发送格式（ASCII 文本或 HEX），也可右键输入框切换发送格式。退出后回到原页面，已建立的连接继续运行。
+- **Ultra Mode 多设备联调**。从顶栏「调试」下拉菜单按需添加、切换、重命名或删除设备。点击「Ultra Mode」在原窗口同屏监控最多 4 台串口、TCP 或 SSH 设备。单击窗格可打开或切换右侧连接配置，拖动标题可排版。退出后回到原页面，已建立的连接继续运行。
+- **调试与 Ultra Mode 右键操作**。右键接收区可复制、全选、查找、切换文本与 HEX 显示、回到底部或清空接收。右键发送框可剪切、复制、粘贴、全选或切换文本与 HEX 发送。各设备独立保留收发格式和发送草稿。
 - **拖拽排版与日志对照**。拖动窗格标题到目标的左、右、上、下边缘即可分屏，拖到中央交换位置。分隔条可调整比例，双击恢复均分。点击日志时间戳可冻结画面、对照其他设备在前后 100 毫秒内的最近记录。合并时间线按自定义名称标明来源，未命名时显示设备编号。右键记录可复制内容或切换来源设备的显示格式，点击「回到实时」继续跟随新消息。
 - **多协议连接与即时手动打断**：支持 UART / RS232 / RS485 串口（SetupAPI + `SERIALCOMM` 毫秒级扫描、蓝牙/虚拟串口友好设备名识别、USB 热插拔自动刷新、自定义波特率与 DCB 回读回滚、RTS/DTR 控制与 CTS/DSR 电平指示、断线自动重连）、TCP 透传与 SSH 交互连接；所有连接与端口切换均为异步非阻塞，**连接中可随时点击「取消连接」或按 `Esc` 立即打断**（含蓝牙虚拟串口阻塞打开的 Win32 内核级 `CancelSynchronousIo` 中断），无需苦等驱动超时。
 - **串口收发与自动化调试**：支持文本与 HEX 双模式显示和发送、UTF-8 / GBK 自动及手动流式解码、HEX 实时分组格式化与非法字符/奇数位波浪线提示、定时发送、多帧发送（支持「内容 / 备注」列宽拖拽与双击还原）、发送历史、按规则触发的后台自动应答、超时分帧、收发区横向分隔条调节与界面几何记忆，以及独立会话日志异步落盘（在右上角设置与诊断浮层中无需开启日志开关即可随时查看、复制、打开或更改会话日志目录）。

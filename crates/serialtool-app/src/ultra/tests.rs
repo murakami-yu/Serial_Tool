@@ -110,6 +110,12 @@ fn swapped_pane_routes_setup_and_quick_send_to_its_own_slot() {
     app.slots[1].debug.tx_input = "TEMP?".to_owned();
     app.drag(app.grip(1).center(), app.grip(0).center() + vec2(0., 140.));
     assert!(app.grip(1).left() < app.grip(0).left());
+    let blank = app.grip(1).center() + vec2(0., 130.);
+    app.button(blank, true);
+    assert!(matches!(
+        app.button(blank, false),
+        UltraAction::Configure(1)
+    ));
     let debug = app.grip(1).right_center() + vec2(45., 0.);
     app.button(debug, true);
     assert!(matches!(

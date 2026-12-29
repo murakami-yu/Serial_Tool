@@ -503,8 +503,12 @@ impl SerialToolApp {
     }
 
     fn edit_ultra_device(&mut self, ctx: &Context, slot: usize) {
-        self.close_ultra_editor(ctx);
-        self.ultra.configuring = Some(slot);
+        // The new pane's composer may already have focus. Dismiss only the old form's popup.
+        if let Some(previous) = self.ultra.configuring.replace(slot)
+            && previous != slot
+        {
+            self.with_device(previous, |app| app.device.debug.baud_combo.close());
+        }
         ctx.request_repaint();
     }
 
@@ -522,7 +526,11 @@ impl SerialToolApp {
             )
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    ui.strong(format!("设备 {} · 连接配置", slot + 1));
+                    let title = format!("{} · 连接配置", self.device.display_name());
+                    ui.add_sized(
+                        [ui.available_width() - 56., 24.],
+                        egui::Label::new(egui::RichText::new(title).strong()).truncate(),
+                    );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         close = ui.button("收起").clicked();
                     });
@@ -602,6 +610,9 @@ impl SerialToolApp {
                 ctx.request_repaint();
             }
             UltraAction::Send(slot) => {
+                if ctx.input(|i| i.pointer.primary_clicked()) {
+                    self.edit_ultra_device(ctx, slot);
+                }
                 self.with_device(slot, |app| {
                     if app.device.debug.is_connected {
                         app.send_composer();

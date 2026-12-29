@@ -9,6 +9,8 @@
 //!   diagnostics + `IMEAllowed(false)` in HEX mode + cyclic timer + `SendHistory`.
 //! - Right collapsible drawer with Multi-Frame Send (`send_frames.json`) & Auto-Reply (`auto_reply.json`).
 
+pub(crate) mod context;
+use context::{LogAction, LogMenu};
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -989,6 +991,8 @@ pub struct DebugViewState {
     // Rx model
     pub rx_model: DebugRxModel,
     pub scroll_to_row: Option<usize>,
+    log_menu: LogMenu,
+    focus_find: bool,
 
     // Tx composer
     pub tx_input: String,
@@ -1086,6 +1090,8 @@ impl DebugViewState {
             log_stats: LoggerStats::default(),
             rx_model: DebugRxModel::default(),
             scroll_to_row: None,
+            log_menu: LogMenu::default(),
+            focus_find: false,
             tx_input: String::new(),
             tx_is_hex: false,
             tx_line_ending_idx: 0,
@@ -1533,6 +1539,10 @@ pub fn draw_debug_view(
     // Ctrl+F toggles Find bar
     if ui.input(|i| i.modifiers.ctrl && !i.modifiers.shift && i.key_pressed(Key::F)) {
         state.rx_model.find_open = !state.rx_model.find_open;
+        state.focus_find = state.rx_model.find_open;
+    } else if ui.input(|i| i.key_pressed(Key::Escape)) && !egui::Popup::is_any_open(ui.ctx()) {
+        state.rx_model.find_open = false;
+        state.focus_find = false;
     }
 
     // 0. Dedicated full-width 30px bottom StatusBar (`MainWindow.xaml` lines 3425-3490)
@@ -4365,6 +4375,9 @@ fn draw_rx_card(
                                         .align(Align2::LEFT_CENTER)
                                         .hint_text("查找文本 / HEX / 正则…"),
                                 );
+                                if std::mem::take(&mut state.focus_find) {
+                                    ed.request_focus();
+                                }
                                 let mut changed = ed.changed();
                                 if ui.selectable_label(mc, "Aa").on_hover_text("区分大小写").clicked() {
                                     mc = !mc;
@@ -4438,6 +4451,13 @@ fn draw_rx_card(
             let mono_font = FontId::new(font_size, FontFamily::Monospace);
             let char_w = ui.fonts_mut(|f| f.glyph_width(&mono_font, '0')).max(7.0);
             let row_h = (font_size + 7.0).max(20.0);
+            let area = ui.interact(
+                ui.available_rect_before_wrap(),
+                ui.scope_id().with("rx-menu"),
+                Sense::focusable_noninteractive(),
+            );
+            let capture_row = state.log_menu.begin(&area);
+            state.log_menu.can_scroll_down = false;
 
             if state.rx_model.records.is_empty() {
                 // Exact v1.8.5 empty state (`01_debug_expanded.png`!)
@@ -4533,16 +4553,19 @@ fn draw_rx_card(
                     .id_salt("debug_rx_virtual_scroll")
                     .max_height(list_h)
                     .auto_shrink([false, false])
-                    .stick_to_bottom(state.rx_model.auto_scroll && !state.rx_model.paused);
+                    .stick_to_bottom(state.rx_model.auto_scroll && !state.rx_model.paused && state.scroll_to_row.is_none());
 
                 if let Some(target_row) = state.scroll_to_row.take() {
-                    scroll_area = scroll_area.vertical_scroll_offset(target_row as f32 * row_h);
+                    let spacing = ui.spacing().item_spacing.y;
+                    let stride = row_h + spacing;
+                    let bottom = (total_rows as f32 * stride - spacing - list_h).max(0.);
+                    scroll_area = scroll_area.vertical_scroll_offset((target_row as f32 * stride).min(bottom));
                 }
 
                 let max_rects = perf.adorner_max_rects();
                 let mut painted_rects = 0usize;
 
-                scroll_area.show_rows(ui, row_h, total_rows, |ui, row_range| {
+                let scroll = scroll_area.show_rows(ui, row_h, total_rows, |ui, row_range| {
                     ui.set_min_width(max_row_px);
                     let cur_find = state
                         .rx_model
@@ -4557,6 +4580,9 @@ fn draw_rx_card(
                             Sense::hover(),
                         );
                         let painter = ui.painter_at(rect);
+                        if capture_row && ui.rect_contains_pointer(rect) {
+                            state.log_menu.row = Some(row.full_text.clone());
+                        }
 
                         if row.kind == RxLineKind::ParsedErr {
                             painter.rect_filled(rect, 0.0, palette.color32(idx::DANGER_BG));
@@ -4573,6 +4599,9 @@ fn draw_rx_card(
                             );
                         }
 
+                        if state.log_menu.all {
+                            painter.rect_filled(rect, 0., palette.color32(idx::TINT_BG));
+                        }
                         let indent_chars = row
                             .continuation_indent
                             .map_or(0, |s| s.chars().count());
@@ -4644,6 +4673,28 @@ fn draw_rx_card(
                         }
                     }
                 });
+                state.log_menu.can_scroll_down = scroll.content_size.y
+                    - scroll.inner_rect.height() - scroll.state.clamped_offset().y > 1.;
+            }
+            let model = &mut state.rx_model;
+            match state.log_menu.show(
+                &area, palette, !model.visible_rows.is_empty(), Some(model.show_hex), !model.records.is_empty(),
+            ) {
+                Some(LogAction::CopyAll) => {
+                    let lines: Vec<_> = model.visible_rows.iter().map(|r| r.full_text.as_str()).collect();
+                    ui.ctx().copy_text(lines.join("\n"));
+                }
+                Some(LogAction::Find) => {
+                    model.find_open = true;
+                    state.focus_find = true;
+                }
+                Some(LogAction::ToggleHex) => {
+                    model.set_show_hex(!model.show_hex);
+                    out.settings_changed = true;
+                }
+                Some(LogAction::Bottom) => state.scroll_to_row = Some(model.visible_rows.len()),
+                Some(LogAction::Clear) => model.clear(),
+                None => {}
             }
         });
 
@@ -5083,6 +5134,7 @@ fn draw_tx_composer_card(
                         .min_size(vec2(ui.available_width(), edit_h))
                         .show(ui);
 
+                    out.settings_changed |= context::send_menu(&output.response, palette, &state.tx_input, &mut state.tx_is_hex);
                     if state.tx_is_hex && output.response.has_focus() {
                         ui.ctx().send_viewport_cmd(ViewportCommand::IMEAllowed(false));
                     }

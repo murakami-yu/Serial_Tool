@@ -1,6 +1,9 @@
 //! In-window multi-device monitor. The UI borrows slot state, and emits commands with
 //! stable slot indices. Moving a tile never moves a transport or an editor.
 mod layout;
+mod log;
+use crate::debug_view::context::send_menu;
+use log::UltraLog;
 #[cfg(test)]
 mod tests;
 use crate::app::DeviceSession;
@@ -38,7 +41,7 @@ impl DeviceSession {
             _ => format!("SSH {}:{}", d.ssh_host, d.ssh_port),
         }
     }
-    fn display_name(&self) -> String {
+    pub(crate) fn display_name(&self) -> String {
         match self.alias.trim() {
             "" => format!("设备 {}", self.slot + 1),
             alias => alias.to_owned(),
@@ -75,11 +78,6 @@ struct Snapshot {
     records: [Vec<RxRecord>; 4],
 }
 #[derive(Default)]
-struct LogClicks {
-    pin: Option<Anchor>,
-    record: Option<(usize, RxRecord)>,
-}
-#[derive(Default)]
 pub(crate) struct Ultra {
     pub open: bool,
     pub configuring: Option<usize>,
@@ -91,7 +89,8 @@ pub(crate) struct Ultra {
     beside: usize,
     merged: bool,
     frozen: Option<Snapshot>,
-    menu_record: Option<(usize, RxRecord)>,
+    // Real device slots, plus a separate view for the merged timeline.
+    logs: [UltraLog; MAX_DEVICES + 1],
     locate: bool,
 }
 fn pane_action(
@@ -138,7 +137,7 @@ impl Ultra {
         self.dirty = true;
         self.merged = false;
         self.frozen = None;
-        self.menu_record = None;
+        self.logs = Default::default();
         self.locate = true;
     }
 
@@ -150,7 +149,7 @@ impl Ultra {
         self.drag = None;
         self.picked = None;
         self.frozen = None;
-        self.menu_record = None;
+        self.logs = Default::default();
     }
     fn checkpoint(&mut self, tree: Tree) {
         let undo = &mut self.undo[self.layout.count - 2];
@@ -315,9 +314,9 @@ impl Ultra {
                     RichText::new(if self.merged {
                         "右键记录切换显示格式 · 点击时间戳同步回看"
                     } else if devices.len() == 1 {
-                        "添加设备后可分屏对照 · 点击时间戳回看 · 右键切换收发格式"
+                        "点击窗格配置连接 · 点击时间戳回看 · 右键切换收发格式"
                     } else {
-                        "拖动标题排版 · 点击时间戳同步回看 · 右键切换收发格式"
+                        "点击窗格配置连接 · 拖动标题排版 · 点击时间戳同步回看 · 右键切换收发格式"
                     })
                     .color(p.color32(idx::MUTED))
                     .size(12.),
@@ -334,48 +333,12 @@ impl Ultra {
         });
     }
 
-    fn log_menu(
-        &mut self,
-        ui: &Ui,
-        rect: Rect,
-        record: Option<(usize, RxRecord)>,
-        devices: &mut [&mut DeviceSession],
-    ) {
-        let area = ui.interact(rect, ui.scope_id().with("log-menu"), Sense::hover());
-        if area.container_secondary_clicked() {
-            // Keep the source and bytes stable while live rows scroll under the menu.
-            self.menu_record = record;
+    pub(super) fn close_find(&mut self) -> bool {
+        let mut closed = false;
+        for log in &mut self.logs {
+            closed |= log.find.take().is_some();
         }
-        area.container_context_menu(|ui| {
-            let mut first = true;
-            for d in devices {
-                if let Some((slot, _)) = &self.menu_record
-                    && *slot != d.slot
-                {
-                    continue;
-                }
-                if !first {
-                    ui.separator();
-                }
-                first = false;
-                ui.strong(d.display_name());
-                let mut hex = d.debug.rx_model.show_hex;
-                if format_row(ui, "接收显示", &mut hex) {
-                    d.debug.rx_model.set_show_hex(hex);
-                    self.dirty = true;
-                }
-                if !self.merged {
-                    self.dirty |= format_row(ui, "发送格式", &mut d.debug.tx_is_hex);
-                }
-                if let Some((_, row)) = &self.menu_record {
-                    ui.separator();
-                    if ui.button("复制本条内容").clicked() {
-                        ui.ctx().copy_text(record_text(d, row, &row.raw_bytes));
-                        ui.close();
-                    }
-                }
-            }
-        });
+        closed
     }
 
     pub fn show(
@@ -407,34 +370,29 @@ impl Ultra {
                 let mut bar = ui.new_child(UiBuilder::new().max_rect(footer));
                 self.footer(&mut bar, p, devices);
                 let count = self.layout.count.min(devices.len());
-                let anchor = self.frozen.as_ref().map(|s| s.anchor);
+                if ui.input(|i| i.modifiers.ctrl && !i.modifiers.shift && i.key_pressed(Key::F)) {
+                    let target = if self.merged {
+                        MAX_DEVICES
+                    } else if devices[..count].iter().any(|d| d.slot == active) {
+                        active
+                    } else {
+                        devices[0].slot
+                    };
+                    self.logs[target].open_find();
+                }
                 let locate = std::mem::take(&mut self.locate);
                 if self.merged {
-                    let mut events = Vec::new();
-                    for d in devices.iter().take(count) {
-                        let slot = d.slot;
-                        let iter = self.frozen.as_ref().map(|s| s.records[slot].as_slice());
-                        if let Some(entries) = iter {
-                            events.extend(entries.iter().map(|r| (slot, r)));
-                        } else {
-                            events.extend(log_rows(d).map(|r| (slot, r)));
-                        }
-                    }
-                    events.sort_unstable_by_key(|(i, r)| (r.captured, *i, r.id));
-                    let mut inner =
-                        ui.new_child(UiBuilder::new().id_salt("timeline").max_rect(area));
+                    let mut inner = ui.new_child(UiBuilder::new().id_salt("timeline").max_rect(area));
                     inner.painter().rect_filled(area, 10, p.color32(idx::PANEL));
-                    let clicks = draw_records(
+                    pin = self.logs[MAX_DEVICES].draw(
                         &mut inner,
                         area.shrink(8.),
                         p,
-                        &events,
-                        anchor,
+                        &mut devices[..count],
+                        self.frozen.as_ref(),
                         locate,
-                        devices[..count].iter().map(|d| &**d),
+                        &mut self.dirty,
                     );
-                    pin = clicks.pin;
-                    self.log_menu(&inner, area, clicks.record, &mut devices[..count]);
                 } else {
                     let mut tiles = vec![];
                     let mut start_resize = false;
@@ -479,6 +437,15 @@ impl Ultra {
                                     UiBuilder::new().id_salt(("device", slot)).max_rect(rect),
                                 );
                                 pane.shrink_clip_rect(rect);
+                                // Observe child clicks without taking focus or intercepting drags.
+                                let hit = pane.interact(rect, pane.scope_id().with("pane-hit"), Sense::hover());
+                                if self.drag.is_none()
+                                    && self.configuring != Some(slot)
+                                    && (hit.container_clicked()
+                                        || (self.configuring.is_some() && hit.container_secondary_clicked()))
+                                {
+                                    action = UltraAction::Configure(slot);
+                                }
                                 let border = if slot == active || self.picked == Some(tile) {
                                     idx::ACCENT
                                 } else {
@@ -570,7 +537,7 @@ impl Ultra {
                                         )
                                         .on_hover_cursor(CursorIcon::Grab)
                                         .on_hover_text(format!(
-                                            "{}\n拖动标题或单击选择停靠位置",
+                                            "{}\n点击配置连接，拖动标题排版，点击六点手柄选择停靠位置",
                                             d.description()
                                         ));
                                     if handle.drag_started() {
@@ -581,7 +548,9 @@ impl Ultra {
                                         ));
                                         self.picked = None;
                                     }
-                                    if handle.clicked() {
+                                    let on_dots = handle.interact_pointer_pos()
+                                        .is_some_and(|pos| pos.x < grip.left() + 11.);
+                                    if handle.clicked() && (self.picked.is_some() || on_dots) {
                                         if let Some(prev) = self.picked.take() {
                                             if prev != tile {
                                                 self.dock(prev, tile, Zone::Swap);
@@ -618,44 +587,15 @@ impl Ultra {
                                         Stroke::new(1., p.color32(idx::SEPARATOR)),
                                     );
                                 }
-                                let events: Vec<_> = if let Some(frozen) = &self.frozen {
-                                    frozen.records[slot].iter().map(|r| (slot, r)).collect()
-                                } else {
-                                    log_rows(d).map(|r| (slot, r)).collect()
-                                };
-                                let clicks = if events.is_empty() {
-                                    pane.painter().text(
-                                        body.center(),
-                                        Align2::CENTER_CENTER,
-                                        if d.debug.is_connecting {
-                                            "正在连接…"
-                                        } else if d.debug.is_connected {
-                                            "等待数据"
-                                        } else {
-                                            "点击「配置连接」选择端口或网络地址"
-                                        },
-                                        FontId::proportional(12.),
-                                        p.color32(idx::MUTED),
-                                    );
-                                    LogClicks::default()
-                                } else {
-                                    draw_records(
-                                        &mut pane,
-                                        body,
-                                        p,
-                                        &events,
-                                        anchor,
-                                        locate,
-                                        std::iter::once(&*d),
-                                    )
-                                };
-                                pin = clicks.pin.or(pin);
-                                self.log_menu(
-                                    &pane,
-                                    rect.with_max_y(input.top()),
-                                    clicks.record,
+                                pin = self.logs[slot].draw(
+                                    &mut pane,
+                                    body,
+                                    p,
                                     &mut [d],
-                                );
+                                    self.frozen.as_ref(),
+                                    locate,
+                                    &mut self.dirty,
+                                ).or(pin);
                                 if composer(&mut pane, input, d, p, &mut self.dirty) {
                                     action = UltraAction::Send(slot);
                                 }
@@ -691,9 +631,6 @@ impl Ultra {
                         });
                 }
             });
-        if !egui::Popup::is_any_open(ui.ctx()) {
-            self.menu_record = None;
-        }
         if let Some(anchor) = pin {
             if let Some(snapshot) = self.frozen.as_mut() {
                 snapshot.anchor = anchor
@@ -817,19 +754,6 @@ fn paint_zones(ui: &Ui, p: &Palette52, tile: Rect, hit: Zone, same: bool) {
     }
 }
 
-fn format_row(ui: &mut Ui, label: &str, hex: &mut bool) -> bool {
-    ui.horizontal(|ui| {
-        ui.label(label);
-        let ascii = ui.selectable_value(hex, false, "ASCII");
-        let bytes = ui.selectable_value(hex, true, "HEX");
-        if ascii.clicked() || bytes.clicked() {
-            ui.close();
-        }
-        ascii.changed() || bytes.changed()
-    })
-    .inner
-}
-
 fn composer(ui: &mut Ui, r: Rect, d: &mut DeviceSession, p: &Palette52, dirty: &mut bool) -> bool {
     let debug = &mut d.debug;
     let send = r.with_min_x(r.right() - 78.);
@@ -845,21 +769,7 @@ fn composer(ui: &mut Ui, r: Rect, d: &mut DeviceSession, p: &Palette52, dirty: &
                 "输入命令"
             }),
     );
-    edit.container_context_menu(|ui| {
-        *dirty |= format_row(ui, "发送格式", &mut debug.tx_is_hex);
-        ui.separator();
-        for (label, command) in [
-            ("剪切", egui::ViewportCommand::RequestCut),
-            ("复制", egui::ViewportCommand::RequestCopy),
-            ("粘贴", egui::ViewportCommand::RequestPaste),
-        ] {
-            if ui.button(label).clicked() {
-                edit.request_focus();
-                ui.ctx().send_viewport_cmd(command);
-                ui.close();
-            }
-        }
-    });
+    *dirty |= send_menu(&edit, p, &debug.tx_input, &mut debug.tx_is_hex);
     let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
     let ready = debug.is_connected
         && !debug.tx_input.trim().is_empty()
@@ -939,15 +849,29 @@ fn record_text(d: &DeviceSession, r: &RxRecord, raw: &[u8]) -> String {
     }
 }
 
+fn direction(kind: RxLineKind) -> (&'static str, usize) {
+    match kind {
+        RxLineKind::Tx => ("→", idx::TX),
+        RxLineKind::AutoReply => ("»", idx::AUTO),
+        RxLineKind::System => ("·", idx::MUTED),
+        RxLineKind::ParsedErr => ("!", idx::ERR),
+        _ => ("←", idx::RX),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn draw_records<'a>(
+    log: &mut UltraLog,
     ui: &mut Ui,
     rect: Rect,
     p: &Palette52,
     events: &[(usize, &RxRecord)],
     anchor: Option<Anchor>,
     locate: bool,
+    jump: Option<usize>,
+    capture_row: bool,
     devices: impl ExactSizeIterator<Item = &'a DeviceSession>,
-) -> LogClicks {
+) -> Option<Anchor> {
     // Lay out each visible source once. Keep payloads aligned even with unequal aliases.
     let merged = devices.len() > 1;
     let mut sources: [Option<_>; MAX_DEVICES] = Default::default();
@@ -969,23 +893,21 @@ fn draw_records<'a>(
     let mut body = ui.new_child(UiBuilder::new().max_rect(rect).id_salt("records"));
     body.shrink_clip_rect(rect);
     body.spacing_mut().item_spacing.y = 0.;
-    let mut clicks = LogClicks::default();
-    let right_click = ui.input(|i| i.pointer.secondary_clicked());
+    let mut pin = None;
     let highlight = anchor.and_then(|a| nearest(events, a));
     let h = 22.;
     let mut scroll = egui::ScrollArea::vertical()
         .id_salt("history")
         .auto_shrink([false, false])
-        .stick_to_bottom(anchor.is_none());
-    if locate {
-        if let Some(row) = highlight {
-            scroll = scroll
-                .vertical_scroll_offset((row as f32 * h - rect.height() * 0.5 + h * 0.5).max(0.))
-        } else if anchor.is_none() {
-            scroll = scroll.vertical_scroll_offset(events.len() as f32 * h)
-        }
+        .stick_to_bottom(anchor.is_none() && jump.is_none());
+    let bottom = (events.len() as f32 * h - rect.height()).max(0.);
+    if std::mem::take(&mut log.bottom) || (locate && anchor.is_none() && jump.is_none()) {
+        scroll = scroll.vertical_scroll_offset(bottom);
+    } else if let Some(row) = jump.or(highlight.filter(|_| locate)) {
+        let offset = (row as f32 + 0.5) * h - rect.height() * 0.5;
+        scroll = scroll.vertical_scroll_offset(offset.clamp(0., bottom));
     }
-    scroll.show_rows(&mut body, h, events.len(), |ui, range| {
+    let shown = scroll.show_rows(&mut body, h, events.len(), |ui, range| {
         for row in range {
             let (i, r) = events[row];
             let Some((d, label)) = &sources[i] else {
@@ -993,8 +915,16 @@ fn draw_records<'a>(
             };
             let (line, response) =
                 ui.allocate_exact_size(vec2(ui.available_width(), h), Sense::hover());
-            if right_click && response.container_contains_pointer() {
-                clicks.record = Some((i, r.clone()));
+            if capture_row && response.container_contains_pointer() {
+                log.target = Some(i);
+                log.menu.row = Some(record_text(d, r, &r.raw_bytes));
+            }
+            if log.menu.all {
+                ui.painter().rect_filled(line, 0., p.color32(idx::TINT_BG));
+            }
+            if log.find.as_ref().and_then(|f| f.current) == Some((i, r.id)) {
+                ui.painter()
+                    .rect_filled(line, 3., p.color32(idx::FIND_CURRENT_BG));
             }
             let mut right = line.right();
             if let Some(a) = anchor
@@ -1050,7 +980,7 @@ fn draw_records<'a>(
                 );
             }
             if btn.clicked() {
-                clicks.pin = Some(Anchor {
+                pin = Some(Anchor {
                     device: i,
                     seq: r.id,
                     time: r.captured,
@@ -1071,13 +1001,7 @@ fn draw_records<'a>(
                 });
                 x += name_width + 6.;
             }
-            let (arrow, col) = match r.kind {
-                RxLineKind::Tx => ("→", idx::TX),
-                RxLineKind::AutoReply => ("»", idx::AUTO),
-                RxLineKind::System => ("·", idx::MUTED),
-                RxLineKind::ParsedErr => ("!", idx::ERR),
-                _ => ("←", idx::RX),
-            };
+            let (arrow, col) = direction(r.kind);
             ui.painter().text(
                 pos2(x, line.center().y),
                 Align2::LEFT_CENTER,
@@ -1129,5 +1053,7 @@ fn draw_records<'a>(
             p.color32(idx::WARN),
         );
     }
-    clicks
+    log.menu.can_scroll_down =
+        shown.content_size.y - shown.inner_rect.height() - shown.state.clamped_offset().y > 1.;
+    pin
 }

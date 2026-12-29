@@ -2172,7 +2172,10 @@ impl eframe::App for SerialToolApp {
                     self.flyout_ctrl.is_nested_font_menu_open();
             } else if self.ultra.open {
                 // Escape dismisses the device editor, never leaves monitoring.
-                if self.pending_device_removal.is_none() && !egui::Popup::is_any_open(ctx) {
+                if self.pending_device_removal.is_none()
+                    && !egui::Popup::is_any_open(ctx)
+                    && !self.ultra.close_find()
+                {
                     self.close_ultra_editor(ctx);
                 }
             } else if self.active_view == AppView::Debug

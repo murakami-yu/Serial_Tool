@@ -2,6 +2,7 @@ use super::*;
 use eframe::App;
 use egui::{Event, PointerButton, Pos2, RawInput, Rect, Shape, vec2};
 
+mod menus;
 mod resources;
 
 fn label_rect(shape: &Shape, label: &str) -> Option<Rect> {
@@ -377,11 +378,11 @@ fn ultra_format_menus_target_the_right_device_and_keep_the_draft() {
     let input = ui_frame(&mut app, &ctx, vec![], draft).unwrap();
     let blank = input - vec2(0., 100.);
     click_at(&mut app, &ctx, blank, PointerButton::Secondary);
-    click(&mut app, &ctx, "HEX");
+    click(&mut app, &ctx, "切换为 HEX 显示");
     assert!(app.parked[0].session.debug.rx_model.show_hex);
     assert!(!app.parked[0].session.debug.tx_is_hex);
     click_at(&mut app, &ctx, input, PointerButton::Secondary);
-    click(&mut app, &ctx, "HEX");
+    click(&mut app, &ctx, "切换为 HEX 发送");
     assert!(app.parked[0].session.debug.tx_is_hex);
     assert!(!app.device.debug.tx_is_hex && !app.device.debug.rx_model.show_hex);
     app.save_devices();
@@ -390,7 +391,7 @@ fn ultra_format_menus_target_the_right_device_and_keep_the_draft() {
     assert_eq!(saved.extra[0].settings.tx_hex_mode, Some(true));
 
     click_at(&mut app, &ctx, input, PointerButton::Secondary);
-    click(&mut app, &ctx, "ASCII");
+    click(&mut app, &ctx, "切换为文本发送");
     let d = &app.parked[0].session.debug;
     assert!(d.rx_model.show_hex && !d.tx_is_hex);
     assert_eq!(d.tx_input, draft);
@@ -428,7 +429,7 @@ fn ultra_copies_the_full_original_record_while_new_data_arrives() {
             200,
         );
     }
-    let copy = ui_frame(&mut app, &ctx, vec![], "复制本条内容").unwrap();
+    let copy = ui_frame(&mut app, &ctx, vec![], "复制").unwrap();
     let out = click_at(&mut app, &ctx, copy, PointerButton::Primary);
     assert!(
         out.platform_output
@@ -462,8 +463,8 @@ fn ultra_merged_rows_follow_alias_and_source_during_review() {
     assert!(ui_frame(&mut app, &ctx, vec![], "BLE-RX").is_some());
     let source = ui_frame(&mut app, &ctx, vec![], "BLE-TX").unwrap();
     click_at(&mut app, &ctx, source, PointerButton::Secondary);
-    assert!(ui_frame(&mut app, &ctx, vec![], "复制本条内容").is_some());
-    click(&mut app, &ctx, "HEX");
+    assert!(ui_frame(&mut app, &ctx, vec![], "复制").is_some());
+    click(&mut app, &ctx, "切换为 HEX 显示");
     assert!(!app.device.debug.rx_model.show_hex);
     assert!(app.parked[0].session.debug.rx_model.show_hex);
     assert!(ui_frame(&mut app, &ctx, vec![], "4F 4B").is_some());
@@ -473,7 +474,7 @@ fn ultra_merged_rows_follow_alias_and_source_during_review() {
     app.parked[0].session.alias = "  ".into();
     assert!(ui_frame(&mut app, &ctx, vec![], "设备 3").is_some());
     click_at(&mut app, &ctx, stamp, PointerButton::Secondary);
-    click(&mut app, &ctx, "ASCII");
+    click(&mut app, &ctx, "切换为文本显示");
     assert!(!app.parked[0].session.debug.rx_model.show_hex);
     assert!(ui_frame(&mut app, &ctx, vec![], "同步回看 · 设备 3").is_some());
 }
@@ -525,7 +526,7 @@ fn connection_opened_in_ultra_survives_exit_and_reentry() {
     app.parked[0].session.debug.tx_input = "41 54 0D 0A".into();
     let input = ui_frame(&mut app, &ctx, vec![], "41 54 0D 0A").unwrap();
     click_at(&mut app, &ctx, input, PointerButton::Secondary);
-    click(&mut app, &ctx, "HEX");
+    click(&mut app, &ctx, "切换为 HEX 发送");
     click(&mut app, &ctx, "发送 HEX");
     peer.read_exact(&mut buf).unwrap();
     assert_eq!(&buf, b"AT\r\n");

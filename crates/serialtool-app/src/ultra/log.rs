@@ -1,0 +1,229 @@
+use super::*;
+use crate::debug_view::context::{LogAction, LogMenu};
+
+#[derive(Default)]
+pub(super) struct UltraLog {
+    pub menu: LogMenu,
+    pub target: Option<usize>,
+    pub bottom: bool,
+    pub find: Option<Find>,
+}
+
+#[derive(Default)]
+pub(super) struct Find {
+    query: String,
+    focus: bool,
+    pub current: Option<(usize, u64)>,
+}
+
+impl UltraLog {
+    pub fn open_find(&mut self) {
+        self.find.get_or_insert_default().focus = true;
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw(
+        &mut self,
+        ui: &mut Ui,
+        mut rect: Rect,
+        p: &Palette52,
+        devices: &mut [&mut DeviceSession],
+        frozen: Option<&Snapshot>,
+        locate: bool,
+        dirty: &mut bool,
+    ) -> Option<Anchor> {
+        let merged = devices.len() > 1;
+        let mut events = Vec::new();
+        for d in devices.iter() {
+            let slot = d.slot;
+            if let Some(snapshot) = frozen {
+                events.extend(snapshot.records[slot].iter().map(|r| (slot, r)));
+            } else {
+                events.extend(log_rows(d).map(|r| (slot, r)));
+            }
+        }
+        if merged {
+            events.sort_unstable_by_key(|(i, r)| (r.captured, *i, r.id));
+        }
+        let source = |slot| &**devices.iter().find(|d| d.slot == slot).unwrap();
+        let mut jump = None;
+        if let Some(find) = &mut self.find {
+            let top = rect.with_max_y(rect.top() + 25.);
+            rect.min.y += 29.;
+            let (step, close) = find.bar(ui, top, p);
+            if close {
+                self.find = None;
+            } else if let Some(step) = step {
+                jump = find.navigate(&events, source, step);
+            }
+        }
+        let menu_rect = if self.find.is_some() {
+            rect
+        } else if merged {
+            ui.max_rect()
+        } else {
+            ui.max_rect().with_max_y(rect.bottom() + 6.)
+        };
+        let area = ui.interact(
+            menu_rect,
+            ui.scope_id().with("rx-menu"),
+            Sense::focusable_noninteractive(),
+        );
+        let capture_row = self.menu.begin(&area);
+        if capture_row {
+            self.target = (!merged).then_some(devices[0].slot);
+        }
+        let pin = if events.is_empty() {
+            self.menu.can_scroll_down = false;
+            let d = &devices[0].debug;
+            let hint = if merged || d.is_connected {
+                "等待数据"
+            } else if d.is_connecting {
+                "正在连接…"
+            } else {
+                "点击窗格选择端口或网络地址"
+            };
+            ui.painter().text(
+                rect.center(),
+                Align2::CENTER_CENTER,
+                hint,
+                FontId::proportional(12.),
+                p.color32(idx::MUTED),
+            );
+            None
+        } else {
+            draw_records(
+                self,
+                ui,
+                rect,
+                p,
+                &events,
+                frozen.map(|s| s.anchor),
+                locate,
+                jump,
+                capture_row,
+                devices.iter().map(|d| &**d),
+            )
+        };
+        let hex = self.target.map(|slot| source(slot).debug.rx_model.show_hex);
+        let can_clear = frozen.is_none() && !events.is_empty() && self.target.is_some();
+        match self.menu.show(&area, p, !events.is_empty(), hex, can_clear) {
+            Some(LogAction::CopyAll) => {
+                let mut text = String::new();
+                for (slot, row) in events {
+                    let d = source(slot);
+                    if !text.is_empty() {
+                        text.push('\n');
+                    }
+                    text.push_str(&row.timestamp_str);
+                    text.push(' ');
+                    if merged {
+                        text.push_str(&d.display_name());
+                        text.push(' ');
+                    }
+                    text.push_str(direction(row.kind).0);
+                    text.push(' ');
+                    text.push_str(
+                        record_text(d, row, &row.raw_bytes).trim_end_matches(['\r', '\n']),
+                    );
+                }
+                ui.ctx().copy_text(text);
+            }
+            Some(LogAction::Find) => self.open_find(),
+            Some(LogAction::Bottom) => self.bottom = true,
+            Some(action @ (LogAction::ToggleHex | LogAction::Clear)) => {
+                if let Some(d) = devices.iter_mut().find(|d| Some(d.slot) == self.target) {
+                    let model = &mut d.debug.rx_model;
+                    if matches!(action, LogAction::Clear) {
+                        model.clear();
+                    } else {
+                        model.set_show_hex(!model.show_hex);
+                        *dirty = true;
+                    }
+                    if let Some(find) = &mut self.find {
+                        find.current = None;
+                    }
+                }
+            }
+            None => {}
+        }
+        pin
+    }
+}
+
+impl Find {
+    fn bar(&mut self, ui: &mut Ui, rect: Rect, p: &Palette52) -> (Option<i32>, bool) {
+        let mut bar = ui.new_child(
+            UiBuilder::new()
+                .max_rect(rect)
+                .layout(Layout::left_to_right(Align::Center)),
+        );
+        bar.spacing_mut().item_spacing.x = 3.;
+        let missing = !self.query.is_empty() && self.current.is_none();
+        let edit = bar.add(
+            egui::TextEdit::singleline(&mut self.query)
+                .hint_text("查找文本 / HEX…")
+                .text_color(p.color32(if missing { idx::ERR } else { idx::TEXT }))
+                .desired_width((rect.width() - 100.).max(36.)),
+        );
+        if std::mem::take(&mut self.focus) {
+            edit.request_focus();
+        }
+        let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+        if enter {
+            edit.request_focus();
+        }
+        let mut button = |icon, hint| {
+            serialtool_ui::borderless_icon_btn(&mut bar, p, icon, 23., 13., hint, false, false)
+                .clicked()
+        };
+        let prev = button(IconId::ChevronUp, "上一条");
+        let next = button(IconId::ChevronDown, "下一条");
+        let close = button(IconId::Xmark, "关闭查找 (Esc)");
+        let step = if edit.changed() {
+            Some(0)
+        } else if prev || (enter && ui.input(|i| i.modifiers.shift)) {
+            Some(-1)
+        } else if next || enter {
+            Some(1)
+        } else {
+            None
+        };
+        (step, close)
+    }
+
+    // Search on edits and navigation only. Never rescan all devices on each data frame.
+    fn navigate<'a>(
+        &mut self,
+        events: &[(usize, &RxRecord)],
+        source: impl Fn(usize) -> &'a DeviceSession,
+        step: i32,
+    ) -> Option<usize> {
+        let last = self.current.take();
+        if self.query.is_empty() {
+            return None;
+        }
+        let needle = self.query.to_lowercase();
+        let start = last
+            .filter(|_| step != 0)
+            .and_then(|key| events.iter().position(|(slot, r)| (*slot, r.id) == key));
+        let n = events.len();
+        for k in 0..n {
+            let index = match start {
+                Some(i) if step < 0 => (i + n - 1 - k) % n,
+                Some(i) => (i + k + 1) % n,
+                None => k,
+            };
+            let (slot, r) = events[index];
+            let d = source(slot);
+            if record_text(d, r, &r.raw_bytes)
+                .to_lowercase()
+                .contains(&needle)
+            {
+                self.current = Some((slot, r.id));
+                return Some(index);
+            }
+        }
+        None
+    }
+}
