@@ -132,7 +132,7 @@ fn deleting_first_pane_preserves_live_session_and_default_profile() {
     click_pane_control(&mut app, &ctx, 0, "删除", false);
     assert_eq!(app.pending_device_removal, Some(0));
     click(&mut app, &ctx, "确认删除");
-    assert_eq!(app.ultra.configuring, Some(0));
+    assert_eq!(app.ultra.selected, 0);
     assert_eq!(app.device.slot, 0);
     assert_eq!(app.session_id(), id);
     assert_eq!(app.device.debug.tx_input, "PING");

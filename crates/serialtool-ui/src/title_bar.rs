@@ -338,13 +338,8 @@ pub fn draw_title_bar(
                         out.toggle_flyout = Some(ActiveFlyout::Palette);
                     }
 
-                    if slide >= 1. {
-                        return;
-                    }
-                    let rest = ui.available_rect_before_wrap().translate(normal_shift);
-                    let ui = &mut commands(ui, rest);
-                    // Leave room for the center switcher at the minimum window width.
-                    if rest.width() < 102.0 {
+                    // All four global actions stay in place while the view commands slide.
+                    if ui.available_width() < 102.0 {
                         ui.spacing_mut().item_spacing.x = 1.0;
                     }
                     // Update button (30×30 + blue dot if update available)
@@ -393,6 +388,11 @@ pub fn draw_title_bar(
                         out.toggle_flyout = Some(ActiveFlyout::Support);
                     }
 
+                    if slide >= 1. {
+                        return;
+                    }
+                    let rest = ui.available_rect_before_wrap().translate(normal_shift);
+                    let ui = &mut commands(ui, rest);
                     // Debug view: right drawer toggle ("发送工具")
                     if props.active_view == AppView::Debug {
                         if ui.available_width() >= 36.0 {

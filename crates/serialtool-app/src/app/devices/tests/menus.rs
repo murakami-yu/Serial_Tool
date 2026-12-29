@@ -13,6 +13,7 @@ fn whole_pane_switches_the_editor_without_swapping_or_stealing_input_focus() {
     app.perf.set_mode(serialtool_ui::PerformanceMode::LowPower);
     click(&mut app, &ctx, "Ultra Mode");
     click(&mut app, &ctx, "添加设备");
+    click_pane_control(&mut app, &ctx, 1, "配置连接", false);
     app.device.alias = "BLE-RX".into();
     app.device.debug.selected_port_name = "COM15".into();
     app.parked[0].session.alias = "BLE-TX".into();
@@ -24,7 +25,7 @@ fn whole_pane_switches_the_editor_without_swapping_or_stealing_input_focus() {
     let left = pos(&mut app, "RX-LOG");
     let right = pos(&mut app, "TX-LOG");
     click_at(&mut app, &ctx, left, PointerButton::Primary);
-    assert_eq!(app.ultra.configuring, Some(0));
+    assert_eq!(app.ultra.selected, 0);
     let copy = render_frame(&mut app, &ctx, vec![Event::Copy]);
     assert!(
         copy.platform_output
@@ -39,26 +40,28 @@ fn whole_pane_switches_the_editor_without_swapping_or_stealing_input_focus() {
         right + vec2(0., 140.),
         PointerButton::Primary,
     );
-    assert_eq!(app.ultra.configuring, Some(1));
+    assert_eq!(app.ultra.selected, 1);
     click(&mut app, &ctx, "BLE-RX · COM15");
-    assert_eq!(app.ultra.configuring, Some(0));
+    assert_eq!(app.ultra.selected, 0);
     click(&mut app, &ctx, "DRAFT");
-    assert_eq!(app.ultra.configuring, Some(1));
+    assert_eq!(app.ultra.selected, 1);
     render_frame(&mut app, &ctx, vec![Event::Text("!".into())]);
     assert!(app.parked[0].session.debug.tx_input.contains('!'));
     assert!(app.device.debug.tx_input.is_empty());
     assert_eq!(left, pos(&mut app, "RX-LOG"));
     click_at(&mut app, &ctx, left, PointerButton::Secondary);
-    assert_eq!(app.ultra.configuring, Some(0));
+    assert_eq!(app.ultra.selected, 0);
     click(&mut app, &ctx, "切换为 HEX 显示");
     assert!(app.device.debug.rx_model.show_hex);
     assert!(!app.parked[0].session.debug.rx_model.show_hex);
     assert_eq!(pos(&mut app, "TX-LOG"), right);
     app.escape_ultra_editor(&ctx);
-    assert_eq!(app.ultra.configuring, None);
+    assert_eq!(app.ultra.sidebar, Sidebar::Hidden);
     let log = pos(&mut app, "TX-LOG");
     click_at(&mut app, &ctx, log + vec2(0., 90.), PointerButton::Primary);
-    assert_eq!(app.ultra.configuring, Some(1));
+    assert_eq!(app.ultra.selected, 1);
+    assert_eq!(app.ultra.sidebar, Sidebar::Hidden);
+    assert!(ui_frame(&mut app, &ctx, vec![], "会话配置").is_none());
     assert_eq!(app.device.slot, 0);
 }
 

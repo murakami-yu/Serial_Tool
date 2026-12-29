@@ -4,7 +4,7 @@
 //! 2. `WM_NCHITTEST` returning `HTMAXBUTTON` over the custom titlebar maximize button so
 //!    Windows 11 natively displays Snap Layouts on hover, plus `WM_NCLBUTTONDOWN`/`UP`
 //!    interception to prevent legacy system button repainting;
-//! 3. Exact client bounds for the frameless main window.
+//! 3. Exact client bounds and native resize borders for the frameless main window.
 
 use std::ffi::c_void;
 use std::sync::Arc;
@@ -13,11 +13,14 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::ScreenToClient;
+use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{
-    HTMAXBUTTON, NCCALCSIZE_PARAMS, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-    SWP_NOZORDER, SetWindowPos, WM_DEVICECHANGE, WM_NCCALCSIZE, WM_NCDESTROY, WM_NCHITTEST,
-    WM_NCLBUTTONDOWN, WM_NCLBUTTONUP,
+    GWL_STYLE, GetWindowLongW, GetWindowRect, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTLEFT,
+    HTMAXBUTTON, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, IsZoomed, NCCALCSIZE_PARAMS,
+    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetWindowPos,
+    WM_DEVICECHANGE, WM_NCCALCSIZE, WM_NCDESTROY, WM_NCHITTEST, WM_NCLBUTTONDOWN, WM_NCLBUTTONUP,
+    WS_THICKFRAME,
 };
 
 const SUBCLASS_ID: usize = 0x5354_1900; // "ST 1.9.0"
@@ -200,6 +203,30 @@ fn align_client_rect(outer: RECT, client: &mut RECT) {
     }
 }
 
+// The undecorated client fills the native sizing frame. Give its outer 6 DIP
+// back to Windows, outside the title buttons and the in-app splitters.
+fn resize_hit(rect: RECT, pt: POINT, dpi: u32) -> Option<u32> {
+    if pt.x < rect.left || pt.x >= rect.right || pt.y < rect.top || pt.y >= rect.bottom {
+        return None;
+    }
+    let edge = ((dpi.max(96) + 8) / 16) as i32;
+    let left = pt.x < rect.left + edge;
+    let right = pt.x >= rect.right - edge;
+    let top = pt.y < rect.top + edge;
+    let bottom = pt.y >= rect.bottom - edge;
+    match (left, right, top, bottom) {
+        (true, _, true, _) => Some(HTTOPLEFT),
+        (_, true, true, _) => Some(HTTOPRIGHT),
+        (true, _, _, true) => Some(HTBOTTOMLEFT),
+        (_, true, _, true) => Some(HTBOTTOMRIGHT),
+        (true, ..) => Some(HTLEFT),
+        (_, true, ..) => Some(HTRIGHT),
+        (_, _, true, _) => Some(HTTOP),
+        (_, _, _, true) => Some(HTBOTTOM),
+        _ => None,
+    }
+}
+
 unsafe extern "system" fn subclass_proc(
     hwnd: HWND,
     msg: u32,
@@ -243,6 +270,16 @@ unsafe extern "system" fn subclass_proc(
                 let x = (lparam.0 & 0xFFFF) as i16 as i32;
                 let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
                 let mut pt = POINT { x, y };
+                // Use screen pixels for both operands, including the one non-client
+                // pixel at the top. The maximize button uses client coordinates.
+                let mut rect = RECT::default();
+                if !unsafe { IsZoomed(hwnd) }.as_bool()
+                    && unsafe { GetWindowLongW(hwnd, GWL_STYLE) } as u32 & WS_THICKFRAME.0 != 0
+                    && unsafe { GetWindowRect(hwnd, &raw mut rect) }.is_ok()
+                    && let Some(hit) = resize_hit(rect, pt, unsafe { GetDpiForWindow(hwnd) })
+                {
+                    return LRESULT(hit as isize);
+                }
                 if unsafe { ScreenToClient(hwnd, &raw mut pt).as_bool() } {
                     let l = state.max_btn_left.load(Ordering::Relaxed);
                     let t = state.max_btn_top.load(Ordering::Relaxed);
@@ -278,6 +315,35 @@ fn now_epoch_ms() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn resize_borders_scale_on_all_sides_and_corners() {
+        let rect = RECT {
+            left: -1701,
+            top: -1100,
+            right: -1,
+            bottom: -100,
+        };
+        for (dpi, edge) in [(96, 6), (120, 8), (144, 9), (192, 12)] {
+            let hit = |x, y| resize_hit(rect, POINT { x, y }, dpi);
+            let l = rect.left + edge - 1;
+            let r = rect.right - edge;
+            let t = rect.top + edge - 1;
+            let b = rect.bottom - edge;
+            assert_eq!(hit(l, t), Some(HTTOPLEFT));
+            assert_eq!(hit(r, t), Some(HTTOPRIGHT));
+            assert_eq!(hit(l, b), Some(HTBOTTOMLEFT));
+            assert_eq!(hit(r, b), Some(HTBOTTOMRIGHT));
+            assert_eq!(hit(l, -500), Some(HTLEFT));
+            assert_eq!(hit(r, -500), Some(HTRIGHT));
+            assert_eq!(hit(-800, t), Some(HTTOP));
+            assert_eq!(hit(-800, b), Some(HTBOTTOM));
+            assert_eq!(hit(l + 1, t + 1), None);
+            assert_eq!(hit(r - 1, b - 1), None);
+            assert_eq!(hit(rect.right, t), None);
+            assert_eq!(hit(l, rect.bottom), None);
+        }
+    }
 
     #[test]
     fn frameless_shadow_does_not_push_client_below_window() {

@@ -10,6 +10,44 @@ fn sidebar_label(app: &mut SerialToolApp, ctx: &Context, label: &str) -> Option<
 }
 
 #[test]
+fn pane_selection_does_not_open_or_resize_the_sidebar() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (mut app, ctx) = test_app(StorageRoots::resolve_for_exe_dir(tmp.path()));
+    app.perf.set_mode(serialtool_ui::PerformanceMode::LowPower);
+    click(&mut app, &ctx, "Ultra Mode");
+    click(&mut app, &ctx, "添加设备");
+    app.device.debug.rx_model.push_record(
+        RxLineKind::Rx,
+        Bytes::from_static(b"LEFT-DATA"),
+        None,
+        None,
+        100,
+    );
+    app.parked[0].session.debug.tx_input = "RIGHT-DRAFT".into();
+    render_frame(&mut app, &ctx, vec![]);
+    let original = app.device.debug.last_composer_rect;
+    click(&mut app, &ctx, "LEFT-DATA");
+    assert_eq!(app.ultra.selected, 0);
+    click(&mut app, &ctx, "RIGHT-DRAFT");
+    assert_eq!(app.ultra.selected, 1);
+    render_frame(&mut app, &ctx, vec![Event::Text("!".into())]);
+    assert!(app.parked[0].session.debug.tx_input.contains('!'));
+    click_pane_control(&mut app, &ctx, 0, "HEX", false);
+    assert_eq!(app.ultra.selected, 0);
+    assert_eq!(app.ultra.sidebar, Sidebar::Hidden);
+    assert!(sidebar_label(&mut app, &ctx, "会话配置").is_none());
+    assert_eq!(app.device.debug.last_composer_rect, original);
+    click_pane_control(&mut app, &ctx, 1, "配置连接", false);
+    assert_eq!(app.ultra.selected, 1);
+    assert_eq!(app.ultra.sidebar, Sidebar::Expanded);
+    click(&mut app, &ctx, "退出 Ultra Mode");
+    click(&mut app, &ctx, "Ultra Mode");
+    assert_eq!(app.ultra.sidebar, Sidebar::Hidden);
+    assert!(sidebar_label(&mut app, &ctx, "会话配置").is_none());
+    assert_eq!(app.device.debug.last_composer_rect, original);
+}
+
+#[test]
 fn ultra_uses_debug_cards_and_keeps_the_two_sidebars_independent() {
     let tmp = tempfile::tempdir().unwrap();
     let (mut app, ctx) = test_app(StorageRoots::resolve_for_exe_dir(tmp.path()));
@@ -19,7 +57,10 @@ fn ultra_uses_debug_cards_and_keeps_the_two_sidebars_independent() {
     let main_width = app.device.debug.last_sidebar_card_width;
     app.device.debug.sidebar_collapsed = true;
     click(&mut app, &ctx, "Ultra Mode");
+    assert!(sidebar_label(&mut app, &ctx, "会话配置").is_none());
     click(&mut app, &ctx, "添加设备");
+    assert!(sidebar_label(&mut app, &ctx, "会话配置").is_none());
+    click_pane_control(&mut app, &ctx, 1, "配置连接", false);
     for name in [
         "会话配置",
         "串口",
@@ -47,16 +88,22 @@ fn ultra_uses_debug_cards_and_keeps_the_two_sidebars_independent() {
     let title = sidebar_label(&mut app, &ctx, "会话配置").unwrap();
     let toggle = Pos2::new(ctx.content_rect().left() + 255., title.y);
     click_at(&mut app, &ctx, toggle, PointerButton::Primary);
-    assert!(app.ultra.sidebar_collapsed);
+    assert_eq!(app.ultra.sidebar, Sidebar::Collapsed);
     assert!(!app.parked[0].session.debug.sidebar_collapsed);
     assert!(sidebar_label(&mut app, &ctx, "会话配置").is_none());
+    click(&mut app, &ctx, "设备 1 ·");
+    assert_eq!(app.ultra.selected, 0);
+    assert_eq!(app.ultra.sidebar, Sidebar::Collapsed);
     click(&mut app, &ctx, "BLE-TX ·");
-    assert_eq!(app.ultra.configuring, Some(1));
-    assert!(!app.ultra.sidebar_collapsed);
+    assert_eq!(app.ultra.selected, 1);
+    assert_eq!(app.ultra.sidebar, Sidebar::Collapsed);
+    assert!(sidebar_label(&mut app, &ctx, "会话配置").is_none());
+    click_pane_control(&mut app, &ctx, 1, "配置连接", false);
+    assert_eq!(app.ultra.sidebar, Sidebar::Expanded);
     click(&mut app, &ctx, "TCP");
     assert!(sidebar_label(&mut app, &ctx, "信号线").is_none());
     click(&mut app, &ctx, "配置连接");
-    assert_eq!(app.ultra.configuring, Some(0));
+    assert_eq!(app.ultra.selected, 0);
     assert!(sidebar_label(&mut app, &ctx, "信号线").is_some());
     click(&mut app, &ctx, "退出 Ultra Mode");
     assert!(app.device.debug.sidebar_collapsed);
@@ -69,6 +116,7 @@ fn ultra_routes_reception_parser_and_log_controls_to_the_selected_session() {
     app.perf.set_mode(serialtool_ui::PerformanceMode::LowPower);
     click(&mut app, &ctx, "Ultra Mode");
     click(&mut app, &ctx, "添加设备");
+    click_pane_control(&mut app, &ctx, 1, "配置连接", false);
     let d = &mut app.parked[0].session.debug;
     d.sidebar_card_order = ["rxcfg", "parse", "log", "conn", "pins"]
         .map(String::from)

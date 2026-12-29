@@ -211,7 +211,7 @@ impl SerialToolApp {
         self.parked.push(ParkedDevice { session, monitor });
         self.ultra.show_count(self.parked.len() + 1);
         if self.ultra.open {
-            self.edit_ultra_device(ctx, slot);
+            self.select_ultra_device(ctx, slot);
         } else {
             self.select_device(ctx, slot);
         }
@@ -222,8 +222,9 @@ impl SerialToolApp {
         if self.parked.is_empty() {
             return;
         }
-        if self.ultra.configuring == Some(slot) {
+        if self.ultra.open && self.ultra.selected == slot {
             self.close_ultra_editor(ctx);
+            self.ultra.selected = 0;
         }
         let replacement = self
             .sessions()
@@ -247,8 +248,8 @@ impl SerialToolApp {
         // pending notices, drafts and all other devices' slot numbers intact.
         let slot = if slot == 0 {
             self.with_device(replacement, |app| app.device.slot = 0);
-            if self.ultra.configuring == Some(replacement) {
-                self.ultra.configuring = Some(0);
+            if self.ultra.selected == replacement {
+                self.ultra.selected = 0;
             }
             let now = Instant::now();
             self.dirty_frames_since = Some(now);
@@ -292,6 +293,8 @@ impl SerialToolApp {
     pub(super) fn open_ultra(&mut self, ctx: &Context) {
         self.dismiss_session_controls();
         self.ultra.open = true;
+        self.ultra.selected = self.device.slot;
+        self.ultra.sidebar = Sidebar::Hidden;
         let position = self
             .sessions()
             .filter(|s| s.slot < self.device.slot)
@@ -532,23 +535,19 @@ impl SerialToolApp {
     }
 
     pub(super) fn close_ultra_editor(&mut self, ctx: &Context) {
-        if let Some(slot) = self.ultra.configuring.take() {
-            self.with_device(slot, Self::dismiss_session_controls);
-            self.ultra.sidebar_collapsed = false;
-            snap_scalar(ctx, egui::Id::NULL.with("ultra_sidebar_width"), 276.);
-            ctx.memory_mut(|m| m.stop_text_input());
-            ctx.request_repaint();
-        }
+        self.with_device(self.ultra.selected, Self::dismiss_session_controls);
+        self.ultra.sidebar = Sidebar::Hidden;
+        snap_scalar(ctx, egui::Id::NULL.with("ultra_sidebar_width"), 276.);
+        ctx.memory_mut(|m| m.stop_text_input());
+        ctx.request_repaint();
     }
 
-    fn edit_ultra_device(&mut self, ctx: &Context, slot: usize) {
+    fn select_ultra_device(&mut self, ctx: &Context, slot: usize) {
         // The new pane's composer may already have focus. Only dismiss the previous controls.
-        if let Some(previous) = self.ultra.configuring.replace(slot)
-            && previous != slot
-        {
-            self.with_device(previous, Self::dismiss_session_controls);
+        if self.ultra.selected != slot {
+            self.with_device(self.ultra.selected, Self::dismiss_session_controls);
+            self.ultra.selected = slot;
         }
-        self.ultra.sidebar_collapsed = false;
         ctx.request_repaint();
     }
 
@@ -557,10 +556,11 @@ impl SerialToolApp {
             self.for_each_device(|app| app.device.debug.tx_history_open = false);
             return;
         }
-        let Some(slot) = self.ultra.configuring else {
+        if self.ultra.sidebar == Sidebar::Hidden {
             self.ultra.close_find();
             return;
-        };
+        }
+        let slot = self.ultra.selected;
         let Some((popup, connecting)) = self.sessions().find(|s| s.slot == slot).map(|s| {
             let d = &s.debug;
             (d.quick_color_pop.open || d.baud_combo.is_open, d.is_connecting)
@@ -584,6 +584,7 @@ impl SerialToolApp {
         use crate::debug_view::{DebugViewOutput, UltraSidebar, draw_session_sidebar};
         let mut out = DebugViewOutput::default();
         let device = &mut *self.device;
+        let mut collapsed = self.ultra.sidebar == Sidebar::Collapsed;
         draw_session_sidebar(
             ui,
             &mut self.palette,
@@ -592,30 +593,34 @@ impl SerialToolApp {
             Some(UltraSidebar {
                 slot: device.slot,
                 alias: &mut device.alias,
-                collapsed: &mut self.ultra.sidebar_collapsed,
+                collapsed: &mut collapsed,
             }),
             &mut out,
         );
+        self.ultra.sidebar = if collapsed {
+            Sidebar::Collapsed
+        } else {
+            Sidebar::Expanded
+        };
         self.handle_debug_output(ui.ctx(), out);
     }
 
     pub(super) fn show_ultra(&mut self, ui: &mut Ui, body: Option<&mut transition::Body>) {
-        if let Some(slot) = self.ultra.configuring {
-            self.with_device(slot, |app| app.ultra_editor(ui));
+        if self.ultra.sidebar != Sidebar::Hidden {
+            self.with_device(self.ultra.selected, |app| app.ultra_editor(ui));
         }
-        let active = self.ultra.configuring.unwrap_or(self.device.slot);
         let mut slots: Vec<_> = std::iter::once(self.device.as_mut())
             .chain(self.parked.iter_mut().map(|p| p.session.as_mut()))
             .collect();
         slots.sort_by_key(|s| s.slot);
-        let action = self.ultra.show(ui, &self.palette, &mut slots, active, body);
-        if let Some(slot) = self.ultra.configuring
-            && !slots
-                .iter()
-                .take(self.ultra.layout.count)
-                .any(|d| d.slot == slot)
+        let action = self.ultra.show(ui, &self.palette, &mut slots, body);
+        if !slots
+            .iter()
+            .take(self.ultra.layout.count)
+            .any(|d| d.slot == self.ultra.selected)
         {
             self.close_ultra_editor(ui.ctx());
+            self.ultra.selected = 0;
         }
         if std::mem::take(&mut self.ultra.dirty) {
             self.mark_ui_dirty();
@@ -630,7 +635,11 @@ impl SerialToolApp {
         match action {
             UltraAction::None => {}
             UltraAction::Add => self.add_device(ctx),
-            UltraAction::Configure(slot) => self.edit_ultra_device(ctx, slot),
+            UltraAction::Select(slot) => self.select_ultra_device(ctx, slot),
+            UltraAction::Configure(slot) => {
+                self.select_ultra_device(ctx, slot);
+                self.ultra.sidebar = Sidebar::Expanded;
+            }
             UltraAction::Remove(slot) => {
                 self.flyout_ctrl.close_all();
                 egui::Popup::close_all(ctx);
@@ -640,7 +649,7 @@ impl SerialToolApp {
             }
             UltraAction::Send(slot) => {
                 if ctx.input(|i| i.pointer.primary_clicked()) {
-                    self.edit_ultra_device(ctx, slot);
+                    self.select_ultra_device(ctx, slot);
                 }
                 self.with_device(slot, |app| {
                     if app.device.debug.is_connected {

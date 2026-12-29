@@ -122,7 +122,7 @@ impl UltraLog {
             } else if d.is_connecting {
                 "正在连接…"
             } else {
-                "点击窗格选择端口或网络地址"
+                "点击「配置连接」选择端口或网络地址"
             };
             ui.painter().text(
                 rect.center(),

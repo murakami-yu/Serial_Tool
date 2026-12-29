@@ -14,7 +14,10 @@ use egui::{
 };
 pub(crate) use layout::WorkspaceLayout;
 use layout::{GAP, Tree, Zone, presets, target, zones};
-use serialtool_ui::{IconId, Palette52, idx, paint_icon};
+use serialtool_ui::{
+    ButtonKind, IconId, Palette52, icon_text_button, idx, paint_icon, segmented_control,
+    styled_combo, subtle_button,
+};
 use std::time::Instant;
 
 pub(crate) const MAX_DEVICES: usize = 4;
@@ -23,6 +26,7 @@ const HISTORY_LIMIT: usize = 4096;
 pub(crate) enum UltraAction {
     Add,
     None,
+    Select(usize),
     Configure(usize),
     Remove(usize),
     Send(usize),
@@ -77,11 +81,19 @@ struct Snapshot {
     anchor: Anchor,
     records: [Vec<RxRecord>; 4],
 }
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+pub(crate) enum Sidebar {
+    #[default]
+    Hidden,
+    Collapsed,
+    Expanded,
+}
+
 #[derive(Default)]
 pub(crate) struct Ultra {
     pub open: bool,
-    pub configuring: Option<usize>,
-    pub sidebar_collapsed: bool,
+    pub selected: usize,
+    pub sidebar: Sidebar,
     pub dirty: bool,
     pub layout: WorkspaceLayout,
     undo: [Vec<Tree>; 3],
@@ -146,7 +158,7 @@ impl Ultra {
 
     pub fn close(&mut self) {
         self.open = false;
-        self.configuring = None;
+        self.sidebar = Sidebar::Hidden;
         self.merged = false;
         self.locate = true;
         self.drag = None;
@@ -172,6 +184,11 @@ impl Ultra {
     fn dock(&mut self, from: usize, to: usize, z: Zone) {
         self.replace(self.layout.current().dock(from, to, z));
     }
+    pub(crate) fn toggle_timeline(&mut self) {
+        self.merged = !self.merged;
+        self.picked = None;
+        self.locate = true;
+    }
     fn toolbar(
         &mut self,
         ui: &mut Ui,
@@ -179,7 +196,9 @@ impl Ultra {
         devices: &[&mut DeviceSession],
         action: &mut UltraAction,
     ) {
+        const HEIGHT: f32 = 28.;
         ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 7.;
             if ui.available_width() >= 760. {
                 ui.label(
                     RichText::new("Ultra Mode")
@@ -194,22 +213,32 @@ impl Ultra {
                     .size(12.)
                     .color(p.color32(idx::MUTED)),
             );
-            ui.add_space(6.);
             if devices.len() > 2 {
-                for (n, label) in [(2, "两台"), (3, "三台"), (4, "四台")] {
-                    if n <= devices.len()
-                        && ui.selectable_label(self.layout.count == n, label).clicked()
-                    {
-                        self.show_count(n);
-                        ui.ctx().request_repaint();
-                    }
+                let mut index = self.layout.count - 2;
+                if segmented_control(
+                    ui,
+                    p,
+                    "ultra-count",
+                    &["两台", "三台", "四台"][..devices.len() - 1],
+                    &mut index,
+                    HEIGHT,
+                    42.,
+                ) {
+                    self.show_count(index + 2);
+                    ui.ctx().request_repaint();
                 }
             }
             if devices.len() < MAX_DEVICES
-                && ui
-                    .button("＋ 添加设备")
-                    .on_hover_text("添加一台设备并在左侧配置会话")
-                    .clicked()
+                && icon_text_button(
+                    ui,
+                    p,
+                    ButtonKind::Tinted,
+                    Some(IconId::Plus),
+                    "添加设备",
+                    vec2(92., HEIGHT),
+                )
+                .on_hover_text("添加并选中新设备")
+                .clicked()
             {
                 *action = UltraAction::Add;
             }
@@ -217,73 +246,96 @@ impl Ultra {
                 return;
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if ui
-                    .selectable_label(
-                        self.merged,
-                        if self.merged {
-                            "返回分屏"
-                        } else {
-                            "合并时间线"
-                        },
-                    )
-                    .clicked()
+                if icon_text_button(
+                    ui,
+                    p,
+                    if self.merged {
+                        ButtonKind::Tinted
+                    } else {
+                        ButtonKind::Subtle
+                    },
+                    Some(IconId::Layers),
+                    if self.merged {
+                        "返回分屏"
+                    } else {
+                        "合并时间线"
+                    },
+                    vec2(104., HEIGHT),
+                )
+                .clicked()
                 {
-                    self.merged = !self.merged;
-                    self.picked = None;
-                    self.locate = true;
+                    self.toggle_timeline();
                 }
                 if self.merged {
                     return;
                 }
                 let undo = &mut self.undo[self.layout.count - 2];
                 if ui
-                    .add_enabled(!undo.is_empty(), Button::new("撤销"))
+                    .add_enabled_ui(!undo.is_empty(), |ui| {
+                        subtle_button(ui, p, "撤销", vec2(52., HEIGHT))
+                    })
+                    .inner
+                    .on_hover_text("撤销上一次排版")
                     .clicked()
+                    && let Some(previous) = undo.pop()
                 {
-                    *self.layout.current_mut() = undo.pop().unwrap();
+                    *self.layout.current_mut() = previous;
                     self.dirty = true;
                     self.picked = None;
                 }
                 let options = presets(self.layout.count);
-                let selected = options
+                let labels: Vec<_> = options.iter().map(|(label, _)| *label).collect();
+                let mut index = options
                     .iter()
-                    .find(|(_, t)| t == self.layout.current())
-                    .map_or("自由排版", |x| x.0);
-                egui::ComboBox::from_id_salt("ultra-presets")
-                    .width(100.)
-                    .selected_text(selected)
-                    .show_ui(ui, |ui| {
-                        for (label, t) in options {
-                            if ui.selectable_label(label == selected, label).clicked() {
-                                self.replace(t);
-                            }
-                        }
-                    });
+                    .position(|(_, t)| t == self.layout.current())
+                    .unwrap_or(options.len());
+                let selected = labels.get(index).copied().unwrap_or("自由排版");
+                if styled_combo(
+                    ui,
+                    p,
+                    "ultra-presets",
+                    selected,
+                    "",
+                    &labels,
+                    &mut index,
+                    104.,
+                    HEIGHT,
+                    true,
+                ) {
+                    self.replace(options[index].1.clone());
+                }
             });
         });
         if let Some(from) = self.picked {
             ui.horizontal(|ui| {
                 ui.label(format!("设备 {} →", devices[from].slot + 1));
-                egui::ComboBox::from_id_salt("ultra-target")
-                    .width(80.)
-                    .selected_text(format!("设备 {}", devices[self.beside].slot + 1))
-                    .show_ui(ui, |ui| {
-                        for (id, device) in devices.iter().take(self.layout.count).enumerate() {
-                            if id != from {
-                                ui.selectable_value(
-                                    &mut self.beside,
-                                    id,
-                                    format!("设备 {}", device.slot + 1),
-                                );
-                            }
-                        }
-                    });
+                let targets: Vec<_> = (0..self.layout.count).filter(|&i| i != from).collect();
+                let names: Vec<_> = targets
+                    .iter()
+                    .map(|&i| format!("设备 {}", devices[i].slot + 1))
+                    .collect();
+                let labels: Vec<_> = names.iter().map(String::as_str).collect();
+                let mut index = targets.iter().position(|&i| i == self.beside).unwrap_or(0);
+                if styled_combo(
+                    ui,
+                    p,
+                    "ultra-target",
+                    labels[index],
+                    "",
+                    &labels,
+                    &mut index,
+                    86.,
+                    HEIGHT,
+                    true,
+                ) {
+                    self.beside = targets[index];
+                }
                 for (z, _) in zones(Rect::ZERO) {
-                    if ui.small_button(z.label()).clicked() {
+                    if subtle_button(ui, p, z.label(), vec2(70., HEIGHT)).clicked() {
                         self.dock(from, self.beside, z);
                     }
                 }
-                if ui.small_button("取消").clicked() {
+                if subtle_button(ui, p, "取消", vec2(52., HEIGHT)).clicked() {
                     self.picked = None
                 }
             });
@@ -317,9 +369,9 @@ impl Ultra {
                     RichText::new(if self.merged {
                         "右键记录切换显示格式 · 点击时间戳同步回看"
                     } else if devices.len() == 1 {
-                        "点击窗格配置连接 · 点击时间戳回看 · 点击 ASCII / HEX 切换格式"
+                        "点击「配置连接」打开设置 · 点击时间戳回看 · 点击 ASCII / HEX 切换格式"
                     } else {
-                        "点击窗格配置连接 · 拖动标题排版 · 点击时间戳同步回看"
+                        "点击窗格切换设备 · 点击「配置连接」打开设置 · 拖动标题排版 · 点击时间戳同步回看"
                     })
                     .color(p.color32(idx::MUTED))
                     .size(12.),
@@ -349,7 +401,6 @@ impl Ultra {
         ui: &mut Ui,
         p: &Palette52,
         devices: &mut [&mut DeviceSession],
-        active: usize,
         body: Option<&mut crate::app::transition::Body>,
     ) -> UltraAction {
         let mut action = UltraAction::None;
@@ -376,8 +427,8 @@ impl Ultra {
                 if ui.input(|i| i.modifiers.ctrl && !i.modifiers.shift && i.key_pressed(Key::F)) {
                     let target = if self.merged {
                         MAX_DEVICES
-                    } else if devices[..count].iter().any(|d| d.slot == active) {
-                        active
+                    } else if devices[..count].iter().any(|d| d.slot == self.selected) {
+                        self.selected
                     } else {
                         devices[0].slot
                     };
@@ -446,13 +497,12 @@ impl Ultra {
                                 // Observe child clicks without taking focus or intercepting drags.
                                 let hit = pane.interact(rect, pane.scope_id().with("pane-hit"), Sense::hover());
                                 if self.drag.is_none()
-                                    && (self.configuring != Some(slot) || self.sidebar_collapsed)
-                                    && (hit.container_clicked()
-                                        || (self.configuring.is_some() && hit.container_secondary_clicked()))
+                                    && self.selected != slot
+                                    && (hit.container_clicked() || hit.container_secondary_clicked())
                                 {
-                                    action = UltraAction::Configure(slot);
+                                    action = UltraAction::Select(slot);
                                 }
-                                let border = if slot == active || self.picked == Some(tile) {
+                                let border = if slot == self.selected || self.picked == Some(tile) {
                                     idx::ACCENT
                                 } else {
                                     idx::BORDER
@@ -497,7 +547,7 @@ impl Ultra {
                                 let mut rx_ui = pane.new_child(UiBuilder::new().id_salt("rx-mode")
                                     .max_rect(mode).layout(Layout::left_to_right(Align::Center)));
                                 let mut rx_hex = usize::from(d.debug.rx_model.show_hex);
-                                if serialtool_ui::segmented_control(
+                                if segmented_control(
                                     &mut rx_ui, p, "display", &["ASCII", "HEX"], &mut rx_hex, 26., 46.,
                                 ) {
                                     d.debug.rx_model.set_show_hex(rx_hex == 1);
@@ -547,7 +597,7 @@ impl Ultra {
                                         )
                                         .on_hover_cursor(CursorIcon::Grab)
                                         .on_hover_text(format!(
-                                            "{}\n点击配置连接，拖动标题排版，点击六点手柄选择停靠位置",
+                                            "{}\n点击选中设备，拖动标题排版，点击六点手柄选择停靠位置",
                                             d.description()
                                         ));
                                     if handle.drag_started() {
@@ -816,6 +866,11 @@ fn direction(kind: RxLineKind) -> (&'static str, usize) {
     }
 }
 
+fn first_baseline(galley: &egui::Galley) -> Option<f32> {
+    let row = galley.rows.first()?;
+    Some(row.pos.y + row.glyphs.first()?.pos.y)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn draw_records<'a>(
     log: &mut UltraLog,
@@ -837,7 +892,7 @@ fn draw_records<'a>(
         let label = merged.then(|| {
             let mut job = egui::text::LayoutJob::simple_singleline(
                 d.display_name(),
-                FontId::proportional(12.),
+                FontId::monospace(12.),
                 p.color32(idx::TINT_TEXT),
             );
             job.wrap = egui::text::TextWrapping::truncate_at_width(rect.width() / 3.);
@@ -866,14 +921,23 @@ fn draw_records<'a>(
             .x
             + 6.
     };
-    let stamp_width = column_width(
-        if short_time {
-            "00:00.000"
-        } else {
-            "00:00:00.000"
-        },
-        11.5,
-    );
+    // A hidden timestamp leaves an empty cell if another source still shows time.
+    let stamp_width = if sources
+        .iter()
+        .flatten()
+        .any(|(d, _)| d.debug.rx_model.show_timestamp)
+    {
+        column_width(
+            if short_time {
+                "00:00.000"
+            } else {
+                "00:00:00.000"
+            },
+            11.5,
+        )
+    } else {
+        0.
+    };
     let review_width = anchor.map_or(0., |a| {
         let max_ms = [events[0], events[events.len() - 1]]
             .into_iter()
@@ -881,17 +945,10 @@ fn draw_records<'a>(
             .fold(0., f64::max);
         column_width(&format!("+{max_ms:.1} ms"), 11.)
     });
-    let mut widths = [0.; MAX_DEVICES];
+    let arrow_width = column_width("←", 12.);
+    let prefix = stamp_width + arrow_width + if merged { name_width + 6. } else { 0. };
+    let width = (rect.width() - prefix - review_width - 10.).max(16.);
     for (d, _) in sources.iter().flatten() {
-        let prefix = 17.
-            + if merged { name_width + 6. } else { 0. }
-            + if d.debug.rx_model.show_timestamp {
-                stamp_width
-            } else {
-                0.
-            };
-        let width = (rect.width() - prefix - review_width - 10.).max(16.);
-        widths[d.slot] = width;
         log.heights[d.slot].prepare(d, width, ui.ctx().pixels_per_point());
     }
     let layout = |d: &DeviceSession, r: &RxRecord| {
@@ -901,7 +958,7 @@ fn draw_records<'a>(
             text,
             FontId::monospace(12.),
             p.color32(direction(r.kind).1),
-            widths[d.slot],
+            width,
         )
     };
     let mut offsets = Vec::with_capacity(events.len() + 1);
@@ -950,7 +1007,20 @@ fn draw_records<'a>(
                 origin + vec2(0., offsets[row]),
                 vec2(ui.available_width(), offsets[row + 1] - offsets[row]),
             );
-            let first_y = line.top() + 11.;
+            // Align glyph baselines, not bounding boxes of different font sizes.
+            // The payload may wrap or start with an empty line.
+            let galley = layout(d, r);
+            let y = line.top() + (line.height() - galley.size().y) * 0.5;
+            let baseline = first_baseline(&galley).map(|offset| y + offset);
+            let paint_cell = |x, cell: std::sync::Arc<egui::Galley>| {
+                let top = match (baseline, first_baseline(&cell)) {
+                    (Some(base), Some(offset)) => base - offset,
+                    _ => line.top() + (22. - cell.size().y) * 0.5,
+                };
+                let bounds = Rect::from_min_size(pos2(x, top), cell.size());
+                ui.painter().galley(bounds.min, cell, p.color32(idx::TEXT));
+                bounds
+            };
             if capture_row && ui.rect_contains_pointer(line) {
                 log.target = Some(i);
                 log.menu.row = Some(record_text(d, r));
@@ -982,28 +1052,25 @@ fn draw_records<'a>(
                         if r.captured < a.time { -delta } else { delta }
                     )
                 };
-                ui.painter().text(
-                    pos2(line.right() - 10., first_y),
-                    Align2::RIGHT_CENTER,
+                let review = ui.painter().layout_no_wrap(
                     msg,
                     FontId::monospace(11.),
                     p.color32(if primary { idx::TINT_TEXT } else { idx::WARN }),
                 );
+                paint_cell(line.right() - 10. - review.size().x, review);
             }
-            let mut x = line.left();
             if d.debug.rx_model.show_timestamp {
                 let ts = if short_time {
                     r.timestamp_str.get(3..).unwrap_or(&r.timestamp_str)
                 } else {
                     &r.timestamp_str
                 };
-                let at = ui.painter().text(
-                    pos2(line.left(), first_y),
-                    Align2::LEFT_CENTER,
-                    ts,
+                let stamp = ui.painter().layout_no_wrap(
+                    ts.to_owned(),
                     FontId::monospace(11.5),
                     p.color32(idx::MUTED),
                 );
+                let at = paint_cell(line.left(), stamp);
                 let btn = ui
                     .interact(at, ui.scope_id().with(("time", i, r.id)), Sense::click())
                     .on_hover_cursor(CursorIcon::PointingHand);
@@ -1021,12 +1088,10 @@ fn draw_records<'a>(
                         time: r.captured,
                     });
                 }
-                x += stamp_width;
             }
+            let mut x = line.left() + stamp_width;
             if let Some(label) = label {
-                let name = Align2::LEFT_CENTER.anchor_size(pos2(x, first_y), label.size());
-                ui.painter()
-                    .galley(name.min, label.clone(), p.color32(idx::TINT_TEXT));
+                let name = paint_cell(x, label.clone());
                 ui.interact(
                     name,
                     ui.scope_id().with(("source", i, r.id)),
@@ -1038,17 +1103,14 @@ fn draw_records<'a>(
                 x += name_width + 6.;
             }
             let (arrow, col) = direction(r.kind);
-            ui.painter().text(
-                pos2(x, first_y),
-                Align2::LEFT_CENTER,
-                arrow,
-                FontId::proportional(13.),
+            let arrow = ui.painter().layout_no_wrap(
+                arrow.to_owned(),
+                FontId::monospace(12.),
                 p.color32(col),
             );
-            let galley = layout(d, r);
-            let y = line.top() + (line.height() - galley.size().y) * 0.5;
+            paint_cell(x, arrow);
             ui.painter()
-                .galley(pos2(x + 17., y), galley, p.color32(col));
+                .galley(pos2(x + arrow_width, y), galley, p.color32(col));
         }
     });
     if anchor.is_some() && highlight.is_none() && !merged {

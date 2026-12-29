@@ -6,11 +6,12 @@ Windows 10/11 专用通用串口与多协议调试工具，基于纯 Rust 原生
 
 **当前公开版本：v1.9.3** · [官方高速镜像下载 (Windows x64)](https://app.cor2m4tes.com/serial-tool/latest/SerialTool.exe) · [GitHub Releases 下载](https://github.com/murakami-yu/Serial_Tool/releases/download/v1.9.3/SerialTool.exe) · [版本说明](https://github.com/murakami-yu/Serial_Tool/releases/tag/v1.9.3) · [构建说明](BUILDING.md)
 
-**预览版 [v1.9.4-preview.4](https://github.com/murakami-yu/Serial_Tool/releases/tag/v1.9.4-preview.4)** · [下载 Windows x64 单文件](https://github.com/murakami-yu/Serial_Tool/releases/download/v1.9.4-preview.4/SerialTool.exe) · 也可在应用更新设置中开启「接收预览版」，使用自动或 GitHub 更新源。
+**预览版 [v1.9.4-preview.5](https://github.com/murakami-yu/Serial_Tool/releases/tag/v1.9.4-preview.5)** · [下载 Windows x64 单文件](https://github.com/murakami-yu/Serial_Tool/releases/download/v1.9.4-preview.5/SerialTool.exe) · 也可在应用更新设置中开启「接收预览版」，使用自动或 GitHub 更新源。
 
 ## 功能
 
-- **Ultra Mode 多设备联调**。从顶栏「调试」下拉菜单按需添加、切换、重命名或删除设备。点击「Ultra Mode」在原窗口同屏监控最多 4 台串口、TCP 或 SSH 设备。单击窗格可打开或切换左侧会话配置，拖动标题可排版。与主调试页共用连接、信号线、接收设置、帧解析和会话日志卡片，栏头可编辑设备名称。退出后回到原页面，已建立的连接继续运行。
+- **Ultra Mode 多设备联调**。从顶栏「调试」下拉菜单按需添加、切换、重命名或删除设备。点击「Ultra Mode」在原窗口同屏监控最多 4 台串口、TCP 或 SSH 设备。左侧会话配置默认隐藏，点击「配置连接」展开。单击窗格只切换选中的设备，侧栏保持当前开合状态。与主调试页共用连接、信号线、接收设置、帧解析和会话日志卡片，栏头可编辑设备名称。退出后回到原页面，已建立的连接继续运行。
+- **窗口与顶栏**。普通模式和 Ultra Mode 均可拖动窗口四边或四角调整大小。切换模式后，反馈与诊断日志、版本与在线更新、外观与资源管理、窗口置顶仍在右上角。
 - **收发格式与发送操作**。Ultra Mode 在设备标题栏和发送框上方分别提供 ASCII / HEX 切换。长消息按窗格宽度换行，复制保留原始内容。各设备独立保留收发格式、发送草稿和历史，支持定时发送、Enter 发送和 Shift+Enter 换行。调试页与 Ultra Mode 的接收区均可右键复制、全选、查找、切换显示格式、回到底部或清空接收。主调试页发送框保留右键编辑菜单。
 - **移除设备**。Ultra Mode 的每个窗格都保留删除按钮，确认后仅断开并移除所选设备。删除第一台时，由剩余编号最小的设备接替默认配置。只剩一台时，删除按钮置灰。
 - **拖拽排版与日志对照**。拖动窗格标题到目标的左、右、上、下边缘即可分屏，拖到中央交换位置。分隔条可调整比例，双击恢复均分。点击日志时间戳可冻结画面、对照其他设备在前后 100 毫秒内的最近记录。合并时间线按自定义名称标明来源，未命名时显示设备编号。右键记录可复制内容或切换来源设备的显示格式，点击「回到实时」继续跟随新消息。

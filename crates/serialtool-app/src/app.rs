@@ -19,7 +19,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::terminal_view::TerminalSessionTab;
-use crate::ultra::{MAX_DEVICES, Ultra, UltraAction, WorkspaceLayout};
+use crate::ultra::{MAX_DEVICES, Sidebar, Ultra, UltraAction, WorkspaceLayout};
 use bytes::Bytes;
 use chrono::Local;
 use crossbeam_channel::{Receiver, bounded};
@@ -153,6 +153,8 @@ const QA_STEPS: &[(&str, AppView, ActiveFlyout, usize, usize)] = &[
     ("06_palette_custom52.png", AppView::Debug, ActiveFlyout::Palette, 0, 1),
     ("07_resources.png", AppView::Debug, ActiveFlyout::Palette, 0, 2),
     ("08_ultra_sidebar.png", AppView::Debug, ActiveFlyout::None, 1, 0),
+    ("09_ultra_default.png", AppView::Debug, ActiveFlyout::None, 2, 0),
+    ("10_ultra_timeline.png", AppView::Debug, ActiveFlyout::None, 3, 0),
 ];
 
 /// Wave 2 / M3 visual QA sequence: Template Studio, Toolkit panels, UpdateFlyout, SupportFlyout, and Modals.
@@ -1857,7 +1859,8 @@ impl SerialToolApp {
             if view == AppView::Debug && sub_a == 1 && qa.frames_in_step == 0 {
                 self.open_ultra(ctx);
                 self.add_device(ctx);
-                self.ultra.configuring = Some(self.device.slot);
+                self.ultra.selected = self.device.slot;
+                self.ultra.sidebar = Sidebar::Expanded;
                 // Exercise both formats and wrapping in the split-view screenshot.
                 let peer = &mut self.parked[0].session.debug;
                 peer.rx_model.set_show_hex(true);
@@ -1869,6 +1872,14 @@ impl SerialToolApp {
                     200,
                 );
                 peer.tx_input = "AT+VER?".into();
+            } else if view == AppView::Debug && sub_a == 2 && qa.frames_in_step == 0 {
+                self.change_mode(ctx, false);
+                self.change_mode(ctx, true);
+            } else if view == AppView::Debug && sub_a == 3 && qa.frames_in_step == 0 {
+                self.device.alias = "BLE-RX".into();
+                self.parked[0].session.alias = "BLE-TX".into();
+                self.parked[0].session.debug.rx_model.set_show_hex(false);
+                self.ultra.toggle_timeline();
             }
             if view == AppView::Chart {
                 self.device.chart.active_tab = sub_a;
@@ -2239,6 +2250,10 @@ impl eframe::App for SerialToolApp {
         // 3. Win32 WndProc: maximize click & 300ms debounced WM_DEVICECHANGE + AutoReconnect
         #[cfg(windows)]
         {
+            // Windows can also maximize or restore via snapping or the system menu.
+            if let Some(maximized) = ctx.input(|i| i.viewport().maximized) {
+                self.is_maximized = maximized;
+            }
             if self.hook_state.take_maximize_requested() {
                 self.is_maximized = !self.is_maximized;
                 ctx.send_viewport_cmd(ViewportCommand::Maximized(self.is_maximized));

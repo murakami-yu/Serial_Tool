@@ -143,9 +143,11 @@ fn ultra_uses_one_window_and_edits_only_the_requested_device() {
     assert!(app.ultra.open);
     assert_eq!(app.sessions().count(), 1);
     click(&mut app, &ctx, "添加设备");
-    assert_eq!(app.ultra.configuring, Some(1));
+    assert_eq!(app.ultra.selected, 1);
     assert_eq!(app.sessions().count(), 2);
     assert_eq!(app.device.slot, 0);
+    assert_eq!(app.ultra.sidebar, Sidebar::Hidden);
+    click_pane_control(&mut app, &ctx, 1, "配置连接", false);
     click(&mut app, &ctx, "TCP");
     assert_eq!(app.device.debug.conn_type_index, 0);
     assert_eq!(app.parked[0].session.debug.conn_type_index, 1);
@@ -154,15 +156,70 @@ fn ultra_uses_one_window_and_edits_only_the_requested_device() {
         1
     );
     app.escape_ultra_editor(&ctx);
-    assert!(app.ultra.configuring.is_none());
+    assert_eq!(app.ultra.sidebar, Sidebar::Hidden);
     click(&mut app, &ctx, "配置连接");
-    assert_eq!(app.ultra.configuring, Some(0));
+    assert_eq!(app.ultra.selected, 0);
+    assert_eq!(app.ultra.sidebar, Sidebar::Expanded);
     assert!(app.ultra.open);
     click(&mut app, &ctx, "退出 Ultra Mode");
-    assert!(!app.ultra.open && app.ultra.configuring.is_none());
+    assert!(!app.ultra.open && app.ultra.sidebar == Sidebar::Hidden);
     assert_eq!(app.active_view, AppView::Tools);
     assert_eq!(app.device.debug.tx_input, "MAIN");
     assert_eq!(app.parked[0].session.debug.conn_type_index, 1);
+}
+
+#[test]
+fn global_title_actions_stay_at_the_same_positions_in_both_modes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (mut app, ctx) = test_app(StorageRoots::resolve_for_exe_dir(tmp.path()));
+    app.perf.set_mode(serialtool_ui::PerformanceMode::LowPower);
+    for ultra in [false, true] {
+        if ultra {
+            click(&mut app, &ctx, "Ultra Mode");
+        }
+        for (offset, expected) in [
+            (232., ActiveFlyout::Support),
+            (199., ActiveFlyout::Update),
+            (166., ActiveFlyout::Palette),
+            (166., ActiveFlyout::None),
+        ] {
+            render_frame(&mut app, &ctx, vec![]);
+            let pos = Pos2::new(1360. - offset, 22.);
+            click_at(&mut app, &ctx, pos, PointerButton::Primary);
+            assert_eq!(app.flyout_ctrl.active_flyout(), expected, "ultra={ultra}");
+            assert_eq!(app.ultra.open, ultra);
+            assert_eq!(app.ultra.sidebar, Sidebar::Hidden);
+        }
+    }
+}
+
+#[test]
+fn ultra_layout_selector_and_undo_preserve_the_selected_device() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (mut app, ctx) = test_app(StorageRoots::resolve_for_exe_dir(tmp.path()));
+    app.perf.set_mode(serialtool_ui::PerformanceMode::LowPower);
+    click(&mut app, &ctx, "Ultra Mode");
+    click(&mut app, &ctx, "添加设备");
+    let panes = |app: &mut SerialToolApp| {
+        render_frame(app, &ctx, vec![]);
+        (
+            app.device.debug.last_composer_rect,
+            app.parked[0].session.debug.last_composer_rect,
+        )
+    };
+    let original = panes(&mut app);
+    assert!(original.0.right() < original.1.left());
+    click(&mut app, &ctx, "左右并排");
+    click(&mut app, &ctx, "上下排列");
+    let stacked = panes(&mut app);
+    assert!(stacked.0.bottom() < stacked.1.top());
+    click(&mut app, &ctx, "撤销");
+    assert_eq!(panes(&mut app), original);
+    click(&mut app, &ctx, "合并时间线");
+    click(&mut app, &ctx, "返回分屏");
+    assert_eq!(panes(&mut app), original);
+    assert_eq!(app.ultra.selected, 1);
+    assert_eq!(app.ultra.sidebar, Sidebar::Hidden);
 }
 
 #[test]
@@ -260,7 +317,7 @@ fn ultra_controls_slide_independently_and_exit_is_centered() {
             );
             assert_eq!(position(&mid, "Serial Tool"), logo);
             let exit = position(&mid, "退出 Ultra Mode");
-            let devices = position(&mid, "＋ 添加设备");
+            let devices = position(&mid, "添加设备");
             assert!((exit.x - 680.).abs() < 2. && exit.y > enter.y);
             sample.push((exit, devices));
             for _ in 0..25 {
@@ -272,7 +329,7 @@ fn ultra_controls_slide_independently_and_exit_is_centered() {
             if entering {
                 let settled = position(&end, "退出 Ultra Mode");
                 assert!((settled.x - 680.).abs() < 2. && (settled.y - 22.).abs() < 2.);
-                let toolbar = position(&end, "＋ 添加设备");
+                let toolbar = position(&end, "添加设备");
                 assert!(
                     toolbar.y > devices.y,
                     "{effect:?} mid={devices:?} end={toolbar:?} exit={exit:?}"
@@ -365,18 +422,19 @@ fn deleting_in_ultra_keeps_the_mode_editor_and_return_view_consistent() {
     app.set_active_view(&ctx, AppView::Tools);
     click(&mut app, &ctx, "Ultra Mode");
     click(&mut app, &ctx, "添加设备");
-    assert_eq!(app.ultra.configuring, Some(2));
+    assert_eq!(app.ultra.selected, 2);
+    click_pane_control(&mut app, &ctx, 2, "配置连接", false);
     app.with_device(2, |app| app.device.debug.tx_input = "KEEP".into());
     click_pane_control(&mut app, &ctx, 1, "删除", false);
     assert_eq!(app.pending_device_removal, Some(1));
     click(&mut app, &ctx, "取消");
     assert_eq!(app.pending_device_removal, None);
     assert_eq!(app.device.alias, "温度节点");
-    assert_eq!(app.ultra.configuring, Some(2));
+    assert_eq!(app.ultra.selected, 2);
     click_pane_control(&mut app, &ctx, 1, "删除", false);
     click(&mut app, &ctx, "确认删除");
     assert!(app.ultra.open);
-    assert_eq!(app.ultra.configuring, Some(2));
+    assert_eq!(app.ultra.selected, 2);
     assert_eq!(app.active_view, AppView::Tools);
     assert_eq!(app.device.slot, 0);
     assert_eq!(app.device.debug.tx_input, "MAIN");
@@ -385,13 +443,13 @@ fn deleting_in_ultra_keeps_the_mode_editor_and_return_view_consistent() {
     click_pane_control(&mut app, &ctx, 2, "删除", false);
     assert_eq!(app.pending_device_removal, Some(2));
     click(&mut app, &ctx, "确认删除");
-    assert!(app.ultra.open && app.ultra.configuring.is_none());
+    assert!(app.ultra.open && app.ultra.sidebar == Sidebar::Hidden);
     assert_eq!(app.sessions().count(), 1);
     click(&mut app, &ctx, "删除");
     assert!(app.pending_device_removal.is_none());
     assert_eq!(app.sessions().count(), 1);
     click(&mut app, &ctx, "添加设备");
-    assert_eq!(app.ultra.configuring, Some(1));
+    assert_eq!(app.ultra.selected, 1);
     assert!(app.parked[0].session.alias.is_empty());
     click(&mut app, &ctx, "退出 Ultra Mode");
     assert_eq!(app.active_view, AppView::Tools);
@@ -408,7 +466,7 @@ fn ultra_format_switches_target_the_right_device_and_keep_the_draft() {
     let draft = "41 54 0D 0A";
     app.parked[0].session.debug.tx_input = draft.into();
     click_pane_control(&mut app, &ctx, 1, "HEX", false);
-    assert_eq!(app.ultra.configuring, Some(1));
+    assert_eq!(app.ultra.selected, 1);
     assert!(app.parked[0].session.debug.rx_model.show_hex);
     assert!(!app.parked[0].session.debug.tx_is_hex);
     click_pane_control(&mut app, &ctx, 1, "HEX", true);
@@ -469,6 +527,71 @@ fn ultra_copies_the_full_original_record_while_new_data_arrives() {
 }
 
 #[test]
+fn merged_columns_share_the_first_payload_baseline_and_keep_their_positions() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (mut app, ctx) = test_app(StorageRoots::resolve_for_exe_dir(tmp.path()));
+    app.perf.set_mode(serialtool_ui::PerformanceMode::LowPower);
+    app.open_ultra(&ctx);
+    app.add_device(&ctx);
+    app.device.alias = "BLE-RX".into();
+    app.parked[0].session.alias = "BLE-TX-2".into();
+    app.for_each_device(|app| {
+        let d = &mut app.device;
+        d.debug.rx_model.show_timestamp = d.slot == 0;
+        d.debug.rx_model.push_record(
+            RxLineKind::Rx,
+            if d.slot == 0 {
+                Bytes::from_static(b"AT+NAME=NODE")
+            } else {
+                Bytes::from_static(b"OK+NAME=NODE\nNEXT")
+            },
+            None,
+            None,
+            200,
+        );
+    });
+    click(&mut app, &ctx, "合并时间线");
+    let stamp = app.device.debug.rx_model.records[0].timestamp_str.clone();
+    for scale in [1., 1.25, 1.5, 2.] {
+        ctx.set_pixels_per_point(scale);
+        let out = render_frame(&mut app, &ctx, vec![]);
+        let point = |text: &str, index: usize| {
+            out.shapes
+                .iter()
+                .filter_map(|s| match &s.shape {
+                    Shape::Text(t) if t.galley.text() == text => {
+                        let row = &t.galley.rows[0];
+                        Some(Pos2::new(
+                            t.pos.x,
+                            t.pos.y + row.pos.y + row.glyphs[0].pos.y,
+                        ))
+                    }
+                    _ => None,
+                })
+                .nth(index)
+                .unwrap_or_else(|| panic!("missing {text}"))
+        };
+        let first = point("AT+NAME=NODE", 0);
+        let second = point("OK+NAME=NODE\nNEXT", 0);
+        for (column, body) in [
+            (point(&stamp, 0), first),
+            (point("BLE-RX", 0), first),
+            (point("←", 0), first),
+            (point("BLE-TX-2", 0), second),
+            (point("←", 1), second),
+        ] {
+            assert!(
+                (column.y - body.y).abs() < 0.01,
+                "scale={scale} {column:?} vs {body:?}"
+            );
+        }
+        assert_eq!(point("BLE-RX", 0).x, point("BLE-TX-2", 0).x);
+        assert_eq!(point("←", 0).x, point("←", 1).x);
+        assert_eq!(first.x, second.x);
+    }
+}
+
+#[test]
 fn ultra_merged_rows_follow_alias_and_source_during_review() {
     let tmp = tempfile::tempdir().unwrap();
     let (mut app, ctx) = test_app(StorageRoots::resolve_for_exe_dir(tmp.path()));
@@ -516,6 +639,7 @@ fn connected_ultra_pair(tmp: &tempfile::TempDir) -> (SerialToolApp, Context, std
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     click(&mut app, &ctx, "Ultra Mode");
     click(&mut app, &ctx, "添加设备");
+    click_pane_control(&mut app, &ctx, 1, "配置连接", false);
     click(&mut app, &ctx, "TCP");
     let d = &mut app.parked[0].session.debug;
     d.tcp_host = "127.0.0.1".into();

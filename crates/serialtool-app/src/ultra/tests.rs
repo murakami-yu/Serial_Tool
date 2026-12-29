@@ -35,7 +35,7 @@ impl Harness {
             let mut devices = self.slots.each_mut().map(|slot| slot.as_mut());
             action = self
                 .monitor
-                .show(ui, &self.palette, &mut devices[..self.enabled], 0, None);
+                .show(ui, &self.palette, &mut devices[..self.enabled], None);
         });
         output.textures_delta.clear();
         action
@@ -117,10 +117,7 @@ fn swapped_pane_routes_setup_and_send_to_its_own_slot() {
     assert!(app.grip(1).left() < app.grip(0).left());
     let blank = app.grip(1).center() + vec2(0., 130.);
     app.button(blank, true);
-    assert!(matches!(
-        app.button(blank, false),
-        UltraAction::Configure(1)
-    ));
+    assert!(matches!(app.button(blank, false), UltraAction::Select(1)));
     let debug = app.pane(1).right_top() + vec2(-93., 14.);
     app.button(debug, true);
     assert!(matches!(
