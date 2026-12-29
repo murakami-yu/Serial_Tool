@@ -31,7 +31,8 @@ fn whole_pane_switches_the_editor_without_swapping_or_stealing_input_focus() {
             .commands
             .contains(&egui::OutputCommand::CopyText("RX-LOG".into()))
     );
-    assert!(pos(&mut app, "BLE-RX · 连接配置").x > right.x);
+    assert!(pos(&mut app, "会话配置").x < left.x);
+    assert!(pos(&mut app, "BLE-RX").x < left.x);
     click_at(
         &mut app,
         &ctx,
@@ -53,7 +54,7 @@ fn whole_pane_switches_the_editor_without_swapping_or_stealing_input_focus() {
     assert!(app.device.debug.rx_model.show_hex);
     assert!(!app.parked[0].session.debug.rx_model.show_hex);
     assert_eq!(pos(&mut app, "TX-LOG"), right);
-    click(&mut app, &ctx, "收起");
+    app.escape_ultra_editor(&ctx);
     assert_eq!(app.ultra.configuring, None);
     let log = pos(&mut app, "TX-LOG");
     click_at(&mut app, &ctx, log + vec2(0., 90.), PointerButton::Primary);
@@ -156,7 +157,7 @@ fn merged_clear_only_affects_the_right_clicked_source() {
     app.perf.set_mode(serialtool_ui::PerformanceMode::LowPower);
     click(&mut app, &ctx, "Ultra Mode");
     click(&mut app, &ctx, "添加设备");
-    click(&mut app, &ctx, "收起");
+    app.close_ultra_editor(&ctx);
     push(&mut app.device, b"ALPHA");
     push(&mut app.parked[0].session, b"OMEGA");
     click(&mut app, &ctx, "合并时间线");

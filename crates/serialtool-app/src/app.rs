@@ -152,6 +152,7 @@ const QA_STEPS: &[(&str, AppView, ActiveFlyout, usize, usize)] = &[
     ("05_palette_presets.png", AppView::Debug, ActiveFlyout::Palette, 0, 0),
     ("06_palette_custom52.png", AppView::Debug, ActiveFlyout::Palette, 0, 1),
     ("07_resources.png", AppView::Debug, ActiveFlyout::Palette, 0, 2),
+    ("08_ultra_sidebar.png", AppView::Debug, ActiveFlyout::None, 1, 0),
 ];
 
 /// Wave 2 / M3 visual QA sequence: Template Studio, Toolkit panels, UpdateFlyout, SupportFlyout, and Modals.
@@ -1853,6 +1854,11 @@ impl SerialToolApp {
                 _ => {}
             }
         } else {
+            if view == AppView::Debug && sub_a == 1 && qa.frames_in_step == 0 {
+                self.open_ultra(ctx);
+                self.add_device(ctx);
+                self.ultra.configuring = Some(self.device.slot);
+            }
             if view == AppView::Chart {
                 self.device.chart.active_tab = sub_a;
             }
@@ -2171,12 +2177,10 @@ impl eframe::App for SerialToolApp {
                 self.palette_flyout_state.custom_font_size_open =
                     self.flyout_ctrl.is_nested_font_menu_open();
             } else if self.ultra.open {
-                // Escape dismisses the device editor, never leaves monitoring.
                 if self.pending_device_removal.is_none()
                     && !egui::Popup::is_any_open(ctx)
-                    && !self.ultra.close_find()
                 {
-                    self.close_ultra_editor(ctx);
+                    self.escape_ultra_editor(ctx);
                 }
             } else if self.active_view == AppView::Debug
                 && self.device.debug.is_connecting
@@ -2884,6 +2888,9 @@ impl SerialToolApp {
             self.mark_ui_dirty();
         }
         if out.jump_to_templates {
+            if self.ultra.open {
+                self.change_mode(ctx, false);
+            }
             self.set_active_view(ctx, AppView::Template);
         }
         if out.toggle_session_log {

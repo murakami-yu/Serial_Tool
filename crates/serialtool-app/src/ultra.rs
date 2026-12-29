@@ -81,6 +81,7 @@ struct Snapshot {
 pub(crate) struct Ultra {
     pub open: bool,
     pub configuring: Option<usize>,
+    pub sidebar_collapsed: bool,
     pub dirty: bool,
     pub layout: WorkspaceLayout,
     undo: [Vec<Tree>; 3],
@@ -205,7 +206,7 @@ impl Ultra {
             if devices.len() < MAX_DEVICES
                 && ui
                     .button("＋ 添加设备")
-                    .on_hover_text("添加一台设备并在右侧配置连接")
+                    .on_hover_text("添加一台设备并在左侧配置会话")
                     .clicked()
             {
                 *action = UltraAction::Add;
@@ -440,7 +441,7 @@ impl Ultra {
                                 // Observe child clicks without taking focus or intercepting drags.
                                 let hit = pane.interact(rect, pane.scope_id().with("pane-hit"), Sense::hover());
                                 if self.drag.is_none()
-                                    && self.configuring != Some(slot)
+                                    && (self.configuring != Some(slot) || self.sidebar_collapsed)
                                     && (hit.container_clicked()
                                         || (self.configuring.is_some() && hit.container_secondary_clicked()))
                                 {
@@ -842,6 +843,8 @@ fn nearest(events: &[(usize, &RxRecord)], anchor: Anchor) -> Option<usize> {
 fn record_text(d: &DeviceSession, r: &RxRecord, raw: &[u8]) -> String {
     if r.kind == RxLineKind::System {
         r.meta_text.clone().unwrap_or_default()
+    } else if let Some((body, _)) = r.parsed_body(raw, 0) {
+        body
     } else if d.debug.rx_model.show_hex {
         serialtool_core::hex::encode(raw)
     } else {
@@ -896,12 +899,16 @@ fn draw_records<'a>(
     let mut pin = None;
     let highlight = anchor.and_then(|a| nearest(events, a));
     let h = 22.;
+    // A merged timeline has one scrollbar. Keep it still while any source is paused.
+    let follow = sources.iter().flatten().all(|(d, _)| d.debug.rx_model.auto_scroll);
+    let resumed = follow && !log.was_following;
+    log.was_following = follow;
     let mut scroll = egui::ScrollArea::vertical()
         .id_salt("history")
         .auto_shrink([false, false])
-        .stick_to_bottom(anchor.is_none() && jump.is_none());
+        .stick_to_bottom(follow && anchor.is_none() && jump.is_none());
     let bottom = (events.len() as f32 * h - rect.height()).max(0.);
-    if std::mem::take(&mut log.bottom) || (locate && anchor.is_none() && jump.is_none()) {
+    if std::mem::take(&mut log.bottom) || ((locate || resumed) && anchor.is_none() && jump.is_none()) {
         scroll = scroll.vertical_scroll_offset(bottom);
     } else if let Some(row) = jump.or(highlight.filter(|_| locate)) {
         let offset = (row as f32 + 0.5) * h - rect.height() * 0.5;
@@ -956,37 +963,39 @@ fn draw_records<'a>(
                 );
                 right = label.left() - 5.;
             }
-            let ts = if line.width() < 340. {
-                r.timestamp_str.get(3..).unwrap_or(&r.timestamp_str)
-            } else {
-                &r.timestamp_str
-            };
             let mut x = line.left();
-            let at = ui.painter().text(
-                line.left_center(),
-                Align2::LEFT_CENTER,
-                ts,
-                FontId::monospace(11.5),
-                p.color32(idx::MUTED),
-            );
-            let btn = ui
-                .interact(at, ui.scope_id().with(("time", i, r.id)), Sense::click())
-                .on_hover_cursor(CursorIcon::PointingHand);
-            if btn.hovered() {
-                ui.painter().hline(
-                    at.x_range(),
-                    at.bottom(),
-                    Stroke::new(1., p.color32(idx::ACCENT)),
+            if d.debug.rx_model.show_timestamp {
+                let ts = if line.width() < 340. {
+                    r.timestamp_str.get(3..).unwrap_or(&r.timestamp_str)
+                } else {
+                    &r.timestamp_str
+                };
+                let at = ui.painter().text(
+                    line.left_center(),
+                    Align2::LEFT_CENTER,
+                    ts,
+                    FontId::monospace(11.5),
+                    p.color32(idx::MUTED),
                 );
+                let btn = ui
+                    .interact(at, ui.scope_id().with(("time", i, r.id)), Sense::click())
+                    .on_hover_cursor(CursorIcon::PointingHand);
+                if btn.hovered() {
+                    ui.painter().hline(
+                        at.x_range(),
+                        at.bottom(),
+                        Stroke::new(1., p.color32(idx::ACCENT)),
+                    );
+                }
+                if btn.clicked() {
+                    pin = Some(Anchor {
+                        device: i,
+                        seq: r.id,
+                        time: r.captured,
+                    });
+                }
+                x += at.width() + 6.;
             }
-            if btn.clicked() {
-                pin = Some(Anchor {
-                    device: i,
-                    seq: r.id,
-                    time: r.captured,
-                })
-            }
-            x += at.width() + 6.;
             if let Some(label) = label {
                 let name = Align2::LEFT_CENTER.anchor_size(pos2(x, line.center().y), label.size());
                 ui.painter()
@@ -1030,7 +1039,7 @@ fn draw_records<'a>(
                     Align2::LEFT_CENTER,
                     &text,
                     FontId::monospace(12.),
-                    p.color32(idx::TEXT),
+                    p.color32(col),
                 );
             if painted.width() > clip.width() {
                 ui.interact(

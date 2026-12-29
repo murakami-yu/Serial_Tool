@@ -175,7 +175,7 @@ impl SerialToolApp {
         profile
     }
 
-    fn add_device(&mut self, ctx: &Context) {
+    pub(super) fn add_device(&mut self, ctx: &Context) {
         let Some(slot) = (1..MAX_DEVICES).find(|&i| !self.sessions().any(|d| d.slot == i)) else {
             return;
         };
@@ -267,6 +267,7 @@ impl SerialToolApp {
     }
 
     pub(super) fn open_ultra(&mut self, ctx: &Context) {
+        self.dismiss_session_controls();
         self.ultra.open = true;
         let position = self
             .sessions()
@@ -494,85 +495,82 @@ impl SerialToolApp {
         }
     }
 
+    fn dismiss_session_controls(&mut self) {
+        let debug = &mut self.device.debug;
+        debug.baud_combo.close();
+        debug.quick_color_pop.open = false;
+        debug.card_drag.reset_all();
+        debug.sidebar_anim_initialized = false;
+        debug.pending_rail_scroll_card = None;
+    }
+
     pub(super) fn close_ultra_editor(&mut self, ctx: &Context) {
         if let Some(slot) = self.ultra.configuring.take() {
-            self.with_device(slot, |app| app.device.debug.baud_combo.close());
+            self.with_device(slot, Self::dismiss_session_controls);
+            self.ultra.sidebar_collapsed = false;
+            snap_scalar(ctx, egui::Id::NULL.with("ultra_sidebar_width"), 276.);
             ctx.memory_mut(|m| m.stop_text_input());
             ctx.request_repaint();
         }
     }
 
     fn edit_ultra_device(&mut self, ctx: &Context, slot: usize) {
-        // The new pane's composer may already have focus. Dismiss only the old form's popup.
+        // The new pane's composer may already have focus. Only dismiss the previous controls.
         if let Some(previous) = self.ultra.configuring.replace(slot)
             && previous != slot
         {
-            self.with_device(previous, |app| app.device.debug.baud_combo.close());
+            self.with_device(previous, Self::dismiss_session_controls);
         }
+        self.ultra.sidebar_collapsed = false;
         ctx.request_repaint();
     }
 
-    fn ultra_editor(&mut self, ui: &mut Ui, slot: usize) {
-        let ctx = ui.ctx().clone();
-        let mut close = false;
-        let mut out = crate::debug_view::DebugViewOutput::default();
-        egui::Panel::right("ultra_connection")
-            .exact_size(296.)
-            .resizable(false)
-            .frame(
-                egui::Frame::new()
-                    .fill(self.palette.color32(idx::PANEL))
-                    .inner_margin(Margin::same(14)),
-            )
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    let title = format!("{} · 连接配置", self.device.display_name());
-                    ui.add_sized(
-                        [ui.available_width() - 56., 24.],
-                        egui::Label::new(egui::RichText::new(title).strong()).truncate(),
-                    );
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        close = ui.button("收起").clicked();
-                    });
-                });
-                ui.separator();
-                egui::ScrollArea::vertical()
-                    .id_salt(("ultra_form", slot))
-                    .show(ui, |ui| {
-                        ui.push_id(("ultra_device", slot), |ui| {
-                            ui.label("设备名称");
-                            out.settings_changed = ui
-                                .add(
-                                    egui::TextEdit::singleline(&mut self.device.alias)
-                                        .align(egui::Align2::LEFT_CENTER)
-                                        .desired_width(ui.available_width())
-                                        .char_limit(18)
-                                        .hint_text(format!("设备 {}", slot + 1)),
-                                )
-                                .changed();
-                            ui.add_space(10.);
-                            let d = &mut self.device.debug;
-                            crate::debug_view::draw_conn_card_body(ui, &self.palette, d, &mut out);
-                            ui.add_space(6.);
-                            if let Some((msg, err)) = &d.hot_hint {
-                                ui.colored_label(
-                                    self.palette
-                                        .color32(if *err { idx::ERR } else { idx::MUTED }),
-                                    msg,
-                                );
-                            }
-                        });
-                    });
-            });
-        self.handle_debug_output(&ctx, out);
-        if close {
-            self.close_ultra_editor(&ctx);
+    pub(super) fn escape_ultra_editor(&mut self, ctx: &Context) {
+        let Some(slot) = self.ultra.configuring else {
+            self.ultra.close_find();
+            return;
+        };
+        let Some((popup, connecting)) = self.sessions().find(|s| s.slot == slot).map(|s| {
+            let d = &s.debug;
+            (d.quick_color_pop.open || d.baud_combo.is_open, d.is_connecting)
+        }) else {
+            return;
+        };
+        if popup {
+            // The popup handles Escape on its own.
+            return;
         }
+        if !self.ultra.close_find() {
+            if connecting {
+                self.with_device(slot, Self::cancel_pending_connect);
+            } else {
+                self.close_ultra_editor(ctx);
+            }
+        }
+    }
+
+    fn ultra_editor(&mut self, ui: &mut Ui) {
+        use crate::debug_view::{DebugViewOutput, UltraSidebar, draw_session_sidebar};
+        let mut out = DebugViewOutput::default();
+        let device = &mut *self.device;
+        draw_session_sidebar(
+            ui,
+            &mut self.palette,
+            &mut device.debug,
+            &self.templates,
+            Some(UltraSidebar {
+                slot: device.slot,
+                alias: &mut device.alias,
+                collapsed: &mut self.ultra.sidebar_collapsed,
+            }),
+            &mut out,
+        );
+        self.handle_debug_output(ui.ctx(), out);
     }
 
     pub(super) fn show_ultra(&mut self, ui: &mut Ui, body: Option<&mut transition::Body>) {
         if let Some(slot) = self.ultra.configuring {
-            self.with_device(slot, |app| app.ultra_editor(ui, slot));
+            self.with_device(slot, |app| app.ultra_editor(ui));
         }
         let active = self.ultra.configuring.unwrap_or(self.device.slot);
         let mut slots: Vec<_> = std::iter::once(self.device.as_mut())

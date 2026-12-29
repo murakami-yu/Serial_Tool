@@ -6,6 +6,7 @@ pub(super) struct UltraLog {
     pub menu: LogMenu,
     pub target: Option<usize>,
     pub bottom: bool,
+    pub was_following: bool,
     pub find: Option<Find>,
 }
 
@@ -115,8 +116,10 @@ impl UltraLog {
                     if !text.is_empty() {
                         text.push('\n');
                     }
-                    text.push_str(&row.timestamp_str);
-                    text.push(' ');
+                    if d.debug.rx_model.show_timestamp {
+                        text.push_str(&row.timestamp_str);
+                        text.push(' ');
+                    }
                     if merged {
                         text.push_str(&d.display_name());
                         text.push(' ');

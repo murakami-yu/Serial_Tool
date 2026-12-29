@@ -96,6 +96,31 @@ pub struct RxRecord {
     pub parsed_ranges: Option<ParsedFrameByteRanges>,
 }
 
+impl RxRecord {
+    /// The Ultra preview can be shorter than the captured frame. Clamp every
+    /// segment to the supplied slice, while retaining the template and errors.
+    pub(crate) fn parsed_body(
+        &self,
+        raw: &[u8],
+        prefix_chars: usize,
+    ) -> Option<(String, Vec<HexRenderSegment>)> {
+        let sep = " │ ";
+        let segments = self.parsed_ranges?.build_hex_segments(raw.len(), prefix_chars, sep.chars().count());
+        let mut text = String::new();
+        for (i, seg) in segments.iter().enumerate() {
+            if i > 0 {
+                text.push_str(sep);
+            }
+            text.push_str(&hex::encode(&raw[seg.byte_start..seg.byte_end]));
+        }
+        if let Some(meta) = &self.meta_text {
+            text.push_str("  ");
+            text.push_str(meta);
+        }
+        Some((text, segments))
+    }
+}
+
 /// Immutable snapshot for bounded off-thread / budget-guarded full search counting.
 #[allow(dead_code)]
 #[derive(Debug, Clone)]
@@ -762,32 +787,18 @@ pub fn project_record(
     }
 
     // Parsed protocol frame: segmented HEX (`Header │ Cmd │ Payload │ Tail`) + meta summary
-    if let Some(ranges) = rec.parsed_ranges {
-        let sep = " │ ";
-        let segs = ranges.build_hex_segments(rec.raw_bytes.len(), prefix_chars, sep.chars().count());
-        let mut hex_body = String::new();
-        for (i, seg) in segs.iter().enumerate() {
-            if i > 0 {
-                hex_body.push_str(sep);
-            }
-            hex_body.push_str(&hex::encode(&rec.raw_bytes[seg.byte_start..seg.byte_end]));
-        }
-        let meta_suffix = rec
-            .meta_text
-            .as_deref()
-            .map(|m| format!("  {m}"))
-            .unwrap_or_default();
+    if let Some((hex_body, segs)) = rec.parsed_body(&rec.raw_bytes, prefix_chars) {
         return vec![RxVisualRow {
             line_id: rec.id,
             kind: rec.kind,
-            full_text: format!("{prefix}{hex_body}{meta_suffix}"),
+            full_text: format!("{prefix}{hex_body}"),
             timestamp_len: ts_chars,
             prefix_len: prefix_chars,
             continuation_indent: None,
             raw_bytes: rec.raw_bytes.clone(),
             is_hex_body: true,
             hex_segments: segs,
-            parsed_ranges: Some(ranges),
+            parsed_ranges: rec.parsed_ranges,
             is_filter_match: false,
             filter_spans: Vec::new(),
         }];
@@ -1732,34 +1743,9 @@ pub fn draw_debug_view(
         });
 
     // 1. Left collapsible & reorderable 5-card sidebar (exact v1.8.5 260ms CubicOut: 276px ↔ 54px)
-    let sidebar_target_w = if state.sidebar_collapsed { 54.0 } else { 276.0 };
-    let left_w = animate_scalar(
-        ui.ctx(),
-        Id::NULL.with("debug_sidebar_width"),
-        sidebar_target_w,
-        0.26,
-        EaseKind::CubicOut,
-    );
-    let sidebar_expand_t = ((left_w - 54.0) / (276.0 - 54.0)).clamp(0.0, 1.0);
     let total_w = ui.available_width();
-    let left_resp = Panel::left("debug_left_sidebar")
-        .resizable(false)
-        .show_separator_line(false)
-        .exact_size(left_w)
-        .frame(
-            egui::Frame::new()
-                .fill(palette.color32(idx::MAIN_BG))
-                .inner_margin(Margin {
-                    left: 8,
-                    right: 2,
-                    top: 6,
-                    bottom: 8,
-                }),
-        )
-        .show(ui, |ui| {
-            draw_left_sidebar(ui, palette, state, templates, sidebar_expand_t, &mut out);
-        });
-    state.last_left_sidebar_rect = left_resp.response.rect;
+    state.last_left_sidebar_rect = draw_session_sidebar(ui, palette, state, templates, None, &mut out);
+    let left_w = state.last_left_sidebar_rect.width();
 
     // 2. Right collapsible drawer (exact WPF v1.8.5 `ToolsColDef`: default 444px, min 404px,
     //    dynamically clamped so center pane always keeps >= 540px on normal / >= 440px on narrow
@@ -1980,6 +1966,61 @@ pub fn draw_debug_view(
         });
     state.last_center_pane_rect = center_resp.response.rect;
 
+    out
+}
+
+pub(crate) struct UltraSidebar<'a> {
+    pub slot: usize,
+    pub alias: &'a mut String,
+    pub collapsed: &'a mut bool,
+}
+
+/// Both views use the same left panel and card order. Ultra adds an inline
+/// device name and keeps its collapse toggle independent of the main view.
+pub(crate) fn draw_session_sidebar(
+    ui: &mut Ui,
+    palette: &mut Palette52,
+    state: &mut DebugViewState,
+    templates: &[FrameTemplate],
+    mut ultra: Option<UltraSidebar<'_>>,
+    out: &mut DebugViewOutput,
+) -> Rect {
+    let (panel, width_id, mut collapsed) = match &ultra {
+        Some(host) => (
+            Panel::left(Id::NULL.with(("ultra_sidebar", host.slot))),
+            Id::NULL.with("ultra_sidebar_width"),
+            *host.collapsed,
+        ),
+        None => (
+            Panel::left("debug_left_sidebar"),
+            Id::NULL.with("debug_sidebar_width"),
+            state.sidebar_collapsed,
+        ),
+    };
+    let width = animate_scalar(
+        ui.ctx(), width_id, if collapsed { 54.0 } else { 276.0 }, 0.26, EaseKind::CubicOut,
+    );
+    let expand_t = ((width - 54.0) / (276.0 - 54.0)).clamp(0.0, 1.0);
+    let panel = panel
+        .resizable(false)
+        .show_separator_line(false)
+        .exact_size(width)
+        .frame(
+            egui::Frame::new()
+                .fill(palette.color32(idx::MAIN_BG))
+                .inner_margin(Margin { left: 8, right: 2, top: 6, bottom: 8 }),
+        )
+        .show(ui, |ui| {
+            let name = ultra.as_mut().map(|host| (host.slot, &mut *host.alias));
+            collapsed = draw_sidebar_contents(ui, palette, state, templates, expand_t, collapsed, name, out);
+        });
+    if let Some(host) = ultra {
+        *host.collapsed = collapsed;
+    } else if state.sidebar_collapsed != collapsed {
+        state.sidebar_collapsed = collapsed;
+        out.settings_changed = true;
+    }
+
     // QuickColorPopover for TX / RX color buttons in Card 3 (`rxcfg`)
     if let Some(picked) =
         draw_quick_color_popover(ui.ctx(), palette, "debug_txrx_color_pop", &mut state.quick_color_pop)
@@ -1993,17 +2034,20 @@ pub fn draw_debug_view(
         out.palette_changed = true;
     }
 
-    out
+    panel.response.rect
 }
 
-fn draw_left_sidebar(
+#[allow(clippy::too_many_arguments)]
+fn draw_sidebar_contents(
     ui: &mut Ui,
     palette: &Palette52,
     state: &mut DebugViewState,
     templates: &[FrameTemplate],
     expand_t: f32,
+    mut collapsed: bool,
+    name: Option<(usize, &mut String)>,
     out: &mut DebugViewOutput,
-) {
+) -> bool {
     let now_sec = ui.ctx().input(|i| i.time);
     let anim_on = animations_enabled(ui.ctx());
 
@@ -2018,10 +2062,10 @@ fn draw_left_sidebar(
     //   - Header title: X -14->0 (260ms), opacity 0->1 (200ms)
     if !state.sidebar_anim_initialized || !anim_on {
         state.sidebar_anim_initialized = true;
-        state.sidebar_anim_target_collapsed = state.sidebar_collapsed;
+        state.sidebar_anim_target_collapsed = collapsed;
         state.sidebar_anim_start_sec = None;
-    } else if state.sidebar_anim_target_collapsed != state.sidebar_collapsed {
-        state.sidebar_anim_target_collapsed = state.sidebar_collapsed;
+    } else if state.sidebar_anim_target_collapsed != collapsed {
+        state.sidebar_anim_target_collapsed = collapsed;
         state.sidebar_anim_start_sec = Some(now_sec);
     }
 
@@ -2031,12 +2075,12 @@ fn draw_left_sidebar(
             let done = !elapsed.is_finite() || elapsed >= 0.265;
             if done {
                 state.sidebar_anim_start_sec = None;
-                if state.sidebar_collapsed {
+                if collapsed {
                     (0.0, 1.0, 0.0, 0.0, -14.0, false)
                 } else {
                     (1.0, 0.0, -10.0, 1.0, 0.0, false)
                 }
-            } else if state.sidebar_collapsed {
+            } else if collapsed {
                 let s_op = 1.0 - cubic_ease_out((elapsed / 0.14).clamp(0.0, 1.0));
                 let r_t = cubic_ease_out(((elapsed - 0.095).max(0.0) / 0.165).clamp(0.0, 1.0));
                 let t_op = 1.0 - cubic_ease_out((elapsed / 0.14).clamp(0.0, 1.0));
@@ -2050,7 +2094,7 @@ fn draw_left_sidebar(
                 let t_dx = lerp_f32(-14.0, 0.0, cubic_ease_out((elapsed / 0.26).clamp(0.0, 1.0)));
                 (s_op, r_op, r_dx, t_op, t_dx, true)
             }
-        } else if state.sidebar_collapsed {
+        } else if collapsed {
             (0.0, 1.0, 0.0, 0.0, -14.0, false)
         } else {
             (1.0, 0.0, -10.0, 1.0, 0.0, false)
@@ -2081,6 +2125,21 @@ fn draw_left_sidebar(
         Pos2::new(btn_x, hdr_r.center().y - btn_sz * 0.5),
         vec2(btn_sz, btn_sz),
     );
+    let is_ultra = name.is_some();
+    if let Some((slot, alias)) = name
+        && !collapsed && expand_t > 0.95
+    {
+        let field = hdr_r.with_min_x(hdr_r.left() + 68.).with_max_x(btn_r.left() - 6.);
+        let edit = ui.place(
+            field,
+            egui::TextEdit::singleline(alias)
+                .id_salt(("ultra-device-name", slot))
+                .align(Align2::LEFT_CENTER)
+                .hint_text(format!("设备 {}", slot + 1))
+                .char_limit(18),
+        );
+        out.settings_changed |= edit.on_hover_text("编辑设备名称").changed();
+    }
     let _ = paint_clipped_child(ui, "sidebar_toggle_btn_host", hdr_r, btn_r, 1.0, false, |ui| {
         if borderless_icon_btn(
             ui,
@@ -2088,25 +2147,29 @@ fn draw_left_sidebar(
             IconId::SidebarLeft,
             btn_sz,
             15.5,
-            if state.sidebar_collapsed {
-                "展开左侧会话配置栏"
-            } else {
-                "收起左侧会话配置栏"
-            },
+            if collapsed { "展开左侧会话配置栏" } else { "收起左侧会话配置栏" },
             false,
             false,
         )
         .clicked()
         {
             state.card_drag.reset_all();
-            state.sidebar_collapsed = !state.sidebar_collapsed;
-            out.settings_changed = true;
+            collapsed = !collapsed;
         }
     });
     ui.add_space(2.0);
 
-    let (body_clip_r, _) =
+    let (mut body_clip_r, _) =
         ui.allocate_exact_size(ui.available_size().max(vec2(1.0, 1.0)), Sense::hover());
+    if is_ultra && !collapsed && expand_t > 0.95
+        && let Some((message, error)) = &state.hot_hint
+    {
+        let status = body_clip_r.with_min_y(body_clip_r.bottom() - 24.).shrink2(vec2(4., 0.));
+        body_clip_r.max.y = status.top() - 4.;
+        let text = RichText::new(message).size(11.5)
+            .color(palette.color32(if *error { idx::ERR } else { idx::MUTED }));
+        ui.place(status, egui::Label::new(text).truncate()).on_hover_text(message);
+    }
 
     // Layer A: Expanded 5-card scrollable column (locked to constant 266px width + permanent 6px right gutter
     // matching WPF MainWindow.xaml:1022 so enabling Parse/Log NEVER changes card width or bounces borders!)
@@ -2118,7 +2181,7 @@ fn draw_left_sidebar(
             Pos2::new(body_clip_r.left() + slide_left, body_clip_r.top()),
             vec2(locked_scroll_w, body_clip_r.height().max(0.0)),
         );
-        let cards_interactive = !state.sidebar_collapsed && scroll_op >= 0.95 && expand_t >= 0.95;
+        let cards_interactive = !collapsed && scroll_op >= 0.95 && expand_t >= 0.95;
 
         let _ = paint_clipped_child(
             ui,
@@ -2135,21 +2198,21 @@ fn draw_left_sidebar(
             // Smooth v1.8.5 CardPins (240ms slide-out/in) & CardParse/CardLog (220/200ms body expand/collapse)
             let pins_vis_t = animate_bool_cubic(
                 ui.ctx(),
-                Id::NULL.with("sidebar_card_pins_vis"),
+                ui.scope_id().with("sidebar_card_pins_vis"),
                 state.conn_type_index == 0,
                 0.24,
                 0.24,
             );
             let parse_exp_t = animate_bool_cubic(
                 ui.ctx(),
-                Id::NULL.with("sidebar_card_parse_expand"),
+                ui.scope_id().with("sidebar_card_parse_expand"),
                 state.parse_enabled,
                 0.22,
                 0.20,
             );
             let log_exp_t = animate_bool_cubic(
                 ui.ctx(),
-                Id::NULL.with("sidebar_card_log_expand"),
+                ui.scope_id().with("sidebar_card_log_expand"),
                 state.log_active,
                 0.22,
                 0.20,
@@ -2485,7 +2548,7 @@ fn draw_left_sidebar(
             Pos2::new(body_clip_r.left() + rail_dx, body_clip_r.top() + 2.0),
             vec2(rail_w, (body_clip_r.height() - 2.0).max(0.0)),
         );
-        let rail_interactive = state.sidebar_collapsed && rail_op >= 0.85;
+        let rail_interactive = collapsed && rail_op >= 0.85;
         let _ = paint_clipped_child(
             ui,
             "sidebar_collapsed_rail_layer",
@@ -2550,15 +2613,15 @@ fn draw_left_sidebar(
                                 );
                             }
                             if resp.clicked() {
-                                state.sidebar_collapsed = false;
+                                collapsed = false;
                                 state.pending_rail_scroll_card = Some(key.clone());
-                                out.settings_changed = true;
                             }
                         }
                     });
                 });
         });
     }
+    collapsed
 }
 
 /// Render one sidebar card (`conn` / `pins` / `rxcfg` / `parse` / `log`) with exact v1.8.5
@@ -2762,7 +2825,7 @@ fn draw_single_sidebar_card(
                         "pins" => {
                             let conn_t = animate_bool_cubic(
                                 ui.ctx(),
-                                Id::NULL.with("pins_hdr_conn_col"),
+                                ui.scope_id().with("pins_hdr_conn_col"),
                                 state.is_connected,
                                 0.16,
                                 0.16,
@@ -2940,7 +3003,7 @@ fn draw_collapsible_card_body(
     }
 }
 
-pub(crate) fn draw_conn_card_body(
+fn draw_conn_card_body(
     ui: &mut Ui,
     palette: &Palette52,
     state: &mut DebugViewState,
@@ -3545,21 +3608,21 @@ fn draw_pins_card_body(
     let enabled = state.is_connected;
     let en_t = animate_bool_cubic(
         ui.ctx(),
-        Id::NULL.with("pins_enabled_fade"),
+        ui.scope_id().with("pins_enabled_fade"),
         enabled,
         0.16,
         0.16,
     );
     let cts_t = animate_bool_cubic(
         ui.ctx(),
-        Id::NULL.with("pins_cts_led"),
+        ui.scope_id().with("pins_cts_led"),
         enabled && state.cts_state,
         0.15,
         0.15,
     );
     let dsr_t = animate_bool_cubic(
         ui.ctx(),
-        Id::NULL.with("pins_dsr_led"),
+        ui.scope_id().with("pins_dsr_led"),
         enabled && state.dsr_state,
         0.15,
         0.15,

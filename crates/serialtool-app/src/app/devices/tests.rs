@@ -4,6 +4,7 @@ use egui::{Event, PointerButton, Pos2, RawInput, Rect, Shape, vec2};
 
 mod menus;
 mod resources;
+mod sidebar;
 
 fn label_rect(shape: &Shape, label: &str) -> Option<Rect> {
     match shape {
@@ -151,7 +152,7 @@ fn ultra_uses_one_window_and_edits_only_the_requested_device() {
         render_frame(&mut app, &ctx, vec![]).viewport_output.len(),
         1
     );
-    click(&mut app, &ctx, "收起");
+    app.escape_ultra_editor(&ctx);
     assert!(app.ultra.configuring.is_none());
     click(&mut app, &ctx, "配置连接");
     assert_eq!(app.ultra.configuring, Some(0));
@@ -372,7 +373,7 @@ fn ultra_format_menus_target_the_right_device_and_keep_the_draft() {
     app.perf.set_mode(serialtool_ui::PerformanceMode::LowPower);
     click(&mut app, &ctx, "Ultra Mode");
     click(&mut app, &ctx, "添加设备");
-    click(&mut app, &ctx, "收起");
+    app.close_ultra_editor(&ctx);
     let draft = "41 54 0D 0A";
     app.parked[0].session.debug.tx_input = draft.into();
     let input = ui_frame(&mut app, &ctx, vec![], draft).unwrap();
