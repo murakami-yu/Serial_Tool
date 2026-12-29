@@ -6,6 +6,8 @@ use serialtool_core::text_decode::TextEncodingMode;
 pub(super) struct UltraLog {
     pub menu: LogMenu,
     pub selection: Option<Selection>,
+    // Keep the selected view stable if the live receive buffer rolls over.
+    retained: [Vec<RxRecord>; MAX_DEVICES],
     pub target: Option<usize>,
     pub bottom: bool,
     pub was_following: bool,
@@ -52,9 +54,18 @@ pub(super) struct Find {
 }
 
 impl UltraLog {
-    pub fn reset_selection(&mut self) {
+    pub fn has_selection(&self) -> bool {
+        self.menu.all || self.menu.selected.is_some()
+    }
+
+    pub fn clear_selection(&mut self) {
         self.menu = LogMenu::default();
         self.selection = None;
+        self.retained = Default::default();
+    }
+
+    pub fn format_changed(&mut self) {
+        self.clear_selection();
         if let Some(find) = &mut self.find {
             find.current = None;
         }
@@ -76,13 +87,22 @@ impl UltraLog {
         dirty: &mut bool,
     ) -> Option<Anchor> {
         let merged = devices.len() > 1;
+        let mut retained = std::mem::take(&mut self.retained);
         let mut events = Vec::new();
         for d in devices.iter() {
             let slot = d.slot;
             if let Some(snapshot) = frozen {
                 events.extend(snapshot.records[slot].iter().map(|r| (slot, r)));
-            } else {
-                events.extend(log_rows(d).map(|r| (slot, r)));
+            } else if let Some(first) = log_rows(d).next() {
+                // Prepend only records evicted since the selection began. New
+                // data can still fill unused space and be scrolled to manually.
+                let older = retained[slot].iter().take_while(|r| r.id < first.id);
+                events.extend(
+                    older
+                        .chain(log_rows(d))
+                        .take(HISTORY_LIMIT)
+                        .map(|r| (slot, r)),
+                );
             }
         }
         if merged {
@@ -112,6 +132,7 @@ impl UltraLog {
             ui.scope_id().with("rx-menu"),
             Sense::click_and_drag(),
         );
+        let was_selected = self.has_selection();
         let capture_row = self.menu.begin(&area);
         let primary = egui::PointerButton::Primary;
         let dragging = area.dragged_by(primary);
@@ -156,6 +177,7 @@ impl UltraLog {
                 locate,
                 jump,
                 capture_row,
+                was_selected,
                 &area,
                 devices.iter().map(|d| &**d),
             )
@@ -179,7 +201,10 @@ impl UltraLog {
                     .copy_text(selection::copy_text(&events, source, merged, false, None));
             }
             Some(LogAction::Find) => self.open_find(),
-            Some(LogAction::Bottom) => self.bottom = true,
+            Some(LogAction::Bottom) => {
+                self.clear_selection();
+                self.bottom = true;
+            }
             Some(action @ (LogAction::ToggleHex | LogAction::Clear)) => {
                 if let Some(d) = devices.iter_mut().find(|d| Some(d.slot) == self.target) {
                     let model = &mut d.debug.rx_model;
@@ -195,6 +220,17 @@ impl UltraLog {
                 }
             }
             None => {}
+        }
+        if (dragging || self.has_selection()) && frozen.is_none() {
+            for d in devices.iter() {
+                if retained[d.slot].is_empty() {
+                    retained[d.slot].extend(log_rows(d).cloned());
+                }
+            }
+            self.retained = retained;
+        }
+        if was_selected != self.has_selection() || released {
+            ui.ctx().request_repaint();
         }
         pin
     }

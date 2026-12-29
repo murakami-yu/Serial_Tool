@@ -150,8 +150,7 @@ fn ultra_uses_one_window_and_edits_only_the_requested_device() {
     assert_eq!(app.ultra.selected, 1);
     assert_eq!(app.sessions().count(), 2);
     assert_eq!(app.device.slot, 0);
-    assert_eq!(app.ultra.sidebar, Sidebar::Hidden);
-    click_pane_control(&mut app, &ctx, 1, "配置连接", false);
+    assert_eq!(app.ultra.sidebar, Sidebar::Expanded);
     click(&mut app, &ctx, "TCP");
     assert_eq!(app.device.debug.conn_type_index, 0);
     assert_eq!(app.parked[0].session.debug.conn_type_index, 1);
@@ -192,7 +191,14 @@ fn global_title_actions_stay_at_the_same_positions_in_both_modes() {
             click_at(&mut app, &ctx, pos, PointerButton::Primary);
             assert_eq!(app.flyout_ctrl.active_flyout(), expected, "ultra={ultra}");
             assert_eq!(app.ultra.open, ultra);
-            assert_eq!(app.ultra.sidebar, Sidebar::Hidden);
+            assert_eq!(
+                app.ultra.sidebar,
+                if ultra {
+                    Sidebar::Expanded
+                } else {
+                    Sidebar::Hidden
+                }
+            );
         }
     }
 }
@@ -223,7 +229,7 @@ fn ultra_layout_selector_and_undo_preserve_the_selected_device() {
     click(&mut app, &ctx, "返回分屏");
     assert_eq!(panes(&mut app), original);
     assert_eq!(app.ultra.selected, 1);
-    assert_eq!(app.ultra.sidebar, Sidebar::Hidden);
+    assert_eq!(app.ultra.sidebar, Sidebar::Expanded);
 }
 
 #[test]
@@ -509,8 +515,7 @@ fn ultra_copies_the_full_original_record_while_new_data_arrives() {
         None,
         200,
     );
-    let mut pos = ui_frame(&mut app, &ctx, vec![], "DATA").unwrap();
-    pos.x = 190.;
+    let pos = ui_frame(&mut app, &ctx, vec![], "DATA").unwrap();
     click_at(&mut app, &ctx, pos, PointerButton::Secondary);
     for _ in 0..200 {
         app.device.debug.rx_model.push_record(
@@ -559,9 +564,17 @@ fn merged_columns_share_the_first_payload_baseline_and_keep_their_positions() {
     for scale in [1., 1.25, 1.5, 2.] {
         ctx.set_pixels_per_point(scale);
         let out = render_frame(&mut app, &ctx, vec![]);
+        // The sidebar name editor can show the same alias as a timeline row.
+        let timeline = out
+            .shapes
+            .iter()
+            .find(|s| label_rect(&s.shape, "AT+NAME=NODE").is_some())
+            .unwrap()
+            .clip_rect;
         let point = |text: &str, index: usize| {
             out.shapes
                 .iter()
+                .filter(|s| s.clip_rect == timeline)
                 .filter_map(|s| match &s.shape {
                     Shape::Text(t) if t.galley.text() == text => {
                         let row = &t.galley.rows[0];
@@ -805,6 +818,49 @@ fn debug_menu_enables_one_device_at_a_time_and_preserves_inactive_profiles() {
     assert_eq!(app.device.debug.tx_input, "TEMP?");
 }
 
+// Device menu rows are sorted by slot, independently of the active device.
+fn click_menu_delete(app: &mut SerialToolApp, ctx: &Context, row: usize) {
+    render_frame(app, ctx, vec![]);
+    let mut buttons: Vec<_> = render_frame(app, ctx, vec![])
+        .shapes
+        .iter()
+        .filter_map(|s| label_rect(&s.shape, "删除"))
+        .map(|r| r.center())
+        .collect();
+    buttons.sort_by(|a, b| a.y.total_cmp(&b.y));
+    assert_eq!(buttons.len(), app.sessions().count());
+    click_at(app, ctx, buttons[row], PointerButton::Primary);
+}
+
+#[test]
+fn device_menu_can_remove_first_device_and_open_ultra_for_the_current_one() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (mut app, ctx) = test_app(StorageRoots::resolve_for_exe_dir(tmp.path()));
+    app.perf.set_mode(serialtool_ui::PerformanceMode::LowPower);
+    app.device.alias = "BLE-RX".into();
+    app.add_device(&ctx);
+    app.device.alias = "BLE-TX".into();
+    app.device.debug.tx_input = "KEEP".into();
+    let session = app.session_id();
+    click(&mut app, &ctx, "Ultra Mode");
+    assert_eq!(app.ultra.selected, 1);
+    let name = ui_frame(&mut app, &ctx, vec![], "BLE-TX").unwrap();
+    assert!(name.x < app.parked[0].session.debug.last_composer_rect.left());
+    click(&mut app, &ctx, "退出 Ultra Mode");
+    click(&mut app, &ctx, "调试 2");
+    click_menu_delete(&mut app, &ctx, 0);
+    assert_eq!(app.pending_device_removal, Some(0));
+    assert!(ui_frame(&mut app, &ctx, vec![], "删除设备 1？").is_some());
+    click(&mut app, &ctx, "确认删除");
+    assert_eq!(app.sessions().count(), 1);
+    assert_eq!(app.device.slot, 0);
+    assert_eq!(app.session_id(), session);
+    assert_eq!(app.device.alias, "BLE-TX");
+    assert_eq!(app.device.debug.tx_input, "KEEP");
+    app.save_devices();
+    assert_eq!(SavedWorkspace::load(&app.storage).aliases, ["BLE-TX"]);
+}
+
 #[test]
 fn deleting_active_device_requires_confirmation_and_clears_its_profile() {
     let tmp = tempfile::tempdir().unwrap();
@@ -816,11 +872,11 @@ fn deleting_active_device_requires_confirmation_and_clears_its_profile() {
     app.device.debug.tx_input = "TEMP?".into();
     app.save_devices();
     click(&mut app, &ctx, "调试 2");
-    click(&mut app, &ctx, "删除");
+    click_menu_delete(&mut app, &ctx, 1);
     assert_eq!(app.pending_device_removal, Some(1));
     click(&mut app, &ctx, "取消");
     assert_eq!(app.device.debug.tx_input, "TEMP?");
-    click(&mut app, &ctx, "删除");
+    click_menu_delete(&mut app, &ctx, 1);
     click(&mut app, &ctx, "确认删除");
     assert_eq!(app.sessions().count(), 1);
     assert_eq!(app.device.slot, 0);
@@ -829,7 +885,9 @@ fn deleting_active_device_requires_confirmation_and_clears_its_profile() {
     app.remove_device(&ctx, 0);
     assert_eq!(app.sessions().count(), 1);
     click(&mut app, &ctx, "调试");
-    assert!(ui_frame(&mut app, &ctx, vec![], "删除").is_none());
+    click_menu_delete(&mut app, &ctx, 0);
+    assert!(app.pending_device_removal.is_none());
+    assert!(ui_frame(&mut app, &ctx, vec![], "确认删除").is_none());
     app.save_devices();
     let saved = SavedWorkspace::load(&app.storage);
     assert_eq!(saved.aliases.len(), 1);
@@ -870,7 +928,7 @@ fn removing_background_device_only_closes_its_own_connection() {
     app.device.alias = "网关".into();
     app.save_devices();
     click(&mut app, &ctx, "调试 3");
-    click(&mut app, &ctx, "删除");
+    click_menu_delete(&mut app, &ctx, 1);
     assert!(ui_frame(&mut app, &ctx, vec![], "该设备的连接").is_some());
     click(&mut app, &ctx, "确认删除");
     assert_eq!(removed.read(&mut [0; 1]).unwrap(), 0);

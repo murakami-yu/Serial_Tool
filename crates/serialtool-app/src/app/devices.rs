@@ -297,7 +297,7 @@ impl SerialToolApp {
         self.dismiss_session_controls();
         self.ultra.open = true;
         self.ultra.selected = self.device.slot;
-        self.ultra.sidebar = Sidebar::Hidden;
+        self.ultra.sidebar = Sidebar::Expanded;
         // Match show_ultra's pane order, including gaps left by removed devices.
         let mut slots: Vec<_> = self.sessions().map(|s| s.slot).collect();
         slots.sort_unstable();
@@ -453,12 +453,9 @@ impl SerialToolApp {
                     let label =
                         egui::RichText::new(d.title()).color(self.palette.color32(idx::TEXT));
                     ui.horizontal(|ui| {
-                        let width = ui.available_width();
-                        let button_width = if count == 1 {
-                            width
-                        } else {
-                            width - ui.spacing().item_spacing.x - 44.
-                        };
+                        let remove_size = egui::vec2(44., 32.);
+                        let button_width =
+                            ui.available_width() - ui.spacing().item_spacing.x - remove_size.x;
                         let response = ui
                             .add_sized(
                                 [button_width, 32.],
@@ -476,19 +473,18 @@ impl SerialToolApp {
                             picked = Some(d.slot);
                             ui.close();
                         }
-                        if d.slot != 0
-                            && ui
-                                .add_sized(
-                                    [44., 32.],
-                                    egui::Button::new(
-                                        egui::RichText::new("删除")
-                                            .size(12.)
-                                            .color(self.palette.color32(idx::ERR)),
-                                    )
-                                    .frame(false),
-                                )
-                                .on_hover_text(format!("删除设备 {}", d.slot + 1))
-                                .clicked()
+                        let delete = egui::Button::new(
+                            egui::RichText::new("删除")
+                                .size(12.)
+                                .color(self.palette.color32(idx::ERR)),
+                        )
+                        .min_size(remove_size)
+                        .frame(false);
+                        if ui
+                            .add_enabled(count > 1, delete)
+                            .on_disabled_hover_text("至少保留一台设备")
+                            .on_hover_text(format!("删除设备 {}", d.slot + 1))
+                            .clicked()
                         {
                             pending = Some(d.slot);
                         }
@@ -590,7 +586,7 @@ impl SerialToolApp {
             // The popup handles Escape on its own.
             return;
         }
-        if !self.ultra.close_find() {
+        if !self.ultra.clear_selection() && !self.ultra.close_find() {
             if connecting {
                 self.with_device(slot, Self::cancel_pending_connect);
             } else if self.ultra.sidebar != Sidebar::Hidden {

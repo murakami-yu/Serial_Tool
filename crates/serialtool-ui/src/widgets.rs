@@ -1244,30 +1244,28 @@ pub fn inline_baud_combo(
                             .auto_shrink([false, true])
                             .show(ui, |ui| {
                                 ui.set_width(inner_w);
+                                let pointer_in_list = ui.rect_contains_pointer(ui.clip_rect());
                                 for (i, &preset) in BAUD_PRESETS.iter().enumerate() {
                                     let is_cur = preset == state.baud_value;
-                                    let is_hi = i == state.highlight_idx;
-                                    let row_fill = if is_cur {
-                                        palette.color32(idx::TINT_BG)
-                                    } else if is_hi {
-                                        palette.color32(idx::HOVER)
-                                    } else {
-                                        Color32::TRANSPARENT
-                                    };
                                     let row_fg = if is_cur {
                                         palette.color32(idx::TINT_TEXT)
                                     } else {
                                         palette.color32(idx::TEXT)
                                     };
-                                    let row_btn = egui::Button::new(
+                                    let mut row_btn = egui::Button::new(
                                         RichText::new(preset.to_string())
                                             .monospace()
                                             .color(row_fg),
                                     )
-                                    .fill(row_fill)
-                                    .stroke(Stroke::NONE)
+                                    // Keep the theme's hover fill and outline on the whole row.
+                                    .frame_when_inactive(false)
                                     .corner_radius(CornerRadius::same(6))
                                     .min_size(vec2(inner_w, 24.0));
+                                    if is_cur {
+                                        row_btn = row_btn.fill(palette.color32(idx::TINT_BG));
+                                    } else if !pointer_in_list && i == state.highlight_idx {
+                                        row_btn = row_btn.fill(palette.color32(idx::HOVER));
+                                    }
                                     if ui.add(row_btn).clicked() {
                                         committed = Some(state.commit_preset(preset));
                                     }

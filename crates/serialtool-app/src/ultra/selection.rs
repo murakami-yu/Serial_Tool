@@ -1,7 +1,6 @@
 //! Selection in the virtualized log. Positions count characters in a logical
 //! record (one space between columns), independent of visual line breaks.
 use super::*;
-use egui::text::{CCursor, CCursorRange};
 use std::{ops::Range, sync::Arc};
 
 type RecordKey = (Instant, usize, u64);
@@ -58,29 +57,67 @@ impl Cells {
         Cursor { key, offset }
     }
 
-    pub fn paint(self, ui: &Ui, key: RecordKey, selection: Option<Selection>, p: &Palette52) {
-        let range = selection.and_then(|s| s.range(key));
-        let mut offset = 0;
-        for (at, mut cell) in self
+    // The prefix columns have different font metrics. Use only their x
+    // coordinates and paint one continuous band on the payload's first row.
+    fn highlight(&self, ui: &Ui, range: Range<usize>, color: egui::Color32) {
+        let mut base = 0;
+        let (mut left, mut right) = (None, None);
+        for (pos, cell) in self.time.iter().chain(&self.name).chain([&self.arrow]) {
+            let end = base + cell.text().chars().count();
+            let x = |i: usize| pos.x + cell.rows[0].x_offset((i - base).into());
+            if (base..=end).contains(&range.start) {
+                left = Some(x(range.start));
+            }
+            if (base..=end).contains(&range.end) {
+                right = Some(x(range.end));
+            }
+            base = end + 1;
+        }
+        let (pos, body) = &self.body;
+        for (i, row) in body.rows.iter().enumerate() {
+            let rect = row.rect().translate(pos.to_vec2());
+            let x = |at: usize| rect.left() + row.x_offset(at.saturating_sub(base).into());
+            let x0 = left.take().unwrap_or_else(|| x(range.start));
+            let mut x1 = right.take().unwrap_or_else(|| x(range.end));
+            let end = base + row.char_count_including_newline().0;
+            if row.ends_with_newline && range.start < end && range.end >= end {
+                x1 += row.height() * 0.4;
+            }
+            if x1 > x0 {
+                let top = rect.top() - if i == 0 { 1.5 } else { 0. };
+                let bottom = rect.bottom() + if i + 1 == body.rows.len() { 1.5 } else { 0. };
+                let band = Rect::from_min_max(pos2(x0 - 1., top), pos2(x1 + 1., bottom));
+                ui.painter().rect_filled(band, 2., color);
+            }
+            if range.end <= end {
+                break;
+            }
+            base = end;
+        }
+    }
+
+    pub fn paint(
+        self,
+        ui: &Ui,
+        key: RecordKey,
+        selection: Option<Selection>,
+        all: bool,
+        p: &Palette52,
+    ) {
+        let range = if all {
+            Some(0..usize::MAX)
+        } else {
+            selection.and_then(|s| s.range(key))
+        };
+        if let Some(range) = range {
+            self.highlight(ui, range, p.color32(idx::SELECTED));
+        }
+        for (at, cell) in self
             .time
             .into_iter()
             .chain(self.name)
             .chain([self.arrow, self.body])
         {
-            if let Some(range) = &range {
-                let len = cell.text().chars().count();
-                let start = range.start.saturating_sub(offset);
-                let end = range.end.saturating_sub(offset).min(len);
-                if start < end {
-                    egui::text_selection::visuals::paint_text_selection(
-                        &mut cell,
-                        ui.visuals(),
-                        &CCursorRange::two(CCursor::new(start), CCursor::new(end)),
-                        None,
-                    );
-                }
-                offset += len + 1;
-            }
             ui.painter().galley(at, cell, p.color32(idx::TEXT));
         }
     }

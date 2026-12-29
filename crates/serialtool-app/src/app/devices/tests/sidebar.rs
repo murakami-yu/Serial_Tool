@@ -10,11 +10,60 @@ fn sidebar_label(app: &mut SerialToolApp, ctx: &Context, label: &str) -> Option<
 }
 
 #[test]
-fn pane_selection_does_not_open_or_resize_the_sidebar() {
+fn baud_hover_previews_the_whole_row_without_changing_the_current_rate() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (mut app, ctx) = test_app(StorageRoots::resolve_for_exe_dir(tmp.path()));
+    app.perf.set_mode(serialtool_ui::PerformanceMode::LowPower);
+    let hover = app.palette.color32(serialtool_ui::idx::HOVER);
+    let current = app.palette.color32(serialtool_ui::idx::TINT_BG);
+    let painted = |out: &egui::FullOutput, pos: Pos2, fill| {
+        out.shapes.iter().any(|s| {
+            matches!(&s.shape,
+                Shape::Rect(r) if r.rect.contains(pos) && r.rect.width() > 160.0
+                    && r.rect.height() < 40.0 && r.fill == fill
+                    && (fill != hover || r.stroke.width > 0.0)
+            )
+        })
+    };
+    for ultra in [false, true] {
+        if ultra {
+            click(&mut app, &ctx, "Ultra Mode");
+        }
+        app.device.debug.baud_combo.sync_external(19_200);
+        click(&mut app, &ctx, "19200");
+        render_frame(&mut app, &ctx, vec![]);
+        let label = sidebar_label(&mut app, &ctx, "9600").unwrap();
+        let row = label + vec2(120., 0.);
+        let next = sidebar_label(&mut app, &ctx, "38400").unwrap();
+        let current_row = label.lerp(next, 0.5);
+        let hovered = render_frame(&mut app, &ctx, vec![Event::PointerMoved(row)]);
+        assert!(
+            painted(&hovered, row, hover),
+            "missing preview, ultra={ultra}"
+        );
+        assert!(painted(&hovered, current_row, current));
+        let away = render_frame(&mut app, &ctx, vec![Event::PointerMoved(next)]);
+        assert!(!painted(&away, row, hover));
+        assert!(painted(&away, next, hover));
+        let outside = render_frame(&mut app, &ctx, vec![Event::PointerMoved(Pos2::ZERO)]);
+        assert!(!painted(&outside, next, hover));
+        assert!(painted(&outside, current_row, current));
+        assert_eq!(app.device.debug.baud_combo.baud_value, 19_200);
+        assert_eq!(app.device.debug.baud_combo.custom_input, "19200");
+        click_at(&mut app, &ctx, row, PointerButton::Primary);
+        assert_eq!(app.device.debug.baud_combo.baud_value, 9_600);
+        assert!(!app.device.debug.baud_combo.is_open);
+    }
+}
+
+#[test]
+fn ultra_opens_settings_on_entry_and_respects_manual_hide_when_switching_panes() {
     let tmp = tempfile::tempdir().unwrap();
     let (mut app, ctx) = test_app(StorageRoots::resolve_for_exe_dir(tmp.path()));
     app.perf.set_mode(serialtool_ui::PerformanceMode::LowPower);
     click(&mut app, &ctx, "Ultra Mode");
+    assert!(sidebar_label(&mut app, &ctx, "会话配置").is_some());
+    app.escape_ultra_editor(&ctx);
     click(&mut app, &ctx, "添加设备");
     app.device.debug.rx_model.push_record(
         RxLineKind::Rx,
@@ -42,9 +91,9 @@ fn pane_selection_does_not_open_or_resize_the_sidebar() {
     assert_eq!(app.ultra.sidebar, Sidebar::Expanded);
     click(&mut app, &ctx, "退出 Ultra Mode");
     click(&mut app, &ctx, "Ultra Mode");
-    assert_eq!(app.ultra.sidebar, Sidebar::Hidden);
-    assert!(sidebar_label(&mut app, &ctx, "会话配置").is_none());
-    assert_eq!(app.device.debug.last_composer_rect, original);
+    assert_eq!(app.ultra.sidebar, Sidebar::Expanded);
+    assert!(sidebar_label(&mut app, &ctx, "会话配置").is_some());
+    assert!(app.device.debug.last_composer_rect.left() > original.left());
 }
 
 #[test]
@@ -57,10 +106,9 @@ fn ultra_uses_debug_cards_and_keeps_the_two_sidebars_independent() {
     let main_width = app.device.debug.last_sidebar_card_width;
     app.device.debug.sidebar_collapsed = true;
     click(&mut app, &ctx, "Ultra Mode");
-    assert!(sidebar_label(&mut app, &ctx, "会话配置").is_none());
+    assert!(sidebar_label(&mut app, &ctx, "会话配置").is_some());
     click(&mut app, &ctx, "添加设备");
-    assert!(sidebar_label(&mut app, &ctx, "会话配置").is_none());
-    click_pane_control(&mut app, &ctx, 1, "配置连接", false);
+    assert_eq!(app.ultra.selected, 1);
     for name in [
         "会话配置",
         "串口",

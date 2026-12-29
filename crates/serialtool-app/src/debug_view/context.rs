@@ -119,15 +119,19 @@ impl LogMenu {
             area.request_focus();
         }
         if copy {
+            if self.selected.is_some() || self.all {
+                area.request_focus();
+            }
             if self.all {
                 action = Some(LogAction::CopyAll);
             } else if let Some(row) = self.selected.as_ref().or(self.row.as_ref()) {
                 area.ctx.copy_text(row.clone());
             }
         }
-        if open.is_none() && !area.has_focus() {
+        if open.is_none() && !area.ctx.memory(|m| m.has_focus(area.id)) {
             self.row = None;
             if !area.ctx.input(|i| i.pointer.secondary_down()) {
+                self.all = false;
                 self.selected = None;
             }
         }

@@ -188,6 +188,7 @@ impl Ultra {
         self.replace(self.layout.current().dock(from, to, z));
     }
     pub(crate) fn toggle_timeline(&mut self) {
+        self.clear_selection();
         self.merged = !self.merged;
         self.picked = None;
         self.locate = true;
@@ -391,6 +392,17 @@ impl Ultra {
         });
     }
 
+    pub(super) fn clear_selection(&mut self) -> bool {
+        let mut cleared = false;
+        for log in &mut self.logs {
+            if log.has_selection() {
+                log.clear_selection();
+                cleared = true;
+            }
+        }
+        cleared
+    }
+
     pub(super) fn close_find(&mut self) -> bool {
         let mut closed = false;
         for log in &mut self.logs {
@@ -554,7 +566,7 @@ impl Ultra {
                                     &mut rx_ui, p, "display", &["ASCII", "HEX"], &mut rx_hex, 26., 46.,
                                 ) {
                                     d.debug.rx_model.set_show_hex(rx_hex == 1);
-                                    self.logs[slot].reset_selection();
+                                    self.logs[slot].format_changed();
                                     self.dirty = true;
                                 }
                                 let grip = header.with_max_x(mode.left() - 4.);
@@ -893,6 +905,7 @@ fn draw_records<'a>(
     locate: bool,
     jump: Option<usize>,
     capture_row: bool,
+    was_selected: bool,
     area: &egui::Response,
     devices: impl ExactSizeIterator<Item = &'a DeviceSession>,
 ) -> Option<Anchor> {
@@ -981,29 +994,27 @@ fn draw_records<'a>(
         total += log.heights[slot].get(r.id, || (layout(d, r).size().y + 6.).max(22.));
         offsets.push(total);
     }
-    // A merged timeline has one scrollbar. Keep it still while any source is paused.
-    let follow = sources
-        .iter()
-        .flatten()
-        .all(|(d, _)| d.debug.rx_model.auto_scroll);
-    let resumed = follow && !log.was_following;
-    log.was_following = follow;
     let primary = egui::PointerButton::Primary;
     let selecting = area.dragged_by(primary) || area.drag_stopped_by(primary);
+    // Suspending follow is local to this view. Leave the device preferences
+    // alone, including when just one source in a merged timeline is paused.
+    let paused = selecting || was_selected;
+    let follow = !paused
+        && sources
+            .iter()
+            .flatten()
+            .all(|(d, _)| d.debug.rx_model.auto_scroll);
+    let resumed = follow && !log.was_following;
+    log.was_following = follow;
     let live = follow && anchor.is_none() && jump.is_none();
-    // Do not move the endpoint under the pointer. Resume on the frame after
-    // release only when the user was already following the newest record.
-    if live && area.drag_started_by(primary) && !log.menu.can_scroll_down {
-        log.bottom = true;
-    }
     let mut scroll = egui::ScrollArea::vertical()
         .id_salt("history")
         .min_scrolled_height(0.)
         .auto_shrink([false, false])
-        .stick_to_bottom(live && !selecting);
+        .stick_to_bottom(live);
     let bottom = (total - rect.height()).max(0.);
-    if (!selecting && std::mem::take(&mut log.bottom))
-        || ((locate || resumed) && anchor.is_none() && jump.is_none())
+    if std::mem::take(&mut log.bottom)
+        || (!paused && (locate || resumed) && anchor.is_none() && jump.is_none())
     {
         scroll = scroll.vertical_scroll_offset(bottom);
     } else if let Some(row) = jump.or(highlight.filter(|_| locate)) {
@@ -1095,9 +1106,6 @@ fn draw_records<'a>(
                 log.target = Some(i);
                 log.menu.row = Some(record_text(d, r));
             }
-            if log.menu.all {
-                ui.painter().rect_filled(line, 0., p.color32(idx::TINT_BG));
-            }
             if log.find.as_ref().and_then(|f| f.current) == Some((i, r.id)) {
                 ui.painter()
                     .rect_filled(line, 3., p.color32(idx::FIND_CURRENT_BG));
@@ -1165,7 +1173,7 @@ fn draw_records<'a>(
                     ui.label(d.title());
                 });
             }
-            cells.paint(ui, (r.captured, i, r.id), log.selection, p);
+            cells.paint(ui, (r.captured, i, r.id), log.selection, log.menu.all, p);
         }
     });
     if anchor.is_some() && highlight.is_none() && !merged {

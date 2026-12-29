@@ -31,7 +31,7 @@ fn entering_ultra_connects_visible_serial_panes_once_and_allows_cancel() {
     click(&mut app, &ctx, "Ultra Mode");
     assert_eq!(app.device.slot, 2);
     assert_eq!(app.ultra.selected, 2);
-    assert_eq!(app.ultra.sidebar, Sidebar::Hidden);
+    assert_eq!(app.ultra.sidebar, Sidebar::Expanded);
     assert_eq!(app.device.debug.connecting_target, "COM_TEST_B · 19200");
     app.with_device(0, |a| {
         assert_eq!(a.device.debug.connecting_target, "COM_TEST_A · 115200")

@@ -86,7 +86,7 @@ fn merged_selection_copies_hex_and_cross_device_text_in_reading_order() {
 }
 
 #[test]
-fn selection_from_timestamp_survives_live_scroll_and_does_not_start_review() {
+fn timeline_holds_selection_until_deselected_and_highlights_across_columns() {
     let tmp = tempfile::tempdir().unwrap();
     let (mut app, ctx) = test_app(StorageRoots::resolve_for_exe_dir(tmp.path()));
     app.perf.set_mode(serialtool_ui::PerformanceMode::LowPower);
@@ -121,12 +121,106 @@ fn selection_from_timestamp_survives_live_scroll_and_does_not_start_review() {
     assert_eq!(cursor(&held, "TARGET", 3), end);
     render_frame(&mut app, &ctx, vec![primary(end, false)]);
     assert!(ui_frame(&mut app, &ctx, vec![], "同步回看 ·").is_none());
-    render_frame(&mut app, &ctx, vec![]);
-    assert!(ui_frame(&mut app, &ctx, vec![], "TARGET").is_none());
+    for _ in 0..510 {
+        push(&mut app.device, b"ROLLOVER");
+    }
+    push(&mut app.device, b"LATEST");
+    let held = render_frame(&mut app, &ctx, vec![]);
+    assert_eq!(cursor(&held, "TARGET", 3), end);
+    let bands = held
+        .shapes
+        .iter()
+        .filter(|s| {
+            matches!(&s.shape,
+                Shape::Rect(r) if r.rect.contains(start) && r.rect.contains(end)
+                    && r.rect.width() <= end.x - start.x + 4. && r.rect.height() < 22.
+            )
+        })
+        .count();
+    assert_eq!(
+        bands, 1,
+        "one highlight across time, name, arrow and payload"
+    );
     assert_copied(
         render_frame(&mut app, &ctx, vec![Event::Copy]),
         "09:36.935 设备 1 ← TAR",
     );
+    assert_eq!(
+        cursor(&render_frame(&mut app, &ctx, vec![]), "TARGET", 3),
+        end
+    );
+    click_at(&mut app, &ctx, end, PointerButton::Primary);
+    render_frame(&mut app, &ctx, vec![]);
+    assert!(ui_frame(&mut app, &ctx, vec![], "LATEST").is_some());
+}
+
+#[test]
+fn selection_pauses_only_its_pane_and_respects_disabled_follow() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (mut app, ctx) = test_app(StorageRoots::resolve_for_exe_dir(tmp.path()));
+    app.perf.set_mode(serialtool_ui::PerformanceMode::LowPower);
+    app.open_ultra(&ctx);
+    app.add_device(&ctx);
+    push(&mut app.device, b"SELECT");
+    render_frame(&mut app, &ctx, vec![]);
+    let out = render_frame(&mut app, &ctx, vec![]);
+    let start = cursor(&out, "SELECT", 1);
+    drag_text(&mut app, &ctx, start, cursor(&out, "SELECT", 4));
+    for _ in 0..60 {
+        push(&mut app.device, b"LEFT");
+        push(&mut app.parked[0].session, b"RIGHT");
+    }
+    push(&mut app.parked[0].session, b"OTHER-LATEST");
+    render_frame(&mut app, &ctx, vec![]);
+    let held = render_frame(&mut app, &ctx, vec![]);
+    assert_eq!(cursor(&held, "SELECT", 1), start);
+    assert!(cursor(&held, "OTHER-LATEST", 1).x > start.x);
+    assert!(app.device.debug.rx_model.auto_scroll);
+    click_at(&mut app, &ctx, start, PointerButton::Secondary);
+    let copy = ui_frame(&mut app, &ctx, vec![], "复制").unwrap();
+    assert_copied(
+        click_at(&mut app, &ctx, copy, PointerButton::Primary),
+        "ELE",
+    );
+    render_frame(&mut app, &ctx, vec![]);
+    assert_eq!(
+        cursor(&render_frame(&mut app, &ctx, vec![]), "SELECT", 1),
+        start
+    );
+    app.device.debug.rx_model.auto_scroll = false;
+    click_at(&mut app, &ctx, start, PointerButton::Primary);
+    render_frame(&mut app, &ctx, vec![]);
+    assert_eq!(
+        cursor(&render_frame(&mut app, &ctx, vec![]), "SELECT", 1),
+        start
+    );
+    assert!(!app.device.debug.rx_model.auto_scroll);
+}
+
+#[test]
+fn escape_clears_select_all_and_resumes_follow_without_closing_settings() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (mut app, ctx) = test_app(StorageRoots::resolve_for_exe_dir(tmp.path()));
+    app.perf.set_mode(serialtool_ui::PerformanceMode::LowPower);
+    app.open_ultra(&ctx);
+    app.add_device(&ctx);
+    click_pane_control(&mut app, &ctx, 0, "配置连接", false);
+    push(&mut app.device, b"FIRST");
+    render_frame(&mut app, &ctx, vec![]);
+    let start = ui_frame(&mut app, &ctx, vec![], "FIRST").unwrap();
+    click_at(&mut app, &ctx, start, PointerButton::Secondary);
+    click(&mut app, &ctx, "全选");
+    for _ in 0..60 {
+        push(&mut app.device, b"DATA");
+    }
+    push(&mut app.device, b"TAIL");
+    render_frame(&mut app, &ctx, vec![]);
+    assert_eq!(ui_frame(&mut app, &ctx, vec![], "FIRST"), Some(start));
+    assert_eq!(app.ultra.sidebar, Sidebar::Expanded);
+    app.escape_ultra_editor(&ctx);
+    assert_eq!(app.ultra.sidebar, Sidebar::Expanded);
+    render_frame(&mut app, &ctx, vec![]);
+    assert!(ui_frame(&mut app, &ctx, vec![], "TAIL").is_some());
 }
 
 #[test]

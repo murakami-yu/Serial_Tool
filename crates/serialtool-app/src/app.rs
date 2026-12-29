@@ -1860,8 +1860,6 @@ impl SerialToolApp {
             if view == AppView::Debug && sub_a == 1 && qa.frames_in_step == 0 {
                 self.open_ultra(ctx);
                 self.add_device(ctx);
-                self.ultra.selected = self.device.slot;
-                self.ultra.sidebar = Sidebar::Expanded;
                 // Exercise both formats and wrapping in the split-view screenshot.
                 let peer = &mut self.parked[0].session.debug;
                 peer.rx_model.set_show_hex(true);
