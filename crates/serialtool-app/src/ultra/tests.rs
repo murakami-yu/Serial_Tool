@@ -48,6 +48,11 @@ impl Harness {
             .rect
     }
 
+    fn pane(&self, slot: usize) -> Rect {
+        let device = self.slots.iter().find(|s| s.slot == slot).unwrap();
+        Rect::from_min_max(self.grip(slot).min, device.debug.last_composer_rect.max)
+    }
+
     fn button(&mut self, pos: Pos2, pressed: bool) -> UltraAction {
         self.frame(vec![
             Event::PointerMoved(pos),
@@ -77,9 +82,9 @@ fn drag_to_top_then_right_corner_restores_original_grid() {
         let original = app.monitor.layout.current().clone();
         app.slots[1].debug.tx_input = "TEMP?".to_owned();
         app.slots[0].debug.tx_input = "POLL 02".to_owned();
-        app.drag(app.grip(1).center(), app.grip(0).center());
+        app.drag(app.grip(1).center(), app.pane(0).center_top());
         assert_eq!(app.monitor.layout.current().neighbor(1), Some((0, false)));
-        let upper_right = app.grip(0).right_top() - vec2(10., 0.);
+        let upper_right = app.pane(0).right_top() - vec2(10., 0.);
         app.drag(app.grip(1).center(), upper_right);
         assert_eq!(app.monitor.layout.current(), &original);
         assert_eq!(app.monitor.undo[n - 2].len(), 2);
@@ -104,11 +109,11 @@ fn divider_drag_is_one_undo_step_and_does_not_change_other_layouts() {
 }
 
 #[test]
-fn swapped_pane_routes_setup_and_quick_send_to_its_own_slot() {
+fn swapped_pane_routes_setup_and_send_to_its_own_slot() {
     let mut app = Harness::new(4);
     app.slots[1].debug.is_connected = true;
     app.slots[1].debug.tx_input = "TEMP?".to_owned();
-    app.drag(app.grip(1).center(), app.grip(0).center() + vec2(0., 140.));
+    app.drag(app.grip(1).center(), app.pane(0).center());
     assert!(app.grip(1).left() < app.grip(0).left());
     let blank = app.grip(1).center() + vec2(0., 130.);
     app.button(blank, true);
@@ -116,7 +121,7 @@ fn swapped_pane_routes_setup_and_quick_send_to_its_own_slot() {
         app.button(blank, false),
         UltraAction::Configure(1)
     ));
-    let debug = app.grip(1).right_center() + vec2(45., 0.);
+    let debug = app.pane(1).right_top() + vec2(-93., 14.);
     app.button(debug, true);
     assert!(matches!(
         app.button(debug, false),
@@ -125,7 +130,7 @@ fn swapped_pane_routes_setup_and_quick_send_to_its_own_slot() {
     let delete = debug + vec2(70., 0.);
     app.button(delete, true);
     assert!(matches!(app.button(delete, false), UltraAction::Remove(1)));
-    let send = pos2(delete.x, app.grip(2).top() - 40.);
+    let send = app.pane(1).right_bottom() - vec2(24., 24.);
     app.button(send, true);
     assert!(matches!(app.button(send, false), UltraAction::Send(1)));
 }
@@ -148,7 +153,7 @@ fn remaining_panes_keep_their_device_numbers_after_middle_removal() {
     );
     app.frame(vec![]);
     app.frame(vec![]);
-    let debug = app.grip(3).right_center() + vec2(45., 0.);
+    let debug = app.pane(3).right_top() + vec2(-93., 14.);
     app.button(debug, true);
     assert!(matches!(
         app.button(debug, false),
@@ -165,7 +170,7 @@ fn remaining_panes_keep_their_device_numbers_after_middle_removal() {
     app.frame(vec![]);
     app.monitor.merged = false;
     app.frame(vec![]);
-    app.drag(app.grip(3).center(), app.grip(0).center());
+    app.drag(app.grip(3).center(), app.pane(0).center_top());
     assert!(app.grip(3).top() < app.grip(0).top());
     app.drag(app.grip(3).center(), app.grip(0).left_center());
     assert!(app.grip(3).left() < app.grip(0).left());

@@ -34,7 +34,8 @@ impl SavedWorkspace {
 
 impl SerialToolApp {
     pub(super) fn session_id(&self) -> u64 {
-        self.device.slot as u64 + 1
+        // The monitor follows its transport, even if the device takes over slot zero.
+        self.terminal.tabs[0].id
     }
 
     pub(super) fn sessions(&self) -> impl Iterator<Item = &DeviceSession> {
@@ -204,7 +205,9 @@ impl SerialToolApp {
         let mut monitor = Box::new(TerminalSessionTab::new_main_monitor(
             self.perf.terminal_scrollback(),
         ));
-        monitor.id = slot as u64 + 1;
+        monitor.id = (1..=MAX_DEVICES as u64)
+            .find(|&id| id != self.session_id() && self.parked.iter().all(|p| p.monitor.id != id))
+            .expect("a free device slot has a free monitor ID");
         self.parked.push(ParkedDevice { session, monitor });
         self.ultra.show_count(self.parked.len() + 1);
         if self.ultra.open {
@@ -216,14 +219,20 @@ impl SerialToolApp {
     }
 
     fn remove_device(&mut self, ctx: &Context, slot: usize) {
-        if slot == 0 {
+        if self.parked.is_empty() {
             return;
         }
         if self.ultra.configuring == Some(slot) {
             self.close_ultra_editor(ctx);
         }
+        let replacement = self
+            .sessions()
+            .map(|s| s.slot)
+            .filter(|&s| s != slot)
+            .min()
+            .unwrap();
         if self.device.slot == slot {
-            self.select_device(ctx, 0);
+            self.select_device(ctx, replacement);
         }
         let Some(i) = self.parked.iter().position(|p| p.session.slot == slot) else {
             return;
@@ -234,7 +243,21 @@ impl SerialToolApp {
         self.swap_device(i);
         self.parked.swap_remove(i);
 
-        // Keep the slot numbers of live connections and dormant profiles stable.
+        // Only the persisted slot changes. Leave the live monitor, session key,
+        // pending notices, drafts and all other devices' slot numbers intact.
+        let slot = if slot == 0 {
+            self.with_device(replacement, |app| app.device.slot = 0);
+            if self.ultra.configuring == Some(replacement) {
+                self.ultra.configuring = Some(0);
+            }
+            let now = Instant::now();
+            self.dirty_frames_since = Some(now);
+            self.dirty_replies_since = Some(now);
+            self.dirty_plots_since = Some(now);
+            replacement
+        } else {
+            slot
+        };
         if self.saved_workspace.extra.len() > slot
             || self.saved_workspace.aliases.len() > slot + 1
             || self.sessions().any(|s| s.slot > slot)
@@ -340,7 +363,10 @@ impl SerialToolApp {
             .show(ctx, |ui| {
                 ui.set_width(302.);
                 ui.spacing_mut().item_spacing.y = 8.;
-                let Some(device) = self.sessions().find(|d| d.slot == slot && slot != 0) else {
+                let Some(device) = self
+                    .sessions()
+                    .find(|d| d.slot == slot && !self.parked.is_empty())
+                else {
                     return Some(false);
                 };
                 self.removal_prompt(ui, device)
@@ -497,6 +523,7 @@ impl SerialToolApp {
 
     fn dismiss_session_controls(&mut self) {
         let debug = &mut self.device.debug;
+        debug.tx_history_open = false;
         debug.baud_combo.close();
         debug.quick_color_pop.open = false;
         debug.card_drag.reset_all();
@@ -526,6 +553,10 @@ impl SerialToolApp {
     }
 
     pub(super) fn escape_ultra_editor(&mut self, ctx: &Context) {
+        if self.sessions().any(|s| s.debug.tx_history_open) {
+            self.for_each_device(|app| app.device.debug.tx_history_open = false);
+            return;
+        }
         let Some(slot) = self.ultra.configuring else {
             self.ultra.close_find();
             return;

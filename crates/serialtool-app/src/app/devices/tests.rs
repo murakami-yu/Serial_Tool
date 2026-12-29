@@ -2,6 +2,7 @@ use super::*;
 use eframe::App;
 use egui::{Event, PointerButton, Pos2, RawInput, Rect, Shape, vec2};
 
+mod composer;
 mod menus;
 mod resources;
 mod sidebar;
@@ -325,6 +326,34 @@ fn animated_ultra_returns_to_a_usable_narrow_debug_view() {
     assert!(top_text("过滤 HEX / 文本…").top() > top_text("文本").bottom());
 }
 
+fn click_pane_control(app: &mut SerialToolApp, ctx: &Context, slot: usize, label: &str, tx: bool) {
+    render_frame(app, ctx, vec![]);
+    let out = render_frame(app, ctx, vec![]);
+    let composer = app
+        .sessions()
+        .find(|d| d.slot == slot)
+        .unwrap()
+        .debug
+        .last_composer_rect;
+    let header = ctx
+        .read_response(egui::Id::unique(("ultra-grip", slot)))
+        .unwrap()
+        .rect;
+    let area = if tx {
+        composer
+    } else {
+        header.with_max_x(composer.right())
+    };
+    let pos = out
+        .shapes
+        .iter()
+        .filter_map(|s| label_rect(&s.shape, label))
+        .map(|r| r.center())
+        .find(|&p| area.contains(p))
+        .unwrap_or_else(|| panic!("missing {label} in {area:?}"));
+    click_at(app, ctx, pos, PointerButton::Primary);
+}
+
 #[test]
 fn deleting_in_ultra_keeps_the_mode_editor_and_return_view_consistent() {
     let tmp = tempfile::tempdir().unwrap();
@@ -338,13 +367,13 @@ fn deleting_in_ultra_keeps_the_mode_editor_and_return_view_consistent() {
     click(&mut app, &ctx, "添加设备");
     assert_eq!(app.ultra.configuring, Some(2));
     app.with_device(2, |app| app.device.debug.tx_input = "KEEP".into());
-    click(&mut app, &ctx, "删除");
+    click_pane_control(&mut app, &ctx, 1, "删除", false);
     assert_eq!(app.pending_device_removal, Some(1));
     click(&mut app, &ctx, "取消");
     assert_eq!(app.pending_device_removal, None);
     assert_eq!(app.device.alias, "温度节点");
     assert_eq!(app.ultra.configuring, Some(2));
-    click(&mut app, &ctx, "删除");
+    click_pane_control(&mut app, &ctx, 1, "删除", false);
     click(&mut app, &ctx, "确认删除");
     assert!(app.ultra.open);
     assert_eq!(app.ultra.configuring, Some(2));
@@ -353,12 +382,14 @@ fn deleting_in_ultra_keeps_the_mode_editor_and_return_view_consistent() {
     assert_eq!(app.device.debug.tx_input, "MAIN");
     assert_eq!(app.parked[0].session.debug.tx_input, "KEEP");
     assert_eq!(app.ultra.layout.count, 2);
-    click(&mut app, &ctx, "删除");
+    click_pane_control(&mut app, &ctx, 2, "删除", false);
     assert_eq!(app.pending_device_removal, Some(2));
     click(&mut app, &ctx, "确认删除");
     assert!(app.ultra.open && app.ultra.configuring.is_none());
     assert_eq!(app.sessions().count(), 1);
-    assert!(ui_frame(&mut app, &ctx, vec![], "删除").is_none());
+    click(&mut app, &ctx, "删除");
+    assert!(app.pending_device_removal.is_none());
+    assert_eq!(app.sessions().count(), 1);
     click(&mut app, &ctx, "添加设备");
     assert_eq!(app.ultra.configuring, Some(1));
     assert!(app.parked[0].session.alias.is_empty());
@@ -367,7 +398,7 @@ fn deleting_in_ultra_keeps_the_mode_editor_and_return_view_consistent() {
 }
 
 #[test]
-fn ultra_format_menus_target_the_right_device_and_keep_the_draft() {
+fn ultra_format_switches_target_the_right_device_and_keep_the_draft() {
     let tmp = tempfile::tempdir().unwrap();
     let (mut app, ctx) = test_app(StorageRoots::resolve_for_exe_dir(tmp.path()));
     app.perf.set_mode(serialtool_ui::PerformanceMode::LowPower);
@@ -376,14 +407,11 @@ fn ultra_format_menus_target_the_right_device_and_keep_the_draft() {
     app.close_ultra_editor(&ctx);
     let draft = "41 54 0D 0A";
     app.parked[0].session.debug.tx_input = draft.into();
-    let input = ui_frame(&mut app, &ctx, vec![], draft).unwrap();
-    let blank = input - vec2(0., 100.);
-    click_at(&mut app, &ctx, blank, PointerButton::Secondary);
-    click(&mut app, &ctx, "切换为 HEX 显示");
+    click_pane_control(&mut app, &ctx, 1, "HEX", false);
+    assert_eq!(app.ultra.configuring, Some(1));
     assert!(app.parked[0].session.debug.rx_model.show_hex);
     assert!(!app.parked[0].session.debug.tx_is_hex);
-    click_at(&mut app, &ctx, input, PointerButton::Secondary);
-    click(&mut app, &ctx, "切换为 HEX 发送");
+    click_pane_control(&mut app, &ctx, 1, "HEX", true);
     assert!(app.parked[0].session.debug.tx_is_hex);
     assert!(!app.device.debug.tx_is_hex && !app.device.debug.rx_model.show_hex);
     app.save_devices();
@@ -391,14 +419,15 @@ fn ultra_format_menus_target_the_right_device_and_keep_the_draft() {
     assert_eq!(saved.extra[0].settings.show_hex, Some(true));
     assert_eq!(saved.extra[0].settings.tx_hex_mode, Some(true));
 
-    click_at(&mut app, &ctx, input, PointerButton::Secondary);
-    click(&mut app, &ctx, "切换为文本发送");
+    click_pane_control(&mut app, &ctx, 1, "ASCII", true);
     let d = &app.parked[0].session.debug;
     assert!(d.rx_model.show_hex && !d.tx_is_hex);
     assert_eq!(d.tx_input, draft);
 
+    let input = ui_frame(&mut app, &ctx, vec![], draft).unwrap();
     click_at(&mut app, &ctx, input, PointerButton::Secondary);
-    click(&mut app, &ctx, "粘贴");
+    assert!(ui_frame(&mut app, &ctx, vec![], "切换为 HEX 发送").is_none());
+    click_at(&mut app, &ctx, input, PointerButton::Primary);
     render_frame(&mut app, &ctx, vec![Event::Paste("XYZ".into())]);
     assert!(app.parked[0].session.debug.tx_input.contains("XYZ"));
     assert!(app.device.debug.tx_input.is_empty());
@@ -480,12 +509,8 @@ fn ultra_merged_rows_follow_alias_and_source_during_review() {
     assert!(ui_frame(&mut app, &ctx, vec![], "同步回看 · 设备 3").is_some());
 }
 
-#[test]
-fn connection_opened_in_ultra_survives_exit_and_reentry() {
-    use std::io::{Read, Write};
+fn connected_ultra_pair(tmp: &tempfile::TempDir) -> (SerialToolApp, Context, std::net::TcpStream) {
     use std::net::TcpListener;
-
-    let tmp = tempfile::tempdir().unwrap();
     let (mut app, ctx) = test_app(StorageRoots::resolve_for_exe_dir(tmp.path()));
     app.perf.set_mode(serialtool_ui::PerformanceMode::LowPower);
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -504,8 +529,16 @@ fn connection_opened_in_ultra_survives_exit_and_reentry() {
         std::thread::sleep(Duration::from_millis(5));
     }
     assert!(app.parked[0].session.debug.is_connected);
-    let mut peer = listener.accept().unwrap().0;
+    let peer = listener.accept().unwrap().0;
     peer.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+    (app, ctx, peer)
+}
+
+#[test]
+fn connection_opened_in_ultra_survives_exit_and_reentry() {
+    use std::io::{Read, Write};
+    let tmp = tempfile::tempdir().unwrap();
+    let (mut app, ctx, mut peer) = connected_ultra_pair(&tmp);
     click(&mut app, &ctx, "退出 Ultra Mode");
     assert!(!app.ultra.open && !app.device.debug.is_connected);
     peer.write_all(b"READY\r\n").unwrap();
@@ -525,14 +558,19 @@ fn connection_opened_in_ultra_survives_exit_and_reentry() {
     peer.read_exact(&mut buf).unwrap();
     assert_eq!(&buf, b"TEST");
     app.parked[0].session.debug.tx_input = "41 54 0D 0A".into();
-    let input = ui_frame(&mut app, &ctx, vec![], "41 54 0D 0A").unwrap();
-    click_at(&mut app, &ctx, input, PointerButton::Secondary);
-    click(&mut app, &ctx, "切换为 HEX 发送");
-    click(&mut app, &ctx, "发送 HEX");
+    click_pane_control(&mut app, &ctx, 1, "HEX", true);
+    render_frame(&mut app, &ctx, vec![]);
+    let send = app.parked[0]
+        .session
+        .debug
+        .last_composer_rect
+        .right_bottom()
+        - vec2(24., 24.);
+    click_at(&mut app, &ctx, send, PointerButton::Primary);
     peer.read_exact(&mut buf).unwrap();
     assert_eq!(&buf, b"AT\r\n");
     assert_eq!(app.device.slot, 0);
-    click(&mut app, &ctx, "删除");
+    click_pane_control(&mut app, &ctx, 1, "删除", false);
     assert!(ui_frame(&mut app, &ctx, vec![], "该设备的连接").is_some());
     assert!(app.parked[0].session.debug.is_connected);
     click(&mut app, &ctx, "确认删除");

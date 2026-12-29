@@ -228,7 +228,7 @@ impl Tree {
     }
     pub fn min_size(&self) -> Vec2 {
         match self {
-            Leaf(_) => vec2(213., 142.),
+            Leaf(_) => vec2(324., 226.),
             Split {
                 horizontal,
                 first,

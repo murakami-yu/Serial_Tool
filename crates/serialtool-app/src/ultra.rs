@@ -2,7 +2,7 @@
 //! stable slot indices. Moving a tile never moves a transport or an editor.
 mod layout;
 mod log;
-use crate::debug_view::context::send_menu;
+use crate::debug_view::{DebugViewOutput, draw_tx_composer_card};
 use log::UltraLog;
 #[cfg(test)]
 mod tests;
@@ -14,11 +14,11 @@ use egui::{
 };
 pub(crate) use layout::WorkspaceLayout;
 use layout::{GAP, Tree, Zone, presets, target, zones};
-use serialtool_core::{TxLineEnding, build_tx_payload};
 use serialtool_ui::{IconId, Palette52, idx, paint_icon};
 use std::time::Instant;
 
 pub(crate) const MAX_DEVICES: usize = 4;
+const HISTORY_LIMIT: usize = 4096;
 
 pub(crate) enum UltraAction {
     Add,
@@ -119,7 +119,9 @@ fn pane_action(
 
 fn log_rows(d: &DeviceSession) -> impl Iterator<Item = &RxRecord> {
     let records = &d.debug.rx_model.records;
-    records.iter().skip(records.len().saturating_sub(4096))
+    records
+        .iter()
+        .skip(records.len().saturating_sub(HISTORY_LIMIT))
 }
 impl Ultra {
     pub fn from_layout(mut layout: WorkspaceLayout) -> Self {
@@ -315,9 +317,9 @@ impl Ultra {
                     RichText::new(if self.merged {
                         "右键记录切换显示格式 · 点击时间戳同步回看"
                     } else if devices.len() == 1 {
-                        "点击窗格配置连接 · 点击时间戳回看 · 右键切换收发格式"
+                        "点击窗格配置连接 · 点击时间戳回看 · 点击 ASCII / HEX 切换格式"
                     } else {
-                        "点击窗格配置连接 · 拖动标题排版 · 点击时间戳同步回看 · 右键切换收发格式"
+                        "点击窗格配置连接 · 拖动标题排版 · 点击时间戳同步回看"
                     })
                     .color(p.color32(idx::MUTED))
                     .size(12.),
@@ -383,6 +385,9 @@ impl Ultra {
                 }
                 let locate = std::mem::take(&mut self.locate);
                 if self.merged {
+                    for device in devices.iter_mut() {
+                        device.debug.tx_history_open = false;
+                    }
                     let mut inner = ui.new_child(UiBuilder::new().id_salt("timeline").max_rect(area));
                     inner.painter().rect_filled(area, 10, p.color32(idx::PANEL));
                     pin = self.logs[MAX_DEVICES].draw(
@@ -461,41 +466,45 @@ impl Ultra {
                                 );
                                 let inner = rect.shrink2(vec2(9., 7.));
                                 let header = inner.with_max_y(inner.top() + 28.);
-                                let compact = header.width() < 268.;
-                                let icon_only = header.width() < 184.;
+                                let compact = header.width() < 396.;
+                                let icon_only = header.width() < 340.;
                                 let remove_width = if compact { 28. } else { 46. };
-                                let configure_width = if icon_only {
-                                    28.
-                                } else if compact {
-                                    66.
-                                } else {
-                                    82.
-                                };
-                                let mut right = header.right();
-                                if slot != 0 {
-                                    let remove = header.with_min_x(right - remove_width);
-                                    right = remove.left() - 6.;
-                                    if pane_action(
-                                        &mut pane,
-                                        remove,
-                                        p,
-                                        "删除",
-                                        compact.then_some(IconId::Trash),
-                                        idx::ERR,
-                                        idx::DANGER_BG,
-                                    )
-                                    .on_hover_text(format!("删除{}", d.title()))
-                                    .clicked()
-                                    {
-                                        action = UltraAction::Remove(slot);
-                                    }
+                                let configure_width = if icon_only { 28. } else { 82. };
+                                let remove = header.with_min_x(header.right() - remove_width);
+                                let mut remove_ui = pane.new_child(UiBuilder::new().max_rect(remove));
+                                if count == 1 {
+                                    remove_ui.disable();
                                 }
-                                let configure =
-                                    header.with_max_x(right).with_min_x(right - configure_width);
-                                let grip = Rect::from_min_max(
-                                    header.min,
-                                    pos2(configure.left() - 4., header.bottom()),
-                                );
+                                if pane_action(
+                                    &mut remove_ui,
+                                    remove,
+                                    p,
+                                    "删除",
+                                    compact.then_some(IconId::Trash),
+                                    idx::ERR,
+                                    idx::DANGER_BG,
+                                )
+                                .on_disabled_hover_text("至少保留一台设备")
+                                .on_hover_text(format!("删除{}", d.title()))
+                                .clicked()
+                                {
+                                    action = UltraAction::Remove(slot);
+                                }
+                                let right = remove.left() - 6.;
+                                let configure = header.with_max_x(right).with_min_x(right - configure_width);
+                                let mode = header.with_max_x(configure.left() - 6.)
+                                    .with_min_x(configure.left() - 118.);
+                                let mut rx_ui = pane.new_child(UiBuilder::new().id_salt("rx-mode")
+                                    .max_rect(mode).layout(Layout::left_to_right(Align::Center)));
+                                let mut rx_hex = usize::from(d.debug.rx_model.show_hex);
+                                if serialtool_ui::segmented_control(
+                                    &mut rx_ui, p, "display", &["ASCII", "HEX"], &mut rx_hex, 26., 46.,
+                                ) {
+                                    d.debug.rx_model.set_show_hex(rx_hex == 1);
+                                    self.logs[slot].reset_selection();
+                                    self.dirty = true;
+                                }
+                                let grip = header.with_max_x(mode.left() - 4.);
                                 let color = if d.debug.is_connected {
                                     idx::OK
                                 } else if d.debug.is_connecting {
@@ -576,7 +585,8 @@ impl Ultra {
                                 {
                                     action = UltraAction::Configure(slot);
                                 }
-                                let input = inner.with_min_y(inner.bottom() - 32.);
+                                let send_h = (inner.height() * 0.39).clamp(110., 156.);
+                                let input = inner.with_min_y(inner.bottom() - send_h);
                                 let body = Rect::from_min_max(
                                     pos2(inner.left(), header.bottom() + 6.),
                                     pos2(inner.right(), input.top() - 6.),
@@ -756,71 +766,14 @@ fn paint_zones(ui: &Ui, p: &Palette52, tile: Rect, hit: Zone, same: bool) {
 }
 
 fn composer(ui: &mut Ui, r: Rect, d: &mut DeviceSession, p: &Palette52, dirty: &mut bool) -> bool {
-    let debug = &mut d.debug;
-    let send = r.with_min_x(r.right() - 78.);
-    let input = r.with_max_x(send.left() - 6.);
-    let edit = ui.place(
-        input,
-        egui::TextEdit::singleline(&mut debug.tx_input)
-            .id(ui.scope_id().with("quick"))
-            .font(egui::TextStyle::Monospace)
-            .hint_text(if debug.tx_is_hex {
-                "HEX 字节"
-            } else {
-                "输入命令"
-            }),
-    );
-    *dirty |= send_menu(&edit, p, &debug.tx_input, &mut debug.tx_is_hex);
-    let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
-    let ready = debug.is_connected
-        && !debug.tx_input.trim().is_empty()
-        && build_tx_payload(
-            &debug.tx_input,
-            debug.tx_is_hex,
-            TxLineEnding::from_index(debug.tx_line_ending_idx as i64),
-        )
-        .is_ok_and(|v| !v.is_empty());
-    let label = if debug.is_connecting {
-        "连接中"
-    } else if !debug.is_connected {
-        "未连接"
-    } else if debug.tx_is_hex {
-        "发送 HEX"
-    } else {
-        "发送"
-    };
-    let label = if debug.is_connected && !debug.tx_is_hex {
-        d.serial_port
-            .as_deref()
-            .filter(|name| name.len() <= 6)
-            .map(|port| format!("发送 {port}"))
-            .unwrap_or_else(|| format!("发送 · {}", d.slot + 1))
-    } else {
-        label.to_owned()
-    };
-    let mut child = ui.new_child(
-        UiBuilder::new()
-            .max_rect(send)
-            .layout(Layout::centered_and_justified(egui::Direction::LeftToRight)),
-    );
-    let clicked = child
-        .add_enabled(
-            ready,
-            Button::new(
-                RichText::new(label)
-                    .size(12.)
-                    .color(p.color32(idx::ACCENT_FG)),
-            )
-            .fill(p.color32(idx::ACCENT))
-            .corner_radius(7)
-            .min_size(send.size()),
-        )
-        .on_hover_text(format!("仅发送至 {}", d.title()))
-        .clicked();
-    if enter {
-        edit.request_focus()
-    }
-    ready && (enter || clicked)
+    let mut child = ui.new_child(UiBuilder::new().id_salt("composer").max_rect(r));
+    child.shrink_clip_rect(r);
+    child.spacing_mut().item_spacing.y = 0.;
+    d.debug.last_composer_rect = r;
+    let mut out = DebugViewOutput::default();
+    draw_tx_composer_card(&mut child, p, &mut d.debug, &mut out, true);
+    *dirty |= out.settings_changed;
+    out.send_composer_now
 }
 
 fn distance(a: Instant, b: Instant) -> std::time::Duration {
@@ -840,7 +793,8 @@ fn nearest(events: &[(usize, &RxRecord)], anchor: Anchor) -> Option<usize> {
         })
 }
 
-fn record_text(d: &DeviceSession, r: &RxRecord, raw: &[u8]) -> String {
+fn record_text(d: &DeviceSession, r: &RxRecord) -> String {
+    let raw = &r.raw_bytes;
     if r.kind == RxLineKind::System {
         r.meta_text.clone().unwrap_or_default()
     } else if let Some((body, _)) = r.parsed_body(raw, 0) {
@@ -898,33 +852,108 @@ fn draw_records<'a>(
     body.spacing_mut().item_spacing.y = 0.;
     let mut pin = None;
     let highlight = anchor.and_then(|a| nearest(events, a));
-    let h = 22.;
+    // Measure the same wrapped body we paint. Reserve the timestamp, source and
+    // review columns only once, so continuation lines start at the payload.
+    let short_time = rect.width() < 340.;
+    let column_width = |text: &str, size| {
+        ui.painter()
+            .layout_no_wrap(
+                text.to_owned(),
+                FontId::monospace(size),
+                p.color32(idx::MUTED),
+            )
+            .size()
+            .x
+            + 6.
+    };
+    let stamp_width = column_width(
+        if short_time {
+            "00:00.000"
+        } else {
+            "00:00:00.000"
+        },
+        11.5,
+    );
+    let review_width = anchor.map_or(0., |a| {
+        let max_ms = [events[0], events[events.len() - 1]]
+            .into_iter()
+            .map(|(_, r)| distance(r.captured, a.time).as_secs_f64() * 1000.)
+            .fold(0., f64::max);
+        column_width(&format!("+{max_ms:.1} ms"), 11.)
+    });
+    let mut widths = [0.; MAX_DEVICES];
+    for (d, _) in sources.iter().flatten() {
+        let prefix = 17.
+            + if merged { name_width + 6. } else { 0. }
+            + if d.debug.rx_model.show_timestamp {
+                stamp_width
+            } else {
+                0.
+            };
+        let width = (rect.width() - prefix - review_width - 10.).max(16.);
+        widths[d.slot] = width;
+        log.heights[d.slot].prepare(d, width, ui.ctx().pixels_per_point());
+    }
+    let layout = |d: &DeviceSession, r: &RxRecord| {
+        let mut text = record_text(d, r);
+        text.truncate(text.trim_end_matches(['\r', '\n']).len());
+        ui.painter().layout(
+            text,
+            FontId::monospace(12.),
+            p.color32(direction(r.kind).1),
+            widths[d.slot],
+        )
+    };
+    let mut offsets = Vec::with_capacity(events.len() + 1);
+    let mut total = 0.;
+    offsets.push(total);
+    for &(slot, r) in events {
+        let (d, _) = sources[slot].as_ref().unwrap();
+        total += log.heights[slot].get(r.id, || (layout(d, r).size().y + 6.).max(22.));
+        offsets.push(total);
+    }
     // A merged timeline has one scrollbar. Keep it still while any source is paused.
-    let follow = sources.iter().flatten().all(|(d, _)| d.debug.rx_model.auto_scroll);
+    let follow = sources
+        .iter()
+        .flatten()
+        .all(|(d, _)| d.debug.rx_model.auto_scroll);
     let resumed = follow && !log.was_following;
     log.was_following = follow;
     let mut scroll = egui::ScrollArea::vertical()
         .id_salt("history")
+        .min_scrolled_height(0.)
         .auto_shrink([false, false])
         .stick_to_bottom(follow && anchor.is_none() && jump.is_none());
-    let bottom = (events.len() as f32 * h - rect.height()).max(0.);
-    if std::mem::take(&mut log.bottom) || ((locate || resumed) && anchor.is_none() && jump.is_none()) {
+    let bottom = (total - rect.height()).max(0.);
+    if std::mem::take(&mut log.bottom)
+        || ((locate || resumed) && anchor.is_none() && jump.is_none())
+    {
         scroll = scroll.vertical_scroll_offset(bottom);
     } else if let Some(row) = jump.or(highlight.filter(|_| locate)) {
-        let offset = (row as f32 + 0.5) * h - rect.height() * 0.5;
+        let height = (offsets[row + 1] - offsets[row]).min(rect.height());
+        let offset = offsets[row] + (height - rect.height()) * 0.5;
         scroll = scroll.vertical_scroll_offset(offset.clamp(0., bottom));
     }
-    let shown = scroll.show_rows(&mut body, h, events.len(), |ui, range| {
-        for row in range {
+    let shown = scroll.show_viewport(&mut body, |ui, viewport| {
+        ui.set_min_height(total);
+        let origin = ui.max_rect().min;
+        let start = offsets
+            .partition_point(|&y| y <= viewport.top())
+            .saturating_sub(1);
+        for row in start..events.len() {
+            if offsets[row] >= viewport.bottom() {
+                break;
+            }
             let (i, r) = events[row];
-            let Some((d, label)) = &sources[i] else {
-                continue;
-            };
-            let (line, response) =
-                ui.allocate_exact_size(vec2(ui.available_width(), h), Sense::hover());
-            if capture_row && response.container_contains_pointer() {
+            let (d, label) = sources[i].as_ref().unwrap();
+            let line = Rect::from_min_size(
+                origin + vec2(0., offsets[row]),
+                vec2(ui.available_width(), offsets[row + 1] - offsets[row]),
+            );
+            let first_y = line.top() + 11.;
+            if capture_row && ui.rect_contains_pointer(line) {
                 log.target = Some(i);
-                log.menu.row = Some(record_text(d, r, &r.raw_bytes));
+                log.menu.row = Some(record_text(d, r));
             }
             if log.menu.all {
                 ui.painter().rect_filled(line, 0., p.color32(idx::TINT_BG));
@@ -933,7 +962,6 @@ fn draw_records<'a>(
                 ui.painter()
                     .rect_filled(line, 3., p.color32(idx::FIND_CURRENT_BG));
             }
-            let mut right = line.right();
             if let Some(a) = anchor
                 && (merged || highlight == Some(row))
             {
@@ -954,24 +982,23 @@ fn draw_records<'a>(
                         if r.captured < a.time { -delta } else { delta }
                     )
                 };
-                let label = ui.painter().text(
-                    line.right_center(),
+                ui.painter().text(
+                    pos2(line.right() - 10., first_y),
                     Align2::RIGHT_CENTER,
                     msg,
                     FontId::monospace(11.),
                     p.color32(if primary { idx::TINT_TEXT } else { idx::WARN }),
                 );
-                right = label.left() - 5.;
             }
             let mut x = line.left();
             if d.debug.rx_model.show_timestamp {
-                let ts = if line.width() < 340. {
+                let ts = if short_time {
                     r.timestamp_str.get(3..).unwrap_or(&r.timestamp_str)
                 } else {
                     &r.timestamp_str
                 };
                 let at = ui.painter().text(
-                    line.left_center(),
+                    pos2(line.left(), first_y),
                     Align2::LEFT_CENTER,
                     ts,
                     FontId::monospace(11.5),
@@ -994,10 +1021,10 @@ fn draw_records<'a>(
                         time: r.captured,
                     });
                 }
-                x += at.width() + 6.;
+                x += stamp_width;
             }
             if let Some(label) = label {
-                let name = Align2::LEFT_CENTER.anchor_size(pos2(x, line.center().y), label.size());
+                let name = Align2::LEFT_CENTER.anchor_size(pos2(x, first_y), label.size());
                 ui.painter()
                     .galley(name.min, label.clone(), p.color32(idx::TINT_TEXT));
                 ui.interact(
@@ -1012,43 +1039,16 @@ fn draw_records<'a>(
             }
             let (arrow, col) = direction(r.kind);
             ui.painter().text(
-                pos2(x, line.center().y),
+                pos2(x, first_y),
                 Align2::LEFT_CENTER,
                 arrow,
                 FontId::proportional(13.),
                 p.color32(col),
             );
-            x += 17.;
-            if x >= right {
-                continue;
-            }
-            let clip = line.with_min_x(x).with_max_x(right);
-            let raw = &r.raw_bytes[..r.raw_bytes.len().min(1024)];
-            let mut text = record_text(d, r, raw);
-            text = text
-                .trim_end_matches(['\r', '\n'])
-                .replace(['\r', '\n'], " ");
-            if raw.len() < r.raw_bytes.len() {
-                text.push('…');
-            }
-            let painted = ui
-                .painter()
-                .with_clip_rect(clip.intersect(ui.clip_rect()))
-                .text(
-                    clip.left_center(),
-                    Align2::LEFT_CENTER,
-                    &text,
-                    FontId::monospace(12.),
-                    p.color32(col),
-                );
-            if painted.width() > clip.width() {
-                ui.interact(
-                    clip,
-                    ui.scope_id().with(("preview", i, r.id)),
-                    Sense::hover(),
-                )
-                .on_hover_text(text);
-            }
+            let galley = layout(d, r);
+            let y = line.top() + (line.height() - galley.size().y) * 0.5;
+            ui.painter()
+                .galley(pos2(x + 17., y), galley, p.color32(col));
         }
     });
     if anchor.is_some() && highlight.is_none() && !merged {

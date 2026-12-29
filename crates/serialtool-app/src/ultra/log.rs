@@ -1,5 +1,6 @@
 use super::*;
 use crate::debug_view::context::{LogAction, LogMenu};
+use serialtool_core::text_decode::TextEncodingMode;
 
 #[derive(Default)]
 pub(super) struct UltraLog {
@@ -8,6 +9,38 @@ pub(super) struct UltraLog {
     pub bottom: bool,
     pub was_following: bool,
     pub find: Option<Find>,
+    pub heights: [RowHeights; MAX_DEVICES],
+}
+
+// Record IDs increase within each device. A ring keeps only the heights of
+// the current history window, even for an interleaved or frozen timeline.
+#[derive(Default)]
+pub(super) struct RowHeights {
+    format: Option<(f32, f32, bool, TextEncodingMode)>,
+    entries: Vec<(u64, f32)>,
+}
+
+impl RowHeights {
+    pub fn prepare(&mut self, d: &DeviceSession, width: f32, scale: f32) {
+        let model = &d.debug.rx_model;
+        let format = (width, scale, model.show_hex, model.encoding_mode);
+        if self.format != Some(format) {
+            self.entries.clear();
+            self.format = Some(format);
+        }
+    }
+
+    pub fn get(&mut self, id: u64, measure: impl FnOnce() -> f32) -> f32 {
+        let index = id as usize % HISTORY_LIMIT;
+        if self.entries.len() <= index {
+            self.entries.resize(index + 1, (0, 0.));
+        }
+        let entry = &mut self.entries[index];
+        if entry.0 != id || entry.1 == 0. {
+            *entry = (id, measure());
+        }
+        entry.1
+    }
 }
 
 #[derive(Default)]
@@ -18,6 +51,13 @@ pub(super) struct Find {
 }
 
 impl UltraLog {
+    pub fn reset_selection(&mut self) {
+        self.menu = LogMenu::default();
+        if let Some(find) = &mut self.find {
+            find.current = None;
+        }
+    }
+
     pub fn open_find(&mut self) {
         self.find.get_or_insert_default().focus = true;
     }
@@ -63,7 +103,7 @@ impl UltraLog {
         } else if merged {
             ui.max_rect()
         } else {
-            ui.max_rect().with_max_y(rect.bottom() + 6.)
+            rect.expand2(vec2(0., 4.))
         };
         let area = ui.interact(
             menu_rect,
@@ -126,9 +166,7 @@ impl UltraLog {
                     }
                     text.push_str(direction(row.kind).0);
                     text.push(' ');
-                    text.push_str(
-                        record_text(d, row, &row.raw_bytes).trim_end_matches(['\r', '\n']),
-                    );
+                    text.push_str(record_text(d, row).trim_end_matches(['\r', '\n']));
                 }
                 ui.ctx().copy_text(text);
             }
@@ -219,10 +257,7 @@ impl Find {
             };
             let (slot, r) = events[index];
             let d = source(slot);
-            if record_text(d, r, &r.raw_bytes)
-                .to_lowercase()
-                .contains(&needle)
-            {
+            if record_text(d, r).to_lowercase().contains(&needle) {
                 self.current = Some((slot, r.id));
                 return Some(index);
             }

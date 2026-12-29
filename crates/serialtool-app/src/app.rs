@@ -1858,6 +1858,17 @@ impl SerialToolApp {
                 self.open_ultra(ctx);
                 self.add_device(ctx);
                 self.ultra.configuring = Some(self.device.slot);
+                // Exercise both formats and wrapping in the split-view screenshot.
+                let peer = &mut self.parked[0].session.debug;
+                peer.rx_model.set_show_hex(true);
+                peer.rx_model.push_record(
+                    RxLineKind::Rx,
+                    Bytes::from_static(b"+VER: STM32-ENV-NODE v2.4.1 OK\r\n"),
+                    None,
+                    None,
+                    200,
+                );
+                peer.tx_input = "AT+VER?".into();
             }
             if view == AppView::Chart {
                 self.device.chart.active_tab = sub_a;

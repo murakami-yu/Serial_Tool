@@ -97,8 +97,7 @@ pub struct RxRecord {
 }
 
 impl RxRecord {
-    /// The Ultra preview can be shorter than the captured frame. Clamp every
-    /// segment to the supplied slice, while retaining the template and errors.
+    /// Clamp segments to the supplied bytes, retaining the template and errors.
     pub(crate) fn parsed_body(
         &self,
         raw: &[u8],
@@ -1011,6 +1010,7 @@ pub struct DebugViewState {
     pub tx_line_ending_idx: usize, // 0=None, 1=LF, 2=CR, 3=CRLF
     pub tx_cyclic: bool,
     pub tx_period_ms: u32,
+    tx_period_edit: Option<String>,
     pub send_history: Vec<SendHistoryEntry>,
 
     // Right drawer: Multi-frame send & Auto-reply
@@ -1108,6 +1108,7 @@ impl DebugViewState {
             tx_line_ending_idx: 0,
             tx_cyclic: false,
             tx_period_ms: 1000,
+            tx_period_edit: None,
             send_history: Vec::new(),
             send_frames: Vec::new(),
             auto_reply_master_enabled: false,
@@ -1959,7 +1960,7 @@ pub fn draw_debug_view(
                 vec2(ui.available_width(), composer_alloc_h),
                 Layout::top_down(Align::LEFT),
                 |ui| {
-                    draw_tx_composer_card(ui, palette, state, &mut out);
+                    draw_tx_composer_card(ui, palette, state, &mut out, false);
                 },
             );
             state.last_composer_rect = comp_resp.response.rect;
@@ -4982,38 +4983,49 @@ fn build_rx_row_layout_job(
     job
 }
 
-fn draw_tx_composer_card(
+pub(crate) fn draw_tx_composer_card(
     ui: &mut Ui,
     palette: &Palette52,
     state: &mut DebugViewState,
     out: &mut DebugViewOutput,
+    ultra: bool,
 ) {
     let mut history_anchor: Option<Rect> = None;
 
-    palette
-        .card_frame()
-        .inner_margin(Margin::same(0))
+    let card = if ultra {
+        egui::Frame::NONE
+    } else {
+        palette.card_frame().inner_margin(Margin::ZERO)
+    };
+    let compact = ultra && ui.available_width() < 425.;
+    let small = ultra && ui.available_height() < 136.;
+    let button_size = if small { 25. } else { 32. };
+    card
         .show(ui, |ui| {
             ui.set_min_size(ui.available_size());
 
             // 40px AGY Composer Top Bar (`01_debug_expanded.png`!)
             egui::Frame::new()
                 .fill(Color32::TRANSPARENT)
-                .inner_margin(Margin::symmetric(12, 6))
+                .inner_margin(if ultra { Margin::symmetric(0, 3) } else { Margin::symmetric(12, 6) })
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
-                        ui.label(
-                            RichText::new("发送")
-                                .size(13.5)
-                                .strong()
-                                .color(palette.color32(idx::TEXT)),
-                        );
+                        if compact {
+                            ui.spacing_mut().item_spacing.x = 4.;
+                        } else {
+                            ui.label(
+                                RichText::new("发送")
+                                    .size(13.5)
+                                    .strong()
+                                    .color(palette.color32(idx::TEXT)),
+                            );
+                        }
                         let mut tx_mode = if state.tx_is_hex { 1 } else { 0 };
                         if segmented_control(
                             ui,
                             palette,
                             "tx_mode_seg",
-                            &["文本", "HEX"],
+                            if ultra { &["ASCII", "HEX"] } else { &["文本", "HEX"] },
                             &mut tx_mode,
                             27.0,
                             46.0,
@@ -5025,7 +5037,7 @@ fn draw_tx_composer_card(
                         // Smooth v1.8.5 TxLineEnding slide/width reveal when toggling 文本 / HEX (220ms CubicOut)
                         let le_t = animate_bool_cubic(
                             ui.ctx(),
-                            Id::NULL.with("tx_line_ending_reveal"),
+                            ui.scope_id().with("tx_line_ending_reveal"),
                             !state.tx_is_hex,
                             0.22,
                             0.20,
@@ -5088,11 +5100,13 @@ fn draw_tx_composer_card(
                             }
                         }
 
-                        let (dv, _) = ui.allocate_exact_size(vec2(8.0, 16.0), Sense::hover());
-                        ui.painter().line_segment(
-                            [Pos2::new(dv.center().x, dv.top()), Pos2::new(dv.center().x, dv.bottom())],
-                            Stroke::new(1.0, palette.color32(idx::SEPARATOR)),
-                        );
+                        if !compact {
+                            let (dv, _) = ui.allocate_exact_size(vec2(8.0, 16.0), Sense::hover());
+                            ui.painter().line_segment(
+                                [Pos2::new(dv.center().x, dv.top()), Pos2::new(dv.center().x, dv.bottom())],
+                                Stroke::new(1.0, palette.color32(idx::SEPARATOR)),
+                            );
+                        }
 
                         // Cyclic send toggle chip with IcoRepeat
                         if icon_text_button(
@@ -5104,32 +5118,36 @@ fn draw_tx_composer_card(
                                 ButtonKind::Subtle
                             },
                             Some(IconId::Repeat),
-                            "定时发送",
-                            vec2(82.0, 26.0),
+                            if compact { "" } else { "定时发送" },
+                            vec2(if compact { 32. } else { 82. }, 26.0),
                         )
+                        .on_hover_text(if state.tx_cyclic { "关闭定时发送" } else { "开启定时发送" })
                         .clicked()
                         {
                             state.tx_cyclic = !state.tx_cyclic;
                             out.settings_changed = true;
                         }
 
-                        let mut period_str = state.tx_period_ms.to_string();
-                        if ui
-                            .add(
-                                egui::TextEdit::singleline(&mut period_str)
-                                    .desired_width(58.0)
-                                    .align(Align2::CENTER_CENTER)
-                                    .font(FontId::new(12.0, FontFamily::Monospace)),
-                            )
-                            .changed()
-                            && let Ok(v) = period_str.trim().parse::<u32>()
-                        {
+                        // Keep partial input editable without changing the running timer
+                        // for every digit, e.g. while replacing 1000 with 2000.
+                        let mut period = state.tx_period_edit.take()
+                            .unwrap_or_else(|| state.tx_period_ms.to_string());
+                        let edit = ui.add(
+                            egui::TextEdit::singleline(&mut period)
+                                .id_salt("tx_period")
+                                .desired_width(if compact { 50. } else { 58. })
+                                .align(Align2::CENTER_CENTER)
+                                .font(FontId::new(12.0, FontFamily::Monospace)),
+                        );
+                        if edit.has_focus() {
+                            state.tx_period_edit = Some(period);
+                        } else if edit.lost_focus() && let Ok(v) = period.trim().parse::<u32>() {
                             state.tx_period_ms = v.clamp(50, 3_600_000);
                             out.settings_changed = true;
                         }
                         ui.label(RichText::new("ms").size(12.0).color(palette.color32(idx::MUTED)));
 
-                        if ui.available_width() > 140.0 {
+                        if ui.available_width() > 170.0 {
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                 ui.label(
                                     RichText::new("Enter 发送 · Shift+Enter 换行")
@@ -5141,7 +5159,7 @@ fn draw_tx_composer_card(
                     });
                 });
 
-            ui.separator();
+            if !ultra { ui.separator(); } else { ui.add_space(3.); }
 
             // Unified 12px rounded AGY Composer Surface (`01_debug_expanded.png`!)
             let diag = if state.tx_is_hex {
@@ -5150,8 +5168,6 @@ fn draw_tx_composer_card(
                 None
             };
             let hex_invalid = diag.as_ref().is_some_and(|d| !d.is_valid);
-            let hex_incomplete = diag.as_ref().is_some_and(|d| d.has_odd_nibble);
-            let can_send = !state.tx_input.trim().is_empty() && !hex_invalid && state.is_connected;
 
             let surface_bg = if hex_invalid {
                 palette.color32(idx::DANGER_BG)
@@ -5174,12 +5190,12 @@ fn draw_tx_composer_card(
                     top: 6,
                     bottom: 6,
                 })
-                .outer_margin(Margin {
+                .outer_margin(if ultra { Margin::ZERO } else { Margin {
                     left: 10,
                     right: 10,
                     top: 8,
                     bottom: 10,
-                })
+                } })
                 .show(ui, |ui| {
                     let mono = FontId::new(palette.effective_font_size(), FontFamily::Monospace);
                     let hint = if state.tx_is_hex {
@@ -5187,29 +5203,32 @@ fn draw_tx_composer_card(
                     } else {
                         "输入要发送的文本内容（如 AT+RST）…"
                     };
-                    let edit_h = (ui.available_height() - 38.0).max(38.0);
-                    let output = egui::TextEdit::multiline(&mut state.tx_input)
-                        .frame(egui::Frame::NONE)
-                        .font(mono.clone())
-                        .hint_text(hint)
-                        .desired_width(ui.available_width())
-                        .desired_rows(2)
-                        .min_size(vec2(ui.available_width(), edit_h))
-                        .show(ui);
-
-                    out.settings_changed |= context::send_menu(&output.response, palette, &state.tx_input, &mut state.tx_is_hex);
+                    let edit_h = (ui.available_height() - button_size - 4.).max(17.);
+                    let mut output = ScrollArea::vertical()
+                        .id_salt("tx_editor_scroll")
+                        .auto_shrink([false, false])
+                        .min_scrolled_height(edit_h)
+                        .max_height(edit_h)
+                        .show(ui, |ui| {
+                            egui::TextEdit::multiline(&mut state.tx_input)
+                                .id_salt("tx_input")
+                                .frame(egui::Frame::NONE)
+                                .font(mono.clone())
+                                .hint_text(hint)
+                                .desired_width(ui.available_width())
+                                .desired_rows(1)
+                                .min_size(vec2(ui.available_width(), edit_h))
+                                .return_key(egui::KeyboardShortcut::new(egui::Modifiers::SHIFT, Key::Enter))
+                                .show(ui)
+                        });
+                    let edit_clip = output.inner_rect;
+                    let output = &mut output.inner;
+                    if !ultra {
+                        out.settings_changed |= context::send_menu(&output.response, palette, &state.tx_input, &mut state.tx_is_hex);
+                    }
                     if state.tx_is_hex && output.response.has_focus() {
                         ui.ctx().send_viewport_cmd(ViewportCommand::IMEAllowed(false));
                     }
-                    // Enter sends, Shift+Enter inserts newline (exact MainWindow.xaml!)
-                    if output.response.has_focus()
-                        && !hex_invalid
-                        && ui.input(|i| i.key_pressed(Key::Enter) && !i.modifiers.shift)
-                    {
-                        state.tx_input = state.tx_input.trim_end_matches(['\r', '\n']).to_owned();
-                        out.send_composer_now = true;
-                    }
-
                     if state.tx_is_hex && output.response.changed() {
                         let caret: usize = output
                             .cursor_range
@@ -5217,27 +5236,52 @@ fn draw_tx_composer_card(
                         let fmt = hex::format_input(Some(&state.tx_input), caret, false);
                         if fmt.text != state.tx_input {
                             state.tx_input = fmt.text;
+                            let cursor = egui::text::CCursor::new(fmt.caret_index);
+                            output.state.cursor.set_char_range(Some(egui::text::CCursorRange::one(cursor)));
+                            output.state.clone().store(ui.ctx(), output.response.id);
                         }
+                    }
+
+                    let diag = if state.tx_is_hex && output.response.changed() {
+                        Some(hex::diagnose(Some(&state.tx_input)))
+                    } else { diag };
+                    let can_send = state.is_connected && !state.tx_input.trim().is_empty()
+                        && diag.as_ref().is_none_or(|d| d.is_valid && d.byte_count > 0);
+                    // Read modifiers on the key event itself. Shift may have been
+                    // released before this frame is drawn.
+                    if can_send && output.response.has_focus()
+                        && ui.input(|i| i.events.iter().any(|event| matches!(event,
+                            egui::Event::Key { key: Key::Enter, pressed: true, modifiers, .. }
+                            if modifiers.is_none()
+                        )))
+                    {
+                        out.send_composer_now = true;
                     }
 
                     if let Some(ref d) = diag
                         && !d.error_spans.is_empty()
                     {
-                        let char_w = ui.fonts_mut(|f| f.glyph_width(&mono, '0')).max(7.0);
-                        let base_x = output.response.rect.left() + 2.0;
-                        let base_y = output.response.rect.top() + palette.effective_font_size() + 4.0;
-                        for sp in &d.error_spans {
-                            let x0 = (base_x + sp.start as f32 * char_w)
-                                .min(output.response.rect.right() - 4.0);
-                            let x1 = (x0 + sp.length.max(1) as f32 * char_w)
-                                .min(output.response.rect.right() - 4.0);
-                            paint_wavy_underline(
-                                ui.painter(),
-                                x0,
-                                x1,
-                                base_y,
-                                palette.color32(idx::ERR),
-                            );
+                        let painter = ui.painter_at(edit_clip);
+                        let mut start = 0;
+                        for row in &output.galley.rows {
+                            let end = start + row.glyphs.len();
+                            let rect = row.rect().translate(output.galley_pos.to_vec2());
+                            if rect.intersects(edit_clip) {
+                                for sp in &d.error_spans {
+                                    let a = start.max(sp.start);
+                                    let b = end.min(sp.start + sp.length);
+                                    if a < b {
+                                        paint_wavy_underline(
+                                            &painter,
+                                            rect.left() + row.x_offset((a - start).into()),
+                                            rect.left() + row.x_offset((b - start).into()),
+                                            rect.bottom() - 1.,
+                                            palette.color32(idx::ERR),
+                                        );
+                                    }
+                                }
+                            }
+                            start = end + usize::from(row.ends_with_newline);
                         }
                     }
 
@@ -5249,7 +5293,7 @@ fn draw_tx_composer_card(
                                     d.error_message
                                         .clone()
                                         .unwrap_or_else(|| "HEX 格式有误".into()),
-                                    if hex_incomplete {
+                                    if d.has_odd_nibble {
                                         palette.color32(idx::WARN)
                                     } else {
                                         palette.color32(idx::ERR)
@@ -5271,11 +5315,18 @@ fn draw_tx_composer_card(
                             };
                             (format!("{n} 字节"), palette.color32(idx::MUTED))
                         };
-                        ui.label(RichText::new(info_txt).size(11.5).color(info_col));
+                        let info_w = (ui.available_width() - button_size * 3. - 26.).max(32.);
+                        ui.allocate_ui_with_layout(
+                            vec2(info_w, button_size), Layout::left_to_right(Align::Center), |ui| {
+                                ui.add(egui::Label::new(
+                                    RichText::new(&info_txt).size(11.5).color(info_col),
+                                ).truncate()).on_hover_text(info_txt);
+                            },
+                        );
 
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             ui.spacing_mut().item_spacing.x = 7.0;
-                            if circle_send_btn(ui, palette, 32.0, can_send, "发送 (Enter)")
+                            if circle_send_btn(ui, palette, button_size, can_send, "发送 (Enter)")
                                 .clicked()
                             {
                                 out.send_composer_now = true;
@@ -5284,7 +5335,7 @@ fn draw_tx_composer_card(
                                 ui,
                                 palette,
                                 IconId::Eraser,
-                                32.0,
+                                button_size,
                                 14.5,
                                 "清空发送框",
                                 false,
@@ -5297,7 +5348,7 @@ fn draw_tx_composer_card(
                                 ui,
                                 palette,
                                 IconId::History,
-                                32.0,
+                                button_size,
                                 14.5,
                                 "发送历史",
                                 state.tx_history_open,
@@ -5313,12 +5364,13 @@ fn draw_tx_composer_card(
 
     // Floating TxHistoryPopup (exact MainWindow.xaml)
     if state.tx_history_open {
-        draw_tx_history_popover(ui.ctx(), palette, state, history_anchor, out);
+        draw_tx_history_popover(ui.ctx(), ui.scope_id(), palette, state, history_anchor, out);
     }
 }
 
 fn draw_tx_history_popover(
     ctx: &egui::Context,
+    id: Id,
     palette: &Palette52,
     state: &mut DebugViewState,
     anchor: Option<Rect>,
@@ -5338,13 +5390,13 @@ fn draw_tx_history_popover(
     );
     let (pop_op, pop_y) = animate_entrance(
         ctx,
-        Id::NULL.with("tx_history_ent"),
+        id.with("tx_history_ent"),
         true,
         6.0,
         0.14,
         0.16,
     );
-    let area = egui::Area::new(Id::NULL.with("tx_history_popover"))
+    let area = egui::Area::new(id.with("tx_history_popover"))
         .order(Order::Foreground)
         .fade_in(false)
         .fixed_pos(Pos2::new(pos.x, pos.y + pop_y))
@@ -5376,7 +5428,7 @@ fn draw_tx_history_popover(
                     ui.separator();
                     if state.send_history.is_empty() {
                         ui.add_space(16.0);
-                        ui.centered_and_justified(|ui| {
+                        ui.vertical_centered(|ui| {
                             ui.label(RichText::new("暂无发送历史").size(12.0).color(palette.color32(idx::MUTED)));
                         });
                         ui.add_space(16.0);
