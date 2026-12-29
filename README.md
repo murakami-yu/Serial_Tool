@@ -6,7 +6,7 @@ Windows 10/11 专用通用串口与多协议调试工具，基于纯 Rust 原生
 
 **当前公开版本：v1.9.3** · [官方高速镜像下载 (Windows x64)](https://app.cor2m4tes.com/serial-tool/latest/SerialTool.exe) · [GitHub Releases 下载](https://github.com/murakami-yu/Serial_Tool/releases/download/v1.9.3/SerialTool.exe) · [版本说明](https://github.com/murakami-yu/Serial_Tool/releases/tag/v1.9.3) · [构建说明](BUILDING.md)
 
-**预览版 [v1.9.4-preview.8](https://github.com/murakami-yu/Serial_Tool/releases/tag/v1.9.4-preview.8)** · [下载 Windows x64 单文件](https://github.com/murakami-yu/Serial_Tool/releases/download/v1.9.4-preview.8/SerialTool.exe) · 也可在应用更新设置中开启「接收预览版」，使用自动或 GitHub 更新源。
+**预览版 [v1.9.4-preview.9](https://github.com/murakami-yu/Serial_Tool/releases/tag/v1.9.4-preview.9)** · [下载 Windows x64 单文件](https://github.com/murakami-yu/Serial_Tool/releases/download/v1.9.4-preview.9/SerialTool.exe) · 也可在应用更新设置中开启「接收预览版」，使用自动或 GitHub 更新源。
 
 ## 功能
 
@@ -22,7 +22,7 @@ Windows 10/11 专用通用串口与多协议调试工具，基于纯 Rust 原生
 - **接收筛选与双重高亮查找**：支持文本与 HEX 字节双模式实时筛选（「仅看匹配 / 高亮全部」切换），以及独立浮动查找（`Ctrl+F`，区分大小写、带 ReDoS 防护的正则表达式与跨分隔符智能 HEX 匹配），筛选与查找采用独立双层高亮叠显。
 - **协议帧解析与模板工作室**：内置可视化协议模板编辑器与实时报文测试台，支持二进制与 ASCII 协议，提供按长度域、固定长度、帧尾扫描与空闲超时四种定界方式及多模板并行仲裁，内置 XOR、Sum8、CRC-8、CRC-16（Modbus / CCITT-FALSE）与 CRC-32 查表校验，支持载荷子字段物理量解码（`u8` / `i8` / `u16` / `i16` / `u32` / `i32` / `f32` / `ascii`）。
 - **多会话终端与 SEGGER RTT**：内置原生 `alacritty_terminal` VT100/xterm 终端，支持主连接透传监控、本地 PowerShell / CMD（ConPTY）、SSH（密码、OpenSSH/PEM 私钥、Keyboard-Interactive 认证与主机指纹 TOFU 校验）、Telnet（RFC 854 IAC 协商）及 J-Link SEGGER RTT 会话，支持连接中一键取消、多标签管理、会话收藏、UTF-8 / GB18030 编码切换、中文 IME 光标跟随、滚回搜索、实时时间戳、连续实时日志与滚回导出。
-- **调试页 SSH 直达终端**。当前设备的 SSH 连接成功后自动进入「终端」的「主连接」标签，可直接输入命令，无需再次登录。回到「调试」可断开连接。后台设备和 Ultra Mode 保持当前视图，串口与 TCP 主连接保留只读监控。中文输入时，拼音预览与命令行对齐，选词确认后才发送。
+- **调试页 SSH 直达终端**。当前设备的 SSH 连接成功后自动进入「终端」的「主连接」标签，可直接输入命令，无需再次登录。退出正在查看的 SSH 会话后自动回到「调试」，终端历史仍可查看。也可在「调试」手动断开主连接。后台设备和 Ultra Mode 保持当前视图，串口与 TCP 主连接保留只读监控。中文输入时，拼音预览与命令行对齐，选词确认后才发送。
 - **时序波形与字段实时曲线**：提供逻辑分析仪式 UART 8N1 逐位方波时序图（支持手动波特率重解码与帧错误检出）以及协议帧字段实时物理量曲线，支持悬停十字游标与锚点差值测量（时间差、等效频率与幅值差），支持导出 CSV 与 2x 高清 PNG。
 - **内置嵌入式开发工具箱**：顶栏一键切入（`Alt+5`）的纯独立第五视图，提供 7 大常用嵌入式开发工具（ASCII / UTF-8 / GBK 文本与 HEX / C 数组 / Base64 互转、16 种常用校验和与 Rocksoft 自定义 CRC、8–64 位四进制同步与交互式位图/位段提取、IEEE-754 浮点四字节序与位域解剖、时间戳 / 6–7 字节 BCD RTC 互转与 128 项 ASCII 速查表、Modbus RTU/TCP 帧构造反解与 UART 耗时/T3.5/MCU 波特率误差计算、RGB565 颜色/ADC 分压/IPv4 CIDR 与 MAC 字节换算），统一支持一键复制与界面偏好记忆。
 - **外观定制与性能模式**：采用 Windows 11 DWM 原生圆角无边框主窗与顺滑交互动画，顶栏原地切换「调试 / 终端 / 图表 / 模板 / 工具」五视图。右上角图钉可开关窗口置顶，默认关闭。「外观预设」提供粒子消散、滑入滑出、淡入淡出、缩放过渡和百叶窗五种 Ultra Mode 切换效果。内置 6 套主题预设、52 项支持透明通道（`#AARRGGBB`）的全元素实时调色与全局字体字号联动，并提供自动 / 标准 / 省电三档性能配置。

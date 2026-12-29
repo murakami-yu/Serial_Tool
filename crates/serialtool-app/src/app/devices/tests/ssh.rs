@@ -12,6 +12,10 @@ fn connect(app: &mut SerialToolApp, ctx: &Context, port: u16) {
     d.rx_timeout_ms = 5000;
     app.connect_main(ctx);
     assert!(app.device.debug.is_connecting);
+    accept_test_host(app, port);
+}
+
+fn accept_test_host(app: &SerialToolApp, port: u16) {
     let challenge = app
         .terminal
         .host_key_rx
@@ -84,6 +88,7 @@ fn debug_ssh_enters_the_same_interactive_pty_on_first_terminal_visit() {
         }],
     );
     wait_for(&mut app, &ctx, |app| !app.device.debug.is_connected);
+    assert_eq!(app.active_view, AppView::Debug);
     let tab = &app.terminal.tabs[0];
     assert!(!tab.is_connected);
     assert_eq!(tab.dump_scrollback_text(), "READY> ls\n");
@@ -95,6 +100,65 @@ fn debug_ssh_enters_the_same_interactive_pty_on_first_terminal_visit() {
             .is_none()
     );
     server.abort();
+}
+
+#[test]
+fn independent_ssh_exit_returns_to_debug_only_for_the_visible_tab() {
+    for foreground in [true, false] {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut app, ctx) = test_app(StorageRoots::resolve_for_exe_dir(tmp.path()));
+        app.set_active_view(&ctx, AppView::Terminal);
+        render_frame(&mut app, &ctx, vec![]);
+        let (port, _, server) = echo_server();
+        app.terminal.open_ssh_tab(
+            SshConfig::with_password("127.0.0.1", port, "tester", "test"),
+            &ctx,
+            1000,
+        );
+        let ssh = app.terminal.active_tab_idx;
+        accept_test_host(&app, port);
+        wait_for(&mut app, &ctx, |app| app.terminal.tabs[ssh].is_connected);
+        if !foreground {
+            app.terminal.active_tab_idx = 1;
+        }
+        app.terminal.tabs[ssh].write_user_bytes(b"\r");
+        wait_for(&mut app, &ctx, |app| !app.terminal.tabs[ssh].is_connected);
+        assert_eq!(
+            app.active_view,
+            if foreground {
+                AppView::Debug
+            } else {
+                AppView::Terminal
+            }
+        );
+        assert_eq!(
+            app.terminal.active_tab_idx,
+            if foreground { ssh } else { 1 }
+        );
+        server.abort();
+    }
+}
+
+#[test]
+fn main_ssh_exit_does_not_interrupt_ultra_or_other_terminal_tabs() {
+    for ultra in [false, true] {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut app, ctx) = test_app(StorageRoots::resolve_for_exe_dir(tmp.path()));
+        let (port, _, server) = echo_server();
+        connect(&mut app, &ctx, port);
+        wait_for(&mut app, &ctx, |app| app.device.debug.is_connected);
+        render_frame(&mut app, &ctx, vec![]);
+        if ultra {
+            app.change_mode(&ctx, true);
+        } else {
+            app.terminal.active_tab_idx = 1;
+        }
+        app.terminal.tabs[0].write_user_bytes(b"\r");
+        wait_for(&mut app, &ctx, |app| !app.device.debug.is_connected);
+        assert_eq!(app.ultra.open, ultra);
+        assert_eq!(app.active_view, AppView::Terminal);
+        server.abort();
+    }
 }
 
 #[test]

@@ -62,7 +62,12 @@ impl SerialToolApp {
         // Swapping a parked device into self.device must not promote it to foreground.
         let foreground = (!self.ultra.open).then_some(self.device.slot);
         let policy = self.palette_flyout_state.resources;
-        let mut repaint = false;
+        // Observe the active tab across both independent and main SSH pumps.
+        // A failed login or an exit in a background session must not navigate.
+        let watching_ssh = !self.ultra.open
+            && self.active_view == AppView::Terminal
+            && self.terminal.active_ssh_connected();
+        let mut repaint = self.terminal.pump_all();
         self.for_each_device(|app| {
             let visible = foreground == Some(app.device.slot);
             let monitor_visible = visible
@@ -97,6 +102,11 @@ impl SerialToolApp {
                 app.terminal.focus_main_ssh(ctx);
             }
         });
+        if watching_ssh && !self.terminal.active_ssh_connected() {
+            self.terminal.pending_multiline_paste = None;
+            self.set_active_view(ctx, AppView::Debug);
+            repaint = true;
+        }
         repaint
     }
 

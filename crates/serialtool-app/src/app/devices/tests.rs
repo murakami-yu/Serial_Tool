@@ -205,6 +205,86 @@ fn global_title_actions_stay_at_the_same_positions_in_both_modes() {
 }
 
 #[test]
+fn title_flyouts_dismiss_outside_without_clicking_through_in_both_modes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (mut app, ctx) = test_app(StorageRoots::resolve_for_exe_dir(tmp.path()));
+    app.perf.set_mode(serialtool_ui::PerformanceMode::LowPower);
+    for ultra in [false, true] {
+        if ultra {
+            click(&mut app, &ctx, "Ultra Mode");
+        }
+        for (offset, expected, title) in [
+            (232., ActiveFlyout::Support, "反馈与诊断日志"),
+            (199., ActiveFlyout::Update, "版本与在线更新"),
+            (166., ActiveFlyout::Palette, "外观与资源管理"),
+        ] {
+            let anchor = Pos2::new(1360. - offset, 22.);
+            render_frame(&mut app, &ctx, vec![]);
+            click_at(&mut app, &ctx, anchor, PointerButton::Primary);
+            click(&mut app, &ctx, title);
+            assert_eq!(app.flyout_ctrl.active_flyout(), expected);
+            click_at(
+                &mut app,
+                &ctx,
+                Pos2::new(396., 410.),
+                PointerButton::Primary,
+            );
+            assert_eq!(
+                app.flyout_ctrl.active_flyout(),
+                ActiveFlyout::None,
+                "{title}"
+            );
+            click_at(&mut app, &ctx, anchor, PointerButton::Primary);
+            assert_eq!(app.flyout_ctrl.active_flyout(), expected);
+            click(&mut app, &ctx, "TCP");
+            assert_eq!(app.flyout_ctrl.active_flyout(), ActiveFlyout::None);
+            assert_eq!(
+                app.device.debug.conn_type_index, 0,
+                "click reached the sidebar"
+            );
+        }
+        click(&mut app, &ctx, "TCP");
+        assert_eq!(app.device.debug.conn_type_index, 1);
+        click(&mut app, &ctx, "串口");
+    }
+}
+
+#[test]
+fn outside_click_does_not_change_the_selected_ultra_device() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (mut app, ctx) = test_app(StorageRoots::resolve_for_exe_dir(tmp.path()));
+    app.perf.set_mode(serialtool_ui::PerformanceMode::LowPower);
+    app.open_ultra(&ctx);
+    app.add_device(&ctx);
+    app.flyout_ctrl.set_active_flyout(ActiveFlyout::Palette);
+    render_frame(&mut app, &ctx, vec![]);
+    render_frame(&mut app, &ctx, vec![]);
+    let pos = Pos2::new(app.device.debug.last_composer_rect.center().x, 330.);
+    assert_eq!(app.ultra.selected, 1);
+    click_at(&mut app, &ctx, pos, PointerButton::Primary);
+    assert_eq!(app.flyout_ctrl.active_flyout(), ActiveFlyout::None);
+    assert_eq!(app.ultra.selected, 1);
+    render_frame(&mut app, &ctx, vec![]);
+    click_at(&mut app, &ctx, pos, PointerButton::Primary);
+    assert_eq!(app.ultra.selected, 0);
+}
+
+#[test]
+fn choosing_update_source_keeps_parent_flyout_open() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (mut app, ctx) = test_app(StorageRoots::resolve_for_exe_dir(tmp.path()));
+    app.perf.set_mode(serialtool_ui::PerformanceMode::LowPower);
+    app.flyout_ctrl.set_active_flyout(ActiveFlyout::Update);
+    render_frame(&mut app, &ctx, vec![]);
+    click(&mut app, &ctx, "自动（优先镜像）");
+    click(&mut app, &ctx, "GitHub Releases");
+    assert_eq!(app.flyout_ctrl.active_flyout(), ActiveFlyout::Update);
+    assert!(app.dirty_update_since.is_some());
+    click_at(&mut app, &ctx, Pos2::new(410., 20.), PointerButton::Primary);
+    assert_eq!(app.flyout_ctrl.active_flyout(), ActiveFlyout::None);
+}
+
+#[test]
 fn ultra_layout_selector_and_undo_preserve_the_selected_device() {
     let tmp = tempfile::tempdir().unwrap();
     let (mut app, ctx) = test_app(StorageRoots::resolve_for_exe_dir(tmp.path()));

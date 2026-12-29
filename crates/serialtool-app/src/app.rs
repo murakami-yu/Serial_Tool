@@ -2228,15 +2228,9 @@ impl eframe::App for SerialToolApp {
             }
         }
 
-        // 2. Drain pending connect results, live main connection, terminal tabs, update & support workers
-        let mut need_repaint = false;
-        if self.terminal.pump_all() {
-            need_repaint = true;
-        }
+        // 2. Drain update and support workers.
         let (upd_any, upd_dirty) = self.update_flyout.pump(ctx);
-        if upd_any {
-            need_repaint = true;
-        }
+        let mut need_repaint = upd_any;
         if upd_dirty {
             self.dirty_update_since.get_or_insert_with(Instant::now);
         }
@@ -2280,7 +2274,7 @@ impl eframe::App for SerialToolApp {
             }
         }
 
-        // Every slot is serviced even when its pane is hidden.
+        // Service terminal tabs and every device, including hidden panes.
         need_repaint |= self.service_devices(ctx);
 
         // 6. Alt+1..5 view switcher shortcuts
@@ -2418,6 +2412,29 @@ impl eframe::App for SerialToolApp {
 
         if let Some(anchor) = &tb_out.device_menu {
             self.device_menu(anchor);
+        }
+
+        // A separate layer also shields Ultra's pane-wide container clicks.
+        // Keep the title bar and the flyouts' foreground menus interactive.
+        if self.flyout_ctrl.active_flyout() != ActiveFlyout::None {
+            let workspace = ui.available_rect_before_wrap();
+            let backdrop = egui::Area::new(egui::Id::NULL.with("title_flyout_backdrop"))
+                .order(egui::Order::Middle)
+                .fixed_pos(workspace.min)
+                .constrain_to(workspace)
+                .default_size(workspace.size())
+                .sense(egui::Sense::CLICK | egui::Sense::DRAG)
+                .show(&ctx, |ui| ui.set_min_size(workspace.size()))
+                .response;
+            let mut title = ctx.content_rect();
+            title.set_bottom(workspace.top());
+            let title_click = tb_out.toggle_flyout.is_none()
+                && ctx.input(|i| i.pointer.any_click())
+                && ui.rect_contains_pointer(title);
+            if backdrop.clicked() || backdrop.secondary_clicked() || title_click {
+                self.flyout_ctrl.on_click_outside();
+                ctx.request_repaint();
+            }
         }
 
         // During the short transition only the title bar remains interactive.

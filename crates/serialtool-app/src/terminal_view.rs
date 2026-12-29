@@ -1051,6 +1051,12 @@ pub struct TerminalWorkspaceState {
 }
 
 impl TerminalWorkspaceState {
+    pub fn active_ssh_connected(&self) -> bool {
+        self.tabs.get(self.active_tab_idx).is_some_and(|tab| {
+            tab.is_connected && (tab.kind == TerminalTabKind::Ssh || tab.main_ssh_rx.is_some())
+        })
+    }
+
     pub fn cancel_preedit(&mut self) {
         if let Some(tab) = self.tabs.get_mut(self.active_tab_idx) {
             tab.preedit = None;
