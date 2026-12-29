@@ -1565,6 +1565,94 @@ pub struct DebugViewOutput {
     pub close_right_drawer: bool,
 }
 
+/// Draw the debug statistics from the right edge of the status bar.
+fn draw_status_counters(ui: &mut Ui, palette: &Palette52, state: &mut DebugViewState, center_y: f32) {
+    ui.spacing_mut().item_spacing.x = 4.0;
+
+    // Align the visible glyphs of proportional captions and monospace values.
+    // Keep the label's normal RTL placement and click target.
+    let counter = |ui: &mut Ui, text: RichText| {
+        let (mut pos, galley, response) = egui::Label::new(text.size(11.5))
+            .extend()
+            .selectable(false)
+            .layout_in_ui(ui);
+        response.widget_info(|| {
+            egui::WidgetInfo::labeled(egui::Role::Label, ui.is_enabled(), galley.text())
+        });
+        pos.y = center_y - galley.mesh_bounds.center().y;
+        ui.painter().galley(pos, galley, ui.visuals().text_color());
+        response
+    };
+    let caption = |ui: &mut Ui, text: &str| {
+        counter(ui, RichText::new(text).color(palette.color32(idx::MUTED)))
+    };
+    let value = |ui: &mut Ui, text: String, color: Color32| {
+        counter(ui, RichText::new(text).monospace().color(color))
+    };
+    let normal = palette.color32(idx::TEXT);
+
+    if let Some(since) = state.connected_since
+        && state.is_connected
+    {
+        let secs = since.elapsed().as_secs();
+        let elapsed = format!(
+            "{:02}:{:02}:{:02}",
+            secs / 3600,
+            (secs % 3600) / 60,
+            secs % 60
+        );
+        value(ui, elapsed, normal);
+        caption(ui, "时长");
+        ui.add_space(10.0);
+    }
+
+    // Frame: `帧 <ok> ✓ / <err> ✗` (emitted right-to-left)
+    let (xm_r, _) = ui.allocate_exact_size(vec2(10.0, 12.0), Sense::hover());
+    paint_icon_stroke(
+        ui, xm_r.center(), 9.5, IconId::Xmark, palette.color32(idx::ERR), 2.0,
+    );
+    value(ui, state.frame_err_count.to_string(), palette.color32(idx::ERR));
+    caption(ui, "/");
+    let (ck_r, _) = ui.allocate_exact_size(vec2(11.0, 12.0), Sense::hover());
+    paint_icon_stroke(
+        ui, ck_r.center(), 10.5, IconId::Check, palette.color32(idx::OK), 2.0,
+    );
+    value(ui, state.frame_ok_count.to_string(), palette.color32(idx::OK));
+    caption(ui, "帧");
+
+    ui.add_space(12.0);
+
+    // Rate: `速率 <rate>`
+    let rate_str = if state.rx_rate_bps >= 1024.0 * 1024.0 {
+        format!("{:.2} MB/s", state.rx_rate_bps / (1024.0 * 1024.0))
+    } else if state.rx_rate_bps >= 1024.0 {
+        format!("{:.1} KB/s", state.rx_rate_bps / 1024.0)
+    } else {
+        format!("{:.0} B/s", state.rx_rate_bps)
+    };
+    value(ui, rate_str, normal);
+    caption(ui, "速率");
+    ui.add_space(12.0);
+
+    let bytes = |ui: &mut Ui, name: &str, count: u64| {
+        let response = value(ui, format!("{count} B"), normal)
+            .interact(Sense::click())
+            .on_hover_text("双击清零收发统计计数");
+        caption(ui, name);
+        response
+    };
+    let tx_resp = bytes(ui, "TX", state.total_tx_bytes);
+    ui.add_space(12.0);
+    let rx_resp = bytes(ui, "RX", state.total_rx_bytes);
+
+    if tx_resp.double_clicked() || rx_resp.double_clicked() {
+        state.total_rx_bytes = 0;
+        state.total_tx_bytes = 0;
+        state.frame_ok_count = 0;
+        state.frame_err_count = 0;
+    }
+}
+
 /// Draw View 1 (`DebugView`) faithfully matching `MainWindow.xaml` (`01_debug_expanded.png` & `01_debug.png`).
 pub fn draw_debug_view(
     ui: &mut Ui,
@@ -1648,125 +1736,8 @@ pub fn draw_debug_view(
                         .color(palette.color32(idx::TEXT)),
                 );
 
-                // Right side counters (flat RTL emission — zero overlap, exact order `RX ... B  TX ... B  速率 ...  帧 ok ✓ / err ✗`)
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.spacing_mut().item_spacing.x = 4.0;
-
-                    if let Some(since) = state.connected_since
-                        && state.is_connected
-                    {
-                        let secs = since.elapsed().as_secs();
-                        ui.label(
-                            RichText::new(format!(
-                                "{:02}:{:02}:{:02}",
-                                secs / 3600,
-                                (secs % 3600) / 60,
-                                secs % 60
-                            ))
-                            .monospace()
-                            .size(11.5)
-                            .color(palette.color32(idx::TEXT)),
-                        );
-                        ui.label(
-                            RichText::new("时长")
-                                .size(11.5)
-                                .color(palette.color32(idx::MUTED)),
-                        );
-                        ui.add_space(10.0);
-                    }
-
-                    // Frame: `帧 <ok> ✓ / <err> ✗` (emitted right-to-left)
-                    let (xm_r, _) = ui.allocate_exact_size(vec2(10.0, 12.0), Sense::hover());
-                    paint_icon_stroke(ui, xm_r.center(), 9.5, IconId::Xmark, palette.color32(idx::ERR), 2.0);
-                    ui.label(
-                        RichText::new(format!("{}", state.frame_err_count))
-                            .monospace()
-                            .size(11.5)
-                            .color(palette.color32(idx::ERR)),
-                    );
-                    ui.label(
-                        RichText::new("/")
-                            .size(11.5)
-                            .color(palette.color32(idx::MUTED)),
-                    );
-                    let (ck_r, _) = ui.allocate_exact_size(vec2(11.0, 12.0), Sense::hover());
-                    paint_icon_stroke(ui, ck_r.center(), 10.5, IconId::Check, palette.color32(idx::OK), 2.0);
-                    ui.label(
-                        RichText::new(format!("{}", state.frame_ok_count))
-                            .monospace()
-                            .size(11.5)
-                            .color(palette.color32(idx::OK)),
-                    );
-                    ui.label(
-                        RichText::new("帧")
-                            .size(11.5)
-                            .color(palette.color32(idx::MUTED)),
-                    );
-
-                    ui.add_space(12.0);
-
-                    // Rate: `速率 <rate>`
-                    let rate_str = if state.rx_rate_bps >= 1024.0 * 1024.0 {
-                        format!("{:.2} MB/s", state.rx_rate_bps / (1024.0 * 1024.0))
-                    } else if state.rx_rate_bps >= 1024.0 {
-                        format!("{:.1} KB/s", state.rx_rate_bps / 1024.0)
-                    } else {
-                        format!("{:.0} B/s", state.rx_rate_bps)
-                    };
-                    ui.label(
-                        RichText::new(rate_str)
-                            .monospace()
-                            .size(11.5)
-                            .color(palette.color32(idx::TEXT)),
-                    );
-                    ui.label(
-                        RichText::new("速率")
-                            .size(11.5)
-                            .color(palette.color32(idx::MUTED)),
-                    );
-
-                    ui.add_space(12.0);
-
-                    // TX: `TX <n> B`
-                    let tx_resp = ui
-                        .label(
-                            RichText::new(format!("{} B", state.total_tx_bytes))
-                                .monospace()
-                                .size(11.5)
-                                .color(palette.color32(idx::TEXT)),
-                        )
-                        .interact(Sense::click())
-                        .on_hover_text("双击清零收发统计计数");
-                    ui.label(
-                        RichText::new("TX")
-                            .size(11.5)
-                            .color(palette.color32(idx::MUTED)),
-                    );
-
-                    ui.add_space(12.0);
-
-                    // RX: `RX <n> B`
-                    let rx_resp = ui
-                        .label(
-                            RichText::new(format!("{} B", state.total_rx_bytes))
-                                .monospace()
-                                .size(11.5)
-                                .color(palette.color32(idx::TEXT)),
-                        )
-                        .interact(Sense::click())
-                        .on_hover_text("双击清零收发统计计数");
-                    ui.label(
-                        RichText::new("RX")
-                            .size(11.5)
-                            .color(palette.color32(idx::MUTED)),
-                    );
-
-                    if tx_resp.double_clicked() || rx_resp.double_clicked() {
-                        state.total_rx_bytes = 0;
-                        state.total_tx_bytes = 0;
-                        state.frame_ok_count = 0;
-                        state.frame_err_count = 0;
-                    }
+                    draw_status_counters(ui, palette, state, bar_r.center().y);
                 });
             });
         });
@@ -3408,7 +3379,7 @@ fn draw_conn_form_slot(
             // TCP form matching MainWindow.xaml
             ui.label(RichText::new("服务器地址").size(11.5).color(palette.color32(idx::MUTED)));
             let r1 = ui.add(
-                input::mono(&mut state.tcp_host)
+                input::centered_value(ui, &mut state.tcp_host)
                     .desired_width(ui.available_width())
                     .hint_text("127.0.0.1 / 192.168.1.100"),
             );
@@ -3420,7 +3391,7 @@ fn draw_conn_form_slot(
                     ui.set_width(half);
                     ui.label(RichText::new("端口").size(11.5).color(palette.color32(idx::MUTED)));
                     let r2 = ui.add(
-                        input::mono(&mut state.tcp_port)
+                        input::centered_value(ui, &mut state.tcp_port)
                             .desired_width(half),
                     );
                     if r2.lost_focus() && (r2.changed() || ui.input(|i| i.key_pressed(Key::Enter))) {
@@ -3434,7 +3405,7 @@ fn draw_conn_form_slot(
                     ui.set_width(half);
                     ui.label(RichText::new("超时 (ms)").size(11.5).color(palette.color32(idx::MUTED)));
                     let r3 = ui.add(
-                        input::mono(&mut state.tcp_timeout_ms)
+                        input::centered_value(ui, &mut state.tcp_timeout_ms)
                             .desired_width(half),
                     );
                     if r3.lost_focus() && (r3.changed() || ui.input(|i| i.key_pressed(Key::Enter))) {
@@ -3859,7 +3830,7 @@ fn draw_rxcfg_card_body(
         let mut t_str = state.rx_timeout_ms.to_string();
         if ui
             .add(
-                input::centered(&mut t_str)
+                input::centered_value(ui, &mut t_str)
                     .desired_width(input_w),
             )
             .changed()
@@ -5053,7 +5024,7 @@ pub(crate) fn draw_tx_composer_card(
                         let mut period = state.tx_period_edit.take()
                             .unwrap_or_else(|| state.tx_period_ms.to_string());
                         let edit = ui.add(
-                            input::centered(&mut period)
+                            input::centered_value(ui, &mut period)
                                 .id_salt("tx_period")
                                 .desired_width(if compact { 50. } else { 58. }),
                         );
@@ -5751,7 +5722,7 @@ fn draw_right_drawer_tab_body(
                                     let mut p_str = f.period_ms.to_string();
                                     if ui
                                         .add(
-                                            input::centered(&mut p_str)
+                                            input::centered_value(ui, &mut p_str)
                                                 .desired_width(col_period_box_w),
                                         )
                                         .changed()
@@ -5994,7 +5965,7 @@ fn draw_right_drawer_tab_body(
                                         let mut d_str = r.delay_ms.to_string();
                                         if ui
                                             .add(
-                                                input::centered(&mut d_str)
+                                                input::centered_value(ui, &mut d_str)
                                                     .desired_width(54.0),
                                             )
                                             .changed()

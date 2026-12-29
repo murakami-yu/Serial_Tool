@@ -50,6 +50,126 @@ fn ui_frame(
 }
 
 #[test]
+fn debug_field_and_counter_alignment() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (mut app, ctx) = test_app(StorageRoots::resolve_for_exe_dir(tmp.path()));
+    app.perf.set_mode(serialtool_ui::PerformanceMode::LowPower);
+    app.device.debug.show_right_drawer = false;
+    app.device.debug.conn_type_index = 1;
+    app.device.debug.total_rx_bytes = 28;
+    app.device.debug.frame_ok_count = 17;
+    app.device.debug.frame_err_count = 3;
+
+    for shifted in [false, true] {
+        if shifted {
+            // Reproduce the high digits of a fallback face even on systems without Consolas.
+            let mut fonts = egui::FontDefinitions::default();
+            let name = &fonts.families[&egui::FontFamily::Monospace][0];
+            std::sync::Arc::make_mut(fonts.font_data.get_mut(name).unwrap())
+                .tweak
+                .y_offset = -2.;
+            ctx.set_fonts(fonts);
+        }
+        for scale in [1., 1.25, 1.5, 2.] {
+            let mut render = || {
+                let mut input = RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1360., 820.))),
+                    ..Default::default()
+                };
+                input
+                    .viewports
+                    .get_mut(&input.viewport_id)
+                    .unwrap()
+                    .native_pixels_per_point = Some(scale);
+                let mut frame = eframe::Frame::_new_kittest();
+                let mut out = ctx.run_ui(input, |ui| app.ui(ui, &mut frame));
+                out.textures_delta.clear();
+                out
+            };
+            render();
+            let out = render();
+            let ink = |text: &str| {
+                out.shapes
+                    .iter()
+                    .filter_map(move |s| match &s.shape {
+                        Shape::Text(t) if t.galley.text() == text => Some(t.visual_bounding_rect()),
+                        _ => None,
+                    })
+                    .max_by(|a, b| a.bottom().total_cmp(&b.bottom()))
+                    .unwrap_or_else(|| panic!("missing {text}"))
+            };
+            let enclosing = |r: Rect| {
+                out.shapes
+                    .iter()
+                    .filter_map(|s| match &s.shape {
+                        Shape::Rect(f) if f.rect.contains_rect(r) => Some(f.rect),
+                        _ => None,
+                    })
+                    .min_by(|a, b| a.area().total_cmp(&b.area()))
+                    .expect("field or status bar")
+            };
+            for text in ["192.168.1.100", "8899", "3000", "1000"] {
+                let glyphs = ink(text);
+                let offset = glyphs.center() - enclosing(glyphs).center();
+                assert!(
+                    offset.x.abs() <= 1.25 && offset.y.abs() <= 1.,
+                    "{text} at {scale}x, shifted={shifted}: {offset:?}"
+                );
+            }
+            let bar = enclosing(ink("28 B"));
+            for text in [
+                "RX", "28 B", "TX", "0 B", "速率", "0 B/s", "帧", "17", "/", "3",
+            ] {
+                let glyphs = ink(text);
+                assert!(
+                    (glyphs.center().y - bar.center().y).abs() <= 0.5,
+                    "{text} at {scale}x, shifted={shifted}: {glyphs:?} in {bar:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn debug_field_caret_stays_in_the_editor() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (mut app, ctx) = test_app(StorageRoots::resolve_for_exe_dir(tmp.path()));
+    app.perf.set_mode(serialtool_ui::PerformanceMode::LowPower);
+    app.device.debug.conn_type_index = 1;
+    app.device.debug.show_right_drawer = false;
+    for text in ["192.168.1.100", "8899", "3000", "1000"] {
+        click(&mut app, &ctx, text);
+        let out = render_frame(&mut app, &ctx, vec![]);
+        let id = ctx.memory(|m| m.focused()).expect("field focused");
+        let field = ctx.read_response(id).unwrap().rect;
+        let caret = out.platform_output.ime.expect("caret").cursor_rect;
+        assert!(field.contains_rect(caret), "{text}: {caret:?} in {field:?}");
+        let ink = out
+            .shapes
+            .iter()
+            .find_map(|s| label_rect(&s.shape, text))
+            .unwrap();
+        assert!(field.contains_rect(ink) && (ink.center().y - field.center().y).abs() <= 1.);
+    }
+}
+
+#[test]
+fn debug_counter_double_click_resets_statistics() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (mut app, ctx) = test_app(StorageRoots::resolve_for_exe_dir(tmp.path()));
+    app.perf.set_mode(serialtool_ui::PerformanceMode::LowPower);
+    app.device.debug.total_rx_bytes = 28;
+    app.device.debug.total_tx_bytes = 19;
+    render_frame(&mut app, &ctx, vec![]);
+    let pos = ui_frame(&mut app, &ctx, vec![], "28 B").unwrap();
+    click_at(&mut app, &ctx, pos, PointerButton::Primary);
+    assert_eq!(app.device.debug.total_rx_bytes, 28);
+    click_at(&mut app, &ctx, pos, PointerButton::Primary);
+    assert_eq!(app.device.debug.total_rx_bytes, 0);
+    assert_eq!(app.device.debug.total_tx_bytes, 0);
+}
+
+#[test]
 fn device_name_hint_text_and_caret_stay_centered() {
     let tmp = tempfile::tempdir().unwrap();
     let (mut app, ctx) = test_app(StorageRoots::resolve_for_exe_dir(tmp.path()));

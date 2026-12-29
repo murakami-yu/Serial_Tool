@@ -8,6 +8,7 @@ use egui::{
 };
 
 const MONO: &str = "serialtool::input::mono";
+const CENTERED_MARGIN: Margin = Margin::symmetric(4, 3);
 
 /// Data fields retain fixed-width digits and byte columns.
 pub fn mono(text: &mut dyn TextBuffer) -> TextEdit<'_> {
@@ -18,7 +19,26 @@ pub fn mono(text: &mut dyn TextBuffer) -> TextEdit<'_> {
 pub fn centered(text: &mut dyn TextBuffer) -> TextEdit<'_> {
     mono(text)
         .align(Align2::CENTER_CENTER)
-        .margin(Margin::symmetric(4, 3))
+        .margin(CENTERED_MARGIN)
+}
+
+/// Center numeric ink even when the font reserves extra space below the baseline.
+/// Use a stable sample so editing never moves the baseline. Shift the whole editor
+/// content (including selection and caret) without changing the field height.
+pub fn centered_value<'a>(ui: &egui::Ui, text: &'a mut dyn TextBuffer) -> TextEdit<'a> {
+    let Some(font) = ui.style().text_styles.get(&TextStyle::Name(MONO.into())) else {
+        return centered(text);
+    };
+    let digits =
+        ui.painter()
+            .layout_no_wrap("0123456789".into(), font.clone(), egui::Color32::WHITE);
+    let dy = ((digits.rect.center().y - digits.mesh_bounds.center().y).round() as i8)
+        .clamp(-CENTERED_MARGIN.top, CENTERED_MARGIN.bottom);
+    centered(text).margin(Margin {
+        top: CENTERED_MARGIN.top + dy,
+        bottom: CENTERED_MARGIN.bottom - dy,
+        ..CENTERED_MARGIN
+    })
 }
 
 pub fn mono_multiline(text: &mut dyn TextBuffer) -> TextEdit<'_> {
