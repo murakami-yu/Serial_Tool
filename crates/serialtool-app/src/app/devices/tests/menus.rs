@@ -75,6 +75,156 @@ fn debug_hex_drag_copies_only_the_selected_bytes_by_keyboard_and_menu() {
 }
 
 #[test]
+fn debug_wrap_hex_reflows_and_copies_across_soft_breaks() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (mut app, ctx) = test_app(StorageRoots::resolve_for_exe_dir(tmp.path()));
+    app.perf.set_mode(serialtool_ui::PerformanceMode::LowPower);
+    app.device.debug.show_right_drawer = true;
+    app.device.debug.rx_model.set_show_hex(true);
+    push(&mut app.device, &[0xEA; 100]);
+    push(&mut app.device, &[0x86, 0xED]);
+    render_frame(&mut app, &ctx, vec![]);
+    let out = render_frame(&mut app, &ctx, vec![]);
+    let rows = &app.device.debug.rx_model.visible_rows;
+    let text = rows[0].full_text.clone();
+    let prefix = rows[0].prefix_len;
+    let start = cursor(&out, &text, prefix + 3);
+    let end = cursor(&out, &text, prefix + 200);
+    let next = cursor(&out, &rows[1].full_text, rows[1].prefix_len);
+    assert!(
+        end.y > start.y,
+        "long HEX must wrap inside the receive card"
+    );
+    assert!(
+        next.y > end.y,
+        "next record must start below all visual rows"
+    );
+    assert!(end.x < app.device.debug.last_right_drawer_rect.left());
+    let body_x = cursor(&out, &text, prefix).x;
+    let galley = out
+        .shapes
+        .iter()
+        .find_map(|s| match &s.shape {
+            Shape::Text(t) if t.galley.text() == text => Some(t),
+            _ => None,
+        })
+        .unwrap();
+    for line in galley.galley.rows.iter().skip(1) {
+        assert!((galley.pos.x + line.pos.x - body_x).abs() < 1.5);
+        let bytes: String = line.glyphs.iter().map(|g| g.chr).collect();
+        assert!(bytes.split_whitespace().all(|b| b == "EA"), "{bytes}");
+    }
+    drag_text(&mut app, &ctx, start, end);
+    let expected = text.chars().skip(prefix + 3).take(197).collect::<String>();
+    assert_copied(render_frame(&mut app, &ctx, vec![Event::Copy]), &expected);
+
+    app.device.debug.show_right_drawer = false;
+    render_frame(&mut app, &ctx, vec![]);
+    let wider = render_frame(&mut app, &ctx, vec![Event::Copy]);
+    assert!(cursor(&wider, &text, prefix + 200).y < end.y);
+    assert_copied(wider, &expected);
+}
+
+#[test]
+fn debug_wrap_unicode_drag_keeps_only_real_newlines() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (mut app, ctx) = test_app(StorageRoots::resolve_for_exe_dir(tmp.path()));
+    app.perf.set_mode(serialtool_ui::PerformanceMode::LowPower);
+    let model = &mut app.device.debug.rx_model;
+    model.set_show_timestamp(false);
+    let long = "温度状态XYZ".repeat(32);
+    let data = format!("{long}\r\n旋转测试{long}");
+    model.push_record(RxLineKind::Rx, Bytes::from(data), None, None, 500);
+    render_frame(&mut app, &ctx, vec![]);
+    let out = render_frame(&mut app, &ctx, vec![]);
+    let first = format!("← {long}");
+    let second = format!("旋转测试{long}");
+    let from = cursor(&out, &first, 102);
+    let to = cursor(&out, &second, 119);
+    assert!(from.y > cursor(&out, &first, 2).y);
+    assert!(to.y > cursor(&out, &second, 0).y);
+    drag_text(&mut app, &ctx, to, from);
+    let expected = format!(
+        "{}\n{}",
+        long.chars().skip(100).collect::<String>(),
+        second.chars().take(119).collect::<String>()
+    );
+    assert_copied(render_frame(&mut app, &ctx, vec![Event::Copy]), &expected);
+}
+
+#[test]
+fn debug_wrap_find_scrolls_to_highlight_inside_tall_record() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (mut app, ctx) = test_app(StorageRoots::resolve_for_exe_dir(tmp.path()));
+    app.perf.set_mode(serialtool_ui::PerformanceMode::LowPower);
+    let model = &mut app.device.debug.rx_model;
+    model.set_show_timestamp(false);
+    let data = format!("{}MATCH {}", "word ".repeat(900), "word ".repeat(900));
+    model.push_record(RxLineKind::Rx, Bytes::from(data.clone()), None, None, 500);
+    model.set_find_query("MATCH".into(), false, false, false);
+    model.set_filter_text("MATCH".into());
+    render_frame(&mut app, &ctx, vec![]);
+    render_frame(&mut app, &ctx, vec![]);
+    app.device.debug.scroll_to_row = app.device.debug.rx_model.next_find_match();
+    let out = render_frame(&mut app, &ctx, vec![]);
+    let mid = cursor(&out, &format!("← {data}"), 2 + 900 * 5 + 2);
+    for color in [
+        serialtool_ui::idx::FILTER_MATCH_BG,
+        serialtool_ui::idx::FIND_CURRENT_BG,
+    ] {
+        assert!(out.shapes.iter().any(|s| matches!(&s.shape, Shape::Rect(r)
+            if r.fill == app.palette.color32(color) && r.rect.contains(mid) && s.clip_rect.contains(mid)
+        )), "missing filter/search highlight at {mid:?}");
+    }
+}
+
+#[test]
+fn debug_wrap_parsed_frame_keeps_separators_and_highlights_across_lines() {
+    use serialtool_core::rx_filter::ParsedFrameByteRanges;
+    let tmp = tempfile::tempdir().unwrap();
+    let (mut app, ctx) = test_app(StorageRoots::resolve_for_exe_dir(tmp.path()));
+    app.perf.set_mode(serialtool_ui::PerformanceMode::LowPower);
+    app.device.debug.show_right_drawer = true;
+    let model = &mut app.device.debug.rx_model;
+    let mut bytes = vec![0xAA, 0x55, 0x81];
+    bytes.extend([0xEA; 60]);
+    bytes.push(0xED);
+    model.push_record(
+        RxLineKind::ParsedOk,
+        Bytes::from(bytes),
+        Some("[温度] 正常".into()),
+        Some(ParsedFrameByteRanges::from_offsets(64, 2, 3, 60)),
+        500,
+    );
+    let query = "EA ".repeat(60);
+    model.set_find_query(query.trim().into(), false, false, true);
+    render_frame(&mut app, &ctx, vec![]);
+    let out = render_frame(&mut app, &ctx, vec![]);
+    let row = &app.device.debug.rx_model.visible_rows[0];
+    let text = row.full_text.clone();
+    let offset = row.prefix_len;
+    let payload = row.hex_segments[2].char_start;
+    let start = cursor(&out, &text, offset);
+    let end = cursor(&out, &text, text.chars().count());
+    assert!(end.y > start.y);
+    for col in [payload + 1, payload + 178] {
+        let point = cursor(&out, &text, col);
+        assert!(
+            out.shapes.iter().any(|s| matches!(&s.shape, Shape::Rect(r)
+                if r.fill == app.palette.color32(serialtool_ui::idx::FIND_CURRENT_BG)
+                    && r.rect.contains(point) && s.clip_rect.contains(point)
+            )),
+            "missing parsed HEX highlight at {point:?}"
+        );
+    }
+    drag_text(&mut app, &ctx, start, end);
+    assert_copied(
+        render_frame(&mut app, &ctx, vec![Event::Copy]),
+        &format!("AA 55 │ 81 │ {query}│ ED  [温度] 正常"),
+    );
+}
+
+#[test]
 fn debug_drag_backwards_preserves_unicode_and_continuation_lines() {
     let tmp = tempfile::tempdir().unwrap();
     let (mut app, ctx) = test_app(StorageRoots::resolve_for_exe_dir(tmp.path()));

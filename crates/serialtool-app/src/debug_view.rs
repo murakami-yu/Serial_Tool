@@ -2,7 +2,7 @@
 //! - Left collapsible & reorderable 5-card sidebar (`conn`, `pins`, `rxcfg`, `parse`, `log`)
 //!   with real Serial / TCP / SSH switching, `InlineBaudComboBox` live reconfig & rollback,
 //!   RTS/DTR/CTS/DSR, encoding/framing, protocol parser, and full `SessionLogger` card.
-//! - Center high-throughput virtualized Rx viewer (`ScrollArea::show_rows`) with filter bar
+//! - Center virtualized Rx viewer with variable-height wrapped rows and filter bar
 //!   (`仅看匹配 / 高亮全部`), `Ctrl+F` find bar (case/regex/smart cross-`│` HEX), dual-layer
 //!   highlight rects, and single-timestamp multi-line continuation indent.
 //! - Bottom Tx composer with live `hex::format_input` 2-digit grouping + wavy red underline
@@ -10,6 +10,7 @@
 //! - Right collapsible drawer with Multi-Frame Send (`send_frames.json`) & Auto-Reply (`auto_reply.json`).
 
 pub(crate) mod context;
+mod rx_layout;
 mod rx_selection;
 use context::{LogAction, LogMenu};
 use std::collections::{HashMap, VecDeque};
@@ -21,8 +22,7 @@ use bytes::Bytes;
 use chrono::Local;
 use egui::{
     Align, Align2, Color32, CornerRadius, FontFamily, FontId, Id, Key, Layout, Margin, Order,
-    Panel, Pos2, Rect, RichText, ScrollArea, Sense, Stroke, TextFormat, Ui, ViewportCommand,
-    text::LayoutJob, vec2,
+    Panel, Pos2, Rect, RichText, ScrollArea, Sense, Stroke, Ui, ViewportCommand, vec2,
 };
 use serialtool_backends::LoggerStats;
 use serialtool_core::config::{
@@ -1007,6 +1007,7 @@ pub struct DebugViewState {
     pub rx_model: DebugRxModel,
     pub scroll_to_row: Option<usize>,
     log_menu: LogMenu,
+    rx_heights: rx_layout::HeightCache,
     rx_selection: rx_selection::RxSelection,
     focus_find: bool,
 
@@ -1126,6 +1127,7 @@ impl DebugViewState {
             rx_model: DebugRxModel::default(),
             scroll_to_row: None,
             log_menu: LogMenu::default(),
+            rx_heights: rx_layout::HeightCache::default(),
             rx_selection: rx_selection::RxSelection::default(),
             focus_find: false,
             tx_input: String::new(),
@@ -4553,10 +4555,6 @@ fn draw_rx_card(
 
             // Main Rx log area (takes 100% remaining card height — bottom status bar is now global!)
             let list_h = ui.available_height().max(80.0);
-            let font_size = palette.effective_font_size();
-            let mono_font = FontId::new(font_size, FontFamily::Monospace);
-            let char_w = ui.fonts_mut(|f| f.glyph_width(&mono_font, '0')).max(7.0);
-            let row_h = (font_size + 7.0).max(20.0);
             let area = ui.interact(
                 ui.available_rect_before_wrap(),
                 ui.scope_id().with("debug-rx-log"),
@@ -4654,80 +4652,40 @@ fn draw_rx_card(
                     },
                 );
             } else {
-                let total_rows = state.rx_model.visible_rows.len();
                 if area.hovered() {
                     ui.ctx().set_cursor_icon(egui::CursorIcon::Text);
                 }
-                let viewport_w = ui.available_width().max(120.0);
-                // Estimate horizontal content width so long decoded lines scroll cleanly instead of clipping
-                let max_row_px = state
-                    .rx_model
-                    .visible_rows
-                    .iter()
-                    .map(|row| {
-                        let indent = row.continuation_indent.map_or(0, |s| s.chars().count());
-                        let units: usize = row
-                            .full_text
-                            .chars()
-                            .map(|c| if c.is_ascii() { 1 } else { 2 })
-                            .sum();
-                        (indent + units) as f32 * char_w + 32.0
-                    })
-                    .fold(viewport_w, f32::max);
-                let mut scroll_area = ScrollArea::both()
+                let model = &state.rx_model;
+                let layout = rx_layout::RxLayout::new(ui, &model.visible_rows, palette, &mut state.rx_heights);
+                let mut scroll_area = ScrollArea::vertical()
                     .id_salt("debug_rx_virtual_scroll")
                     .max_height(list_h)
                     .auto_shrink([false, false])
-                    .stick_to_bottom(state.rx_model.auto_scroll && !state.rx_model.paused && state.scroll_to_row.is_none());
+                    .stick_to_bottom(model.auto_scroll && !model.paused && state.scroll_to_row.is_none());
 
-                if let Some(target_row) = state.scroll_to_row.take() {
-                    let spacing = ui.spacing().item_spacing.y;
-                    let stride = row_h + spacing;
-                    let bottom = (total_rows as f32 * stride - spacing - list_h).max(0.);
-                    scroll_area = scroll_area.vertical_scroll_offset((target_row as f32 * stride).min(bottom));
+                if let Some(target) = state.scroll_to_row.take() {
+                    let column = model.find_matches.get(model.current_find_idx)
+                        .filter(|(index, _)| *index == target)
+                        .map_or(0, |(_, hit)| hit.primary_start);
+                    scroll_area = scroll_area.vertical_scroll_offset(layout.scroll_offset(target, column, list_h));
                 }
 
-                let max_rects = perf.adorner_max_rects();
-                let mut painted_rects = 0usize;
-
-                let scroll = scroll_area.show_rows(ui, row_h, total_rows, |ui, row_range| {
-                    ui.set_min_width(max_row_px);
-                    let first = ui.cursor().min;
-                    let text_x = |row: &RxVisualRow| {
-                        let indent = row.continuation_indent.map_or(0, |s| s.chars().count());
-                        first.x + 12.0 + indent as f32 * char_w
-                    };
+                let mut remaining = perf.adorner_max_rects();
+                let scroll = scroll_area.show_viewport(ui, |ui, viewport| {
+                    ui.set_min_height(layout.height());
+                    let origin = ui.cursor().min;
                     if (dragging || released) && let Some(pos) = area.interact_pointer_pos() {
-                        let origin = if pressed || !state.rx_selection.active() {
+                        let start = if pressed || !state.rx_selection.active() {
                             Some(ui.input(|i| i.pointer.press_origin()).unwrap_or(pos))
                         } else {
                             None
                         };
-                        let stride = row_h + ui.spacing().item_spacing.y;
-                        state.rx_selection.update(
-                            origin,
-                            pos,
-                            first.y - row_range.start as f32 * stride,
-                            stride,
-                            &state.rx_model.visible_rows,
-                            |row| {
-                                let job = build_rx_row_layout_job(row, palette, &mono_font);
-                                (text_x(row), ui.painter().layout_job(job))
-                            },
-                        );
+                        state.rx_selection.update(start, pos, |p| layout.hit(origin, p));
                     }
-                    let cur_find = state
-                        .rx_model
-                        .find_matches
-                        .get(state.rx_model.current_find_idx)
-                        .cloned();
 
-                    for r_idx in row_range {
-                        let row = &state.rx_model.visible_rows[r_idx];
-                        let (rect, _) = ui.allocate_exact_size(
-                            vec2(max_row_px, row_h),
-                            Sense::hover(),
-                        );
+                    for r_idx in layout.visible(viewport) {
+                        let row = &model.visible_rows[r_idx];
+                        let rect = layout.rect(origin, viewport.width(), r_idx);
                         let painter = ui.painter_at(rect);
                         if capture_row && ui.rect_contains_pointer(rect) {
                             state.log_menu.row = Some(row.full_text.clone());
@@ -4735,8 +4693,8 @@ fn draw_rx_card(
 
                         if row.kind == RxLineKind::ParsedErr {
                             painter.rect_filled(rect, 0.0, palette.color32(idx::DANGER_BG));
-                        } else if state.rx_model.is_filtering_active()
-                            && state.rx_model.filter_display_mode
+                        } else if model.is_filtering_active()
+                            && model.filter_display_mode
                                 == RxFilterDisplayMode::HighlightAll
                             && row.is_filter_match
                         {
@@ -4748,71 +4706,35 @@ fn draw_rx_card(
                             );
                         }
 
-                        let text_origin_x = text_x(row);
-
-                        for sp in &row.filter_spans {
-                            if painted_rects >= max_rects {
-                                break;
-                            }
-                            let x0 = text_origin_x + sp.start as f32 * char_w;
-                            let x1 = x0 + sp.length as f32 * char_w;
-                            painter.rect_filled(
-                                Rect::from_min_max(
-                                    Pos2::new(x0, rect.top() + 1.0),
-                                    Pos2::new(x1, rect.bottom() - 1.0),
-                                ),
-                                CornerRadius::same(3),
-                                palette.color32(idx::FILTER_MATCH_BG),
-                            );
-                            painted_rects += 1;
-                        }
-
-                        if !state.rx_model.find_matches.is_empty() && painted_rects < max_rects {
-                            for (m_row_idx, m) in &state.rx_model.find_matches {
-                                if *m_row_idx != r_idx {
-                                    continue;
-                                }
-                                let is_current = cur_find.as_ref().is_some_and(|(cr, cm)| {
-                                    *cr == *m_row_idx && cm.primary_start == m.primary_start
-                                });
-                                let fill = if is_current {
-                                    palette.color32(idx::FIND_CURRENT_BG)
-                                } else {
-                                    palette.color32(idx::FIND_MATCH_BG)
-                                };
-                                for sp in &m.visual_spans {
-                                    if painted_rects >= max_rects {
-                                        break;
-                                    }
-                                    let x0 = text_origin_x + sp.start as f32 * char_w;
-                                    let x1 = x0 + sp.length as f32 * char_w;
-                                    let mr = Rect::from_min_max(
-                                        Pos2::new(x0, rect.top() + 1.0),
-                                        Pos2::new(x1, rect.bottom() - 1.0),
+                        let at = layout.text_origin(origin, r_idx);
+                        let mut galley = layout.galley(row);
+                        let mut highlight = |span, fill: Color32, current: bool| {
+                            for mr in rx_layout::span_rects(&galley, at, span).take(remaining) {
+                                painter.rect_filled(mr, CornerRadius::same(3), fill);
+                                if current {
+                                    painter.rect_stroke(
+                                        mr, CornerRadius::same(3),
+                                        Stroke::new(1.5, palette.color32(idx::FIND_CURRENT_BORDER)),
+                                        egui::StrokeKind::Inside,
                                     );
-                                    painter.rect_filled(mr, CornerRadius::same(3), fill);
-                                    if is_current {
-                                        painter.rect_stroke(
-                                            mr,
-                                            CornerRadius::same(3),
-                                            Stroke::new(
-                                                1.5,
-                                                palette.color32(idx::FIND_CURRENT_BORDER),
-                                            ),
-                                            egui::StrokeKind::Inside,
-                                        );
-                                    }
-                                    painted_rects += 1;
                                 }
+                                remaining -= 1;
+                            }
+                        };
+                        for &span in &row.filter_spans {
+                            highlight(span, palette.color32(idx::FILTER_MATCH_BG), false);
+                        }
+                        let first = model.find_matches.partition_point(|(index, _)| *index < r_idx);
+                        for (i, (index, hit)) in model.find_matches.iter().enumerate().skip(first) {
+                            if *index != r_idx { break; }
+                            let current = i == model.current_find_idx;
+                            let fill = palette.color32(if current { idx::FIND_CURRENT_BG } else { idx::FIND_MATCH_BG });
+                            for &span in &hit.visual_spans {
+                                highlight(span, fill, current);
                             }
                         }
-                        let mut galley = painter.layout_job(build_rx_row_layout_job(row, palette, &mono_font));
                         state.rx_selection.paint(r_idx, state.log_menu.all, &mut galley, ui.visuals());
-                        painter.galley(
-                            Pos2::new(text_origin_x, rect.top() + 2.0),
-                            galley,
-                            palette.color32(idx::RX),
-                        );
+                        painter.galley(at, galley, palette.color32(idx::RX));
                     }
                 });
                 state.log_menu.can_scroll_down = scroll.content_size.y
@@ -4853,7 +4775,7 @@ fn draw_rx_card(
             if held && !holding && model.dirty && model.auto_scroll && !model.paused
                 && !state.log_menu.can_scroll_down && state.scroll_to_row.is_none()
             {
-                // Resolve the new bottom before show_rows computes the next visible range.
+                // Resolve the new bottom before computing the next visible range.
                 model.rebuild_if_dirty();
                 state.scroll_to_row = Some(model.visible_rows.len());
             }
@@ -4979,108 +4901,6 @@ fn draw_rx_filter_help_popover(
     {
         state.filter_help_open = false;
     }
-}
-
-fn build_rx_row_layout_job(
-    row: &RxVisualRow,
-    palette: &Palette52,
-    font_id: &FontId,
-) -> LayoutJob {
-    let mut job = LayoutJob::default();
-    let base_col = match row.kind {
-        RxLineKind::Tx => palette.color32(idx::TX),
-        RxLineKind::AutoReply => palette.color32(idx::AUTO),
-        RxLineKind::System => palette.color32(idx::MUTED),
-        RxLineKind::ParsedErr | RxLineKind::ConnectionError => palette.color32(idx::ERR),
-        RxLineKind::Rx | RxLineKind::ParsedOk => palette.color32(idx::RX),
-    };
-
-    let chars: Vec<char> = row.full_text.chars().collect();
-    let prefix_end = row.prefix_len.min(chars.len());
-    if prefix_end > 0 {
-        let p_str: String = chars[..prefix_end].iter().collect();
-        job.append(
-            &p_str,
-            0.0,
-            TextFormat {
-                font_id: font_id.clone(),
-                color: palette.color32(idx::MUTED),
-                ..Default::default()
-            },
-        );
-    }
-
-    if let Some(ranges) = row.parsed_ranges
-        && row.hex_segments.len() >= 2
-    {
-        let mut cur = prefix_end;
-        for seg in &row.hex_segments {
-            if seg.char_start > cur && seg.char_start <= chars.len() {
-                let gap: String = chars[cur..seg.char_start].iter().collect();
-                job.append(
-                    &gap,
-                    0.0,
-                    TextFormat {
-                        font_id: font_id.clone(),
-                        color: palette.color32(idx::MUTED),
-                        ..Default::default()
-                    },
-                );
-                cur = seg.char_start;
-            }
-            let seg_len = (seg.byte_end - seg.byte_start) * 3 - 1;
-            let seg_end = (seg.char_start + seg_len).min(chars.len());
-            let seg_col = if seg.byte_start >= ranges.cmd_start && seg.byte_end <= ranges.cmd_end {
-                palette.color32(idx::CMD)
-            } else if seg.byte_start >= ranges.tail_start {
-                palette.color32(idx::TAIL)
-            } else {
-                base_col
-            };
-            if seg_end > cur {
-                let s: String = chars[cur..seg_end].iter().collect();
-                job.append(
-                    &s,
-                    0.0,
-                    TextFormat {
-                        font_id: font_id.clone(),
-                        color: seg_col,
-                        ..Default::default()
-                    },
-                );
-                cur = seg_end;
-            }
-        }
-        if cur < chars.len() {
-            let tail: String = chars[cur..].iter().collect();
-            job.append(
-                &tail,
-                0.0,
-                TextFormat {
-                    font_id: font_id.clone(),
-                    color: if row.kind == RxLineKind::ParsedErr {
-                        palette.color32(idx::ERR)
-                    } else {
-                        palette.ok_text_color()
-                    },
-                    ..Default::default()
-                },
-            );
-        }
-    } else if prefix_end < chars.len() {
-        let rest: String = chars[prefix_end..].iter().collect();
-        job.append(
-            &rest,
-            0.0,
-            TextFormat {
-                font_id: font_id.clone(),
-                color: base_col,
-                ..Default::default()
-            },
-        );
-    }
-
-    job
 }
 
 pub(crate) fn draw_tx_composer_card(

@@ -6,7 +6,7 @@ Windows 10/11 专用通用串口与多协议调试工具，基于纯 Rust 原生
 
 **当前公开版本：v1.9.3** · [官方高速镜像下载 (Windows x64)](https://app.cor2m4tes.com/serial-tool/latest/SerialTool.exe) · [GitHub Releases 下载](https://github.com/murakami-yu/Serial_Tool/releases/download/v1.9.3/SerialTool.exe) · [版本说明](https://github.com/murakami-yu/Serial_Tool/releases/tag/v1.9.3) · [构建说明](BUILDING.md)
 
-**预览版 [v1.9.4-preview.10](https://github.com/murakami-yu/Serial_Tool/releases/tag/v1.9.4-preview.10)** · [下载 Windows x64 单文件](https://github.com/murakami-yu/Serial_Tool/releases/download/v1.9.4-preview.10/SerialTool.exe) · 也可在应用更新设置中开启「接收预览版」，使用自动或 GitHub 更新源。
+**预览版 [v1.9.4-preview.11](https://github.com/murakami-yu/Serial_Tool/releases/tag/v1.9.4-preview.11)** · [下载 Windows x64 单文件](https://github.com/murakami-yu/Serial_Tool/releases/download/v1.9.4-preview.11/SerialTool.exe) · 也可在应用更新设置中开启「接收预览版」，使用自动或 GitHub 更新源。
 
 ## 功能
 
@@ -14,7 +14,7 @@ Windows 10/11 专用通用串口与多协议调试工具，基于纯 Rust 原生
 - **进入 Ultra Mode 自动连接串口**。每次进入时，各可见窗格按当前设置尝试打开已选的可用串口。已连接或正在连接的设备保持原状。未选端口、端口缺失、TCP、SSH 和后台隐藏的设备会跳过。按 Esc 可取消选中设备的连接尝试。手动断开后，切换窗格或排版不会重新连接。
 - **窗口与顶栏**。普通模式和 Ultra Mode 均可拖动窗口四边或四角调整大小。切换模式后，反馈与诊断日志、版本与在线更新、外观与资源管理、窗口置顶仍在右上角。
 - **收发格式与发送操作**。Ultra Mode 在设备标题栏和发送框上方分别提供 ASCII / HEX 切换。长消息按窗格宽度换行，复制保留原始内容。各设备独立保留收发格式、发送草稿和历史，支持定时发送、Enter 发送和 Shift+Enter 换行。调试页与 Ultra Mode 的接收区均可右键复制、全选、查找、切换显示格式、回到底部或清空接收。主调试页发送框保留右键编辑菜单。
-- **选中并复制日志**。调试接收区、Ultra Mode 分屏接收区和合并时间线均可拖选文字、HEX 字节或多条记录，按 Ctrl+C 或右键选择「复制」。选中期间当前视图暂停自动滚动，后台继续收数。单击日志区或按 Esc 取消选择后恢复原来的跟随状态。Ultra Mode 的自动换行不会带入剪贴板。
+- **选中并复制日志**。调试接收区、Ultra Mode 分屏接收区和合并时间线均可拖选文字、HEX 字节或多条记录，按 Ctrl+C 或右键选择「复制」。长报文按可用宽度自动换行，复制时只保留原文换行。选中期间当前视图暂停自动滚动，后台继续收数。单击日志区或按 Esc 取消选择后恢复原来的跟随状态。
 - **跨应用粘贴**。打开串口后也可以从其他程序复制文字，用 Ctrl+V 粘贴到发送框、过滤框等输入框。主调试发送框也可右键粘贴。粘贴多行内容时不会自动发送。
 - **串口打开失败**。连接按钮下方会显示失败原因和处理建议。侧栏收起时，可在接收区或合并时间线查看并复制错误信息。
 - **移除设备**。「调试」下拉菜单中的每台设备和 Ultra Mode 的每个窗格都保留删除按钮，确认后仅断开并移除所选设备。删除第一台时，由剩余编号最小的设备接替默认配置。只剩一台时，删除按钮置灰。

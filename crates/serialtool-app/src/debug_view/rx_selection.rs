@@ -1,4 +1,4 @@
-//! Character selection in the debugger's virtualized, horizontally scrollable receive log.
+//! Character selection in logical rows, independent of the receive card width.
 
 use super::RxVisualRow;
 use egui::text::{CCursor, CCursorRange};
@@ -26,40 +26,18 @@ impl RxSelection {
         *self = Self::default();
     }
 
-    /// Only the two endpoints need hit testing. Let the actual glyph layout resolve
-    /// tabs, wide characters, timestamps and separators between parsed HEX fields.
+    /// The layout owns hit testing. Selection only stores logical character offsets.
     pub fn update(
         &mut self,
         origin: Option<Pos2>,
         pointer: Pos2,
-        top: f32,
-        stride: f32,
-        rows: &[RxVisualRow],
-        layout: impl Fn(&RxVisualRow) -> (f32, Arc<Galley>),
+        hit: impl Fn(Pos2) -> Option<(usize, usize)>,
     ) {
-        if rows.is_empty() {
-            return;
-        }
-        let hit = |pos: Pos2| {
-            let y = (pos.y - top) / stride;
-            let row = (y.floor() as usize).min(rows.len() - 1);
-            let column = if y < 0.0 {
-                0
-            } else if y >= rows.len() as f32 {
-                rows[row].full_text.chars().count()
-            } else {
-                let (left, galley) = layout(&rows[row]);
-                galley
-                    .cursor_from_pos(egui::vec2(pos.x - left, 0.))
-                    .index
-                    .into()
-            };
-            Position { row, column }
-        };
+        let position = |pos| hit(pos).map(|(row, column)| Position { row, column });
         if let Some(start) = origin {
-            self.anchor = Some(hit(start));
+            self.anchor = position(start);
         }
-        self.end = Some(hit(pointer));
+        self.end = position(pointer);
     }
 
     fn bounds(&self) -> Option<(Position, Position)> {
