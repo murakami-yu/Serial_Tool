@@ -291,19 +291,42 @@ impl SerialToolApp {
     }
 
     pub(super) fn open_ultra(&mut self, ctx: &Context) {
+        if self.ultra.open {
+            return;
+        }
         self.dismiss_session_controls();
         self.ultra.open = true;
         self.ultra.selected = self.device.slot;
         self.ultra.sidebar = Sidebar::Hidden;
-        let position = self
-            .sessions()
-            .filter(|s| s.slot < self.device.slot)
-            .count();
+        // Match show_ultra's pane order, including gaps left by removed devices.
+        let mut slots: Vec<_> = self.sessions().map(|s| s.slot).collect();
+        slots.sort_unstable();
+        let position = slots.partition_point(|&slot| slot < self.device.slot);
         if position >= self.ultra.layout.count {
             self.ultra.show_count(position + 1);
         }
+        // Only on entry. Screenshot and benchmark runs must never open local ports.
+        if self.qa_runner.is_none() && self.bench_phase == BenchPhase::None {
+            for slot in slots.into_iter().take(self.ultra.layout.count) {
+                self.with_device(slot, |app| app.connect_ultra_serial(ctx));
+            }
+        }
         self.sync_dwm_colors();
         ctx.request_repaint();
+    }
+
+    fn connect_ultra_serial(&mut self, ctx: &Context) {
+        let d = &self.device.debug;
+        if d.conn_type_index != 0 || d.is_connected || d.is_connecting {
+            return;
+        }
+        // Use the same live port list as the selector. Never substitute another COM port.
+        if d.ports
+            .iter()
+            .any(|p| p.port_name.eq_ignore_ascii_case(&d.selected_port_name))
+        {
+            self.connect_main(ctx);
+        }
     }
 
     fn select_device(&mut self, ctx: &Context, slot: usize) {
@@ -556,10 +579,6 @@ impl SerialToolApp {
             self.for_each_device(|app| app.device.debug.tx_history_open = false);
             return;
         }
-        if self.ultra.sidebar == Sidebar::Hidden {
-            self.ultra.close_find();
-            return;
-        }
         let slot = self.ultra.selected;
         let Some((popup, connecting)) = self.sessions().find(|s| s.slot == slot).map(|s| {
             let d = &s.debug;
@@ -574,7 +593,7 @@ impl SerialToolApp {
         if !self.ultra.close_find() {
             if connecting {
                 self.with_device(slot, Self::cancel_pending_connect);
-            } else {
+            } else if self.ultra.sidebar != Sidebar::Hidden {
                 self.close_ultra_editor(ctx);
             }
         }

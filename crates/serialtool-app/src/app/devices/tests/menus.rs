@@ -6,6 +6,166 @@ fn push(d: &mut DeviceSession, text: &'static [u8]) {
         .push_record(RxLineKind::Rx, Bytes::from_static(text), None, None, 500);
 }
 
+fn cursor(out: &egui::FullOutput, text: &str, index: usize) -> Pos2 {
+    out.shapes
+        .iter()
+        .find_map(|s| match &s.shape {
+            Shape::Text(t) if t.galley.text() == text => {
+                let caret = t.galley.pos_from_cursor(egui::text::CCursor::new(index));
+                Some(t.pos + caret.center().to_vec2())
+            }
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("missing {text}"))
+}
+
+fn primary(pos: Pos2, pressed: bool) -> Event {
+    Event::PointerButton {
+        pos,
+        pressed,
+        button: PointerButton::Primary,
+        modifiers: Default::default(),
+    }
+}
+
+fn drag_text(app: &mut SerialToolApp, ctx: &Context, from: Pos2, to: Pos2) {
+    render_frame(
+        app,
+        ctx,
+        vec![Event::PointerMoved(from), primary(from, true)],
+    );
+    render_frame(app, ctx, vec![Event::PointerMoved(to)]);
+    render_frame(app, ctx, vec![primary(to, false)]);
+}
+
+fn assert_copied(out: egui::FullOutput, expected: &str) {
+    let copied: Vec<_> = out
+        .platform_output
+        .commands
+        .iter()
+        .filter_map(|command| match command {
+            egui::OutputCommand::CopyText(text) => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(copied, [expected]);
+}
+
+#[test]
+fn merged_selection_copies_hex_and_cross_device_text_in_reading_order() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (mut app, ctx) = test_app(StorageRoots::resolve_for_exe_dir(tmp.path()));
+    app.perf.set_mode(serialtool_ui::PerformanceMode::LowPower);
+    app.open_ultra(&ctx);
+    app.add_device(&ctx);
+    app.device.alias = "BLE-TX".into();
+    app.device.debug.rx_model.set_show_hex(true);
+    push(&mut app.device, &[1, 3, 255, 0, 0, 4]);
+    let second = &mut app.parked[0].session;
+    second.alias = "BLE-RX".into();
+    second.debug.rx_model.show_timestamp = false;
+    push(second, "温度正常".as_bytes());
+    click(&mut app, &ctx, "合并时间线");
+    let out = render_frame(&mut app, &ctx, vec![]);
+    let bytes = "01 03 FF 00 00 04";
+    let start = cursor(&out, bytes, 3);
+    drag_text(&mut app, &ctx, start, cursor(&out, bytes, 11));
+    assert_copied(render_frame(&mut app, &ctx, vec![Event::Copy]), "03 FF 00");
+    drag_text(
+        &mut app,
+        &ctx,
+        cursor(&out, "温度正常", 2),
+        cursor(&out, "BLE-TX", 0),
+    );
+    push(&mut app.device, b"NEW");
+    let text = "BLE-TX ← 01 03 FF 00 00 04\nBLE-RX ← 温度";
+    assert_copied(render_frame(&mut app, &ctx, vec![Event::Copy]), text);
+    click_at(&mut app, &ctx, start, PointerButton::Secondary);
+    let copy = ui_frame(&mut app, &ctx, vec![], "复制").unwrap();
+    assert_copied(click_at(&mut app, &ctx, copy, PointerButton::Primary), text);
+}
+
+#[test]
+fn selection_from_timestamp_survives_live_scroll_and_does_not_start_review() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (mut app, ctx) = test_app(StorageRoots::resolve_for_exe_dir(tmp.path()));
+    app.perf.set_mode(serialtool_ui::PerformanceMode::LowPower);
+    app.open_ultra(&ctx);
+    app.add_device(&ctx);
+    for _ in 0..60 {
+        push(&mut app.device, b"BEFORE");
+    }
+    push(&mut app.device, b"TARGET");
+    app.device
+        .debug
+        .rx_model
+        .records
+        .back_mut()
+        .unwrap()
+        .timestamp_str = "15:09:36.935".into();
+    click(&mut app, &ctx, "合并时间线");
+    render_frame(&mut app, &ctx, vec![]);
+    let out = render_frame(&mut app, &ctx, vec![]);
+    let start = cursor(&out, "15:09:36.935", 3);
+    let end = cursor(&out, "TARGET", 3);
+    render_frame(
+        &mut app,
+        &ctx,
+        vec![Event::PointerMoved(start), primary(start, true)],
+    );
+    render_frame(&mut app, &ctx, vec![Event::PointerMoved(end)]);
+    for _ in 0..60 {
+        push(&mut app.device, b"AFTER");
+    }
+    let held = render_frame(&mut app, &ctx, vec![]);
+    assert_eq!(cursor(&held, "TARGET", 3), end);
+    render_frame(&mut app, &ctx, vec![primary(end, false)]);
+    assert!(ui_frame(&mut app, &ctx, vec![], "同步回看 ·").is_none());
+    render_frame(&mut app, &ctx, vec![]);
+    assert!(ui_frame(&mut app, &ctx, vec![], "TARGET").is_none());
+    assert_copied(
+        render_frame(&mut app, &ctx, vec![Event::Copy]),
+        "09:36.935 设备 1 ← TAR",
+    );
+}
+
+#[test]
+fn split_selection_ignores_soft_wrap_and_click_returns_to_whole_record() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (mut app, ctx) = test_app(StorageRoots::resolve_for_exe_dir(tmp.path()));
+    app.perf.set_mode(serialtool_ui::PerformanceMode::LowPower);
+    app.open_ultra(&ctx);
+    app.add_device(&ctx);
+    let text = "1234567890".repeat(16);
+    app.device.debug.rx_model.push_record(
+        RxLineKind::Rx,
+        Bytes::copy_from_slice(text.as_bytes()),
+        None,
+        None,
+        500,
+    );
+    push(&mut app.parked[0].session, b"SECOND");
+    render_frame(&mut app, &ctx, vec![]);
+    let out = render_frame(&mut app, &ctx, vec![]);
+    let from = cursor(&out, &text, 4);
+    let to = cursor(&out, &text, 142);
+    assert!(to.y > from.y);
+    drag_text(&mut app, &ctx, from, to);
+    assert_copied(
+        render_frame(&mut app, &ctx, vec![Event::Copy]),
+        &text[4..142],
+    );
+    click_at(&mut app, &ctx, from, PointerButton::Primary);
+    assert_copied(render_frame(&mut app, &ctx, vec![Event::Copy]), &text);
+    drag_text(
+        &mut app,
+        &ctx,
+        cursor(&out, "SECOND", 4),
+        cursor(&out, "SECOND", 1),
+    );
+    assert_copied(render_frame(&mut app, &ctx, vec![Event::Copy]), "ECO");
+}
+
 #[test]
 fn whole_pane_switches_the_editor_without_swapping_or_stealing_input_focus() {
     let tmp = tempfile::tempdir().unwrap();

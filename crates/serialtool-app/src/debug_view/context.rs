@@ -34,6 +34,7 @@ pub(crate) enum LogAction {
 #[derive(Default)]
 pub(crate) struct LogMenu {
     pub all: bool,
+    pub selected: Option<String>,
     pub row: Option<String>,
     pub can_scroll_down: bool,
 }
@@ -45,6 +46,7 @@ impl LogMenu {
         if clicked {
             area.request_focus();
             self.all = false;
+            self.selected = None;
         }
         let capture = clicked || area.container_secondary_clicked();
         if capture {
@@ -64,6 +66,7 @@ impl LogMenu {
         let mut action = None;
         if !has_rows {
             self.all = false;
+            self.selected = None;
             self.row = None;
         }
         let mut copy = false;
@@ -75,6 +78,7 @@ impl LogMenu {
                     || (i.modifiers.command && i.key_pressed(Key::C));
                 if i.key_pressed(Key::Escape) {
                     self.all = false;
+                    self.selected = None;
                     self.row = None;
                 }
             });
@@ -86,7 +90,7 @@ impl LogMenu {
                 IconId::Copy,
                 "复制",
                 "Ctrl+C",
-                self.all || self.row.is_some(),
+                self.all || self.selected.is_some() || self.row.is_some(),
             );
             select_all |= item(ui, p, IconId::SelectAll, "全选", "Ctrl+A", has_rows);
             if item(ui, p, IconId::Search, "查找", "Ctrl+F", true) {
@@ -111,20 +115,25 @@ impl LogMenu {
         });
         if select_all {
             self.all = true;
+            self.selected = None;
             area.request_focus();
         }
         if copy {
             if self.all {
                 action = Some(LogAction::CopyAll);
-            } else if let Some(row) = &self.row {
+            } else if let Some(row) = self.selected.as_ref().or(self.row.as_ref()) {
                 area.ctx.copy_text(row.clone());
             }
         }
         if open.is_none() && !area.has_focus() {
             self.row = None;
+            if !area.ctx.input(|i| i.pointer.secondary_down()) {
+                self.selected = None;
+            }
         }
         if matches!(action, Some(LogAction::Clear | LogAction::ToggleHex)) {
             self.all = false;
+            self.selected = None;
             self.row = None;
         }
         action

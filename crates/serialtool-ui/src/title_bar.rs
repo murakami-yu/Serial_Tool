@@ -214,7 +214,7 @@ pub fn draw_title_bar(
                     ui.add_space(5.0);
                     let ultra = ui
                         .add_sized(vec2(99., 29.), mode_button(palette, "Ultra Mode"))
-                        .on_hover_text("切换到多设备监控");
+                        .on_hover_text("进入多设备监控，自动连接各窗格已选择的可用串口");
                     interactive_rects.push(ultra.rect);
                     out.toggle_ultra = ultra.clicked();
                 });

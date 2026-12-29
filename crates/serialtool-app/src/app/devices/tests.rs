@@ -2,6 +2,7 @@ use super::*;
 use eframe::App;
 use egui::{Event, PointerButton, Pos2, RawInput, Rect, Shape, vec2};
 
+mod auto_connect;
 mod composer;
 mod menus;
 mod resources;
@@ -124,11 +125,14 @@ fn test_app(roots: StorageRoots) -> (SerialToolApp, Context) {
         crash_dir,
         ui_heartbeat: UiHeartbeat::new(),
     };
-    let app = SerialToolApp::new(
+    let mut app = SerialToolApp::new(
         &eframe::CreationContext::_new_kittest(ctx.clone()),
         Instant::now(),
         opts,
     );
+    // UI tests must never open a physical port just by switching modes.
+    app.device.debug.ports.clear();
+    app.device.debug.selected_port_name.clear();
     (app, ctx)
 }
 

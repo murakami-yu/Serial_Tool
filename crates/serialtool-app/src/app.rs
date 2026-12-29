@@ -1095,7 +1095,8 @@ impl SerialToolApp {
                 format!("{} 已由设备 {} 使用", port, other.session.slot + 1),
                 true,
             ));
-            if let Some(old) = &self.device.serial_port {
+            // Only a live port switch has an active selection to restore.
+            if self.device.debug.is_connected && let Some(old) = &self.device.serial_port {
                 self.device.debug.selected_port_name.clone_from(old);
             }
             return;

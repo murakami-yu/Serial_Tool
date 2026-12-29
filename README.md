@@ -6,13 +6,15 @@ Windows 10/11 专用通用串口与多协议调试工具，基于纯 Rust 原生
 
 **当前公开版本：v1.9.3** · [官方高速镜像下载 (Windows x64)](https://app.cor2m4tes.com/serial-tool/latest/SerialTool.exe) · [GitHub Releases 下载](https://github.com/murakami-yu/Serial_Tool/releases/download/v1.9.3/SerialTool.exe) · [版本说明](https://github.com/murakami-yu/Serial_Tool/releases/tag/v1.9.3) · [构建说明](BUILDING.md)
 
-**预览版 [v1.9.4-preview.5](https://github.com/murakami-yu/Serial_Tool/releases/tag/v1.9.4-preview.5)** · [下载 Windows x64 单文件](https://github.com/murakami-yu/Serial_Tool/releases/download/v1.9.4-preview.5/SerialTool.exe) · 也可在应用更新设置中开启「接收预览版」，使用自动或 GitHub 更新源。
+**预览版 [v1.9.4-preview.6](https://github.com/murakami-yu/Serial_Tool/releases/tag/v1.9.4-preview.6)** · [下载 Windows x64 单文件](https://github.com/murakami-yu/Serial_Tool/releases/download/v1.9.4-preview.6/SerialTool.exe) · 也可在应用更新设置中开启「接收预览版」，使用自动或 GitHub 更新源。
 
 ## 功能
 
 - **Ultra Mode 多设备联调**。从顶栏「调试」下拉菜单按需添加、切换、重命名或删除设备。点击「Ultra Mode」在原窗口同屏监控最多 4 台串口、TCP 或 SSH 设备。左侧会话配置默认隐藏，点击「配置连接」展开。单击窗格只切换选中的设备，侧栏保持当前开合状态。与主调试页共用连接、信号线、接收设置、帧解析和会话日志卡片，栏头可编辑设备名称。退出后回到原页面，已建立的连接继续运行。
+- **进入 Ultra Mode 自动连接串口**。每次进入时，各可见窗格按当前设置尝试打开已选的可用串口。已连接或正在连接的设备保持原状。未选端口、端口缺失、TCP、SSH 和后台隐藏的设备会跳过。按 Esc 可取消选中设备的连接尝试。手动断开后，切换窗格或排版不会重新连接。
 - **窗口与顶栏**。普通模式和 Ultra Mode 均可拖动窗口四边或四角调整大小。切换模式后，反馈与诊断日志、版本与在线更新、外观与资源管理、窗口置顶仍在右上角。
 - **收发格式与发送操作**。Ultra Mode 在设备标题栏和发送框上方分别提供 ASCII / HEX 切换。长消息按窗格宽度换行，复制保留原始内容。各设备独立保留收发格式、发送草稿和历史，支持定时发送、Enter 发送和 Shift+Enter 换行。调试页与 Ultra Mode 的接收区均可右键复制、全选、查找、切换显示格式、回到底部或清空接收。主调试页发送框保留右键编辑菜单。
+- **选中并复制日志**。在 Ultra Mode 分屏接收区或合并时间线中，用鼠标拖选部分文字、HEX 字节或多条记录，按 Ctrl+C 或右键选择「复制」。自动换行不会带入剪贴板。单击一条记录再复制，可复制整条正文。
 - **移除设备**。Ultra Mode 的每个窗格都保留删除按钮，确认后仅断开并移除所选设备。删除第一台时，由剩余编号最小的设备接替默认配置。只剩一台时，删除按钮置灰。
 - **拖拽排版与日志对照**。拖动窗格标题到目标的左、右、上、下边缘即可分屏，拖到中央交换位置。分隔条可调整比例，双击恢复均分。点击日志时间戳可冻结画面、对照其他设备在前后 100 毫秒内的最近记录。合并时间线按自定义名称标明来源，未命名时显示设备编号。右键记录可复制内容或切换来源设备的显示格式，点击「回到实时」继续跟随新消息。
 - **多协议连接与即时手动打断**：支持 UART / RS232 / RS485 串口（SetupAPI + `SERIALCOMM` 毫秒级扫描、蓝牙/虚拟串口友好设备名识别、USB 热插拔自动刷新、自定义波特率与 DCB 回读回滚、RTS/DTR 控制与 CTS/DSR 电平指示、断线自动重连）、TCP 透传与 SSH 交互连接；所有连接与端口切换均为异步非阻塞，**连接中可随时点击「取消连接」或按 `Esc` 立即打断**（含蓝牙虚拟串口阻塞打开的 Win32 内核级 `CancelSynchronousIo` 中断），无需苦等驱动超时。

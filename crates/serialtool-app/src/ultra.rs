@@ -2,8 +2,10 @@
 //! stable slot indices. Moving a tile never moves a transport or an editor.
 mod layout;
 mod log;
+mod selection;
 use crate::debug_view::{DebugViewOutput, draw_tx_composer_card};
 use log::UltraLog;
+use selection::{Cells, Selection};
 #[cfg(test)]
 mod tests;
 use crate::app::DeviceSession;
@@ -22,6 +24,7 @@ use std::time::Instant;
 
 pub(crate) const MAX_DEVICES: usize = 4;
 const HISTORY_LIMIT: usize = 4096;
+const FULL_TIMESTAMP_WIDTH: f32 = 340.;
 
 pub(crate) enum UltraAction {
     Add,
@@ -866,6 +869,14 @@ fn direction(kind: RxLineKind) -> (&'static str, usize) {
     }
 }
 
+fn cell_position(line: Rect, baseline: Option<f32>, x: f32, cell: &egui::Galley) -> Pos2 {
+    let top = match (baseline, first_baseline(cell)) {
+        (Some(base), Some(offset)) => base - offset,
+        _ => line.top() + (22. - cell.size().y) * 0.5,
+    };
+    pos2(x, top)
+}
+
 fn first_baseline(galley: &egui::Galley) -> Option<f32> {
     let row = galley.rows.first()?;
     Some(row.pos.y + row.glyphs.first()?.pos.y)
@@ -882,6 +893,7 @@ fn draw_records<'a>(
     locate: bool,
     jump: Option<usize>,
     capture_row: bool,
+    area: &egui::Response,
     devices: impl ExactSizeIterator<Item = &'a DeviceSession>,
 ) -> Option<Anchor> {
     // Lay out each visible source once. Keep payloads aligned even with unequal aliases.
@@ -909,7 +921,7 @@ fn draw_records<'a>(
     let highlight = anchor.and_then(|a| nearest(events, a));
     // Measure the same wrapped body we paint. Reserve the timestamp, source and
     // review columns only once, so continuation lines start at the payload.
-    let short_time = rect.width() < 340.;
+    let short_time = rect.width() < FULL_TIMESTAMP_WIDTH;
     let column_width = |text: &str, size| {
         ui.painter()
             .layout_no_wrap(
@@ -976,13 +988,21 @@ fn draw_records<'a>(
         .all(|(d, _)| d.debug.rx_model.auto_scroll);
     let resumed = follow && !log.was_following;
     log.was_following = follow;
+    let primary = egui::PointerButton::Primary;
+    let selecting = area.dragged_by(primary) || area.drag_stopped_by(primary);
+    let live = follow && anchor.is_none() && jump.is_none();
+    // Do not move the endpoint under the pointer. Resume on the frame after
+    // release only when the user was already following the newest record.
+    if live && area.drag_started_by(primary) && !log.menu.can_scroll_down {
+        log.bottom = true;
+    }
     let mut scroll = egui::ScrollArea::vertical()
         .id_salt("history")
         .min_scrolled_height(0.)
         .auto_shrink([false, false])
-        .stick_to_bottom(follow && anchor.is_none() && jump.is_none());
+        .stick_to_bottom(live && !selecting);
     let bottom = (total - rect.height()).max(0.);
-    if std::mem::take(&mut log.bottom)
+    if (!selecting && std::mem::take(&mut log.bottom))
         || ((locate || resumed) && anchor.is_none() && jump.is_none())
     {
         scroll = scroll.vertical_scroll_offset(bottom);
@@ -994,6 +1014,73 @@ fn draw_records<'a>(
     let shown = scroll.show_viewport(&mut body, |ui, viewport| {
         ui.set_min_height(total);
         let origin = ui.max_rect().min;
+        // Use the same baselines and wrapped galleys for hit-testing and painting.
+        let row_layout = |row: usize| {
+            let (i, r) = events[row];
+            let (d, label) = sources[i].as_ref().unwrap();
+            let line = Rect::from_min_size(
+                origin + vec2(0., offsets[row]),
+                vec2(ui.available_width(), offsets[row + 1] - offsets[row]),
+            );
+            let galley = layout(d, r);
+            let y = line.top() + (line.height() - galley.size().y) * 0.5;
+            let baseline = first_baseline(&galley).map(|offset| y + offset);
+            let cell =
+                |x, g: std::sync::Arc<egui::Galley>| (cell_position(line, baseline, x, &g), g);
+            let time = d.debug.rx_model.show_timestamp.then(|| {
+                let stamp = ui.painter().layout_no_wrap(
+                    selection::timestamp(r, short_time).to_owned(),
+                    FontId::monospace(11.5),
+                    p.color32(idx::MUTED),
+                );
+                cell(line.left(), stamp)
+            });
+            let name = label
+                .as_ref()
+                .map(|g| cell(line.left() + stamp_width, g.clone()));
+            let (arrow, col) = direction(r.kind);
+            let arrow = ui.painter().layout_no_wrap(
+                arrow.to_owned(),
+                FontId::monospace(12.),
+                p.color32(col),
+            );
+            let x = line.left() + prefix;
+            let cells = Cells {
+                time,
+                name,
+                arrow: cell(x - arrow_width, arrow),
+                body: (pos2(x, y), galley),
+            };
+            (line, baseline, cells)
+        };
+        let cursor_at = |pos: Pos2| {
+            let pos = rect.clamp(pos);
+            let row = offsets
+                .partition_point(|&y| y <= pos.y - origin.y)
+                .saturating_sub(1)
+                .min(events.len() - 1);
+            let (i, r) = events[row];
+            let (line, _, cells) = row_layout(row);
+            cells.cursor(
+                (r.captured, i, r.id),
+                if pos.y > line.bottom() { line.max } else { pos },
+            )
+        };
+        if area.drag_started_by(primary)
+            && let Some(pos) = ui.input(|i| i.pointer.press_origin())
+        {
+            let start = cursor_at(pos);
+            log.selection = Some(Selection { start, end: start });
+        }
+        if selecting
+            && let Some(selection) = &mut log.selection
+            && let Some(pos) = ui.input(|i| i.pointer.interact_pos())
+        {
+            selection.end = cursor_at(pos);
+        }
+        if area.hovered() || area.dragged_by(primary) {
+            ui.ctx().set_cursor_icon(CursorIcon::Text);
+        }
         let start = offsets
             .partition_point(|&y| y <= viewport.top())
             .saturating_sub(1);
@@ -1002,25 +1089,8 @@ fn draw_records<'a>(
                 break;
             }
             let (i, r) = events[row];
-            let (d, label) = sources[i].as_ref().unwrap();
-            let line = Rect::from_min_size(
-                origin + vec2(0., offsets[row]),
-                vec2(ui.available_width(), offsets[row + 1] - offsets[row]),
-            );
-            // Align glyph baselines, not bounding boxes of different font sizes.
-            // The payload may wrap or start with an empty line.
-            let galley = layout(d, r);
-            let y = line.top() + (line.height() - galley.size().y) * 0.5;
-            let baseline = first_baseline(&galley).map(|offset| y + offset);
-            let paint_cell = |x, cell: std::sync::Arc<egui::Galley>| {
-                let top = match (baseline, first_baseline(&cell)) {
-                    (Some(base), Some(offset)) => base - offset,
-                    _ => line.top() + (22. - cell.size().y) * 0.5,
-                };
-                let bounds = Rect::from_min_size(pos2(x, top), cell.size());
-                ui.painter().galley(bounds.min, cell, p.color32(idx::TEXT));
-                bounds
-            };
+            let (d, _) = sources[i].as_ref().unwrap();
+            let (line, baseline, cells) = row_layout(row);
             if capture_row && ui.rect_contains_pointer(line) {
                 log.target = Some(i);
                 log.menu.row = Some(record_text(d, r));
@@ -1057,20 +1127,16 @@ fn draw_records<'a>(
                     FontId::monospace(11.),
                     p.color32(if primary { idx::TINT_TEXT } else { idx::WARN }),
                 );
-                paint_cell(line.right() - 10. - review.size().x, review);
-            }
-            if d.debug.rx_model.show_timestamp {
-                let ts = if short_time {
-                    r.timestamp_str.get(3..).unwrap_or(&r.timestamp_str)
-                } else {
-                    &r.timestamp_str
-                };
-                let stamp = ui.painter().layout_no_wrap(
-                    ts.to_owned(),
-                    FontId::monospace(11.5),
-                    p.color32(idx::MUTED),
+                let at = cell_position(
+                    line,
+                    baseline,
+                    line.right() - 10. - review.size().x,
+                    &review,
                 );
-                let at = paint_cell(line.left(), stamp);
+                ui.painter().galley(at, review, p.color32(idx::TEXT));
+            }
+            if let Some((pos, stamp)) = &cells.time {
+                let at = Rect::from_min_size(*pos, stamp.size());
                 let btn = ui
                     .interact(at, ui.scope_id().with(("time", i, r.id)), Sense::click())
                     .on_hover_cursor(CursorIcon::PointingHand);
@@ -1089,28 +1155,17 @@ fn draw_records<'a>(
                     });
                 }
             }
-            let mut x = line.left() + stamp_width;
-            if let Some(label) = label {
-                let name = paint_cell(x, label.clone());
+            if let Some((pos, label)) = &cells.name {
                 ui.interact(
-                    name,
+                    Rect::from_min_size(*pos, label.size()),
                     ui.scope_id().with(("source", i, r.id)),
                     Sense::hover(),
                 )
                 .on_hover_ui(|ui| {
                     ui.label(d.title());
                 });
-                x += name_width + 6.;
             }
-            let (arrow, col) = direction(r.kind);
-            let arrow = ui.painter().layout_no_wrap(
-                arrow.to_owned(),
-                FontId::monospace(12.),
-                p.color32(col),
-            );
-            paint_cell(x, arrow);
-            ui.painter()
-                .galley(pos2(x + arrow_width, y), galley, p.color32(col));
+            cells.paint(ui, (r.captured, i, r.id), log.selection, p);
         }
     });
     if anchor.is_some() && highlight.is_none() && !merged {

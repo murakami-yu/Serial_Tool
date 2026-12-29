@@ -5,6 +5,7 @@ use serialtool_core::text_decode::TextEncodingMode;
 #[derive(Default)]
 pub(super) struct UltraLog {
     pub menu: LogMenu,
+    pub selection: Option<Selection>,
     pub target: Option<usize>,
     pub bottom: bool,
     pub was_following: bool,
@@ -53,6 +54,7 @@ pub(super) struct Find {
 impl UltraLog {
     pub fn reset_selection(&mut self) {
         self.menu = LogMenu::default();
+        self.selection = None;
         if let Some(find) = &mut self.find {
             find.current = None;
         }
@@ -108,9 +110,20 @@ impl UltraLog {
         let area = ui.interact(
             menu_rect,
             ui.scope_id().with("rx-menu"),
-            Sense::focusable_noninteractive(),
+            Sense::click_and_drag(),
         );
         let capture_row = self.menu.begin(&area);
+        let primary = egui::PointerButton::Primary;
+        let dragging = area.dragged_by(primary);
+        let released = area.drag_stopped_by(primary);
+        if dragging || released {
+            area.request_focus();
+            self.menu.all = false;
+            self.menu.row = None;
+            self.menu.selected = None;
+        } else if self.menu.selected.is_none() {
+            self.selection = None;
+        }
         if capture_row {
             self.target = (!merged).then_some(devices[0].slot);
         }
@@ -143,32 +156,27 @@ impl UltraLog {
                 locate,
                 jump,
                 capture_row,
+                &area,
                 devices.iter().map(|d| &**d),
             )
         };
+        if released && let Some(selection) = self.selection {
+            // Freeze the selected text once, before more traffic can evict a record.
+            let text = selection::copy_text(
+                &events,
+                source,
+                merged,
+                rect.width() < FULL_TIMESTAMP_WIDTH,
+                Some(selection),
+            );
+            self.menu.selected = (!text.is_empty()).then_some(text);
+        }
         let hex = self.target.map(|slot| source(slot).debug.rx_model.show_hex);
         let can_clear = frozen.is_none() && !events.is_empty() && self.target.is_some();
         match self.menu.show(&area, p, !events.is_empty(), hex, can_clear) {
             Some(LogAction::CopyAll) => {
-                let mut text = String::new();
-                for (slot, row) in events {
-                    let d = source(slot);
-                    if !text.is_empty() {
-                        text.push('\n');
-                    }
-                    if d.debug.rx_model.show_timestamp {
-                        text.push_str(&row.timestamp_str);
-                        text.push(' ');
-                    }
-                    if merged {
-                        text.push_str(&d.display_name());
-                        text.push(' ');
-                    }
-                    text.push_str(direction(row.kind).0);
-                    text.push(' ');
-                    text.push_str(record_text(d, row).trim_end_matches(['\r', '\n']));
-                }
-                ui.ctx().copy_text(text);
+                ui.ctx()
+                    .copy_text(selection::copy_text(&events, source, merged, false, None));
             }
             Some(LogAction::Find) => self.open_find(),
             Some(LogAction::Bottom) => self.bottom = true,
