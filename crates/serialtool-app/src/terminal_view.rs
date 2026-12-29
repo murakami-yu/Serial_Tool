@@ -26,8 +26,8 @@ use chrono::Local;
 use crossbeam_channel::{Receiver, bounded};
 use egui::{
     Align, Align2, Color32, Context, CornerRadius, Event, FontFamily, FontId, Id, ImeEvent, Key,
-    Layout, Margin, Modifiers, Order, Panel, Pos2, Rect, RichText, Sense, Stroke, TextFormat, Ui,
-    output::IMEOutput, text::LayoutJob, vec2,
+    Layout, Margin, Modifiers, Order, Panel, Pos2, Rect, RichText, Sense, Stroke, Ui,
+    output::IMEOutput, vec2,
 };
 use serialtool_backends::{
     BackendError, BackendEvent, BusBackend, ConPtyBackend, ConPtyConfig, ConnectCancelToken,
@@ -46,7 +46,12 @@ use serialtool_ui::{
     status_dot, styled_combo, subtle_button,
 };
 
+mod preedit;
+#[cfg(test)]
+pub(crate) mod tests;
+
 const MAX_INBOX_BYTES: usize = 4 * 1024 * 1024;
+const RESIZE_DELAY: Duration = Duration::from_millis(80);
 const MAX_PUMP_BYTES_PER_FRAME: usize = 64 * 1024;
 const MONITOR_HISTORY_BYTES: usize = 64 * 1024;
 
@@ -326,16 +331,19 @@ pub struct TerminalSessionTab {
     sel_end: Option<(usize, usize)>,
 
     // IME state (frozen anchor during active preedit)
-    pub preedit_text: String,
-    pub frozen_ime_rect: Option<Rect>,
+    preedit: Option<preedit::Preedit>,
     pub use_fallback_input_bar: bool,
     pub fallback_input_buf: String,
+    focus_requested: bool,
 
     // Resize debounce (80ms)
     pending_resize: Option<(u16, u16, Instant)>,
 
     // Backend transport
     backend: SessionBackendHandle,
+    // The Debug session owns this SSH connection and its event receiver.
+    // Its pinned tab gets a copy of the unframed PTY stream.
+    main_ssh_rx: Option<Receiver<Bytes>>,
     event_rx: Option<Receiver<SessionEvent>>,
     connect_cancel: Option<ConnectCancelToken>,
     connect_rx: Option<Receiver<TabConnectOutcome>>,
@@ -395,12 +403,13 @@ impl TerminalSessionTab {
             live_log_path: None,
             sel_start: None,
             sel_end: None,
-            preedit_text: String::new(),
-            frozen_ime_rect: None,
+            preedit: None,
             use_fallback_input_bar: false,
             fallback_input_buf: String::new(),
+            focus_requested: false,
             pending_resize: None,
             backend: SessionBackendHandle::None,
+            main_ssh_rx: None,
             event_rx: None,
             connect_cancel: None,
             connect_rx: None,
@@ -460,8 +469,35 @@ impl TerminalSessionTab {
         }
     }
 
+    pub fn attach_main_ssh(
+        &mut self,
+        key: SessionKey,
+        ssh: &Arc<SshBackend>,
+    ) -> crossbeam_channel::Sender<Bytes> {
+        debug_assert!(self.is_pinned && self.id == key.id);
+        let (tx, rx) = bounded(1024);
+        self.main_ssh_rx = Some(rx);
+        self.backend = SessionBackendHandle::Ssh(Arc::clone(ssh));
+        self.session_key = key;
+        self.pending_resize = Some((self.cols, self.rows, Instant::now()));
+        tx
+    }
+
+    fn interactive(&self) -> bool {
+        !self.is_pinned || self.main_ssh_rx.is_some()
+    }
+
+    fn drain_main_ssh(&mut self) {
+        if let Some(rx) = self.main_ssh_rx.clone() {
+            for chunk in rx.try_iter().take(rx.len()) {
+                self.enqueue_bytes(chunk);
+            }
+        }
+    }
+
     /// Called on the monitor belonging to each device, including parked slots.
     pub fn pump_monitor(&mut self, requested: bool) -> bool {
+        self.drain_main_ssh();
         if requested || self.live_logger.is_some() || self.inject_timestamp {
             return self.pump();
         }
@@ -554,6 +590,7 @@ impl TerminalSessionTab {
                         self.backend = handle;
                         self.event_rx = Some(ev_rx);
                         self.is_connected = true;
+                        self.focus_requested = true;
                         self.disconnect_reason = None;
                     }
                     Err(BackendError::Cancelled) => {
@@ -579,8 +616,11 @@ impl TerminalSessionTab {
         }
 
         // Flush debounced resize after 80ms
-        if let Some((c, r, since)) = self.pending_resize
-            && since.elapsed() >= Duration::from_millis(80)
+        // The first resize often happens while SSH is still negotiating its PTY.
+        // Keep it until a real backend can receive the latest grid dimensions.
+        if self.is_connected
+            && let Some((c, r, since)) = self.pending_resize
+            && since.elapsed() >= RESIZE_DELAY
         {
             self.backend.resize(c, r);
             self.pending_resize = None;
@@ -613,6 +653,7 @@ impl TerminalSessionTab {
         }
         if let Some(reason) = disconnected {
             self.is_connected = false;
+            self.preedit = None;
             self.disconnect_reason = Some(reason);
             dirty = true;
         }
@@ -666,9 +707,14 @@ impl TerminalSessionTab {
     }
 
     pub fn write_user_bytes(&mut self, bytes: &[u8]) {
-        if bytes.is_empty() || self.is_pinned || !self.is_connected {
+        if bytes.is_empty() || !self.interactive() || !self.is_connected {
             return;
         }
+        if let Some(engine) = &mut self.engine {
+            engine.term.scroll_display(Scroll::Bottom);
+        }
+        self.sel_start = None;
+        self.sel_end = None;
         self.backend
             .try_write(self.session_key, Bytes::copy_from_slice(bytes));
     }
@@ -780,9 +826,15 @@ impl TerminalSessionTab {
         self.connect_rx = None;
         self.is_connecting = false;
         self.connecting_since = None;
-        self.backend.close();
-        self.backend = SessionBackendHandle::None;
         self.event_rx = None;
+        if !self.is_pinned {
+            self.backend.close();
+        }
+        self.main_ssh_rx = None;
+        self.backend = SessionBackendHandle::None;
+        self.preedit = None;
+        self.focus_requested = false;
+        self.pending_resize = None;
         self.is_connected = false;
     }
 
@@ -999,6 +1051,22 @@ pub struct TerminalWorkspaceState {
 }
 
 impl TerminalWorkspaceState {
+    pub fn cancel_preedit(&mut self) {
+        if let Some(tab) = self.tabs.get_mut(self.active_tab_idx) {
+            tab.preedit = None;
+        }
+    }
+
+    fn input_blocked(&self) -> bool {
+        self.ssh_dialog.open
+            || self.telnet_dialog.open
+            || self.rtt_dialog.open
+            || self.pending_host_key.is_some()
+            || self.pending_multiline_paste.is_some()
+            || self.new_menu_open
+            || self.save_popup_open
+    }
+
     #[must_use]
     pub fn new(
         scrollback: usize,
@@ -1089,6 +1157,14 @@ impl TerminalWorkspaceState {
 
     pub fn set_main_monitor_connected(&mut self, connected: bool, label: &str) {
         if let Some(main_tab) = self.tabs.first_mut() {
+            if !connected {
+                main_tab.drain_main_ssh();
+                main_tab.main_ssh_rx = None;
+                main_tab.backend = SessionBackendHandle::None;
+                main_tab.pending_resize = None;
+                main_tab.focus_requested = false;
+                main_tab.preedit = None;
+            }
             main_tab.is_connected = connected;
             main_tab.title = if connected && !label.is_empty() {
                 format!("主连接 ({label})")
@@ -1096,6 +1172,16 @@ impl TerminalWorkspaceState {
                 "主连接 (未连接)".to_owned()
             };
         }
+    }
+
+    pub fn focus_main_ssh(&mut self, ctx: &Context) {
+        debug_assert!(self.tabs[0].main_ssh_rx.is_some());
+        self.pending_multiline_paste = None;
+        self.search_open = false;
+        self.active_tab_idx = 0;
+        self.tabs[0].focus_requested = true;
+        ctx.memory_mut(|m| m.stop_text_input());
+        ctx.request_repaint();
     }
 
     pub fn sync_scrollback_limit(&mut self, limit: usize) {
@@ -1139,7 +1225,9 @@ impl TerminalWorkspaceState {
         tab.is_pending_start = true;
         tab.reconnect_spec = Some(ReconnectSpec::LocalShell(cmd));
         self.tabs.push(tab);
-        self.active_tab_idx = self.tabs.len() - 1;
+        if self.tabs[0].main_ssh_rx.is_none() {
+            self.active_tab_idx = self.tabs.len() - 1;
+        }
     }
 
     pub fn open_local_shell(&mut self, ctx: &Context, scrollback: usize) {
@@ -1243,6 +1331,7 @@ impl TerminalWorkspaceState {
                         tab.backend = SessionBackendHandle::ConPty(backend);
                         tab.event_rx = Some(ev_rx);
                         tab.is_connected = true;
+                        tab.focus_requested = true;
                     }
                     Err(err) => {
                         tab.is_connected = false;
@@ -1416,7 +1505,9 @@ pub fn draw_terminal_view(
                         } else {
                             palette.color32(idx::MUTED)
                         },
-                        if tab.is_connected {
+                        if tab.is_connected && tab.interactive() {
+                            format!("{} · 已连接", tab.title)
+                        } else if tab.is_connected {
                             format!("{} · 只读透传监控", tab.title)
                         } else {
                             "主连接未连接 · 在「调试」视图打开串口/TCP/SSH 后实时透传".to_owned()
@@ -1862,7 +1953,8 @@ pub fn draw_terminal_view(
                             } else {
                                 Color32::TRANSPARENT
                             };
-                            let resp = egui::Frame::new()
+                            let mut close_left = None;
+                            let mut tab_rect = egui::Frame::new()
                                 .fill(tab_fill)
                                 .corner_radius(CornerRadius {
                                     nw: 8,
@@ -1904,8 +1996,11 @@ pub fn draw_terminal_view(
                                             let (lr, _) = ui.allocate_exact_size(vec2(13.0, 13.0), Sense::hover());
                                             paint_icon(ui, lr.center(), 11.5, IconId::Lock, term_muted);
                                         } else {
-                                            let (xr, x_resp) =
-                                                ui.allocate_exact_size(vec2(18.0, 18.0), Sense::click());
+                                            let (_, xr) = ui.allocate_space(vec2(18.0, 18.0));
+                                            close_left = Some(xr.left());
+                                            let x_resp = ui.interact(
+                                                xr, Id::unique(("term-close", t.id)), Sense::click(),
+                                            ).on_hover_text("关闭此会话");
                                             if x_resp.hovered() {
                                                 ui.painter().rect_filled(
                                                     xr,
@@ -1927,9 +2022,15 @@ pub fn draw_terminal_view(
                                     });
                                 })
                                 .response
-                                .interact(Sense::click());
+                                .rect;
+                            // A later click target covering the X would steal its clicks.
+                            if let Some(left) = close_left {
+                                tab_rect.max.x = left;
+                            }
+                            let resp = ui.interact(tab_rect, Id::unique(("term-tab", t.id)), Sense::click());
                             if resp.clicked() {
                                 state.active_tab_idx = i;
+                                state.tabs[i].focus_requested = true;
                             }
                         }
 
@@ -2044,13 +2145,17 @@ pub fn draw_terminal_view(
                 && ci > 0
                 && ci < state.tabs.len()
             {
-                let mut removed = state.tabs.remove(ci);
-                let removed_id = removed.id;
-                removed.close_backend();
-                state.dismiss_host_key_for_session(removed_id);
-                if state.active_tab_idx >= state.tabs.len() {
-                    state.active_tab_idx = state.tabs.len().saturating_sub(1);
+                let removed = state.tabs.remove(ci);
+                state.dismiss_host_key_for_session(removed.id);
+                // Drop closes the backend. Preserve the active session when a tab
+                // on its left is removed, even if more tabs are still on its right.
+                if ci < state.active_tab_idx {
+                    state.active_tab_idx -= 1;
+                } else if ci == state.active_tab_idx {
+                    state.active_tab_idx = ci.min(state.tabs.len() - 1);
                 }
+                state.tabs[state.active_tab_idx].focus_requested = true;
+                ctx.request_repaint();
             }
 
             // Optional floating-style scrollback search bar with smooth slide/expand reveal
@@ -2185,7 +2290,7 @@ pub fn draw_terminal_view(
                         });
                     },
                 );
-                if ui.input(|i| {
+                if !state.input_blocked() && !state.search_open && ui.input(|i| {
                     i.events
                         .iter()
                         .any(|e| matches!(e, Event::Key { pressed: true, key: Key::Enter | Key::Space, .. }))
@@ -2306,10 +2411,12 @@ pub fn draw_terminal_view(
             // Active terminal emulator viewport (when not showing pending-start overlay)
             if !state.tabs[state.active_tab_idx].is_pending_start {
                 let mut multiline_paste: Option<String> = None;
+                let input_enabled = !state.input_blocked() && !start_pending_now && !reconnect_now;
                 draw_active_terminal_canvas(
                     ui,
                     palette,
                     &mut state.tabs[state.active_tab_idx],
+                    input_enabled,
                     &mut multiline_paste,
                 );
                 if let Some(txt) = multiline_paste {
@@ -2325,6 +2432,11 @@ pub fn draw_terminal_view(
     draw_rtt_connect_modal(&ctx, palette, perf, state, &mut out);
     draw_host_key_confirm_modal(&ctx, palette, state);
 
+    for (i, tab) in state.tabs.iter_mut().enumerate() {
+        if i != state.active_tab_idx {
+            tab.preedit = None;
+        }
+    }
     out
 }
 
@@ -2332,24 +2444,45 @@ fn draw_active_terminal_canvas(
     ui: &mut Ui,
     palette: &Palette52,
     tab: &mut TerminalSessionTab,
+    input_enabled: bool,
     multiline_paste_out: &mut Option<String>,
 ) {
     let font_id = FontId::new(tab.font_size, FontFamily::Name(TERMINAL_FONT_FAMILY.into()));
     let ppp = ui.ctx().pixels_per_point();
-    let raw_cell_w = ui.fonts_mut(|f| f.glyph_width(&font_id, 'W')).max(7.0);
+    // Round only the final position. Rounding every column accumulates drift.
+    let cell_w = ui.fonts_mut(|f| f.glyph_width(&font_id, 'W')).max(1.0);
     let raw_cell_h = ui.fonts_mut(|f| f.row_height(&font_id)).max(15.0);
-    let cell_w = (raw_cell_w * ppp).round() / ppp;
     let cell_h = (raw_cell_h * ppp).round() / ppp;
 
     let bottom_reserve = if tab.use_fallback_input_bar { 36.0 } else { 0.0 };
     let avail = ui.available_size();
     let canvas_h = (avail.y - bottom_reserve).max(160.0);
-    let (rect, response) = ui.allocate_exact_size(
-        vec2(avail.x.max(240.0), canvas_h),
+    let (_, rect) = ui.allocate_space(vec2(avail.x.max(240.0), canvas_h));
+    let response = ui.interact(
+        rect,
+        Id::unique(("term-canvas", tab.id)),
         Sense::click_and_drag(),
     );
-    if response.clicked() {
+    let accepts_input =
+        input_enabled && tab.is_connected && !tab.use_fallback_input_bar && tab.interactive();
+    if response.clicked() || (accepts_input && tab.focus_requested && !ui.ctx().text_edit_focused()) {
+        tab.focus_requested = false;
         response.request_focus();
+        ui.ctx().request_repaint();
+    }
+    if accepts_input && response.has_focus() {
+        tab.focus_requested = false;
+        ui.memory_mut(|m| {
+            m.set_focus_lock_filter(
+                response.id,
+                egui::EventFilter {
+                    tab: true,
+                    horizontal_arrows: true,
+                    vertical_arrows: true,
+                    escape: true,
+                },
+            );
+        });
     }
 
     // Resize terminal grid + 80ms debounced backend resize
@@ -2363,7 +2496,12 @@ fn draw_active_terminal_canvas(
             cols: new_cols as usize,
             lines: new_rows as usize,
         });
-        tab.pending_resize = Some((new_cols, new_rows, Instant::now()));
+        if tab.interactive() && (tab.is_connecting || tab.is_connected) {
+            tab.pending_resize = Some((new_cols, new_rows, Instant::now()));
+        }
+    }
+    if tab.is_connected && let Some((_, _, since)) = tab.pending_resize {
+        ui.ctx().request_repaint_after(RESIZE_DELAY.saturating_sub(since.elapsed()));
     }
     if tab.is_pinned && tab.defer_monitor {
         tab.resume_monitor();
@@ -2447,102 +2585,57 @@ fn draw_active_terminal_canvas(
     let content = tab.engine.as_ref().unwrap().term.renderable_content();
     let display_offset = content.display_offset as i32;
     let cursor_point = content.cursor.point;
-    let row_count = tab.rows as usize;
-    let mut row_jobs: Vec<LayoutJob> = (0..row_count).map(|_| LayoutJob::default()).collect();
-    let mut row_has_text = vec![false; row_count];
-
-    let mut cur_row_idx: Option<usize> = None;
-    let mut run_text = String::new();
-    let mut run_fg = term_fg_argb.to_color32();
-    let mut run_bg = Color32::TRANSPARENT;
-
-    let flush_run = |r: usize,
-                     text: &mut String,
-                     fg: Color32,
-                     bg: Color32,
-                     jobs: &mut [LayoutJob],
-                     has: &mut [bool],
-                     fid: &FontId| {
-        if !text.is_empty() && r < jobs.len() {
-            if !text.trim().is_empty() || bg != Color32::TRANSPARENT {
-                has[r] = true;
-            }
-            jobs[r].append(
-                text,
-                0.0,
-                TextFormat {
-                    font_id: fid.clone(),
-                    color: fg,
-                    background: bg,
-                    ..Default::default()
-                },
-            );
-            text.clear();
-        }
-    };
-
-    for indexed in content.display_iter {
+    // Keep ANSI text runs on the PTY grid. A fallback font (e.g. CJK) can have
+    // a different advance, so position the next run from its actual column.
+    let mut cells = content.display_iter.peekable();
+    while let Some(indexed) = cells.next() {
         let vr = indexed.point.line.0 + display_offset;
-        if vr < 0 || (vr as usize) >= row_count {
+        let cell = indexed.cell;
+        if !(0..i32::from(tab.rows)).contains(&vr)
+            || cell.flags.contains(CellFlags::WIDE_CHAR_SPACER)
+        {
             continue;
         }
-        if indexed.cell.flags.contains(CellFlags::WIDE_CHAR_SPACER) {
-            continue;
-        }
-        let r = vr as usize;
-        let inverse = indexed.cell.flags.contains(CellFlags::INVERSE);
-        let (fg_a, bg_a) = resolve_terminal_cell_colors(
-            indexed.cell.fg,
-            indexed.cell.bg,
-            inverse,
+        let (fg, bg) = resolve_terminal_cell_colors(
+            cell.fg,
+            cell.bg,
+            cell.flags.contains(CellFlags::INVERSE),
             term_fg_argb,
             term_bg_argb,
             term_muted_argb,
         );
-        let fg = fg_a.to_color32();
-        let bg = if bg_a == term_bg_argb {
-            Color32::TRANSPARENT
-        } else {
-            bg_a.to_color32()
-        };
-
-        if cur_row_idx != Some(r) || fg != run_fg || bg != run_bg {
-            if let Some(prev) = cur_row_idx {
-                flush_run(
-                    prev,
-                    &mut run_text,
-                    run_fg,
-                    run_bg,
-                    &mut row_jobs,
-                    &mut row_has_text,
-                    &font_id,
-                );
+        let col = indexed.point.column.0;
+        let mut width = if cell.flags.contains(CellFlags::WIDE_CHAR) { 2 } else { 1 };
+        let mut text = String::new();
+        if !cell.flags.intersects(CellFlags::HIDDEN | CellFlags::LEADING_WIDE_CHAR_SPACER) {
+            text.push(cell.c);
+            if let Some(marks) = cell.zerowidth() {
+                text.extend(marks);
+            } else if cell.c.is_ascii() && width == 1 {
+                // Batch plain monospace text without one layout per character.
+                while let Some(next) = cells.next_if(|n| {
+                    n.point.line == indexed.point.line
+                        && n.cell.c.is_ascii()
+                        && n.cell.zerowidth().is_none()
+                        && n.cell.flags == cell.flags
+                        && n.cell.fg == cell.fg
+                        && n.cell.bg == cell.bg
+                }) {
+                    text.push(next.cell.c);
+                    width += 1;
+                }
             }
-            cur_row_idx = Some(r);
-            run_fg = fg;
-            run_bg = bg;
         }
-        run_text.push(indexed.cell.c);
-    }
-    if let Some(prev) = cur_row_idx {
-        flush_run(
-            prev,
-            &mut run_text,
-            run_fg,
-            run_bg,
-            &mut row_jobs,
-            &mut row_has_text,
-            &font_id,
-        );
-    }
-
-    for (r, job) in row_jobs.into_iter().enumerate() {
-        if !row_has_text[r] {
-            continue;
+        let pos = rect.min + vec2(pad + col as f32 * cell_w, pad + vr as f32 * cell_h);
+        if bg != term_bg_argb {
+            let bounds = Rect::from_min_size(pos, vec2(width as f32 * cell_w, cell_h));
+            painter.rect_filled(bounds, 0.0, bg.to_color32());
         }
-        let y = rect.top() + pad + r as f32 * cell_h;
-        let galley = painter.layout_job(job);
-        painter.galley(Pos2::new(rect.left() + pad, y), galley, term_fg_argb.to_color32());
+        text.truncate(text.trim_end_matches(' ').len());
+        if !text.is_empty() {
+            let galley = painter.layout_no_wrap(text, font_id.clone(), fg.to_color32());
+            painter.galley(pos, galley, fg.to_color32());
+        }
     }
 
     // Cursor
@@ -2555,39 +2648,19 @@ fn draw_active_terminal_canvas(
         ),
         vec2(cell_w, cell_h),
     );
-    if response.has_focus() {
-        painter.rect_filled(
-            Rect::from_min_size(cursor_rect.min, vec2(2.5, cell_h)),
-            0.0,
-            cursor_col,
-        );
-    } else {
-        painter.rect_stroke(
-            cursor_rect,
-            0.0,
-            Stroke::new(1.0, cursor_col),
-            egui::StrokeKind::Inside,
-        );
-    }
+    let show_cursor = tab.is_connected
+        && content.cursor.shape != ansi::CursorShape::Hidden
+        && cur_row < f32::from(tab.rows);
 
     // Keyboard & egui 0.38 ImeEvent handling
-    if response.has_focus() && !tab.use_fallback_input_bar && !tab.is_pinned {
-        let ime_anchor = if !tab.preedit_text.is_empty() {
-            *tab.frozen_ime_rect.get_or_insert(cursor_rect)
+    if accepts_input && response.has_focus() {
+        // Keystrokes from the frame that triggered a tab/view change belong
+        // to the previous input (which can be the SSH credentials form).
+        let events = if response.gained_focus() {
+            Vec::new()
         } else {
-            tab.frozen_ime_rect = None;
-            cursor_rect
+            ui.input(|i| i.events.clone())
         };
-        ui.ctx().output_mut(|o| {
-            o.ime = Some(IMEOutput {
-                rect,
-                cursor_rect: ime_anchor,
-                purpose: Default::default(),
-                should_interrupt_composition: false,
-            });
-        });
-
-        let events = ui.input(|i| i.events.clone());
         for ev in events {
             match ev {
                 Event::Paste(text) => {
@@ -2600,35 +2673,36 @@ fn draw_active_terminal_canvas(
                 Event::Copy => {
                     if let Some(sel) = tab.selected_text() {
                         ui.ctx().copy_text(sel);
+                    } else if ui.input(|i| i.modifiers.ctrl && !i.modifiers.shift) {
+                        // egui-winit translates Ctrl+C into Copy instead of a Key event.
+                        tab.write_user_bytes(b"\x03");
                     }
                 }
                 Event::Ime(ime_ev) => match ime_ev {
-                    ImeEvent::Preedit { text, .. } => {
-                        if text.is_empty() {
-                            tab.preedit_text.clear();
-                            tab.frozen_ime_rect = None;
-                        } else {
-                            if tab.frozen_ime_rect.is_none() {
-                                tab.frozen_ime_rect = Some(cursor_rect);
-                            }
-                            tab.preedit_text = text;
-                        }
+                    ImeEvent::Preedit { text, active_range_chars } => {
+                        let cell = tab.preedit.as_ref()
+                            .map_or((cur_col as usize, cur_row as usize), |p| p.cell);
+                        tab.preedit = (!text.is_empty()).then_some(preedit::Preedit {
+                            text, active: active_range_chars, cell,
+                        });
                     }
                     ImeEvent::Commit(committed) => {
-                        tab.preedit_text.clear();
-                        tab.frozen_ime_rect = None;
+                        tab.preedit = None;
                         if !committed.is_empty() {
                             tab.write_user_bytes(committed.as_bytes());
                         }
                     }
-                    ImeEvent::DeleteSurrounding { before_chars, .. } => {
-                        for _ in 0..before_chars {
-                            tab.preedit_text.pop();
+                    ImeEvent::DeleteSurrounding { before_chars, after_chars } => {
+                        if let Some(preedit) = &mut tab.preedit {
+                            preedit.delete_surrounding(before_chars, after_chars);
+                            if preedit.text.is_empty() {
+                                tab.preedit = None;
+                            }
                         }
                     }
                     _ => {}
                 },
-                Event::Text(txt) if tab.preedit_text.is_empty() => {
+                Event::Text(txt) if tab.preedit.is_none() => {
                     tab.write_user_bytes(txt.as_bytes());
                 }
                 Event::Key {
@@ -2636,7 +2710,7 @@ fn draw_active_terminal_canvas(
                     pressed: true,
                     modifiers,
                     ..
-                } if tab.preedit_text.is_empty() => {
+                } if tab.preedit.is_none() => {
                     if let Some(seq) = map_key_to_vt(key, modifiers) {
                         tab.write_user_bytes(seq);
                     }
@@ -2645,32 +2719,50 @@ fn draw_active_terminal_canvas(
             }
         }
 
-        // Inline preedit strip
-        if !tab.preedit_text.is_empty() {
-            let anchor = tab.frozen_ime_rect.unwrap_or(cursor_rect);
-            let galley = painter.layout_no_wrap(
-                tab.preedit_text.clone(),
-                font_id.clone(),
-                palette.color32(idx::ACCENT_FG),
+        let ime_anchor = tab.preedit.as_ref().map_or(cursor_rect, |preedit| {
+            let grid = Rect::from_min_size(
+                rect.min + vec2(pad, pad),
+                vec2(cell_w * f32::from(tab.cols), cell_h * f32::from(tab.rows)),
             );
-            let box_rect = Rect::from_min_size(
-                anchor.min,
-                vec2(galley.size().x + 8.0, cell_h + 2.0),
+            preedit.paint(&painter, palette, font_id, grid, vec2(cell_w, cell_h))
+        });
+        ui.ctx().output_mut(|o| {
+            o.ime = Some(IMEOutput {
+                rect,
+                cursor_rect: ime_anchor,
+                purpose: Default::default(),
+                should_interrupt_composition: false,
+            });
+        });
+    } else {
+        if input_enabled && response.has_focus()
+            && ui.input(|i| i.events.contains(&Event::Copy))
+            && let Some(sel) = tab.selected_text()
+        {
+            ui.ctx().copy_text(sel);
+        }
+        tab.preedit = None;
+    }
+
+    if show_cursor && tab.preedit.is_none() {
+        if response.has_focus() {
+            painter.rect_filled(
+                Rect::from_min_size(cursor_rect.min, vec2(2.5, cell_h)),
+                0.0,
+                cursor_col,
             );
-            painter.rect_filled(box_rect, 3.0, palette.color32(idx::ACCENT));
-            painter.galley(
-                Pos2::new(box_rect.left() + 4.0, box_rect.top() + 1.0),
-                galley,
-                palette.color32(idx::ACCENT_FG),
+        } else {
+            painter.rect_stroke(
+                cursor_rect,
+                0.0,
+                Stroke::new(1.0, cursor_col),
+                egui::StrokeKind::Inside,
             );
         }
-    } else if !tab.preedit_text.is_empty() {
-        tab.preedit_text.clear();
-        tab.frozen_ime_rect = None;
     }
 
     // Optional bottom inline IME fallback input bar
-    if tab.use_fallback_input_bar && !tab.is_pinned {
+    if tab.use_fallback_input_bar && tab.interactive() {
         egui::Frame::new()
             .fill(palette.color32(idx::SUB_CARD))
             .inner_margin(Margin::symmetric(10, 4))

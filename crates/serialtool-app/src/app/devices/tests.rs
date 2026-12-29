@@ -7,6 +7,7 @@ mod composer;
 mod menus;
 mod resources;
 mod sidebar;
+mod ssh;
 
 fn label_rect(shape: &Shape, label: &str) -> Option<Rect> {
     match shape {

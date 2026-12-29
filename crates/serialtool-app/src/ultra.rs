@@ -84,7 +84,8 @@ struct Snapshot {
     anchor: Anchor,
     records: [Vec<RxRecord>; 4],
 }
-#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub(crate) enum Sidebar {
     #[default]
     Hidden,

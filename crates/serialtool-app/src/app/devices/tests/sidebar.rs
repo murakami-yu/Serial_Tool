@@ -97,6 +97,49 @@ fn ultra_opens_settings_on_entry_and_respects_manual_hide_when_switching_panes()
 }
 
 #[test]
+fn single_device_remembers_sidebar_across_mode_switches_and_restarts() {
+    let tmp = tempfile::tempdir().unwrap();
+    let enter = || {
+        let (mut app, ctx) = test_app(StorageRoots::resolve_for_exe_dir(tmp.path()));
+        app.perf.set_mode(serialtool_ui::PerformanceMode::LowPower);
+        click(&mut app, &ctx, "Ultra Mode");
+        (app, ctx)
+    };
+    let (mut app, ctx) = enter();
+    assert_eq!(app.ultra.sidebar, Sidebar::Expanded);
+    let title = sidebar_label(&mut app, &ctx, "会话配置").unwrap();
+    click_at(
+        &mut app,
+        &ctx,
+        Pos2::new(255., title.y),
+        PointerButton::Primary,
+    );
+    assert_eq!(app.ultra.sidebar, Sidebar::Collapsed);
+    click(&mut app, &ctx, "退出 Ultra Mode");
+    click(&mut app, &ctx, "Ultra Mode");
+    assert_eq!(app.ultra.sidebar, Sidebar::Collapsed);
+    click(&mut app, &ctx, "退出 Ultra Mode");
+    app.flush_dirty_configs(true);
+    drop(app);
+
+    let (mut app, ctx) = enter();
+    assert_eq!(app.ultra.sidebar, Sidebar::Collapsed);
+    assert!(!app.device.debug.sidebar_collapsed);
+    app.escape_ultra_editor(&ctx);
+    app.flush_dirty_configs(true);
+    drop(app);
+
+    let (mut app, ctx) = enter();
+    assert_eq!(app.ultra.sidebar, Sidebar::Hidden);
+    click(&mut app, &ctx, "配置连接");
+    click(&mut app, &ctx, "退出 Ultra Mode");
+    app.flush_dirty_configs(true);
+    drop(app);
+    let (app, _) = enter();
+    assert_eq!(app.ultra.sidebar, Sidebar::Expanded);
+}
+
+#[test]
 fn ultra_uses_debug_cards_and_keeps_the_two_sidebars_independent() {
     let tmp = tempfile::tempdir().unwrap();
     let (mut app, ctx) = test_app(StorageRoots::resolve_for_exe_dir(tmp.path()));

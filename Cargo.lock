@@ -4296,6 +4296,7 @@ dependencies = [
  "image",
  "png 0.17.16",
  "raw-window-handle",
+ "russh",
  "serde",
  "serde_json",
  "serialtool-backends",

@@ -87,7 +87,15 @@ impl SerialToolApp {
                     }
                 }
             }
+            let connecting_here = visible && app.active_view == AppView::Debug
+                && device.debug.is_connecting;
             repaint |= app.tick_device(ctx);
+            if connecting_here && app.device.debug.is_connected
+                && matches!(app.device.main_transport, MainTransport::Ssh(_))
+            {
+                app.set_active_view(ctx, AppView::Terminal);
+                app.terminal.focus_main_ssh(ctx);
+            }
         });
         repaint
     }
@@ -133,6 +141,7 @@ impl SerialToolApp {
         if !self.parked.is_empty()
             || !primary.alias.is_empty()
             || !self.saved_workspace.aliases.is_empty()
+            || self.saved_workspace.sidebar.is_some()
         {
             // Overwrite only active profiles. A previous four-pane workspace may
             // still contain settings for devices the user hasn't enabled today.
@@ -281,6 +290,7 @@ impl SerialToolApp {
         ctx.memory_mut(|m| m.stop_text_input());
         self.pending_device_removal = None;
         if enter {
+            self.terminal.cancel_preedit();
             self.open_ultra(ctx);
         } else {
             self.close_ultra_editor(ctx);
@@ -297,7 +307,12 @@ impl SerialToolApp {
         self.dismiss_session_controls();
         self.ultra.open = true;
         self.ultra.selected = self.device.slot;
-        self.ultra.sidebar = Sidebar::Expanded;
+        self.ultra.sidebar = self.saved_workspace.sidebar.unwrap_or(Sidebar::Expanded);
+        snap_scalar(
+            ctx,
+            egui::Id::NULL.with("ultra_sidebar_width"),
+            if self.ultra.sidebar == Sidebar::Collapsed { 54. } else { 276. },
+        );
         // Match show_ultra's pane order, including gaps left by removed devices.
         let mut slots: Vec<_> = self.sessions().map(|s| s.slot).collect();
         slots.sort_unstable();
@@ -553,6 +568,14 @@ impl SerialToolApp {
         debug.pending_rail_scroll_card = None;
     }
 
+    fn set_ultra_sidebar(&mut self, sidebar: Sidebar) {
+        self.ultra.sidebar = sidebar;
+        if self.saved_workspace.sidebar != Some(sidebar) {
+            self.saved_workspace.sidebar = Some(sidebar);
+            self.mark_ui_dirty();
+        }
+    }
+
     pub(super) fn close_ultra_editor(&mut self, ctx: &Context) {
         self.with_device(self.ultra.selected, Self::dismiss_session_controls);
         self.ultra.sidebar = Sidebar::Hidden;
@@ -591,6 +614,7 @@ impl SerialToolApp {
                 self.with_device(slot, Self::cancel_pending_connect);
             } else if self.ultra.sidebar != Sidebar::Hidden {
                 self.close_ultra_editor(ctx);
+                self.set_ultra_sidebar(Sidebar::Hidden);
             }
         }
     }
@@ -612,11 +636,14 @@ impl SerialToolApp {
             }),
             &mut out,
         );
-        self.ultra.sidebar = if collapsed {
+        let sidebar = if collapsed {
             Sidebar::Collapsed
         } else {
             Sidebar::Expanded
         };
+        if sidebar != self.ultra.sidebar {
+            self.set_ultra_sidebar(sidebar);
+        }
         self.handle_debug_output(ui.ctx(), out);
     }
 
@@ -653,7 +680,7 @@ impl SerialToolApp {
             UltraAction::Select(slot) => self.select_ultra_device(ctx, slot),
             UltraAction::Configure(slot) => {
                 self.select_ultra_device(ctx, slot);
-                self.ultra.sidebar = Sidebar::Expanded;
+                self.set_ultra_sidebar(Sidebar::Expanded);
             }
             UltraAction::Remove(slot) => {
                 self.flyout_ctrl.close_all();

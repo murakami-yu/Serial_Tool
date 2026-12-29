@@ -216,6 +216,8 @@ struct SavedDevice {
 #[serde(default)]
 struct SavedWorkspace {
     layout: WorkspaceLayout,
+    // Only explicit user choices persist. Leaving Ultra also hides the live panel.
+    sidebar: Option<Sidebar>,
     aliases: Vec<String>,
     // Slot 1 continues to use the original configuration files.
     extra: Vec<SavedDevice>,
@@ -1068,8 +1070,8 @@ impl SerialToolApp {
                         } else {
                             None
                         },
-                        cols: 100,
-                        rows: 28,
+                        cols: self.terminal.tabs[0].cols,
+                        rows: self.terminal.tabs[0].rows,
                     },
                     known_hosts: self.terminal.known_hosts(),
                     host_key_hook: self.terminal.make_host_key_hook(ctx),
@@ -1207,13 +1209,20 @@ impl SerialToolApp {
                 let (notice_tx, notice_rx) = bounded::<SessionFrameNotice>(2048);
                 if let Some(bus) = est.transport.as_bus() {
                     let wake_ctx = ctx.clone();
-                    let session = BackgroundSession::spawn_with_wakeup(
+                    let monitor = match &est.transport {
+                        MainTransport::Ssh(ssh) => {
+                            Some(self.terminal.tabs[0].attach_main_ssh(outcome.key, ssh))
+                        }
+                        _ => None,
+                    };
+                    let session = BackgroundSession::spawn_with_monitor(
                         outcome.key,
                         bus,
                         est.ev_rx,
                         notice_tx,
                         self.device.debug.rx_timeout_ms,
                         Some(Arc::new(move || wake_ctx.request_repaint())),
+                        monitor,
                     );
                     self.device.bg_session = Some(session);
                     self.sync_auto_reply_rules_to_session();
@@ -1505,8 +1514,12 @@ impl SerialToolApp {
                 continue;
             }
             self.device.debug.total_rx_bytes += data.len() as u64;
-            self.terminal.feed_main_monitor(&data);
-            self.terminal.notify_main_frame_complete(&data);
+            // SSH goes directly to the terminal before Debug timeout framing.
+            // Replaying the frame would duplicate echo and insert spurious CRLF.
+            if !matches!(self.device.main_transport, MainTransport::Ssh(_)) {
+                self.terminal.feed_main_monitor(&data);
+                self.terminal.notify_main_frame_complete(&data);
+            }
             if self.device.wave_visible || !self.palette_flyout_state.resources.wave_foreground_only {
                 self.device.chart.record_uart_bytes(true, &data, main_baud);
             }
@@ -2820,6 +2833,9 @@ impl SerialToolApp {
             return;
         }
         self.mode_transition = None;
+        if self.active_view == AppView::Terminal {
+            self.terminal.cancel_preedit();
+        }
         if self.active_view == AppView::Debug {
             // Match WPF v1.8.5 SwitchActiveView: close transient Debug popovers and snap any
             // in-flight sidebar/drawer width animations before leaving Debug so returning never

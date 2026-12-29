@@ -442,6 +442,22 @@ impl BackgroundSession {
         rx_timeout_ms: u32,
         on_wakeup: Option<Arc<dyn Fn() + Send + Sync>>,
     ) -> Self {
+        Self::spawn_with_monitor(
+            initial_key, initial_backend, backend_rx, ui_notice_tx, rx_timeout_ms, on_wakeup, None,
+        )
+    }
+
+    /// An interactive PTY needs the original stream even when Debug batches
+    /// packets for a long time. The monitor never blocks the session worker.
+    pub fn spawn_with_monitor(
+        initial_key: SessionKey,
+        initial_backend: Arc<dyn BusBackend>,
+        backend_rx: Receiver<SessionEvent>,
+        ui_notice_tx: Sender<SessionFrameNotice>,
+        rx_timeout_ms: u32,
+        on_wakeup: Option<Arc<dyn Fn() + Send + Sync>>,
+        monitor: Option<Sender<Bytes>>,
+    ) -> Self {
         let (cmd_tx, cmd_rx) = bounded::<SessionCommand>(256);
         let metrics = Arc::new(Mutex::new(SessionMetrics::default()));
         let running = Arc::new(AtomicBool::new(true));
@@ -462,6 +478,7 @@ impl BackgroundSession {
                     r_clone,
                     rx_timeout_ms,
                     on_wakeup,
+                    monitor,
                 );
             })
             .expect("spawn background session thread");
@@ -522,6 +539,7 @@ fn run_session_loop(
     running: Arc<AtomicBool>,
     rx_timeout_ms: u32,
     on_wakeup: Option<Arc<dyn Fn() + Send + Sync>>,
+    monitor: Option<Sender<Bytes>>,
 ) {
     let wake = || {
         if let Some(ref cb) = on_wakeup {
@@ -649,6 +667,11 @@ fn run_session_loop(
                 }
                 match ev.event {
                     BackendEvent::Data(chunk) => {
+                        if let Some(tx) = &monitor
+                            && tx.try_send(chunk.data.clone()).is_ok()
+                        {
+                            wake();
+                        }
                         if let Ok(mut m) = metrics.lock() {
                             m.rx_bytes += chunk.data.len() as u64;
                         }
