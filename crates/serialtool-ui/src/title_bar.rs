@@ -329,7 +329,7 @@ pub fn draw_title_bar(
                         IconId::Palette,
                         30.0,
                         15.5,
-                        "外观与实时配色",
+                        "外观与资源管理",
                         props.active_flyout == ActiveFlyout::Palette,
                         false,
                     );

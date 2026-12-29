@@ -92,22 +92,9 @@ impl SupportFlyoutState {
     ) -> Self {
         let norm = settings.normalized();
         let endpoint_input = norm.submission_endpoint_url.clone().unwrap_or_default();
-        let (inventory, unread_crash) = match DiagnosticSupportService::new(service_cfg.clone()) {
-            Ok(svc) => {
-                let inv = svc.scan_logs();
-                let unread = svc.detect_unread_crash(&norm, Utc::now().timestamp());
-                (inv, unread)
-            }
-            Err(_) => (
-                DiagnosticLogInventory {
-                    app_logs: Vec::new(),
-                    crash_logs: Vec::new(),
-                    crash_dumps: Vec::new(),
-                    session_logs: Vec::new(),
-                },
-                None,
-            ),
-        };
+        let unread_crash = DiagnosticSupportService::new(service_cfg.clone())
+            .ok()
+            .and_then(|svc| svc.detect_unread_crash(&norm, Utc::now().timestamp()));
         let (msg_tx, msg_rx) = bounded(16);
         Self {
             settings: norm,
@@ -117,7 +104,7 @@ impl SupportFlyoutState {
             server_config_open: false,
             endpoint_input,
             endpoint_test_msg: None,
-            inventory,
+            inventory: DiagnosticLogInventory::default(),
             unread_crash,
             log_title: String::new(),
             log_desc: String::new(),
@@ -148,7 +135,11 @@ impl SupportFlyoutState {
     pub fn refresh_inventory(&mut self) {
         if let Ok(svc) = DiagnosticSupportService::new(self.service_cfg.clone()) {
             self.inventory = svc.scan_logs();
-            self.unread_crash = svc.detect_unread_crash(&self.settings, Utc::now().timestamp());
+            self.unread_crash = DiagnosticSupportService::unread_from_logs(
+                &self.inventory.crash_logs,
+                &self.settings,
+                Utc::now().timestamp(),
+            );
         }
     }
 

@@ -2,6 +2,8 @@ use super::*;
 use eframe::App;
 use egui::{Event, PointerButton, Pos2, RawInput, Rect, Shape, vec2};
 
+mod resources;
+
 fn label_rect(shape: &Shape, label: &str) -> Option<Rect> {
     match shape {
         Shape::Text(t)
@@ -75,8 +77,17 @@ fn device_name_hint_text_and_caret_stay_centered() {
 fn click(app: &mut SerialToolApp, ctx: &Context, name: &str) {
     ui_frame(app, ctx, vec![], name);
     let pos = ui_frame(app, ctx, vec![], name).unwrap_or_else(|| panic!("missing {name}"));
-    for pressed in [true, false] {
-        ui_frame(
+    click_at(app, ctx, pos, PointerButton::Primary);
+}
+
+fn click_at(
+    app: &mut SerialToolApp,
+    ctx: &Context,
+    pos: Pos2,
+    button: PointerButton,
+) -> egui::FullOutput {
+    let mut frame = |pressed| {
+        render_frame(
             app,
             ctx,
             vec![
@@ -84,13 +95,14 @@ fn click(app: &mut SerialToolApp, ctx: &Context, name: &str) {
                 Event::PointerButton {
                     pos,
                     pressed,
-                    button: PointerButton::Primary,
+                    button,
                     modifiers: Default::default(),
                 },
             ],
-            name,
-        );
-    }
+        )
+    };
+    frame(true);
+    frame(false)
 }
 
 fn test_app(roots: StorageRoots) -> (SerialToolApp, Context) {
@@ -353,6 +365,120 @@ fn deleting_in_ultra_keeps_the_mode_editor_and_return_view_consistent() {
 }
 
 #[test]
+fn ultra_format_menus_target_the_right_device_and_keep_the_draft() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (mut app, ctx) = test_app(StorageRoots::resolve_for_exe_dir(tmp.path()));
+    app.perf.set_mode(serialtool_ui::PerformanceMode::LowPower);
+    click(&mut app, &ctx, "Ultra Mode");
+    click(&mut app, &ctx, "添加设备");
+    click(&mut app, &ctx, "收起");
+    let draft = "41 54 0D 0A";
+    app.parked[0].session.debug.tx_input = draft.into();
+    let input = ui_frame(&mut app, &ctx, vec![], draft).unwrap();
+    let blank = input - vec2(0., 100.);
+    click_at(&mut app, &ctx, blank, PointerButton::Secondary);
+    click(&mut app, &ctx, "HEX");
+    assert!(app.parked[0].session.debug.rx_model.show_hex);
+    assert!(!app.parked[0].session.debug.tx_is_hex);
+    click_at(&mut app, &ctx, input, PointerButton::Secondary);
+    click(&mut app, &ctx, "HEX");
+    assert!(app.parked[0].session.debug.tx_is_hex);
+    assert!(!app.device.debug.tx_is_hex && !app.device.debug.rx_model.show_hex);
+    app.save_devices();
+    let saved = SavedWorkspace::load(&app.storage);
+    assert_eq!(saved.extra[0].settings.show_hex, Some(true));
+    assert_eq!(saved.extra[0].settings.tx_hex_mode, Some(true));
+
+    click_at(&mut app, &ctx, input, PointerButton::Secondary);
+    click(&mut app, &ctx, "ASCII");
+    let d = &app.parked[0].session.debug;
+    assert!(d.rx_model.show_hex && !d.tx_is_hex);
+    assert_eq!(d.tx_input, draft);
+
+    click_at(&mut app, &ctx, input, PointerButton::Secondary);
+    click(&mut app, &ctx, "粘贴");
+    render_frame(&mut app, &ctx, vec![Event::Paste("XYZ".into())]);
+    assert!(app.parked[0].session.debug.tx_input.contains("XYZ"));
+    assert!(app.device.debug.tx_input.is_empty());
+}
+
+#[test]
+fn ultra_copies_the_full_original_record_while_new_data_arrives() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (mut app, ctx) = test_app(StorageRoots::resolve_for_exe_dir(tmp.path()));
+    app.perf.set_mode(serialtool_ui::PerformanceMode::LowPower);
+    click(&mut app, &ctx, "Ultra Mode");
+    let payload = "DATA".repeat(300);
+    app.device.debug.rx_model.push_record(
+        RxLineKind::Rx,
+        Bytes::copy_from_slice(payload.as_bytes()),
+        None,
+        None,
+        200,
+    );
+    let mut pos = ui_frame(&mut app, &ctx, vec![], "DATA").unwrap();
+    pos.x = 190.;
+    click_at(&mut app, &ctx, pos, PointerButton::Secondary);
+    for _ in 0..200 {
+        app.device.debug.rx_model.push_record(
+            RxLineKind::Rx,
+            Bytes::from_static(b"NEXT"),
+            None,
+            None,
+            200,
+        );
+    }
+    let copy = ui_frame(&mut app, &ctx, vec![], "复制本条内容").unwrap();
+    let out = click_at(&mut app, &ctx, copy, PointerButton::Primary);
+    assert!(
+        out.platform_output
+            .commands
+            .contains(&egui::OutputCommand::CopyText(payload))
+    );
+}
+
+#[test]
+fn ultra_merged_rows_follow_alias_and_source_during_review() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (mut app, ctx) = test_app(StorageRoots::resolve_for_exe_dir(tmp.path()));
+    app.perf.set_mode(serialtool_ui::PerformanceMode::LowPower);
+    click(&mut app, &ctx, "Ultra Mode");
+    app.add_device(&ctx);
+    app.add_device(&ctx);
+    app.remove_device(&ctx, 1);
+    app.close_ultra_editor(&ctx);
+    app.device.alias = "  BLE-RX  ".into();
+    app.parked[0].session.alias = "BLE-TX".into();
+    app.for_each_device(|app| {
+        app.device.debug.rx_model.push_record(
+            RxLineKind::Rx,
+            Bytes::from_static(b"OK"),
+            None,
+            None,
+            200,
+        );
+    });
+    click(&mut app, &ctx, "合并时间线");
+    assert!(ui_frame(&mut app, &ctx, vec![], "BLE-RX").is_some());
+    let source = ui_frame(&mut app, &ctx, vec![], "BLE-TX").unwrap();
+    click_at(&mut app, &ctx, source, PointerButton::Secondary);
+    assert!(ui_frame(&mut app, &ctx, vec![], "复制本条内容").is_some());
+    click(&mut app, &ctx, "HEX");
+    assert!(!app.device.debug.rx_model.show_hex);
+    assert!(app.parked[0].session.debug.rx_model.show_hex);
+    assert!(ui_frame(&mut app, &ctx, vec![], "4F 4B").is_some());
+    let stamp = Pos2::new(40., source.y);
+    click_at(&mut app, &ctx, stamp, PointerButton::Primary);
+    assert!(ui_frame(&mut app, &ctx, vec![], "同步回看 · BLE-TX").is_some());
+    app.parked[0].session.alias = "  ".into();
+    assert!(ui_frame(&mut app, &ctx, vec![], "设备 3").is_some());
+    click_at(&mut app, &ctx, stamp, PointerButton::Secondary);
+    click(&mut app, &ctx, "ASCII");
+    assert!(!app.parked[0].session.debug.rx_model.show_hex);
+    assert!(ui_frame(&mut app, &ctx, vec![], "同步回看 · 设备 3").is_some());
+}
+
+#[test]
 fn connection_opened_in_ultra_survives_exit_and_reentry() {
     use std::io::{Read, Write};
     use std::net::TcpListener;
@@ -396,6 +522,13 @@ fn connection_opened_in_ultra_survives_exit_and_reentry() {
     let mut buf = [0; 4];
     peer.read_exact(&mut buf).unwrap();
     assert_eq!(&buf, b"TEST");
+    app.parked[0].session.debug.tx_input = "41 54 0D 0A".into();
+    let input = ui_frame(&mut app, &ctx, vec![], "41 54 0D 0A").unwrap();
+    click_at(&mut app, &ctx, input, PointerButton::Secondary);
+    click(&mut app, &ctx, "HEX");
+    click(&mut app, &ctx, "发送 HEX");
+    peer.read_exact(&mut buf).unwrap();
+    assert_eq!(&buf, b"AT\r\n");
     assert_eq!(app.device.slot, 0);
     click(&mut app, &ctx, "删除");
     assert!(ui_frame(&mut app, &ctx, vec![], "该设备的连接").is_some());

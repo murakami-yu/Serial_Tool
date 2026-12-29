@@ -29,7 +29,7 @@ const MAX_SESSION_LOG_FILES: usize = 20;
 const MAX_TAIL_READ_BYTES: u64 = 262_144;
 const FIRST_RUN_CRASH_LOOKBACK_DAYS: i64 = 7;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct DiagnosticLogInventory {
     pub app_logs: Vec<DiagnosticLogFileItem>,
     pub crash_logs: Vec<DiagnosticLogFileItem>,
@@ -68,16 +68,33 @@ pub struct DiagnosticServiceConfig {
 
 pub struct DiagnosticSupportService {
     cfg: DiagnosticServiceConfig,
-    http: reqwest::Client,
+    http: std::sync::OnceLock<Result<reqwest::Client, String>>,
 }
 
 impl DiagnosticSupportService {
     pub fn new(cfg: DiagnosticServiceConfig) -> Result<Self, String> {
-        let http = reqwest::Client::builder()
-            .timeout(Duration::from_secs(60))
-            .build()
-            .map_err(|e| format!("初始化诊断 HTTP 客户端失败: {e}"))?;
-        Ok(Self { cfg, http })
+        Ok(Self { cfg, http: Default::default() })
+    }
+
+    fn client(&self) -> Result<&reqwest::Client, String> {
+        self.http.get_or_init(|| {
+            reqwest::Client::builder()
+                .timeout(Duration::from_secs(60))
+                .build()
+                .map_err(|e| format!("初始化诊断 HTTP 客户端失败: {e}"))
+        }).as_ref().map_err(Clone::clone)
+    }
+
+    fn upload_client(&self, id: &str) -> Result<&reqwest::Client, DirectSubmissionResult> {
+        self.client().map_err(|message| DirectSubmissionResult {
+            success: false,
+            submission_id: Some(id.to_owned()),
+            issue_number: None,
+            bundle_uploaded: false,
+            http_status_code: 0,
+            message,
+            error_detail: Some("network_error".into()),
+        })
     }
 
     /// Resolve effective submission endpoint: custom setting -> built-in -> env `SERIALTOOL_FEEDBACK_ENDPOINT`.
@@ -125,6 +142,18 @@ impl DiagnosticSupportService {
         None
     }
 
+    fn crash_logs(&self) -> Vec<DiagnosticLogFileItem> {
+        scan_matching(
+            &self.cfg.crash_log_dir,
+            "crash_",
+            ".log",
+            DiagnosticLogKind::CrashLog,
+            "crash_logs",
+            true,
+            MAX_CRASH_LOG_FILES,
+        )
+    }
+
     /// Scan local app logs, crash logs, crash dumps, and user session logs.
     #[must_use]
     pub fn scan_logs(&self) -> DiagnosticLogInventory {
@@ -137,15 +166,7 @@ impl DiagnosticSupportService {
             true,
             MAX_APP_LOG_FILES,
         );
-        let mut crash_logs = scan_matching(
-            &self.cfg.crash_log_dir,
-            "crash_",
-            ".log",
-            DiagnosticLogKind::CrashLog,
-            "crash_logs",
-            true,
-            MAX_CRASH_LOG_FILES,
-        );
+        let mut crash_logs = self.crash_logs();
         let marker_path = self.cfg.crash_log_dir.join("session.log");
         if let Some(item) = make_log_item(
             &marker_path,
@@ -204,7 +225,15 @@ impl DiagnosticSupportService {
         settings: &FeedbackSettingsData,
         now_utc_secs: i64,
     ) -> Option<UnreadCrashSummary> {
-        let inv = self.scan_logs();
+        Self::unread_from_logs(&self.crash_logs(), settings, now_utc_secs)
+    }
+
+    #[must_use]
+    pub fn unread_from_logs(
+        logs: &[DiagnosticLogFileItem],
+        settings: &FeedbackSettingsData,
+        now_utc_secs: i64,
+    ) -> Option<UnreadCrashSummary> {
         let ack_secs = settings
             .last_acknowledged_crash_utc
             .as_deref()
@@ -212,7 +241,7 @@ impl DiagnosticSupportService {
             .map(|dt| dt.with_timezone(&Utc).timestamp());
 
         if !DiagnosticReportBuilder::has_new_crash_since(
-            &inv.crash_logs,
+            logs,
             ack_secs,
             now_utc_secs,
             FIRST_RUN_CRASH_LOOKBACK_DAYS,
@@ -221,8 +250,7 @@ impl DiagnosticSupportService {
         }
 
         let cutoff = now_utc_secs - FIRST_RUN_CRASH_LOOKBACK_DAYS * 86_400;
-        let mut unread: Vec<&DiagnosticLogFileItem> = inv
-            .crash_logs
+        let mut unread: Vec<&DiagnosticLogFileItem> = logs
             .iter()
             .filter(|item| {
                 item.kind == DiagnosticLogKind::CrashLog
@@ -419,8 +447,17 @@ impl DiagnosticSupportService {
         };
 
         let url = format!("{base_url}{}", DirectSubmissionProtocol::HEALTH_PATH);
-        let resp = self
-            .http
+        let client = match self.client() {
+            Ok(client) => client,
+            Err(message) => return EndpointHealthResult {
+                is_reachable: false,
+                service_name: None,
+                service_version: None,
+                max_upload_bytes: None,
+                message,
+            },
+        };
+        let resp = client
             .get(&url)
             .timeout(Duration::from_secs(10))
             .header(USER_AGENT, format!("SerialTool/{app_version}"))
@@ -553,8 +590,11 @@ impl DiagnosticSupportService {
 
         let url = format!("{base_url}{}", DirectSubmissionProtocol::FEEDBACK_PATH);
         let clean_ver = env.app_version.split('+').next().unwrap_or("1.9.0").trim();
-        let mut req = self
-            .http
+        let client = match self.upload_client(&submission_id) {
+            Ok(client) => client,
+            Err(failure) => return failure,
+        };
+        let mut req = client
             .post(&url)
             .timeout(Duration::from_secs(20))
             .header(USER_AGENT, format!("SerialTool/{clean_ver}"))
@@ -743,8 +783,11 @@ impl DiagnosticSupportService {
             .part("bundle", bundle_part);
 
         let url = format!("{base_url}{}", DirectSubmissionProtocol::LOGS_PATH);
-        let mut req = self
-            .http
+        let client = match self.upload_client(&submission_id) {
+            Ok(client) => client,
+            Err(failure) => return failure,
+        };
+        let mut req = client
             .post(&url)
             .timeout(Duration::from_secs(60))
             .header(USER_AGENT, format!("SerialTool/{clean_ver}"))

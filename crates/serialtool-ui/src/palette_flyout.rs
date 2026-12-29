@@ -5,6 +5,7 @@ use egui::{
     Align, Align2, Color32, CornerRadius, FontFamily, FontId, Id, Layout, Margin, Mesh, Order,
     Pos2, Rect, RichText, ScrollArea, Sense, Shape, Stroke, Ui, vec2,
 };
+use serialtool_core::config::ui_settings::{ResourceSettings, WaveCacheLifetime};
 
 use crate::anim::{
     animate_bool_cubic, animate_directional_switch, animate_entrance, animate_hover, lerp_color,
@@ -80,11 +81,21 @@ impl UltraEffect {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ResourceUsage {
+    pub devices: usize,
+    pub monitors: usize,
+    pub waves: usize,
+    pub parsers: usize,
+}
+
 /// Persistent UI state for `PaletteFlyout`.
 #[derive(Debug, Clone)]
 pub struct PaletteFlyoutState {
     pub ultra_effect: UltraEffect,
-    pub main_tab: usize, // 0 = 外观预设, 1 = 精细调色
+    pub main_tab: usize, // 0 = 外观预设, 1 = 精细调色, 2 = 资源管理
+    pub resources: ResourceSettings,
+    pub usage: ResourceUsage,
     pub category_idx: usize,
     pub selected_token_idx: usize,
     pub hsv_h: f64,
@@ -112,6 +123,8 @@ impl Default for PaletteFlyoutState {
         let mut s = Self {
             ultra_effect: UltraEffect::default(),
             main_tab: 0,
+            resources: Default::default(),
+            usage: Default::default(),
             category_idx: 0,
             selected_token_idx: 0,
             hsv_h: 211.0,
@@ -322,7 +335,7 @@ pub fn draw_palette_flyout(
                             palette.color32(idx::TINT_TEXT),
                         );
                         ui.label(
-                            RichText::new("外观与实时配色")
+                            RichText::new("外观与资源管理")
                                 .size(13.5)
                                 .strong()
                                 .color(palette.color32(idx::TEXT)),
@@ -354,13 +367,12 @@ pub fn draw_palette_flyout(
 
                     ui.add_space(8.0);
 
-                    // Main tab switcher: 外观预设 | 精细调色
-                    let tab_w = ((ui.available_width() - 6.0) * 0.5).max(120.0);
+                    let tab_w = ((ui.available_width() - 10.0) / 3.0).floor();
                     segmented_control(
                         ui,
                         palette,
                         "palette_main_tab",
-                        &["外观预设", "精细调色"],
+                        &["外观预设", "精细调色", "资源管理"],
                         &mut state.main_tab,
                         31.0,
                         tab_w,
@@ -368,6 +380,7 @@ pub fn draw_palette_flyout(
                     ui.add_space(10.0);
 
                     ScrollArea::vertical()
+                        .id_salt(("palette_content", state.main_tab))
                         .max_height((max_h - 122.0).max(200.0))
                         .show(ui, |ui| {
                             let (_tab_dx, tab_op, _) = animate_directional_switch(
@@ -381,6 +394,8 @@ pub fn draw_palette_flyout(
                             ui.multiply_opacity(tab_op);
                             if state.main_tab == 0 {
                                 draw_presets_tab(ui, palette, perf, state, &mut out);
+                            } else if state.main_tab == 2 {
+                                draw_resources_tab(ui, palette, state);
                             } else {
                                 draw_custom_52_tab(ui, palette, state, &mut out);
                             }
@@ -407,13 +422,17 @@ pub fn draw_palette_flyout(
                             )
                             .clicked()
                             {
-                                palette.reset_current_theme();
-                                palette.ui_font_size.clear();
-                                palette.ui_font_family.clear();
-                                state.ultra_effect = UltraEffect::default();
-                                state.sync_from_palette(palette);
-                                out.palette_changed = true;
-                                out.font_family_changed = true;
+                                if state.main_tab == 2 {
+                                    state.resources = ResourceSettings::default();
+                                } else {
+                                    palette.reset_current_theme();
+                                    palette.ui_font_size.clear();
+                                    palette.ui_font_family.clear();
+                                    state.ultra_effect = UltraEffect::default();
+                                    state.sync_from_palette(palette);
+                                    out.palette_changed = true;
+                                    out.font_family_changed = true;
+                                }
                             }
                             if icon_text_button(
                                 ui,
@@ -437,6 +456,65 @@ pub fn draw_palette_flyout(
     }
 
     out
+}
+
+fn draw_resources_tab(ui: &mut Ui, palette: &Palette52, state: &mut PaletteFlyoutState) {
+    let usage = state.usage;
+    let muted = palette.color32(idx::MUTED);
+    let text = palette.color32(idx::TEXT);
+    let subtitle = |s: &str| RichText::new(s).size(11.5).color(muted);
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("已加载").size(12.0).strong().color(text));
+        ui.label(subtitle(&format!(
+            "{} 台设备  ·  主终端 {}  ·  波形缓存 {}  ·  解析器 {}",
+            usage.devices, usage.monitors, usage.waves, usage.parsers
+        )));
+    });
+    ui.add_space(4.0);
+    ui.separator();
+    let mut choice = |name: &str, labels: &[&str], index: usize, hint: &str| {
+        ui.add_space(5.0);
+        ui.label(RichText::new(name).size(12.5).strong().color(text));
+        let mut selected = index;
+        let width = ((ui.available_width() - 10.0) / labels.len() as f32).floor();
+        segmented_control(ui, palette, name, labels, &mut selected, 28.0, width);
+        ui.add(egui::Label::new(subtitle(hint)).wrap());
+        selected
+    };
+    let policy = &mut state.resources;
+    policy.terminal_continuous = choice(
+        "主连接终端",
+        &["按需处理", "持续处理"],
+        usize::from(policy.terminal_continuous),
+        "按需模式在后台暂存最近 64 KiB。开启实时日志或时间戳后持续处理。",
+    ) == 1;
+    policy.wave_foreground_only = choice(
+        "时序图采集",
+        &["保留近期数据", "仅在时序页采集"],
+        usize::from(policy.wave_foreground_only),
+        "收发各保留最近 32 KiB 原始数据，查看时再生成波形。",
+    ) == 1;
+    policy.field_continuous = choice(
+        "字段曲线",
+        &["首次查看后采集", "开启解析即采集"],
+        usize::from(policy.field_continuous),
+        "在调试页打开帧解析后才能采集。采集开始后切页不中断。",
+    ) == 1;
+    let lifetimes = [
+        WaveCacheLifetime::Immediate,
+        WaveCacheLifetime::AfterMinute,
+        WaveCacheLifetime::Keep,
+    ];
+    let index = lifetimes.iter().position(|&p| p == policy.wave_cache).unwrap_or(1);
+    policy.wave_cache = lifetimes[choice(
+        "离开时序页后释放波形缓存",
+        &["立即", "60 秒后", "保留"],
+        index,
+        "仅释放可重建的边沿和解码结果，保留原始数据和图表设置。",
+    )];
+    ui.add_space(6.0);
+    ui.separator();
+    ui.add(egui::Label::new(subtitle("以上设置适用于所有设备。独立终端会话、日志、自动应答和定时发送照常运行。")).wrap());
 }
 
 fn draw_presets_tab(

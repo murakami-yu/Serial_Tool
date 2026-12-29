@@ -873,8 +873,11 @@ fn b_diag_16_export_zip_dump_toggle_and_crash_test_end_to_end() {
 
     // 4. Verify next-launch SupportFlyout detects unread crash badge & dump inclusion toggle works
     let cfg = make_test_diag_cfg(dir.path(), None, None);
-    let sup = SupportFlyoutState::new(FeedbackSettingsData::default(), cfg.clone(), "1.9.0".into());
+    let mut sup = SupportFlyoutState::new(FeedbackSettingsData::default(), cfg.clone(), "1.9.0".into());
     assert!(sup.has_unread_crash(), "next launch MUST display unread crash badge!");
+    assert!(sup.inventory.crash_dumps.is_empty());
+    sup.refresh_inventory();
+    assert!(sup.has_unread_crash());
     assert_eq!(sup.inventory.crash_dumps.len(), 1);
     assert!(dmp_path.exists());
 

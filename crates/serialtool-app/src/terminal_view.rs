@@ -12,7 +12,7 @@
 
 use std::collections::VecDeque;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
@@ -48,6 +48,7 @@ use serialtool_ui::{
 
 const MAX_INBOX_BYTES: usize = 4 * 1024 * 1024;
 const MAX_PUMP_BYTES_PER_FRAME: usize = 64 * 1024;
+const MONITOR_HISTORY_BYTES: usize = 64 * 1024;
 
 static NEXT_TERM_SESSION_ID: AtomicU64 = AtomicU64::new(100);
 
@@ -275,6 +276,12 @@ struct TabConnectOutcome {
     result: Result<(SessionBackendHandle, Receiver<SessionEvent>), BackendError>,
 }
 
+struct TerminalEngine {
+    term: alacritty_terminal::Term<DummyListener>,
+    parser: ansi::Processor,
+}
+
+
 /// One terminal session tab backed by `alacritty_terminal 0.26` + real M1 backend + optional live logger.
 pub struct TerminalSessionTab {
     pub id: u64,
@@ -290,8 +297,10 @@ pub struct TerminalSessionTab {
     pub reconnect_spec: Option<ReconnectSpec>,
 
     // Terminal engine & encoding
-    term: alacritty_terminal::Term<DummyListener>,
-    parser: ansi::Processor,
+    engine: Option<Box<TerminalEngine>>,
+    defer_monitor: bool,
+    deferred: VecDeque<u8>,
+    display_gap: bool,
     pub cols: u16,
     pub rows: u16,
     pub scrollback_limit: usize,
@@ -353,14 +362,6 @@ impl TerminalSessionTab {
     ) -> Self {
         let cols = 100u16;
         let rows = 28u16;
-        let cfg = TermConfig {
-            scrolling_history: scrollback,
-            ..TermConfig::default()
-        };
-        let dims = TermDims {
-            cols: cols as usize,
-            lines: rows as usize,
-        };
         Self {
             id,
             kind,
@@ -373,8 +374,10 @@ impl TerminalSessionTab {
             is_pending_start: false,
             disconnect_reason: None,
             reconnect_spec: None,
-            term: alacritty_terminal::Term::new(cfg, &dims, DummyListener),
-            parser: ansi::Processor::new(),
+            engine: None,
+            defer_monitor: is_pinned,
+            deferred: VecDeque::new(),
+            display_gap: false,
             cols,
             rows,
             scrollback_limit: scrollback,
@@ -404,6 +407,81 @@ impl TerminalSessionTab {
         }
     }
 
+    fn engine(&mut self) -> &mut TerminalEngine {
+        self.engine.get_or_insert_with(|| {
+            let cfg = TermConfig {
+                scrolling_history: self.scrollback_limit,
+                ..TermConfig::default()
+            };
+            let dims = TermDims {
+                cols: self.cols as usize,
+                lines: self.rows as usize,
+            };
+            Box::new(TerminalEngine {
+                term: alacritty_terminal::Term::new(cfg, &dims, DummyListener),
+                parser: ansi::Processor::new(),
+            })
+        })
+    }
+
+    pub fn engine_loaded(&self) -> bool {
+        self.engine.is_some()
+    }
+
+    fn advance(&mut self, bytes: &[u8]) {
+        let engine = self.engine();
+        engine.parser.advance(&mut engine.term, bytes);
+    }
+
+    fn defer_bytes(&mut self, bytes: &[u8]) {
+        let lost = (self.deferred.len() + bytes.len()).saturating_sub(MONITOR_HISTORY_BYTES);
+        if lost > 0 {
+            self.dropped_display_bytes += lost as u64;
+            self.display_gap = true;
+            self.deferred.drain(..lost.min(self.deferred.len()));
+        }
+        self.deferred.extend(&bytes[bytes.len().saturating_sub(MONITOR_HISTORY_BYTES)..]);
+    }
+
+    fn resume_monitor(&mut self) {
+        self.defer_monitor = false;
+        if self.display_gap {
+            // A truncated escape sequence or partial multibyte character cannot span a gap.
+            if let Some(engine) = self.engine.as_mut() {
+                engine.parser = ansi::Processor::new();
+            }
+            self.text_decoder = StreamTextDecoder::new();
+            self.at_line_start = true;
+            self.display_gap = false;
+        }
+        if !self.deferred.is_empty() {
+            let mut bytes = std::mem::take(&mut self.deferred);
+            self.feed_to_vte(bytes.make_contiguous());
+        }
+    }
+
+    /// Called on the monitor belonging to each device, including parked slots.
+    pub fn pump_monitor(&mut self, requested: bool) -> bool {
+        if requested || self.live_logger.is_some() || self.inject_timestamp {
+            return self.pump();
+        }
+        self.defer_monitor = true;
+        while let Some(chunk) = self.inbox.pop_front() {
+            self.inbox_bytes -= chunk.len();
+            self.defer_bytes(&chunk);
+        }
+        false
+    }
+
+    fn queue_monitor_bytes(&mut self, bytes: &[u8]) {
+        if self.defer_monitor && self.live_logger.is_none() && !self.inject_timestamp {
+            self.total_rx_bytes += bytes.len() as u64;
+            self.defer_bytes(bytes);
+        } else {
+            self.enqueue_bytes(Bytes::copy_from_slice(bytes));
+        }
+    }
+
     pub fn sync_scrollback_limit(&mut self, limit: usize) {
         if self.scrollback_limit != limit {
             self.scrollback_limit = limit;
@@ -417,13 +495,13 @@ impl TerminalSessionTab {
             return;
         }
         self.frame_break_tracker.on_raw_bytes_for_parser(data, true);
-        self.enqueue_bytes(Bytes::copy_from_slice(data));
+        self.queue_monitor_bytes(data);
     }
 
     /// Notify main monitor tab that a logical packet/timeout frame completed (inserts `\r\n` if needed).
     pub fn notify_main_frame_complete(&mut self, frame_raw: &[u8]) {
         if self.frame_break_tracker.on_frame_emitted(frame_raw, true) {
-            self.enqueue_bytes(Bytes::from_static(b"\r\n"));
+            self.queue_monitor_bytes(b"\r\n");
         }
     }
 
@@ -450,7 +528,10 @@ impl TerminalSessionTab {
 
     /// Pump backend events & up to 64 KiB into `alacritty_terminal`. Returns `true` if UI needs repaint.
     pub fn pump(&mut self) -> bool {
-        let mut dirty = false;
+        let mut dirty = !self.deferred.is_empty();
+        if self.is_pinned {
+            self.resume_monitor();
+        }
 
         // Poll async background connect completion (SSH / Telnet / RTT)
         let connect_outcome = self
@@ -553,7 +634,7 @@ impl TerminalSessionTab {
 
     fn feed_to_vte(&mut self, chunk: &[u8]) {
         if !self.use_gb18030 && !self.inject_timestamp {
-            self.parser.advance(&mut self.term, chunk);
+            self.advance(chunk);
             return;
         }
         let decoded = if self.use_gb18030 {
@@ -564,7 +645,7 @@ impl TerminalSessionTab {
                 .decode(chunk, TextEncodingMode::Utf8, false)
         };
         if !self.inject_timestamp {
-            self.parser.advance(&mut self.term, decoded.as_bytes());
+            self.advance(decoded.as_bytes());
             return;
         }
         let ts = Local::now().format("[%H:%M:%S%.3f] ").to_string();
@@ -581,7 +662,7 @@ impl TerminalSessionTab {
                 self.at_line_start = true;
             }
         }
-        self.parser.advance(&mut self.term, out.as_bytes());
+        self.advance(out.as_bytes());
     }
 
     pub fn write_user_bytes(&mut self, bytes: &[u8]) {
@@ -594,7 +675,7 @@ impl TerminalSessionTab {
 
     #[allow(dead_code)]
     pub fn clear_screen(&mut self) {
-        self.parser.advance(&mut self.term, b"\x1b[2J\x1b[H");
+        self.advance(b"\x1b[2J\x1b[H");
         self.sel_start = None;
         self.sel_end = None;
     }
@@ -602,7 +683,10 @@ impl TerminalSessionTab {
     /// Extract visible + recent scrollback text cleanly for export or live-log initial snapshot.
     #[must_use]
     pub fn dump_scrollback_text(&self) -> String {
-        let content = self.term.renderable_content();
+        let Some(engine) = self.engine.as_ref() else {
+            return String::new();
+        };
+        let content = engine.term.renderable_content();
         let row_count = self.rows as usize;
         let display_offset = content.display_offset as i32;
         let mut lines: Vec<String> = vec![String::new(); row_count];
@@ -628,6 +712,9 @@ impl TerminalSessionTab {
     }
 
     pub fn start_live_log(&mut self, path: PathBuf) -> std::io::Result<()> {
+        if self.is_pinned {
+            self.resume_monitor();
+        }
         self.stop_live_log();
         let snapshot = self.dump_scrollback_text();
         let mode = if self.use_gb18030 {
@@ -705,7 +792,7 @@ impl TerminalSessionTab {
             return None;
         }
         let (start, end) = if a <= b { (a, b) } else { (b, a) };
-        let content = self.term.renderable_content();
+        let content = self.engine.as_ref()?.term.renderable_content();
         let display_offset = content.display_offset as i32;
         let row_count = self.rows as usize;
         let mut grid: Vec<Vec<char>> = vec![vec![' '; self.cols as usize]; row_count];
@@ -904,7 +991,8 @@ pub struct TerminalWorkspaceState {
     pub pending_host_key: Option<SshHostKeyChallenge>,
     pub host_key_rx: Receiver<SshHostKeyChallenge>,
     pub host_key_tx: crossbeam_channel::Sender<SshHostKeyChallenge>,
-    pub known_hosts: KnownHostsStore,
+    known_hosts_path: PathBuf,
+    known_hosts: OnceLock<KnownHostsStore>,
     pub rtt_last: RttLastUsedDto,
     pub status_toast: Option<String>,
     auto_started_shell: bool,
@@ -946,11 +1034,18 @@ impl TerminalWorkspaceState {
             pending_host_key: None,
             host_key_rx,
             host_key_tx,
-            known_hosts: KnownHostsStore::open(known_hosts_path),
+            known_hosts_path,
+            known_hosts: OnceLock::new(),
             rtt_last: last,
             status_toast: None,
             auto_started_shell: false,
         }
+    }
+
+    pub fn known_hosts(&self) -> KnownHostsStore {
+        self.known_hosts
+            .get_or_init(|| KnownHostsStore::open(&self.known_hosts_path))
+            .clone()
     }
 
     pub fn make_host_key_hook(&self, ctx: &Context) -> serialtool_backends::HostKeyChallengeHook {
@@ -962,7 +1057,7 @@ impl TerminalWorkspaceState {
         })
     }
 
-    /// Pump all tabs + pending TOFU host key challenges + RTT probe scan.
+    /// Pump independent sessions and global dialogs. Device routing services pinned monitors.
     pub fn pump_all(&mut self) -> bool {
         let mut dirty = false;
         self.rtt_dialog.poll_scan();
@@ -972,7 +1067,7 @@ impl TerminalWorkspaceState {
             self.pending_host_key = Some(ch);
             dirty = true;
         }
-        for tab in &mut self.tabs {
+        for tab in self.tabs.iter_mut().filter(|tab| !tab.is_pinned) {
             if tab.pump() {
                 dirty = true;
             }
@@ -1159,7 +1254,7 @@ impl TerminalWorkspaceState {
                 cfg.cols = tab.cols;
                 cfg.rows = tab.rows;
                 let hook = self.make_host_key_hook(ctx);
-                let known_hosts = self.known_hosts.clone();
+                let known_hosts = self.known_hosts();
                 let cancel = ConnectCancelToken::new();
                 let worker_cancel = cancel.clone();
                 let (res_tx, res_rx) = bounded::<TabConnectOutcome>(1);
@@ -1360,6 +1455,14 @@ pub fn draw_terminal_view(
                         .size(11.5)
                         .color(palette.color32(idx::TEXT)),
                 );
+                if tab.is_pinned && tab.dropped_display_bytes > 0 {
+                    ui.label(
+                        RichText::new("历史已截断").size(11.0).color(palette.color32(idx::WARN)),
+                    ).on_hover_text(format!(
+                        "已省略 {} 字节的终端显示内容。可在资源管理中选择持续处理。",
+                        tab.dropped_display_bytes
+                    ));
+                }
 
                 // Right: 尺寸 C×R   编码 [UTF-8 / GBK clickable]   日志 [关 / filename]
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -2256,11 +2359,14 @@ fn draw_active_terminal_canvas(
     if new_cols != tab.cols || new_rows != tab.rows {
         tab.cols = new_cols;
         tab.rows = new_rows;
-        tab.term.resize(TermDims {
+        tab.engine().term.resize(TermDims {
             cols: new_cols as usize,
             lines: new_rows as usize,
         });
         tab.pending_resize = Some((new_cols, new_rows, Instant::now()));
+    }
+    if tab.is_pinned && tab.defer_monitor {
+        tab.resume_monitor();
     }
 
     // Mouse wheel: Ctrl+wheel zooms 9..28pt, plain wheel scrolls history
@@ -2272,7 +2378,7 @@ fn draw_active_terminal_canvas(
         } else if !ctrl && scroll_y.abs() > 1.0 {
             let delta_lines = (scroll_y / 16.0).round() as i32;
             if delta_lines != 0 {
-                tab.term.scroll_display(Scroll::Delta(delta_lines));
+                tab.engine().term.scroll_display(Scroll::Delta(delta_lines));
             }
         }
     }
@@ -2337,7 +2443,8 @@ fn draw_active_terminal_canvas(
     }
 
     // Render ANSI-colored terminal grid
-    let content = tab.term.renderable_content();
+    tab.engine();
+    let content = tab.engine.as_ref().unwrap().term.renderable_content();
     let display_offset = content.display_offset as i32;
     let cursor_point = content.cursor.point;
     let row_count = tab.rows as usize;

@@ -32,6 +32,7 @@ use serialtool_backends::{
 };
 use serialtool_core::config::{AutoReplyDto, FieldPlotDto, SendFrameDto};
 use serialtool_core::config::{KNOWN_HOSTS_FILE_NAME, UiSettingsFile};
+use serialtool_core::config::ui_settings::WaveCacheLifetime;
 use serialtool_core::diagnostics::{DiagnosticEnvironmentInfo, PrivacyRedactionOptions};
 use serialtool_core::framing::{AutoReplyRule, FrameTemplate, MultiFrameParser};
 use serialtool_core::text_decode::TextEncodingMode;
@@ -150,6 +151,7 @@ const QA_STEPS: &[(&str, AppView, ActiveFlyout, usize, usize)] = &[
     ("04_chart_field_plot.png", AppView::Chart, ActiveFlyout::None, 1, 0),
     ("05_palette_presets.png", AppView::Debug, ActiveFlyout::Palette, 0, 0),
     ("06_palette_custom52.png", AppView::Debug, ActiveFlyout::Palette, 0, 1),
+    ("07_resources.png", AppView::Debug, ActiveFlyout::Palette, 0, 2),
 ];
 
 /// Wave 2 / M3 visual QA sequence: Template Studio, Toolkit panels, UpdateFlyout, SupportFlyout, and Modals.
@@ -175,6 +177,8 @@ pub(crate) struct DeviceSession {
     pub endpoint: String,
     pub serial_port: Option<String>,
     chart: ChartViewState,
+    wave_visible: bool,
+    wave_hidden_since: Option<Instant>,
     frame_parser: Option<MultiFrameParser>,
 
     // Live main connection & session logger
@@ -225,7 +229,6 @@ impl DeviceSession {
             vec![],
             vec![],
             vec![],
-            &[],
             &std::env::temp_dir(),
             vec![],
             MainConnectManager::new(),
@@ -239,7 +242,6 @@ impl DeviceSession {
         send_frames: Vec<SendFrameDto>,
         auto_replies: Vec<AutoReplyDto>,
         field_plots: Vec<FieldPlotDto>,
-        templates: &[FrameTemplate],
         logs_dir: &Path,
         ports: Vec<serialtool_platform::EnumeratedPort>,
         connect_mgr: MainConnectManager,
@@ -367,8 +369,6 @@ impl DeviceSession {
         );
         chart.set_field_plots(field_plots);
 
-        let frame_parser = MultiFrameParser::new(templates.to_vec()).ok();
-
         Box::new(Self {
             slot,
             serial_port: None,
@@ -376,7 +376,9 @@ impl DeviceSession {
             endpoint: String::new(),
             debug,
             chart,
-            frame_parser,
+            wave_visible: false,
+            wave_hidden_since: None,
+            frame_parser: None,
             connect_mgr,
             main_transport: MainTransport::None,
             bg_session: None,
@@ -389,6 +391,14 @@ impl DeviceSession {
             last_auto_reconnect_try: Instant::now(),
             auto_reconnect_target_port: None,
         })
+    }
+
+    fn sync_parser(&mut self, templates: &[FrameTemplate]) {
+        self.frame_parser = if self.debug.parse_enabled {
+            MultiFrameParser::new(templates.to_vec()).ok()
+        } else {
+            None
+        };
     }
 
     fn store_settings(&self, s: &mut UiSettingsFile, session_log_dir_opt: Option<String>) {
@@ -506,8 +516,8 @@ pub struct SerialToolApp {
     terminal: TerminalWorkspaceState,
 
     templates: Vec<FrameTemplate>,
-    template_studio: TemplateStudioState,
-    toolkit: ToolkitViewState,
+    template_studio: Option<Box<TemplateStudioState>>,
+    toolkit: Option<Box<ToolkitViewState>>,
     // Debounced 300ms config save timers
     dirty_ui_since: Option<Instant>,
     dirty_frames_since: Option<Instant>,
@@ -546,9 +556,6 @@ impl SerialToolApp {
         let send_frames = storage.load_send_frames().value;
         let auto_replies = storage.load_auto_replies().value;
         let field_plots = storage.load_field_plots().value;
-        let saved_sessions = storage.load_terminal_sessions().value;
-        let rtt_last = storage.load_rtt_last().value;
-        let tools_settings = storage.load_tools_settings().value;
         let update_settings = storage.load_update_settings().value;
         let feedback_settings = storage.load_feedback_settings().value;
 
@@ -593,7 +600,6 @@ impl SerialToolApp {
             send_frames,
             auto_replies,
             field_plots,
-            &templates,
             &opts.roots.logs_dir,
             ports,
             MainConnectManager::new(),
@@ -609,8 +615,8 @@ impl SerialToolApp {
             perf.terminal_scrollback(),
             known_hosts_path,
             opts.roots.logs_dir.clone(),
-            saved_sessions,
-            rtt_last,
+            Vec::new(),
+            None,
         );
 
         let qa_runner = opts.qa_screenshots_dir.map(|out_dir| QaScreenshotRunner {
@@ -684,8 +690,6 @@ impl SerialToolApp {
             max_upload_bytes: serialtool_core::diagnostics::SubmissionUploadLimits::DEFAULT_MAX_UPLOAD_BYTES,
         };
         let support_flyout = SupportFlyoutState::new(feedback_settings, diag_cfg, release_label);
-        let toolkit = ToolkitViewState::from_settings(tools_settings);
-        let template_studio = TemplateStudioState::default();
 
         let bench_phase = if opts.startup_args.bench_ui_output.is_some() {
             BenchPhase::Wave60k
@@ -695,7 +699,8 @@ impl SerialToolApp {
         let bench_wave_decoder = if bench_phase != BenchPhase::None {
             UartWaveDecoder::synthetic_60k(115_200)
         } else {
-            UartWaveDecoder::new(115_200, 1024)
+            // No benchmark buffers during normal launches.
+            UartWaveDecoder::new(115_200, 0)
         };
         let mut bench_wave_state = WaveformViewState::default();
         if bench_phase != BenchPhase::None {
@@ -704,6 +709,7 @@ impl SerialToolApp {
 
         let mut palette_flyout_state = PaletteFlyoutState::default();
         palette_flyout_state.sync_from_palette(&palette);
+        palette_flyout_state.resources = ui_settings_raw.resource_settings.unwrap_or_default();
         palette_flyout_state.ultra_effect =
             serialtool_ui::UltraEffect::from_key(ui_settings_raw.ultra_transition.as_deref());
         let init_dir_str = initial_session_log_dir.display().to_string();
@@ -761,8 +767,8 @@ impl SerialToolApp {
             mode_transition: Default::default(),
             terminal,
             templates,
-            template_studio,
-            toolkit,
+            template_studio: None,
+            toolkit: None,
             dirty_ui_since: None,
             dirty_frames_since: None,
             dirty_replies_since: None,
@@ -884,7 +890,9 @@ impl SerialToolApp {
             && (force || since.elapsed() >= debounce)
         {
             self.dirty_tools_since = None;
-            let _ = self.storage.save_tools_settings(&self.toolkit.settings);
+            if let Some(toolkit) = &self.toolkit {
+                let _ = self.storage.save_tools_settings(&toolkit.settings);
+            }
         }
         if let Some(since) = self.dirty_update_since
             && (force || since.elapsed() >= debounce)
@@ -1060,7 +1068,7 @@ impl SerialToolApp {
                         cols: 100,
                         rows: 28,
                     },
-                    known_hosts: self.terminal.known_hosts.clone(),
+                    known_hosts: self.terminal.known_hosts(),
                     host_key_hook: self.terminal.make_host_key_hook(ctx),
                 }
             }
@@ -1345,12 +1353,13 @@ impl SerialToolApp {
             None,
             self.perf.rx_max_lines(),
         );
-        self.device.chart.record_uart_bytes(
-            false,
-            &payload,
-            self.device.debug.baud_combo.baud_value as i32,
-            self.perf.chart_max_wave_points(),
-        );
+        if self.device.wave_visible || !self.palette_flyout_state.resources.wave_foreground_only {
+            self.device.chart.record_uart_bytes(
+                false,
+                &payload,
+                self.device.debug.baud_combo.baud_value as i32,
+            );
+        }
         if let Some(ref logger) = self.device.session_logger {
             let line = format!(
                 "[{}] TX: {}\r\n",
@@ -1451,7 +1460,6 @@ impl SerialToolApp {
         }
         let got_any = !notices.is_empty();
         let max_lines = self.perf.rx_max_lines();
-        let max_wave_pts = self.perf.chart_max_wave_points();
         let main_baud = self.device.debug.baud_combo.baud_value as i32;
 
         for n in notices {
@@ -1495,9 +1503,9 @@ impl SerialToolApp {
             self.device.debug.total_rx_bytes += data.len() as u64;
             self.terminal.feed_main_monitor(&data);
             self.terminal.notify_main_frame_complete(&data);
-            self.device
-                .chart
-                .record_uart_bytes(true, &data, main_baud, max_wave_pts);
+            if self.device.wave_visible || !self.palette_flyout_state.resources.wave_foreground_only {
+                self.device.chart.record_uart_bytes(true, &data, main_baud);
+            }
 
             if let Some(ref logger) = self.device.session_logger {
                 let line = if self.device.debug.rx_model.show_hex {
@@ -1540,7 +1548,11 @@ impl SerialToolApp {
                         for f in parsed {
                             if f.ok {
                                 self.device.debug.frame_ok_count += 1;
-                                self.device.chart.record_parsed_frame(&f);
+                                if self.device.chart.fields_visited
+                                    || self.palette_flyout_state.resources.field_continuous
+                                {
+                                    self.device.chart.record_parsed_frame(&f);
+                                }
                             } else {
                                 self.device.debug.frame_err_count += 1;
                             }
@@ -1793,11 +1805,13 @@ impl SerialToolApp {
             match (view, flyout) {
                 (AppView::Template, _) => {
                     // Select template 0 (`Modbus-RTU 读响应 (03)`) matching `v185\05_template.png`!
-                    self.template_studio.selected_idx = 0;
-                    self.template_studio.sync_test_input_from_template(&self.templates);
+                    let studio = self.template_studio.get_or_insert_default();
+                    studio.selected_idx = 0;
+                    studio.sync_test_input_from_template(&self.templates);
                 }
                 (AppView::Tools, _) => {
-                    self.toolkit.settings.selected_tool_index = Some(sub_a as i32);
+                    Self::toolkit_state(&mut self.toolkit, &self.storage)
+                        .settings.selected_tool_index = Some(sub_a as i32);
                 }
                 (AppView::Terminal, _) => {
                     if sub_a == 10 {
@@ -1822,6 +1836,9 @@ impl SerialToolApp {
                     }
                 }
                 (_, ActiveFlyout::Support) => {
+                    if qa.frames_in_step == 0 {
+                        self.support_flyout.refresh_inventory();
+                    }
                     self.support_flyout.active_tab = sub_a;
                 }
                 (_, ActiveFlyout::Update) => {
@@ -2219,7 +2236,7 @@ impl eframe::App for SerialToolApp {
         }
 
         // Every slot is serviced even when its pane is hidden.
-        self.for_each_device(|app| need_repaint |= app.tick_device(ctx));
+        need_repaint |= self.service_devices(ctx);
 
         // 6. Alt+1..5 view switcher shortcuts
         if !self.ultra.open && ctx.input(|i| i.modifiers.alt) {
@@ -2329,6 +2346,7 @@ impl eframe::App for SerialToolApp {
         if let Some(f) = tb_out.toggle_flyout {
             let next_f = self.flyout_ctrl.toggle_top_flyout(f);
             if next_f == ActiveFlyout::Support {
+                self.sync_session_log_dir_to_flyouts();
                 self.support_flyout.refresh_inventory();
             }
         }
@@ -2395,6 +2413,8 @@ impl eframe::App for SerialToolApp {
         // 3. Active Flyout (strictly mutually exclusive via FlyoutController)
         match self.flyout_ctrl.active_flyout() {
             ActiveFlyout::Palette => {
+                let prior_resources = self.palette_flyout_state.resources;
+                self.palette_flyout_state.usage = self.resource_usage();
                 self.sync_session_log_dir_to_flyouts();
                 let prior_effect = self.palette_flyout_state.ultra_effect;
                 let pal_out = draw_palette_flyout(
@@ -2403,8 +2423,12 @@ impl eframe::App for SerialToolApp {
                     &mut self.perf,
                     &mut self.palette_flyout_state,
                 );
-                if self.palette_flyout_state.ultra_effect != prior_effect {
+                if self.palette_flyout_state.ultra_effect != prior_effect
+                    || self.palette_flyout_state.resources != prior_resources
+                {
                     self.mark_ui_dirty();
+                    ctx.request_repaint();
+                    ctx.request_repaint_after(Duration::from_millis(300));
                 }
                 if pal_out.font_family_changed {
                     self.fonts_report = if self.terminal_cjk_loaded {
@@ -2611,12 +2635,25 @@ impl SerialToolApp {
             Some((format!("会话日志目录已更新：{}", new_dir.display()), false));
     }
 
+    fn toolkit_state<'a>(
+        toolkit: &'a mut Option<Box<ToolkitViewState>>,
+        storage: &ConfigStorage,
+    ) -> &'a mut ToolkitViewState {
+        toolkit.get_or_insert_with(|| {
+            Box::new(ToolkitViewState::from_settings(storage.load_tools_settings().value))
+        })
+    }
+
     fn show_main_views(&mut self, ui: &mut Ui) {
         let ctx = ui.ctx().clone();
         // Lazy-load dedicated SimSun terminal CJK font on first TerminalView visit
         // (keeps startup idle working set ~18 MiB leaner while preserving v1.8.5 Cascadia+SimSun!)
         if self.active_view == AppView::Terminal && !self.terminal_cjk_loaded {
             self.terminal_cjk_loaded = true;
+            self.terminal.saved_sessions = self.storage.load_terminal_sessions().value;
+            self.terminal.selected_saved_idx = (!self.terminal.saved_sessions.is_empty()).then_some(0);
+            self.terminal.rtt_last = self.storage.load_rtt_last().value.unwrap_or_default();
+            self.terminal.rtt_dialog.apply_last_used(&self.terminal.rtt_last);
             self.fonts_report =
                 load_system_fonts_with_terminal_cjk(&ctx, &self.palette.ui_font_family);
         }
@@ -2694,7 +2731,7 @@ impl SerialToolApp {
                             ui,
                             &app.palette,
                             &mut app.templates,
-                            &mut app.template_studio,
+                            app.template_studio.get_or_insert_default(),
                         );
                         if tpl_out.templates_changed {
                             app.rebuild_parsers();
@@ -2709,7 +2746,8 @@ impl SerialToolApp {
                         }
                     }
                     AppView::Tools => {
-                        let tk_out = draw_toolkit_view(ui, &app.palette, &mut app.toolkit);
+                        let tools = Self::toolkit_state(&mut app.toolkit, &app.storage);
+                        let tk_out = draw_toolkit_view(ui, &app.palette, tools);
                         if tk_out.settings_changed {
                             app.dirty_tools_since.get_or_insert_with(Instant::now);
                         }
@@ -2782,9 +2820,7 @@ impl SerialToolApp {
     }
 
     fn rebuild_parsers(&mut self) {
-        self.for_each_device(|app| {
-            app.device.frame_parser = MultiFrameParser::new(app.templates.clone()).ok();
-        });
+        self.for_each_device(|app| app.device.sync_parser(&app.templates));
     }
 
     fn handle_debug_output(&mut self, ctx: &Context, out: crate::debug_view::DebugViewOutput) {
@@ -2825,8 +2861,8 @@ impl SerialToolApp {
                 self.device.debug.rx_timeout_ms,
             ));
         }
-        if out.parse_toggled && self.device.debug.parse_enabled {
-            self.device.frame_parser = MultiFrameParser::new(self.templates.clone()).ok();
+        if out.parse_toggled {
+            self.device.sync_parser(&self.templates);
         }
         if let Some(ti) = out.template_enabled_toggled
             && let Some(t) = self.templates.get_mut(ti)
@@ -3012,7 +3048,7 @@ impl SerialToolApp {
     fn handle_chart_output(&mut self, out: serialtool_ui::ChartViewOutput) {
         if out.enable_parse_requested {
             self.device.debug.parse_enabled = true;
-            self.device.frame_parser = MultiFrameParser::new(self.templates.clone()).ok();
+            self.device.sync_parser(&self.templates);
         }
         if out.settings_changed {
             self.mark_ui_dirty();

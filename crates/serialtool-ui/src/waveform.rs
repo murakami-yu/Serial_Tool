@@ -7,6 +7,9 @@
 //!   hover/anchor Δy cursor, and `field_plots.json` persistence.
 //! - High-DPI 2x offscreen `tiny-skia 0.11` + `png 0.17` PNG export & CSV export (`ChartExport`).
 
+mod history;
+use history::WaveHistory;
+
 use std::fs::File;
 use std::io::{self, BufWriter};
 use std::path::Path;
@@ -104,14 +107,12 @@ pub struct ChartViewState {
     pub wave_highlight_span: Option<(bool, f64, f64, Instant)>, // (is_rx, start, end, clicked_at)
     pub rx_edges: Vec<WaveEdge>,
     pub tx_edges: Vec<WaveEdge>,
-    rx_prev_level: i32,
-    tx_prev_level: i32,
-    rx_next_sec: f64,
-    tx_next_sec: f64,
+    rx_history: WaveHistory,
+    tx_history: WaveHistory,
     pub rx_decoded: Vec<DecodedByte>,
     pub tx_decoded: Vec<DecodedByte>,
     wave_start: Instant,
-    wave_needs_decode: bool,
+    pub fields_visited: bool,
 
     // --- Tab 2: Multi-Channel Field Plot ---
     pub field_follow: bool,
@@ -160,16 +161,14 @@ impl ChartViewState {
             wave_pan_from: None,
             wave_anchor_sec: None,
             wave_highlight_span: None,
-            rx_edges: Vec::with_capacity(8192),
-            tx_edges: Vec::with_capacity(4096),
-            rx_prev_level: 1,
-            tx_prev_level: 1,
-            rx_next_sec: 0.0,
-            tx_next_sec: 0.0,
+            rx_edges: Vec::new(),
+            tx_edges: Vec::new(),
+            rx_history: WaveHistory::default(),
+            tx_history: WaveHistory::default(),
             rx_decoded: Vec::new(),
             tx_decoded: Vec::new(),
             wave_start: Instant::now(),
-            wave_needs_decode: false,
+            fields_visited: false,
             field_follow,
             field_window_sec: win_f,
             field_t_min: 0.0,
@@ -192,46 +191,39 @@ impl ChartViewState {
         self.field_series.truncate(self.field_plots.len());
     }
 
-    /// Record live RX or TX bytes into the physical UART 8N1 edge stream.
-    pub fn record_uart_bytes(&mut self, is_rx: bool, data: &[u8], actual_baud: i32, max_points: usize) {
-        if data.is_empty() {
+    /// Cache raw data with capture-time settings, without generating the waveform.
+    pub fn record_uart_bytes(&mut self, is_rx: bool, data: &[u8], actual_baud: i32) {
+        let now = self.wave_start.elapsed().as_secs_f64();
+        let lane = if is_rx { &mut self.rx_history } else { &mut self.tx_history };
+        lane.record(now, data, actual_baud);
+    }
+
+    pub fn has_wave_cache(&self) -> bool {
+        !self.rx_edges.is_empty() || !self.tx_edges.is_empty()
+    }
+
+    pub fn release_wave_cache(&mut self) {
+        self.rx_edges = Vec::new();
+        self.tx_edges = Vec::new();
+        self.rx_decoded = Vec::new();
+        self.tx_decoded = Vec::new();
+        self.rx_history.invalidate();
+        self.tx_history.invalidate();
+    }
+
+    pub fn prepare_wave(&mut self, limit: usize) {
+        let rx = self.rx_history.expand(&mut self.rx_edges, limit);
+        let tx = self.tx_history.expand(&mut self.tx_edges, limit);
+        if !rx && !tx {
             return;
         }
-        let baud = actual_baud.clamp(50, 12_000_000);
-        let now_sec = self.wave_start.elapsed().as_secs_f64();
-        let cap = max_points.max(4096);
-
-        if is_rx {
-            let start = now_sec.max(self.rx_next_sec);
-            self.rx_next_sec = UartWaveDecoder::encode_bytes(
-                data,
-                start,
-                baud,
-                &mut self.rx_prev_level,
-                &mut self.rx_edges,
-                0.5,
-            );
-            if self.rx_edges.len() > cap {
-                let drop_n = self.rx_edges.len() - cap;
-                self.rx_edges.drain(0..drop_n);
-            }
-        } else {
-            let start = now_sec.max(self.tx_next_sec);
-            self.tx_next_sec = UartWaveDecoder::encode_bytes(
-                data,
-                start,
-                baud,
-                &mut self.tx_prev_level,
-                &mut self.tx_edges,
-                0.5,
-            );
-            if self.tx_edges.len() > cap {
-                let drop_n = self.tx_edges.len() - cap;
-                self.tx_edges.drain(0..drop_n);
-            }
+        let baud = self.wave_decode_baud.clamp(50, 12_000_000);
+        if rx {
+            self.rx_decoded = UartWaveDecoder::decode(&self.rx_edges, baud);
         }
-
-        self.wave_needs_decode = true;
+        if tx {
+            self.tx_decoded = UartWaveDecoder::decode(&self.tx_edges, baud);
+        }
         if self.wave_follow {
             let latest = self.latest_wave_time();
             self.wave_t_max = latest + (self.wave_window_sec * 0.06);
@@ -247,6 +239,9 @@ impl ChartViewState {
         let t = self.wave_start.elapsed().as_secs_f64();
         let mut any = false;
         for (idx_plot, dto) in self.field_plots.iter().enumerate() {
+            if !dto.enabled {
+                continue;
+            }
             let cfg = FieldPlotConfig {
                 name: dto.name.clone(),
                 enabled: dto.enabled,
@@ -288,16 +283,11 @@ impl ChartViewState {
         let tx2 = b"AT+TEMP?\r\n";
         let rx2 = b"+TEMP:25.4C OK\r\n";
 
-        self.tx_next_sec =
-            UartWaveDecoder::encode_bytes(&tx1, 0.0005, baud, &mut self.tx_prev_level, &mut self.tx_edges, 0.5);
-        self.rx_next_sec =
-            UartWaveDecoder::encode_bytes(&rx1, 0.0014, baud, &mut self.rx_prev_level, &mut self.rx_edges, 0.5);
-        self.tx_next_sec =
-            UartWaveDecoder::encode_bytes(tx2, 0.0034, baud, &mut self.tx_prev_level, &mut self.tx_edges, 0.5);
-        self.rx_next_sec =
-            UartWaveDecoder::encode_bytes(rx2, 0.0049, baud, &mut self.rx_prev_level, &mut self.rx_edges, 0.5);
-
-        self.redecode_wave();
+        self.tx_history.record(0.0005, &tx1, baud);
+        self.rx_history.record(0.0014, &rx1, baud);
+        self.tx_history.record(0.0034, tx2, baud);
+        self.rx_history.record(0.0049, rx2, baud);
+        self.prepare_wave(60_000);
         self.wave_follow = false;
         self.fit_wave_all();
 
@@ -372,18 +362,12 @@ impl ChartViewState {
         let baud = self.wave_decode_baud.clamp(50, 12_000_000);
         self.rx_decoded = UartWaveDecoder::decode(&self.rx_edges, baud);
         self.tx_decoded = UartWaveDecoder::decode(&self.tx_edges, baud);
-        self.wave_needs_decode = false;
     }
 
     pub fn clear_data(&mut self) {
-        self.rx_edges.clear();
-        self.tx_edges.clear();
-        self.rx_decoded.clear();
-        self.tx_decoded.clear();
-        self.rx_prev_level = 1;
-        self.tx_prev_level = 1;
-        self.rx_next_sec = 0.0;
-        self.tx_next_sec = 0.0;
+        self.release_wave_cache();
+        self.rx_history = WaveHistory::default();
+        self.tx_history = WaveHistory::default();
         self.wave_anchor_sec = None;
         self.wave_highlight_span = None;
         self.wave_start = Instant::now();
@@ -592,16 +576,13 @@ pub struct ChartViewOutput {
 pub fn draw_chart_view(
     ui: &mut Ui,
     palette: &Palette52,
-    _perf: &PerformanceProfile,
+    perf: &PerformanceProfile,
     state: &mut ChartViewState,
     main_baud: u32,
     parse_enabled: bool,
     templates: &[FrameTemplate],
 ) -> ChartViewOutput {
     let mut out = ChartViewOutput::default();
-    if state.wave_needs_decode {
-        state.redecode_wave();
-    }
 
     // Outer card matching ChartViewPanel.xaml (`Margin=12`, `CardBorder`)
     let mut help_anchor: Option<Rect> = None;
@@ -628,6 +609,11 @@ pub fn draw_chart_view(
                             30.0,
                             84.0,
                         );
+                        if state.active_tab == 0 {
+                            state.prepare_wave(perf.chart_max_wave_points());
+                        } else {
+                            state.fields_visited = true;
+                        }
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             let help_resp = icon_text_button(
                                 ui,
@@ -3109,6 +3095,27 @@ mod tests {
         assert!(std::fs::metadata(&out).unwrap().len() > 1024);
         assert!(ms >= 0.0);
         let _ = std::fs::remove_file(&out);
+    }
+
+    #[test]
+    fn hidden_wave_cache_rebuilds_both_lanes_but_never_replays_cleared_data() {
+        let mut state = ChartViewState::default();
+        state.record_uart_bytes(true, b"rx", 115_200);
+        state.record_uart_bytes(false, b"tx", 115_200);
+        assert_eq!(state.rx_edges.capacity() + state.tx_edges.capacity(), 0);
+        state.prepare_wave(60_000);
+        assert!(!state.rx_decoded.is_empty() && !state.tx_decoded.is_empty());
+        let csv = state.build_csv_for_active_tab();
+        state.release_wave_cache();
+        assert_eq!(state.rx_edges.capacity() + state.tx_edges.capacity(), 0);
+        assert_eq!(state.rx_decoded.capacity() + state.tx_decoded.capacity(), 0);
+        state.prepare_wave(60_000);
+        assert_eq!(state.build_csv_for_active_tab(), csv);
+        state.record_uart_bytes(true, b"pending", 115_200);
+        state.clear_data();
+        state.prepare_wave(60_000);
+        assert!(!state.has_wave_cache());
+        assert!(state.rx_decoded.is_empty() && state.tx_decoded.is_empty());
     }
 
     #[test]

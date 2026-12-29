@@ -23,6 +23,25 @@ pub struct SendHistoryEntry {
     pub is_hex: bool,
 }
 
+/// Background processing is opt-in. Each device owns its own bounded histories.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "PascalCase")]
+pub struct ResourceSettings {
+    pub terminal_continuous: bool,
+    pub wave_foreground_only: bool,
+    pub field_continuous: bool,
+    pub wave_cache: WaveCacheLifetime,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum WaveCacheLifetime {
+    Immediate,
+    Keep,
+    #[default]
+    #[serde(other)]
+    AfterMinute,
+}
+
 /// Complete `Config/ui_settings.json` DTO preserving every v1.8.5 field and all 52 color keys.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "PascalCase", default)]
@@ -152,6 +171,8 @@ pub struct UiSettingsFile {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ultra_transition: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub resource_settings: Option<ResourceSettings>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub session_log_dir: Option<String>,
 
     /// Preserves unknown future keys without clobbering any of the known fields above.
@@ -269,6 +290,7 @@ impl UiSettingsFile {
             ui_font_size: Some(String::new()),
             performance_mode: Some("auto".to_string()),
             ultra_transition: None,
+            resource_settings: None,
             session_log_dir: None,
             extra: BTreeMap::new(),
         }

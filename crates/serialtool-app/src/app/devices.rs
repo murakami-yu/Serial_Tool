@@ -57,6 +57,50 @@ impl SerialToolApp {
         }
     }
 
+    pub(super) fn service_devices(&mut self, ctx: &Context) -> bool {
+        // Swapping a parked device into self.device must not promote it to foreground.
+        let foreground = (!self.ultra.open).then_some(self.device.slot);
+        let policy = self.palette_flyout_state.resources;
+        let mut repaint = false;
+        self.for_each_device(|app| {
+            let visible = foreground == Some(app.device.slot);
+            let monitor_visible = visible
+                && app.active_view == AppView::Terminal
+                && app.terminal.active_tab_idx == 0;
+            repaint |= app.terminal.tabs[0].pump_monitor(monitor_visible || policy.terminal_continuous);
+            let device = &mut app.device;
+            device.wave_visible = visible && app.active_view == AppView::Chart
+                && device.chart.active_tab == 0;
+            if device.wave_visible || !device.chart.has_wave_cache() {
+                device.wave_hidden_since = None;
+            } else {
+                let since = device.wave_hidden_since.get_or_insert_with(Instant::now);
+                match policy.wave_cache {
+                    WaveCacheLifetime::Keep => {}
+                    WaveCacheLifetime::AfterMinute if since.elapsed() < Duration::from_secs(60) => {
+                        ctx.request_repaint_after(Duration::from_secs(60).saturating_sub(since.elapsed()));
+                    }
+                    _ => {
+                        device.chart.release_wave_cache();
+                        device.wave_hidden_since = None;
+                    }
+                }
+            }
+            repaint |= app.tick_device(ctx);
+        });
+        repaint
+    }
+
+    pub(super) fn resource_usage(&self) -> serialtool_ui::palette_flyout::ResourceUsage {
+        serialtool_ui::palette_flyout::ResourceUsage {
+            devices: 1 + self.parked.len(),
+            monitors: usize::from(self.terminal.tabs[0].engine_loaded())
+                + self.parked.iter().filter(|d| d.monitor.engine_loaded()).count(),
+            waves: self.sessions().filter(|d| d.chart.has_wave_cache()).count(),
+            parsers: self.sessions().filter(|d| d.frame_parser.is_some()).count(),
+        }
+    }
+
     fn device_settings(&self, d: &DeviceSession, s: &mut UiSettingsFile) {
         let dir = d
             .debug
@@ -72,6 +116,8 @@ impl SerialToolApp {
         self.palette.write_to_ui_settings(&mut s);
         s.performance_mode = Some(format_mode(self.perf.mode()).to_owned());
         s.ultra_transition = Some(self.palette_flyout_state.ultra_effect.key().to_owned());
+        let policy = self.palette_flyout_state.resources;
+        s.resource_settings = (policy != Default::default()).then_some(policy);
         self.device_settings(primary, &mut s);
         let _ = self.storage.save_ui_settings(&s);
         if self.dirty_frames_since.is_some() {
@@ -145,7 +191,6 @@ impl SerialToolApp {
             profile.frames,
             profile.replies,
             profile.plots,
-            &self.templates,
             &self.storage.roots().logs_dir,
             self.device.debug.ports.clone(),
             self.device.connect_mgr.sharing_ports(),
