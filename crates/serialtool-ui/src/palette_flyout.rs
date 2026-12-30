@@ -94,8 +94,9 @@ pub struct ResourceUsage {
 #[derive(Debug, Clone)]
 pub struct PaletteFlyoutState {
     pub ultra_effect: UltraEffect,
-    pub main_tab: usize, // 0 = 外观预设, 1 = 精细调色, 2 = 资源管理
+    pub main_tab: usize, // 0 = 外观预设, 1 = 精细调色, 2 = 资源管理, 3 = 快捷键
     pub resources: ResourceSettings,
+    pub shortcuts: crate::shortcuts::Shortcuts,
     pub usage: ResourceUsage,
     pub category_idx: usize,
     pub selected_token_idx: usize,
@@ -125,6 +126,7 @@ impl Default for PaletteFlyoutState {
             ultra_effect: UltraEffect::default(),
             main_tab: 0,
             resources: Default::default(),
+            shortcuts: Default::default(),
             usage: Default::default(),
             category_idx: 0,
             selected_token_idx: 0,
@@ -336,12 +338,12 @@ pub fn draw_palette_flyout(
                             palette.color32(idx::TINT_TEXT),
                         );
                         ui.label(
-                            RichText::new("外观与资源管理")
+                            RichText::new("设置 · 外观、资源与快捷键")
                                 .size(13.5)
                                 .strong()
                                 .color(palette.color32(idx::TEXT)),
                         );
-                        crate::widgets::help_button(ui, palette, "外观与资源管理", "更改会实时生效，无需手动保存。");
+                        crate::widgets::help_button(ui, palette, "设置 · 外观、资源与快捷键", "更改会实时生效，无需手动保存。");
                         let badge_label = palette.match_preset().unwrap_or("自定义");
                         pill_badge(
                             ui,
@@ -369,12 +371,12 @@ pub fn draw_palette_flyout(
 
                     ui.add_space(8.0);
 
-                    let tab_w = ((ui.available_width() - 10.0) / 3.0).floor();
+                    let tab_w = ((ui.available_width() - 12.0) / 4.0).floor();
                     segmented_control(
                         ui,
                         palette,
                         "palette_main_tab",
-                        &["外观预设", "精细调色", "资源管理"],
+                        &["外观预设", "精细调色", "资源管理", "快捷键"],
                         &mut state.main_tab,
                         31.0,
                         tab_w,
@@ -396,6 +398,8 @@ pub fn draw_palette_flyout(
                             ui.multiply_opacity(tab_op);
                             if state.main_tab == 0 {
                                 draw_presets_tab(ui, palette, perf, state, &mut out);
+                            } else if state.main_tab == 3 {
+                                state.shortcuts.show(ui, palette);
                             } else if state.main_tab == 2 {
                                 draw_resources_tab(ui, palette, state);
                             } else {
@@ -415,12 +419,14 @@ pub fn draw_palette_flyout(
                                 palette,
                                 ButtonKind::Ghost,
                                 None,
-                                "恢复默认",
+                                if state.main_tab == 3 { "全部恢复" } else { "恢复默认" },
                                 vec2(58.0, 24.0),
                             )
                             .clicked()
                             {
-                                if state.main_tab == 2 {
+                                if state.main_tab == 3 {
+                                    state.shortcuts.reset_all();
+                                } else if state.main_tab == 2 {
                                     state.resources = ResourceSettings::default();
                                 } else {
                                     palette.reset_current_theme();
@@ -432,7 +438,7 @@ pub fn draw_palette_flyout(
                                     out.font_family_changed = true;
                                 }
                             }
-                            if icon_text_button(
+                            if state.main_tab != 3 && icon_text_button(
                                 ui,
                                 palette,
                                 ButtonKind::Ghost,

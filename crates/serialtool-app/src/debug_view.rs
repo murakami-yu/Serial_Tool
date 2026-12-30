@@ -1638,14 +1638,14 @@ fn draw_status_counters(ui: &mut Ui, palette: &Palette52, state: &mut DebugViewS
     } else if state.rx_rate_bps >= 1024.0 {
         format!("{:.1} KB/s", state.rx_rate_bps / 1024.0)
     } else {
-        format!("{:.0} B/s", state.rx_rate_bps)
+        format!("{:.0} 字节/s", state.rx_rate_bps)
     };
     value(ui, rate_str, normal);
     caption(ui, "速率");
     ui.add_space(12.0);
 
     let bytes = |ui: &mut Ui, name: &str, count: u64| {
-        let response = value(ui, format!("{count} B"), normal)
+        let response = value(ui, format!("{count} 字节"), normal)
             .interact(Sense::click())
             .on_hover_text("双击清零收发统计计数");
         caption(ui, name);
@@ -1678,7 +1678,7 @@ pub fn draw_debug_view(
     {
         state.refresh_rx_rows();
 
-        if ui.input(|i| i.modifiers.ctrl && !i.modifiers.shift && i.key_pressed(Key::F)) {
+        if serialtool_ui::shortcuts::Command::RxFind.take(ui.ctx()) {
             state.rx_model.find_open = !state.rx_model.find_open;
             state.focus_find = state.rx_model.find_open;
         } else if ui.input(|i| i.key_pressed(Key::Escape)) && !egui::Popup::is_any_open(ui.ctx()) {
@@ -4146,7 +4146,7 @@ fn draw_log_card_body(
         ui.add_space(4.0);
         ui.label(
             RichText::new(format!(
-                "已写入 {} 条 · {} B{}",
+                "已写入 {} 条 · {} 字节{}",
                 state.log_stats.written_chunks,
                 state.log_stats.written_bytes,
                 if state.log_stats.dropped_chunks > 0 {
@@ -4903,8 +4903,9 @@ fn draw_rx_filter_help_popover(
                     });
                     ui.separator();
                     egui::Frame::new().inner_margin(Margin::same(12)).show(ui, |ui| {
+                        let heading = format!("快捷筛选与快速查找 ({})", serialtool_ui::shortcuts::Command::RxFind.hint(ui.ctx()));
                         for (i, (head, desc)) in [
-                            ("快捷筛选与快速查找 (Ctrl+F)", "键入关键词自动筛选；Ctrl+F 呼出查找条，支持 Aa 区分大小写、.* 正则与智能 HEX 字节匹配。"),
+                            (heading.as_str(), "键入关键词自动筛选，呼出查找条可用 Aa 区分大小写、.* 正则与智能 HEX 字节匹配。"),
                             ("HEX ↔ 文本跨模式精准映射", "偶数位 HEX（如 AA 55）按整字节对齐匹配；HEX 视图输入纯文本按当前编码反推对应字节并跳过时间戳。"),
                             ("协议帧元数据与跨 │ 分隔高亮", "支持按 [模板名]、载荷摘要与跨 │ 分隔字节联合筛选。"),
                             ("仅看匹配 / 高亮全部 双模式", "原始缓冲与会话日志始终全量保存，筛选仅作用于当前显示视图。"),

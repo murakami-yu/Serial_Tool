@@ -684,9 +684,9 @@ mod diagnostics_tests {
         };
     }
 
-    format_size_test!(fmt_size_neg, -10, "0 B");
-    format_size_test!(fmt_size_zero, 0, "0 B");
-    format_size_test!(fmt_size_bytes, 512, "512 B");
+    format_size_test!(fmt_size_neg, -10, "0 字节");
+    format_size_test!(fmt_size_zero, 0, "0 字节");
+    format_size_test!(fmt_size_bytes, 512, "512 字节");
     format_size_test!(fmt_size_kb, 1536, "1.5 KB");
     format_size_test!(fmt_size_mb, 2 * 1024 * 1024, "2.00 MB");
     format_size_test!(fmt_size_gb, 3 * 1024 * 1024 * 1024, "3.00 GB");

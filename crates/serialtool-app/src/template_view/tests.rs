@@ -134,6 +134,7 @@ fn pinned_preview_routes_wheel_and_jump_to_the_exact_row() {
     let mut studio = Studio::new(1.5);
     let first = studio.settle();
     let header = label(&first, "帧头");
+    label(&first, "帧长上限（字节）");
     let fields = label(&first, "帧字段");
     let long = label(&first, "Long field with a second line");
     assert!((long.center().y - header.center().y).abs() < 3.);
@@ -144,8 +145,8 @@ fn pinned_preview_routes_wheel_and_jump_to_the_exact_row() {
     let right = studio.wheel(long.center(), vec2(-6000., 0.));
     assert_eq!(label(&right, "帧字段"), after);
     let footer = label(&right, "帧尾");
-    label(&right, "尾-4B"); // CRC16 precedes the two-byte footer.
-    label(&right, "尾-2B");
+    label(&right, "尾-4 字节"); // CRC16 precedes the two-byte footer.
+    label(&right, "尾-2 字节");
     assert_eq!(header.center().y, footer.center().y);
     let mut current = right;
     for (block, target, row) in [

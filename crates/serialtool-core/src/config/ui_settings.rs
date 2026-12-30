@@ -172,6 +172,8 @@ pub struct UiSettingsFile {
     pub ultra_transition: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub resource_settings: Option<ResourceSettings>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty", deserialize_with = "null_to_default")]
+    pub shortcuts: BTreeMap<String, String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub session_log_dir: Option<String>,
 
@@ -291,6 +293,7 @@ impl UiSettingsFile {
             performance_mode: Some("auto".to_string()),
             ultra_transition: None,
             resource_settings: None,
+            shortcuts: BTreeMap::new(),
             session_log_dir: None,
             extra: BTreeMap::new(),
         }

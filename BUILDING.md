@@ -102,14 +102,16 @@ powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -File .\scripts\test-rel
 - 版本号自动读取自根目录 `Cargo.toml` 中的 `[workspace.package].version`（`-ReleaseLabel` 可覆盖注入编译期 `SERIALTOOL_RELEASE_LABEL` 与输出目录名）。
 - 输出路径为 `dist/v<版本号或标签>/SerialTool.exe`（重复发布同版本号或标签时自动追加 `_yyyyMMdd_HHmmss` 后缀，不覆盖历史产物），并在 `dist/LATEST.txt` 记录最新输出目录。
 - 默认采用 `glow`（OpenGL）渲染后端与 `opt-level = "s"` + `lto = true` + `strip = "symbols"` 优化配置，单文件体积约 16 MiB。
-- 新源码的意见反馈默认直达 `https://app.cor2m4tes.com/serial-tool-feedback`。未指定标签的普通 Cargo 构建也采用该默认值，日志仍需手动配置。这类构建如未设置打包覆盖，可在运行时用 `SERIALTOOL_FEEDBACK_ENDPOINT` 指向两页共用的本地服务。无效的显式设置会阻止提交。
-- 发布脚本注入 `SERIALTOOL_RELEASE_LABEL`。两个一键发布入口均使用 `publish.ps1 -Official`，隔离私有打包配置，验证产物含有上述反馈地址及日志地址 `https://serialtool-intake.cor2m4tes.workers.dev`。已发布的 v1.9.4 仍使用原服务。先单独完成服务部署和健康检查，再发布新客户端。
+- 从正式版 v1.9.5 起，意见反馈默认直达 `https://app.cor2m4tes.com/serial-tool-feedback`。未指定标签的普通 Cargo 构建也采用该默认值，日志仍需手动配置。这类构建如未设置打包覆盖，可在运行时用 `SERIALTOOL_FEEDBACK_ENDPOINT` 指向两页共用的本地服务。无效的显式设置会阻止提交。
+- 发布脚本注入 `SERIALTOOL_RELEASE_LABEL`。两个一键发布入口均使用 `publish.ps1 -Official`，隔离私有打包配置，验证产物含有上述反馈地址及日志地址 `https://serialtool-intake.cor2m4tes.workers.dev`。v1.9.4 的意见反馈仍使用原服务。发布客户端不会部署或更改收件服务。
 - VPS 收件服务及离线联调使用 Python 3.12+ 标准库。仅运行合成数据测试，禁止在真实服务试投。客户端不需要管理员读取凭据。
 - 仅在本地独立打包时，可通过 `-FeedbackEndpointUrl` / `-FeedbackAppKey` 或环境变量 `SERIALTOOL_FEEDBACK_ENDPOINT` / `SERIALTOOL_FEEDBACK_APP_KEY` 覆盖打包配置。本地参数可放在 Git 忽略的 `scripts/publish.local.ps1` 中。用户在应用中保存的自定义地址优先于包内地址。
 
 ## 5. 阅读、多设备验证和官方镜像
 
-使用 `cargo test --locked -p serialtool-app reader` 检查独立阅读页。客户端验证使用隔离的 `--config-dir` 和临时合成文件。在调试接收正文和阅读页分别拖入 TXT、LOG、DAT、BIN、HEX。检查默认只读、启用编辑与切回保护、过滤叠加查找、结果定位、编辑和撤销后的重新计数。对照窄窗深色和普通浅色下调试与阅读页的下拉菜单。逐字节核对过滤期间保存及另存的完整文件，包括隐藏行。避免在真实日志上做写入测试。
+用 `cargo test --locked -p serialtool-ui shortcuts` 检查按键录制、作用域冲突和配置往返。以独立配置打开合成文件，在查找框聚焦时按 Ctrl+G 跳转原文行，检查隐藏行揭示、空行和 HEX 每行 16 字节的偏移。通过「设置 → 快捷键」改键，确认新提示、旧键失效、重启保留和恢复默认，检查调试及终端焦点隔离。
+
+使用 `cargo test --locked -p serialtool-app reader` 检查独立阅读页。客户端验证使用隔离的 `--config-dir` 和临时合成文件。在调试接收正文和阅读页分别拖入 TXT、LOG、DAT、BIN、HEX。检查默认只读、启用编辑与切回保护、过滤叠加查找、结果定位、编辑和撤销后的重新计数。对照窄窗深色和普通浅色下调试与阅读页的下拉菜单。打开阅读查找框并展开、收起结果，比较正文边界、行号与滚动位置。分别在列表和正文滚动，检查右侧首尾命中避让、浮层拖放拦截、Esc 逐层关闭与快捷键改键后重新聚焦。逐字节核对过滤期间保存及另存的完整文件，包括隐藏行。避免在真实日志上做写入测试。
 
 用独立临时 `--config-dir` 验证 Ultra Mode。设备 1 继续使用原有配置文件，设备 2～4 的参数、所有设备的别名和分屏布局保存在同目录的 `ultra.json`。使用 `cargo test --locked -p serialtool-app ultra::` 回放拖拽、调节分隔条、发送目标与日志回看。手工联调时，在「调试」下拉菜单和 Ultra Mode 中按需添加设备，分别连接四个 TCP 回环服务。退出再进入 Ultra Mode，确认连接和分屏保持。删除一台新增设备后，检查其余三路仍可独立收发。
 

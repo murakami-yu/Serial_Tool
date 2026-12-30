@@ -1036,6 +1036,7 @@ pub struct TerminalWorkspaceState {
     pub save_name_buf: String,
     pub new_menu_open: bool,
     pub search_open: bool,
+    pub search_focus: bool,
     pub search_query: String,
     pub search_match_count: usize,
     pub pending_multiline_paste: Option<String>,
@@ -1073,7 +1074,7 @@ impl TerminalWorkspaceState {
             || self.pending_multiline_paste.is_some()
     }
 
-    fn input_blocked(&self) -> bool {
+    pub(crate) fn input_blocked(&self) -> bool {
         self.modal_open() || self.new_menu_open || self.save_popup_open
     }
 
@@ -1103,6 +1104,7 @@ impl TerminalWorkspaceState {
             save_name_buf: String::new(),
             new_menu_open: false,
             search_open: false,
+            search_focus: false,
             search_query: String::new(),
             search_match_count: 0,
             pending_multiline_paste: None,
@@ -1625,6 +1627,11 @@ pub fn draw_terminal_view(
     let mut out = TerminalViewOutput::default();
     let ctx = ui.ctx().clone();
 
+    if !state.input_blocked() && serialtool_ui::shortcuts::Command::TerminalFind.take(&ctx) {
+        state.search_open = true;
+        state.search_focus = true;
+    }
+
     // Ensure lazy-ready PowerShell tab exists matching v1.8.5 (`02_terminal.png`: zero extra process until started!)
     if !state.auto_started_shell {
         state.auto_started_shell = true;
@@ -2012,8 +2019,9 @@ pub fn draw_terminal_view(
                             palette.color32(idx::MUTED)
                         },
                     );
-                    if s_resp.on_hover_text("在滚回缓冲中查找 (Ctrl+F)").clicked() {
+                    if s_resp.on_hover_text(format!("在滚回缓冲中查找 ({})", serialtool_ui::shortcuts::Command::TerminalFind.hint(&ctx))).clicked() {
                         state.search_open = !state.search_open;
+                        state.search_focus = state.search_open;
                     }
                 });
             });
@@ -2234,6 +2242,7 @@ pub fn draw_terminal_view(
                                         .align(Align2::LEFT_CENTER)
                                         .hint_text("在滚回中查找…"),
                                 );
+                                if std::mem::take(&mut state.search_focus) { ed.request_focus(); }
                                 if ed.changed() {
                                     let dump = state.tabs[state.active_tab_idx].dump_scrollback_text();
                                     let q = state.search_query.to_lowercase();

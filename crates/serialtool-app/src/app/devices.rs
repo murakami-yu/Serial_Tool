@@ -137,6 +137,7 @@ impl SerialToolApp {
         s.ultra_transition = Some(self.palette_flyout_state.ultra_effect.key().to_owned());
         let policy = self.palette_flyout_state.resources;
         s.resource_settings = (policy != Default::default()).then_some(policy);
+        self.palette_flyout_state.shortcuts.store(&mut s.shortcuts);
         self.device_settings(primary, &mut s);
         let _ = self.storage.save_ui_settings(&s);
         if self.dirty_frames_since.is_some() {

@@ -338,7 +338,7 @@ pub(super) fn uart(
                         out.settings_changed = true;
                     }
                 });
-                field(ui, "帧长 (B)", 96., |ui, w| {
+                field(ui, "帧长（字节）", 96., |ui, w| {
                     if ui
                         .add_sized(
                             vec2(w, CONTROL_HEIGHT),
@@ -409,12 +409,12 @@ pub(super) fn uart(
                     ),
                     (
                         "整帧传输耗时",
-                        format!("{:.3} ms ({frame_bytes} B)", t.frame_duration_ms),
+                        format!("{:.3} ms ({frame_bytes} 字节)", t.frame_duration_ms),
                     ),
                     (
                         "理论极限吞吐",
                         format!(
-                            "{:.1} B/s ({:.2} KiB/s)",
+                            "{:.1} 字节/s ({:.2} KiB/s)",
                             t.max_bytes_per_second,
                             t.max_bytes_per_second / 1024.0
                         ),

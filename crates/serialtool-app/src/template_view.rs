@@ -624,7 +624,7 @@ fn draw_anatomy_card(
                 );
                 pill_badge(
                     ui,
-                    &format!("示例 {sample_bytes} B · 上限 {} B", tpl.max_frame_length),
+                    &format!("示例 {sample_bytes} 字节 · 上限 {} 字节", tpl.max_frame_length),
                     palette.color32(idx::FILL),
                     palette.color32(idx::MUTED),
                 );
@@ -672,7 +672,7 @@ fn draw_anatomy_card(
                         if hdr_bytes > 0 || !tpl.header.trim().is_empty() {
                             let pos_str = format_byte_range(byte_cursor, hdr_bytes.max(1));
                             let sub = format!(
-                                "{}B · {}",
+                                "{} 字节 · {}",
                                 hdr_bytes.max(1),
                                 tpl.header.trim()
                             );
@@ -706,7 +706,7 @@ fn draw_anatomy_card(
                                 let sub = if f.scan_to_footer || tpl.framing_mode == "footer" {
                                     "扫描至帧尾".into()
                                 } else if tpl.framing_mode == "fixed" && f.data_fixed_size > 0 {
-                                    format!("固定 {}B", f.data_fixed_size)
+                                    format!("固定 {} 字节", f.data_fixed_size)
                                 } else if tpl.framing_mode == "timeout" {
                                     "超时分帧".into()
                                 } else {
@@ -716,7 +716,7 @@ fn draw_anatomy_card(
                             } else {
                                 let sz = f.size.max(1) as usize;
                                 let pos = if dynamic_pos {
-                                    format!("{sz}B")
+                                    format!("{sz} 字节")
                                 } else {
                                     let s = format_byte_range(byte_cursor, sz);
                                     byte_cursor += sz;
@@ -724,13 +724,13 @@ fn draw_anatomy_card(
                                 };
                                 let sub = if f.kind == "length" {
                                     format!(
-                                        "{sz}B · {}",
+                                        "{sz} 字节 · {}",
                                         if f.big_endian { "BE" } else { "LE" }
                                     )
                                 } else if !f.match_hex.trim().is_empty() {
-                                    format!("{sz}B · {}", f.match_hex.trim())
+                                    format!("{sz} 字节 · {}", f.match_hex.trim())
                                 } else {
-                                    format!("{sz}B")
+                                    format!("{sz} 字节")
                                 };
                                 (pos, sub, 84.0)
                             };
@@ -768,9 +768,9 @@ fn draw_anatomy_card(
                         };
                         if tpl.checksum != "none" && !tpl.checksum.is_empty() {
                             let ck_sz = checksum_byte_len(&tpl.checksum);
-                            let pos_str = format!("尾-{}B", ck_sz + footer_len);
+                            let pos_str = format!("尾-{} 字节", ck_sz + footer_len);
                             let sub = format!(
-                                "{ck_sz}B · {}",
+                                "{ck_sz} 字节 · {}",
                                 if tpl.checksum_big_endian { "BE" } else { "LE" }
                             );
                             let (bg, border, fg) = anatomy_block_style(palette, "checksum");
@@ -798,7 +798,7 @@ fn draw_anatomy_card(
                             if draw_anatomy_block(
                                 ui,
                                 palette,
-                                &format!("尾-{footer_len}B"),
+                                &format!("尾-{footer_len} 字节"),
                                 "帧尾",
                                 tpl.footer.trim(),
                                 bg,
@@ -1102,7 +1102,7 @@ fn draw_boundary_card(
 
             ui.add_space(10.0);
 
-            // Row 2: 帧头 Sync (HEX) | 帧尾 Tail (可选 · HEX) | 默认字节序 | 帧长上限 (B)
+            // Row 2: 帧头 Sync (HEX) | 帧尾 Tail (可选 · HEX) | 默认字节序 | 帧长上限（字节）
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 12.0;
                 let end_w = 148.0;
@@ -1194,7 +1194,7 @@ fn draw_boundary_card(
 
                 ui.vertical(|ui| {
                     ui.label(
-                        RichText::new("帧长上限 (B)")
+                        RichText::new("帧长上限（字节）")
                             .size(11.5)
                             .color(palette.color32(idx::MUTED)),
                     );
@@ -1449,7 +1449,7 @@ fn draw_field_chain_card(
                                                         changed = true;
                                                     }
                                                     ui.label(
-                                                        RichText::new("B   匹配 HEX")
+                                                        RichText::new("匹配 HEX")
                                                             .size(11.5)
                                                             .color(palette.color32(idx::MUTED)),
                                                     );
@@ -1484,7 +1484,7 @@ fn draw_field_chain_card(
                                                         changed = true;
                                                     }
                                                     ui.label(
-                                                        RichText::new("B")
+                                                        RichText::new("字节")
                                                             .size(11.5)
                                                             .color(palette.color32(idx::MUTED)),
                                                     );
@@ -1552,7 +1552,7 @@ fn draw_field_chain_card(
                                                 "data" => {
                                                     if framing_mode == "fixed" {
                                                         ui.label(
-                                                            RichText::new("定长(B)")
+                                                            RichText::new("定长字节数")
                                                                 .size(11.5)
                                                                 .color(palette.color32(idx::MUTED)),
                                                         );

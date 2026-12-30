@@ -143,7 +143,7 @@ impl FrameTester {
         // 3. Checksum slice
         if end < pos + ck_size {
             return fail(
-                &format!("报文长度不足（需至少 {} B）", pos + ck_size + fb.len()),
+                &format!("报文长度不足（需至少 {} 字节）", pos + ck_size + fb.len()),
                 bytes,
                 segs,
                 sub_fields,
@@ -191,9 +191,9 @@ impl FrameTester {
                 payload_offset = pos;
                 payload_bytes = bytes[pos..p_end].to_vec();
                 let label = if f.label.trim().is_empty() {
-                    format!("载荷 ({}B)", payload_bytes.len())
+                    format!("载荷 ({} 字节)", payload_bytes.len())
                 } else {
-                    format!("{} ({}B)", f.label, payload_bytes.len())
+                    format!("{} ({} 字节)", f.label, payload_bytes.len())
                 };
                 let disp = if is_ascii {
                     if payload_bytes.is_empty() {
@@ -297,14 +297,14 @@ impl FrameTester {
             let expected_scope_len = d_len + i64::from(declared_offset);
             if actual_scope_len != expected_scope_len {
                 errors.push(format!(
-                    "长度域不符（声明 {expected_scope_len} B，实际 {actual_scope_len} B）"
+                    "长度域不符（声明 {expected_scope_len} 字节，实际 {actual_scope_len} 字节）"
                 ));
             }
         } else if let Some(df) = data_field {
             if !df.scan_to_footer && !matches!(framing_mode, "footer" | "timeout") {
                 if payload_bytes.len() as i32 != df.data_fixed_size {
                     errors.push(format!(
-                        "载荷定长不符（期望 {} B，实际 {} B）",
+                        "载荷定长不符（期望 {} 字节，实际 {} 字节）",
                         df.data_fixed_size,
                         payload_bytes.len()
                     ));
@@ -312,7 +312,7 @@ impl FrameTester {
             }
         } else if pos != body_end {
             errors.push(format!(
-                "总帧长不符（实际 {} B，期望 {} B）",
+                "总帧长不符（实际 {} 字节，期望 {} 字节）",
                 bytes.len(),
                 pos + ck_size + fb.len()
             ));
@@ -380,7 +380,7 @@ impl FrameTester {
         let ok = errors.is_empty();
         let total_bytes = bytes.len();
         let summary = if ok {
-            format!("校验通过 · {total_bytes} B")
+            format!("校验通过 · {total_bytes} 字节")
         } else {
             error.clone()
         };

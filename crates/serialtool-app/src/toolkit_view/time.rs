@@ -105,9 +105,9 @@ pub(super) fn timestamp(
                 if layout::field(
                     ui,
                     if seven_byte {
-                        "7B BCD RTC"
+                        "7 字节 BCD RTC"
                     } else {
-                        "6B BCD RTC"
+                        "6 字节 BCD RTC"
                     },
                     90.,
                     |ui, w| {
@@ -187,11 +187,11 @@ pub(super) fn timestamp(
                         .unwrap_or_else(|| "超出 32 位范围".into()),
                 ),
                 (
-                    "6B BCD",
+                    "6 字节 BCD",
                     snap.bcd6_hex.unwrap_or_else(|| "超出 BCD 年份范围".into()),
                 ),
                 (
-                    "7B BCD",
+                    "7 字节 BCD",
                     snap.bcd7_hex.unwrap_or_else(|| "超出 BCD 年份范围".into()),
                 ),
                 (

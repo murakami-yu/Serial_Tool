@@ -1180,7 +1180,7 @@ fn draw_wave_tab(
                 );
                 ui.label(
                     RichText::new(format!(
-                        "RX {} B · TX {} B",
+                        "RX {} 字节 · TX {} 字节",
                         state.rx_decoded.len(),
                         state.tx_decoded.len()
                     ))

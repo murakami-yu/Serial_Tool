@@ -45,10 +45,10 @@ impl DiagnosticReportBuilder {
     #[must_use]
     pub fn format_file_size(bytes: i64) -> String {
         if bytes <= 0 {
-            return "0 B".to_owned();
+            return "0 字节".to_owned();
         }
         if bytes < 1024 {
-            return format!("{bytes} B");
+            return format!("{bytes} 字节");
         }
         if bytes < 1024 * 1024 {
             return format!("{:.1} KB", (bytes as f64) / 1024.0);

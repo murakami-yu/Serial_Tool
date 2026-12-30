@@ -32,6 +32,9 @@ pub(super) struct Tools {
     snippets: Vec<(u64, String)>,
     snippet_base: Option<u64>,
     pub list: bool,
+    bottom: bool,
+    last_size: egui::Vec2,
+    list_capacity: u64,
     list_start: u64,
     filter_error: Option<&'static str>,
     find_error: Option<&'static str>,
@@ -58,8 +61,11 @@ impl Tools {
         if let Some(hit) = self.hits.get(index) {
             self.current = Some(index);
             ed.select_hit(hit);
-            if !(self.list_start..self.list_start + 4).contains(&index) {
-                self.list_start = index.saturating_sub(1).min(self.hits.len.saturating_sub(4))
+            if !(self.list_start..self.list_start + self.list_capacity.max(1)).contains(&index) {
+                let count = self.list_capacity.max(1);
+                self.list_start = index
+                    .saturating_sub(count / 2)
+                    .min(self.hits.len.saturating_sub(count))
             }
         }
     }
@@ -92,6 +98,9 @@ impl Reader {
         self.clear_filter();
     }
     fn clear_filter(&mut self) {
+        if self.message == Some(REVEALED_LINE) {
+            self.message = None;
+        }
         let t = &mut self.tools;
         t.filter = Filter::default();
         t.full = false;
@@ -111,10 +120,14 @@ impl Reader {
         self.focus_body = true;
     }
     pub(super) fn open_find(&mut self, preselect: bool) {
+        self.jump_line = None;
         self.find = true;
         self.focus_find = true;
         self.focus_body = false;
-        if preselect && let Some(e) = &self.editor {
+        if preselect
+            && let Some(e) = &self.editor
+            && e.hit.is_none()
+        {
             let r = e.selection();
             if !r.is_empty()
                 && r.end - r.start <= 8192
@@ -339,8 +352,11 @@ impl ModeColumn {
     const ACTIONS: f32 = 356.;
 
     fn new(ui: &Ui) -> Self {
-        let right = ui.available_rect_before_wrap().right();
-        Self(right - Self::ACTIONS - Self::WIDTH)
+        Self::in_rect(ui.available_rect_before_wrap())
+    }
+
+    fn in_rect(bounds: Rect) -> Self {
+        Self(bounds.right() - Self::ACTIONS - Self::WIDTH)
     }
 
     fn remaining(self, ui: &Ui) -> f32 {
@@ -354,16 +370,7 @@ impl ModeColumn {
 }
 
 impl Reader {
-    pub(super) fn tools_ui(
-        &mut self,
-        ui: &mut Ui,
-        p: &Palette52,
-        hex: bool,
-        mut navigate: Option<bool>,
-    ) {
-        let ctx = ui.ctx().clone();
-        let mut auto = false;
-        let origin = self.editor.as_ref().unwrap().selection().start;
+    pub(super) fn filter_ui(&mut self, ui: &mut Ui, p: &Palette52, hex: bool) {
         let column = ModeColumn::new(ui);
         if self.tools.filter_open {
             let mut clear = false;
@@ -477,180 +484,269 @@ impl Reader {
                 self.original()
             }
         }
-        if self.find {
-            let t = &mut self.tools;
-            ui.push_id("find-bar", |ui| {
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 4.;
-                    let gap = ui.spacing().item_spacing.x;
-                    let options = if hex { 0. } else { 3. * (36. + gap) };
-                    let width = (column.remaining(ui) - options - 24. - 3. * gap).max(60.);
-                    let focus = std::mem::take(&mut self.focus_find);
-                    let response = field(
-                        ui,
-                        p,
-                        "query",
-                        &mut self.query,
-                        if hex {
-                            "查找字节，如 AA 55 或 AA55"
-                        } else {
-                            "查找文本或正则表达式"
-                        },
-                        width,
-                        focus,
-                    );
-                    if focus {
-                        self.focus_body = false;
-                        if !self.query.is_empty() && self.editor.as_ref().unwrap().hit.is_none() {
-                            auto = true;
+        if self.message == Some(REVEALED_LINE) && (!self.tools.filtered() || !self.tools.highlight)
+        {
+            self.message = None;
+        }
+        if !self.find {
+            self.scan_notice(ui, p);
+        }
+    }
+
+    pub(super) fn close_find(&mut self) {
+        self.find = false;
+        self.tools.list = false;
+        self.tools.bottom = false;
+        self.tools.last_size = egui::Vec2::ZERO;
+        self.focus_find = false;
+        self.focus_body = true;
+        self.tools.cancel_jump();
+    }
+
+    // Keep the panel on its own layer below the normal Foreground dropdowns.
+    // It never reserves space in the document layout, even while scanning.
+    pub(super) fn floating_find(
+        &mut self,
+        ctx: &Context,
+        p: &Palette52,
+        hex: bool,
+        navigate: Option<bool>,
+    ) {
+        let bounds = self.area.shrink2(vec2(0., 6.));
+        let left = (ModeColumn::in_rect(bounds).0 - 10.).max(bounds.left() + 4.);
+        let width = (bounds.right() - left - 42.).max(256.);
+        let (anchor, y) = if self.tools.bottom {
+            (egui::Align2::LEFT_BOTTOM, bounds.bottom() - 12.)
+        } else {
+            (egui::Align2::LEFT_TOP, bounds.top())
+        };
+        let response = egui::Area::new(egui::Id::unique("reader-floating-find"))
+            .order(egui::Order::Middle)
+            .fixed_pos(egui::pos2(left, y))
+            .pivot(anchor)
+            .default_size(vec2(width + 20., 76.))
+            .fade_in(false)
+            .sense(egui::Sense::click_and_drag())
+            .show(ctx, |ui| {
+                egui::Frame::new()
+                    .inner_margin(Margin::symmetric(9, 7))
+                    .fill(p.color32(idx::PANEL))
+                    .stroke(egui::Stroke::new(1., p.color32(idx::BORDER)))
+                    .corner_radius(11.)
+                    .shadow(ui.style().visuals.popup_shadow)
+                    .show(ui, |ui| {
+                        ui.set_width(width);
+                        ui.spacing_mut().item_spacing = vec2(4., 5.);
+                        self.find_controls(ui, p, hex, navigate);
+                        self.scan_notice(ui, p);
+                        if self.find && self.tools.list && self.tools.hits.len > 0 {
+                            // Leave the opposite half free for the active match.
+                            // Reserve the list header, frame margins and bottom scrollbar.
+                            let remaining = bounds.height() * 0.5 - (ui.min_rect().height() + 67.);
+                            let rows = (remaining / 24.).floor().clamp(1., 4.) as u64;
+                            self.tools
+                                .show_results(ui, p, self.editor.as_mut().unwrap(), rows);
                         }
-                    }
-                    if response.changed() {
-                        auto = true;
-                        self.message = None;
-                    }
-                    if (response.lost_focus() || ui.memory(|m| m.has_focus(response.id)))
-                        && ui.input(|i| i.key_pressed(Key::Enter))
-                    {
-                        let back = ui.input(|i| {
-                            i.modifiers.shift
-                                || i.events.iter().any(|e| {
-                                    matches!(e,egui::Event::Key{
+                    });
+            });
+        self.find_rect = response.response.rect;
+        if self
+            .find_rect
+            .contains(ctx.pointer_hover_pos().unwrap_or(egui::Pos2::ZERO))
+        {
+            ctx.input_mut(|i| i.smooth_scroll_delta = egui::Vec2::ZERO);
+        }
+    }
+
+    fn find_controls(&mut self, ui: &mut Ui, p: &Palette52, hex: bool, mut navigate: Option<bool>) {
+        let ctx = ui.ctx().clone();
+        let origin = self.editor.as_ref().unwrap().selection().start;
+        let mut auto = false;
+        let mut close = false;
+        let t = &mut self.tools;
+        ui.horizontal(|ui| {
+            let width = (ui.available_width() - 221.).max(96.);
+            let focus = std::mem::take(&mut self.focus_find);
+            let response = field(
+                ui,
+                p,
+                "query",
+                &mut self.query,
+                if hex {
+                    "查找字节，如 AA 55 或 AA55"
+                } else {
+                    "查找文本或正则表达式"
+                },
+                width,
+                focus,
+            );
+            if focus {
+                self.focus_body = false;
+            }
+            if response.changed() {
+                auto = true;
+                self.message = None;
+            }
+            if (response.lost_focus() || ui.memory(|m| m.has_focus(response.id)))
+                && ui.input(|i| i.key_pressed(Key::Enter))
+            {
+                let back = ui.input(|i| {
+                    i.modifiers.shift
+                        || i.events.iter().any(|e| {
+                            matches!(e,egui::Event::Key{
                             key:Key::Enter, pressed:true, modifiers, ..
                           } if modifiers.shift)
-                                })
-                        });
-                        navigate = Some(back);
-                        response.request_focus();
-                        self.focus_body = false;
-                    }
-                    if borderless_icon_btn(
-                        ui,
-                        p,
-                        IconId::XmarkCircle,
-                        24.,
-                        13.,
-                        "清空查找",
-                        false,
-                        false,
-                    )
-                    .clicked()
-                    {
-                        self.query.clear();
-                        t.list = false;
-                        self.focus_find = true;
-                        if let Some(e) = self.editor.as_mut()
-                            && e.hit.is_some()
-                        {
-                            e.move_to(e.cursor(), false)
-                        }
-                    }
-                    if !hex {
-                        let options = [
-                            (&mut t.case, "Aa", "区分大小写"),
-                            (&mut t.word, "全词", "匹配 Unicode 单词边界"),
-                            (
-                                &mut t.regex,
-                                ".*",
-                                r"正则表达式，\n 匹配换行。超长匹配无法确认时会提示。",
-                            ),
-                        ];
-                        for (flag, label, hint) in options {
-                            if small(ui, p, label, *flag, 36.)
-                                .on_hover_text(hint)
-                                .clicked()
-                            {
-                                *flag = !*flag;
-                                auto = true;
-                            }
-                        }
-                    }
-                    column.align(ui);
-                    if t.filtered() {
-                        let mut mode = usize::from(!t.full);
-                        if combo(
-                            ui,
-                            p,
-                            "find-scope",
-                            &["全文", "过滤结果"],
-                            &mut mode,
-                            ModeColumn::WIDTH,
-                            &mut self.popup,
-                        ) {
-                            t.full = mode == 0;
-                            if t.full {
-                                t.highlight = true
-                            }
-                            auto = true;
-                        }
-                    } else {
-                        ui.weak("全文");
-                    }
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if borderless_icon_btn(
-                            ui,
-                            p,
-                            IconId::Xmark,
-                            26.,
-                            12.,
-                            "关闭查找  Esc",
-                            false,
-                            false,
-                        )
-                        .clicked()
-                        {
-                            self.find = false;
-                            t.list = false;
-                            self.focus_body = true;
-                        }
-                        let list_label = if t.hits.incomplete {
-                            "查看结果"
-                        } else {
-                            "查找全部"
-                        };
-                        if small(ui, p, list_label, t.list, 72.)
-                            .on_hover_text("展开结果列表，点击即可跳转")
-                            .clicked()
-                        {
-                            t.list = !t.list
-                        }
-                        for (back, icon, tip) in [
-                            (false, IconId::ChevronDown, "下一处  Enter / F3"),
-                            (true, IconId::ChevronUp, "上一处  Shift+Enter / Shift+F3"),
-                        ] {
-                            if borderless_icon_btn(ui, p, icon, 26., 14., tip, false, false)
-                                .clicked()
-                            {
-                                navigate = Some(back)
-                            }
-                        }
-                        let label = if self.query.is_empty()
-                            || t.find_error.is_some()
-                            || t.filter_error.is_some()
-                        {
-                            String::new()
-                        } else if t.pending.is_some() {
-                            "查找中".into()
-                        } else if t.hits.incomplete {
-                            t.current.map_or_else(
-                                || "未能确认".into(),
-                                |i| format!("第 {} 处 · 部分", i + 1),
-                            )
-                        } else if t.hits.len == 0 {
-                            "未找到".into()
-                        } else {
-                            format!("{} / {}", t.current.map_or(0, |i| i + 1), t.hits.len)
-                        };
-                        ui.add(
-                            egui::Label::new(
-                                RichText::new(&label).size(12.).color(p.color32(idx::MUTED)),
-                            )
-                            .truncate(),
-                        )
-                        .on_hover_text(label);
-                    });
+                        })
                 });
+                navigate = Some(back);
+                response.request_focus();
+                self.focus_body = false;
+            }
+            if borderless_icon_btn(
+                ui,
+                p,
+                IconId::XmarkCircle,
+                24.,
+                13.,
+                "清空查找",
+                false,
+                false,
+            )
+            .clicked()
+            {
+                self.query.clear();
+                t.list = false;
+                self.focus_find = true;
+                if let Some(e) = self.editor.as_mut()
+                    && e.hit.is_some()
+                {
+                    e.move_to(e.cursor(), false)
+                }
+            }
+
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if borderless_icon_btn(
+                    ui,
+                    p,
+                    IconId::Xmark,
+                    26.,
+                    12.,
+                    "关闭查找  Esc",
+                    false,
+                    false,
+                )
+                .clicked()
+                {
+                    close = true;
+                }
+
+                for (back, icon, tip) in [
+                    (
+                        false,
+                        IconId::ChevronDown,
+                        format!("下一处  Enter / {}", Command::Next.hint(ui.ctx())),
+                    ),
+                    (
+                        true,
+                        IconId::ChevronUp,
+                        format!("上一处  Shift+Enter / {}", Command::Previous.hint(ui.ctx())),
+                    ),
+                ] {
+                    if borderless_icon_btn(ui, p, icon, 26., 14., &tip, false, false).clicked() {
+                        navigate = Some(back)
+                    }
+                }
+
+                let label = if self.query.is_empty()
+                    || t.find_error.is_some()
+                    || t.filter_error.is_some()
+                {
+                    String::new()
+                } else if t.pending.is_some() {
+                    "查找中".into()
+                } else if t.hits.incomplete {
+                    t.current
+                        .map_or_else(|| "未能确认".into(), |i| format!("第 {} 处 · 部分", i + 1))
+                } else if t.hits.len == 0 {
+                    "未找到".into()
+                } else {
+                    format!("{} / {}", t.current.map_or(0, |i| i + 1), t.hits.len)
+                };
+                ui.add(
+                    egui::Label::new(RichText::new(&label).size(12.).color(p.color32(idx::MUTED)))
+                        .truncate(),
+                )
+                .on_hover_text(label);
             });
+        });
+        ui.horizontal(|ui| {
+            // Area rounds its origin to a physical pixel. Compensate here so
+            // both menus still share the exact same column at fractional DPI.
+            ModeColumn::in_rect(self.area).align(ui);
+            if t.filtered() {
+                let mut mode = usize::from(!t.full);
+                if combo(
+                    ui,
+                    p,
+                    "find-scope",
+                    &["全文", "过滤结果"],
+                    &mut mode,
+                    ModeColumn::WIDTH,
+                    &mut self.popup,
+                ) {
+                    t.full = mode == 0;
+                    if t.full {
+                        t.highlight = true
+                    }
+                    auto = true;
+                }
+            } else {
+                ui.add_sized(
+                    [ModeColumn::WIDTH, 26.],
+                    egui::Label::new(RichText::new("全文").weak().size(12.5)),
+                );
+            }
+
+            ui.separator();
+            if !hex {
+                let options = [
+                    (&mut t.case, "Aa", "区分大小写"),
+                    (&mut t.word, "全词", "匹配 Unicode 单词边界"),
+                    (
+                        &mut t.regex,
+                        ".*",
+                        r"正则表达式，\n 匹配换行。超长匹配无法确认时会提示。",
+                    ),
+                ];
+                for (flag, label, hint) in options {
+                    if small(ui, p, label, *flag, 36.)
+                        .on_hover_text(hint)
+                        .clicked()
+                    {
+                        *flag = !*flag;
+                        auto = true;
+                    }
+                }
+            }
+
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let list_label = if t.hits.incomplete {
+                    "查看结果"
+                } else {
+                    "查找全部"
+                };
+                if small(ui, p, list_label, t.list, 72.)
+                    .on_hover_text("展开结果列表，点击即可跳转")
+                    .clicked()
+                {
+                    t.list = !t.list
+                }
+            });
+        });
+        if close {
+            self.close_find();
+            ctx.request_repaint();
+            return;
         }
         self.sync_scan(&ctx);
         let t = &mut self.tools;
@@ -664,6 +760,10 @@ impl Reader {
             t.navigate(ed, back);
             ctx.request_repaint();
         }
+    }
+    fn scan_notice(&mut self, ui: &mut Ui, p: &Palette52) {
+        let ctx = ui.ctx().clone();
+        let t = &mut self.tools;
         if let Some(error) = t.filter_error.or(t.find_error) {
             ui.colored_label(p.color32(idx::ERR), error);
         } else if self.find && t.hits.incomplete {
@@ -687,16 +787,35 @@ impl Reader {
                 }
             }
         }
-        if self.find && t.list && t.hits.len > 0 {
-            t.show_results(ui, p, self.editor.as_mut().unwrap());
-        }
     }
 }
 impl Tools {
-    fn show_results(&mut self, ui: &mut Ui, p: &Palette52, ed: &mut Editor) {
+    // Check the actually painted hit, not the line number. Leave the panel
+    // stationary on manual scroll and move it only for navigation or resizing.
+    pub(super) fn avoid_hit(&mut self, ctx: &Context, panel: Rect, hit: Rect, navigated: bool) {
+        if !panel.is_positive() {
+            return;
+        }
+        let resized = self.last_size != panel.size();
+        self.last_size = panel.size();
+        if (navigated || resized) && panel.expand(3.).intersects(hit) {
+            self.bottom = !self.bottom;
+            ctx.request_repaint();
+        }
+    }
+    fn show_results(&mut self, ui: &mut Ui, p: &Palette52, ed: &mut Editor, rows: u64) {
         // Place only four result rows even when indices exceed 32-bit UI coordinates.
-        let count = 4u64.min(self.hits.len);
+        let count = rows.min(self.hits.len);
         let max = self.hits.len - count;
+        if self.list_capacity != count {
+            self.list_capacity = count;
+            self.list_start = self
+                .current
+                .unwrap_or(self.list_start)
+                .saturating_sub(count / 2)
+                .min(max);
+        }
+        self.list_start = self.list_start.min(max);
         let mut jump = None;
         let frame = egui::Frame::new()
             .fill(p.color32(idx::SUB_CARD))
@@ -725,7 +844,7 @@ impl Tools {
                     .size(12.)
                     .weak(),
                 );
-                ui.label(RichText::new("点击定位 · 滚轮浏览").size(12.).weak());
+
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if small(ui, p, "收起", false, 44.).clicked() {
                         self.list = false
@@ -766,7 +885,7 @@ impl Tools {
                     }
                 });
             });
-            if self.snippet_base != Some(self.list_start) {
+            if self.snippet_base != Some(self.list_start) || self.snippets.len() != count as usize {
                 self.snippets.clear();
                 for i in self.list_start..self.list_start + count {
                     let hit = self.hits.get(i).unwrap();
@@ -774,7 +893,24 @@ impl Tools {
                         ed.doc()
                             .row_of(hit.start)
                             .and_then(|n| ed.doc().line(n))
-                            .map(|line| (line.number, line.text))
+                            .map(|line| {
+                                let col = line.column(hit.start);
+                                // Start near the match even on a very long line.
+                                let start = if ed.doc().hex {
+                                    col.saturating_sub(3) * 3
+                                } else {
+                                    col.saturating_sub(9)
+                                };
+                                let text = if start == 0 {
+                                    line.text
+                                } else {
+                                    format!(
+                                        "…{}",
+                                        line.text.chars().skip(start).take(80).collect::<String>()
+                                    )
+                                };
+                                (line.number, text)
+                            })
                             .unwrap_or_default(),
                     );
                 }
@@ -797,25 +933,33 @@ impl Tools {
                 }
                 let c = p.color32(if selected { idx::TINT_TEXT } else { idx::TEXT });
                 let font = egui::FontId::monospace(12.);
-                let draw = |x: f32, text: String| {
-                    ui.painter_at(rect).text(
-                        egui::pos2(rect.left() + x, rect.center().y),
-                        egui::Align2::LEFT_CENTER,
-                        text,
-                        font.clone(),
-                        c,
-                    );
-                };
-                draw(8., format!("#{}", i + 1));
-                draw(109., format!("{:08X}", hit.start));
                 let (number, snippet) = &self.snippets[(i - self.list_start) as usize];
-                if !ed.doc().hex {
-                    draw(224., format!("第 {} 行", number));
-                }
-                draw(if ed.doc().hex { 224. } else { 350. }, snippet.clone());
+                let location = if ed.doc().hex {
+                    format!("{:08X}", hit.start)
+                } else {
+                    format!("第 {number} 行")
+                };
+                let text = if snippet.is_empty() {
+                    "（空行）"
+                } else {
+                    snippet.as_str()
+                };
+                let mut job = egui::text::LayoutJob::simple_singleline(
+                    format!("#{}   {location}   {text}", i + 1),
+                    font,
+                    c,
+                );
+                job.wrap = egui::text::TextWrapping::truncate_at_width(rect.width() - 10.);
+                let line = ui.painter().layout_job(job);
+                ui.painter_at(rect).galley(
+                    egui::pos2(rect.left() + 5., rect.center().y - line.size().y / 2.),
+                    line,
+                    c,
+                );
+                r.on_hover_text(format!("{location} · 偏移 {:08X} · 点击定位", hit.start));
             }
         });
-        if res.response.hovered() {
+        if ui.rect_contains_pointer(res.response.rect) {
             let dy = ui.input(|i| {
                 i.events
                     .iter()
@@ -840,6 +984,130 @@ impl Tools {
         if let Some(i) = jump {
             self.go(ed, i);
             ui.ctx().request_repaint()
+        }
+    }
+}
+
+pub(super) struct JumpLine {
+    value: String,
+    pub(super) focus: bool,
+    error: Option<&'static str>,
+}
+
+impl Reader {
+    pub(super) fn open_jump(&mut self) {
+        let Some(ed) = &self.editor else { return };
+        let doc = ed.doc();
+        let current = doc.row_of(ed.cursor()).and_then(|r| {
+            if doc.hex {
+                Ok(r + 1)
+            } else {
+                doc.line(r).map(|l| l.number)
+            }
+        });
+        self.jump_line = Some(JumpLine {
+            value: current.map(|n| n.to_string()).unwrap_or_default(),
+            focus: true,
+            error: None,
+        });
+        self.focus_find = false;
+        self.tools.focus_filter = false;
+        self.focus_body = false;
+    }
+
+    pub(super) fn jump_to(&mut self, number: u64) -> Result<()> {
+        let ed = self.editor.as_ref().ok_or("请先打开文件")?;
+        let (row, byte) = ed.doc().line_start(number)?;
+        self.tools.cancel_jump();
+        if self.tools.only() && !self.tools.rows.as_ref().is_some_and(|r| r.contains(row)) {
+            self.original();
+            self.message = Some(REVEALED_LINE);
+        }
+        let ed = self.editor.as_mut().unwrap();
+        ed.move_to(byte, false);
+        ed.left = 0.;
+        ed.top = ed.display_row(row).saturating_sub(4) as f64;
+        self.jump_line = None;
+        self.focus_body = true;
+        Ok(())
+    }
+
+    pub(super) fn jump_ui(&mut self, ui: &mut Ui, p: &Palette52, ready: bool) {
+        let Some(jump) = &mut self.jump_line else {
+            return;
+        };
+        let doc = self.editor.as_ref().unwrap().doc();
+        let max = doc.line_count;
+        let mut submit = false;
+        let mut cancel = false;
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("跳转到行").strong().size(13.));
+            let enter = ready
+                && ui.input(|i| {
+                    i.key_pressed(Key::Enter)
+                        && !i.events.iter().any(|e| matches!(e, egui::Event::Ime(_)))
+                });
+            let focus = ready && std::mem::take(&mut jump.focus);
+            let edit = field(
+                ui,
+                p,
+                "reader_jump_line",
+                &mut jump.value,
+                "行号",
+                132.,
+                focus,
+            );
+            if edit.changed() {
+                jump.error = None;
+            }
+            submit = enter && (edit.has_focus() || edit.lost_focus());
+            submit |= icon_text_button(ui, p, ButtonKind::Primary, None, "跳转", vec2(52., 26.))
+                .on_hover_text("Enter")
+                .clicked();
+            cancel = small(ui, p, "取消", false, 48.)
+                .on_hover_text("Esc")
+                .clicked();
+            ui.weak(format!("1 – {max}"));
+            if let Some(err) = jump.error {
+                ui.colored_label(p.color32(idx::ERR), err);
+            } else if doc.hex {
+                ui.weak("每行 16 字节 · 偏移 = (行号 − 1) × 16");
+            } else {
+                ui.weak("按原文行号定位，软折行不另计");
+            }
+        });
+        if cancel {
+            self.jump_line = None;
+            self.focus_body = true;
+        } else if submit {
+            ui.input_mut(|i| {
+                i.events.retain(|e| {
+                    !matches!(
+                        e,
+                        egui::Event::Key {
+                            key: Key::Enter,
+                            ..
+                        } | egui::Event::Text(_)
+                            | egui::Event::Paste(_)
+                    )
+                })
+            });
+            let value = jump.value.trim();
+            let number = value
+                .bytes()
+                .all(|b| b.is_ascii_digit())
+                .then(|| value.parse::<u64>().ok())
+                .flatten();
+            if let Err(e) = number
+                .ok_or("请输入有效的正整数")
+                .and_then(|n| self.jump_to(n))
+            {
+                if let Some(jump) = &mut self.jump_line {
+                    jump.error = Some(e);
+                    jump.focus = true;
+                }
+            }
+            ui.ctx().request_repaint();
         }
     }
 }

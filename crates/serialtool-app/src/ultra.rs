@@ -66,7 +66,7 @@ impl DeviceSession {
             "未连接"
         };
         format!(
-            "{}  ·  {state}\n接收 {} B    发送 {} B",
+            "{}  ·  {state}\n接收 {} 字节    发送 {} 字节",
             self.title(),
             self.debug.total_rx_bytes,
             self.debug.total_tx_bytes
@@ -434,7 +434,7 @@ impl Ultra {
                 let mut bar = ui.new_child(UiBuilder::new().max_rect(footer));
                 self.footer(&mut bar, p, devices);
                 let count = self.layout.count.min(devices.len());
-                if ui.input(|i| i.modifiers.ctrl && !i.modifiers.shift && i.key_pressed(Key::F)) {
+                if serialtool_ui::shortcuts::Command::RxFind.take(ui.ctx()) {
                     let target = if self.merged {
                         MAX_DEVICES
                     } else if devices[..count].iter().any(|d| d.slot == self.selected) {

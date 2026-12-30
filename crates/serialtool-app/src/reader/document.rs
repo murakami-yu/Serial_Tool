@@ -21,6 +21,7 @@ pub(super) struct Document {
     pub hex: bool,
     pub start: u64,
     pub rows: u64,
+    pub line_count: u64,
     anchors: Arc<Vec<Anchor>>,
     pub newline: &'static str,
 }
@@ -209,11 +210,13 @@ impl Document {
             hex,
             start: 0,
             rows: 1,
+            line_count: 1,
             anchors: Arc::default(),
             newline: "\r\n",
         };
         if hex {
-            doc.rows = doc.bytes.len.div_ceil(16).max(1)
+            doc.rows = doc.bytes.len.div_ceil(16).max(1);
+            doc.line_count = doc.rows
         } else {
             doc.start = Encoding::for_bom(&doc.bytes.read(0..doc.bytes.len.min(3))?)
                 .map_or(0, |(_, n)| n as u64);
@@ -289,8 +292,10 @@ impl Document {
                 logical: logical + (a.logical - first.logical),
             }));
             self.rows = row + (old.rows - first.row);
+            self.line_count = logical + (old.line_count - first.logical);
         } else {
             self.rows = row + u64::from(ended);
+            self.line_count = logical;
         }
         if anchors.is_empty() {
             anchors.push(Anchor {
@@ -315,7 +320,8 @@ impl Document {
         let mut next = self.clone();
         next.bytes = self.bytes.replace(range.clone(), data);
         if self.hex {
-            next.rows = next.bytes.len.div_ceil(16).max(1)
+            next.rows = next.bytes.len.div_ceil(16).max(1);
+            next.line_count = next.rows
         } else {
             next.index(Some((self, range)), cancel, progress)?
         }
@@ -330,6 +336,33 @@ impl Document {
             .replace('\r', "\n")
             .replace('\n', self.newline);
         encode(&s, self.codec)
+    }
+    /// A logical line can span many anchors. Start just before the *first*
+    /// anchor with this number, then decode at most one indexed chunk.
+    pub fn line_start(&self, number: u64) -> Result<(u64, u64)> {
+        if !(1..=self.line_count).contains(&number) {
+            return Err("行号超出范围");
+        }
+        if self.hex {
+            return Ok((number - 1, (number - 1) * 16));
+        }
+        if number == 1 {
+            return Ok((0, self.start));
+        }
+        let j = self.anchors.partition_point(|a| a.logical < number) - 1;
+        let a = self.anchors[j];
+        let buf = self.chunk(j)?;
+        let (mut i, mut row, mut n) = (0, a.row, a.logical);
+        while i < buf.len() {
+            let s = split(&buf[i..], self.codec);
+            i += s.total;
+            row += 1;
+            n += u64::from(s.eol.is_some());
+            if n == number {
+                return Ok((row, a.byte + i as u64));
+            }
+        }
+        Err("无法定位该行，请重新打开文件")
     }
     pub fn row_of(&self, byte: u64) -> Result<u64> {
         if self.hex {

@@ -14,7 +14,7 @@ use egui::{
 use crate::anim::{animate_bool_cubic, animate_hover, lerp_color};
 use crate::icons::{IconId, paint_app_logo, paint_icon};
 use crate::palette::{Palette52, idx};
-use crate::widgets::{borderless_icon_btn, segmented_control_icons, status_dot};
+use crate::widgets::{borderless_icon_btn, segmented_control_with_keys, status_dot};
 
 /// Primary views (Alt+1 through Alt+6).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -332,7 +332,7 @@ pub fn draw_title_bar(
                         IconId::Palette,
                         30.0,
                         15.5,
-                        "外观与资源管理",
+                        "设置 · 外观、资源与快捷键",
                         props.active_flyout == ActiveFlyout::Palette,
                         false,
                     );
@@ -487,7 +487,8 @@ pub fn draw_title_bar(
                         debug_label = format!("调试 {number}");
                         items[0].1 = &debug_label;
                     }
-                    let changed = segmented_control_icons(
+                    use crate::shortcuts::Command;
+                    let changed = segmented_control_with_keys(
                         ui,
                         palette,
                         "main_view_switcher",
@@ -496,6 +497,10 @@ pub fn draw_title_bar(
                         31.0,
                         62.0,
                         true,
+                        &[
+                            Command::Debug, Command::Terminal, Command::Chart,
+                            Command::Template, Command::Tools, Command::Reader,
+                        ],
                     );
                     if changed {
                         out.next_view = Some(AppView::from_index(idx_sel));

@@ -3,7 +3,10 @@ use egui::{Align2, Color32, Event, FontId, Pos2, Sense, Stroke};
 use serialtool_ui::{paint_icon, pill_badge};
 impl Reader {
     pub fn on_switch(&mut self, enter: bool) {
-        self.focus_body = enter;
+        self.focus_body = enter && self.jump_line.is_none();
+        if enter && let Some(jump) = &mut self.jump_line {
+            jump.focus = true;
+        }
         self.focus_find = false;
         self.popup = false;
         self.tools.focus_filter = false;
@@ -48,10 +51,10 @@ impl Reader {
                 }
             } else if let Some(msg) = self.message {
                 ui.colored_label(
-                    p.color32(if msg == "已保存" {
-                        idx::OK
-                    } else {
-                        idx::ERR
+                    p.color32(match msg {
+                        "已保存" => idx::OK,
+                        REVEALED_LINE => idx::TINT_TEXT,
+                        _ => idx::ERR,
                     }),
                     msg,
                 );
@@ -66,6 +69,7 @@ impl Reader {
     pub fn draw(&mut self, ui: &mut Ui, p: &Palette52, enabled: bool) {
         let ctx = ui.ctx().clone();
         self.area = Rect::NOTHING;
+        self.find_rect = Rect::NOTHING;
         if self.dirty() && self.message == Some("已保存") {
             self.message = None
         }
@@ -126,6 +130,7 @@ impl Reader {
                                     "打开文件",
                                     vec2(128., 34.),
                                 )
+                                .on_hover_text(Command::Open.hint(&ctx))
                                 .clicked();
                                 ui.add_space(6.);
                                 ui.weak("默认只读 · 启用编辑后可修改文本与字节");
@@ -156,30 +161,25 @@ impl Reader {
                             let can_redo = can_edit && ed.can_redo();
                             let dirty = ed.dirty();
                             if ready && !busy {
-                                ctx.input_mut(|i| {
-                                    let ctrl = egui::Modifiers::CTRL;
-                                    let shift = egui::Modifiers::SHIFT;
-                                    if editing && i.consume_key(ctrl | shift, Key::S) {
-                                        save = Some(true)
-                                    }
-                                    if editing && i.consume_key(ctrl, Key::S) {
-                                        save = Some(false)
-                                    }
-                                    if i.consume_key(ctrl, Key::F) {
-                                        self.open_find(true);
-                                    }
-                                    if i.consume_key(ctrl, Key::W) {
-                                        close = true
-                                    }
-                                    if i.consume_key(shift, Key::F3) {
-                                        find = Some(true)
-                                    } else if i.consume_key(egui::Modifiers::NONE, Key::F3) {
-                                        find = Some(false)
-                                    }
-                                    if find.is_some() && !self.find {
-                                        self.open_find(false)
-                                    }
-                                });
+                                if editing && Command::SaveAs.take(&ctx) {
+                                    save = Some(true)
+                                } else if editing && Command::Save.take(&ctx) {
+                                    save = Some(false)
+                                }
+                                if Command::GoTo.take(&ctx) {
+                                    self.open_jump();
+                                } else if Command::Find.take(&ctx) {
+                                    self.open_find(true);
+                                }
+                                close = Command::Close.take(&ctx);
+                                if Command::Previous.take(&ctx) {
+                                    find = Some(true)
+                                } else if Command::Next.take(&ctx) {
+                                    find = Some(false)
+                                }
+                                if find.is_some() && !self.find {
+                                    self.open_find(false)
+                                }
                             }
                             ui.horizontal(|ui| {
                                 ui.spacing_mut().item_spacing.x = 6.;
@@ -240,7 +240,7 @@ impl Reader {
                                             IconId::Xmark,
                                             28.,
                                             14.,
-                                            "关闭文件  Ctrl+W",
+                                            &format!("关闭文件  {}", Command::Close.hint(&ctx)),
                                             false,
                                             true,
                                         )
@@ -253,6 +253,7 @@ impl Reader {
                                             "更换文件",
                                             vec2(88., 28.),
                                         )
+                                        .on_hover_text(Command::Open.hint(&ctx))
                                         .clicked();
                                         if editing {
                                             toggle = icon_text_button(
@@ -272,7 +273,7 @@ impl Reader {
                                                 "另存为",
                                                 vec2(78., 28.),
                                             )
-                                            .on_hover_text("Ctrl+Shift+S · 保存完整文档")
+                                            .on_hover_text(format!("{} · 保存完整文档", Command::SaveAs.hint(&ctx)))
                                             .clicked()
                                             {
                                                 save = Some(true)
@@ -285,7 +286,7 @@ impl Reader {
                                                 "保存",
                                                 vec2(74., 28.),
                                             )
-                                            .on_hover_text("Ctrl+S · 保存完整文档")
+                                            .on_hover_text(format!("{} · 保存完整文档", Command::Save.hint(&ctx)))
                                             .clicked()
                                             {
                                                 save = Some(false)
@@ -394,6 +395,21 @@ impl Reader {
                                             self.focus_body = true;
                                         }
                                     }
+                                    let jump_kind = if self.jump_line.is_some() {
+                                        ButtonKind::Tinted
+                                    } else {
+                                        ButtonKind::Subtle
+                                    };
+                                    if icon_text_button(ui, p, jump_kind, None, "跳行", vec2(46., 26.))
+                                        .on_hover_text(format!("跳转到行  {}", Command::GoTo.hint(&ctx)))
+                                        .clicked()
+                                    {
+                                        if self.jump_line.take().is_some() {
+                                            self.focus_body = true;
+                                        } else {
+                                            self.open_jump();
+                                        }
+                                    }
                                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                         let toggle = |ui: &mut Ui, on, icon, label| {
                                             icon_text_button(
@@ -410,13 +426,11 @@ impl Reader {
                                             )
                                         };
                                         if toggle(ui, self.find, IconId::Search, "查找")
-                                            .on_hover_text("Ctrl+F · F3 / Shift+F3")
+                                            .on_hover_text(format!("{} · {} / {}", Command::Find.hint(&ctx), Command::Next.hint(&ctx), Command::Previous.hint(&ctx)))
                                             .clicked()
                                         {
                                             if self.find {
-                                                self.find = false;
-                                                self.tools.list = false;
-                                                self.focus_body = true
+                                                self.close_find();
                                             } else {
                                                 self.open_find(true)
                                             }
@@ -439,10 +453,13 @@ impl Reader {
                                                 self.focus_body = false
                                             }
                                         }
-                                        ui.weak(format!("{size} B"));
+                                        let size_label = format!("{size} 字节");
+                                        ui.add(egui::Label::new(RichText::new(&size_label).weak()).truncate())
+                                            .on_hover_text(size_label);
                                     });
                                 });
-                                self.tools_ui(ui, p, hex, find);
+                                self.filter_ui(ui, p, hex);
+                                self.jump_ui(ui, p, ready && !busy);
                             });
                             self.notice(ui, p);
                             ui.separator();
@@ -460,6 +477,9 @@ impl Reader {
                             let (rect, _) = ui
                                 .allocate_exact_size(vec2(ui.available_width(), h), Sense::hover());
                             self.area = rect.intersect(ui.clip_rect());
+                            if self.find && !busy && !self.modal() && !egui::Popup::is_any_open(&ctx) {
+                                self.floating_find(&ctx, p, hex, find);
+                            }
                             let input = ready
                                 && self.pending.is_none()
                                 && !self.popup
@@ -480,36 +500,44 @@ impl Reader {
                                         .size(12.),
                                 );
                                 if !sel.is_empty() {
-                                    ui.weak(format!("已选 {} B", sel.end - sel.start));
+                                    ui.weak(format!("已选 {} 字节", sel.end - sel.start));
                                 }
+                                let find_key = Command::Find.hint(&ctx);
+                                let jump_key = Command::GoTo.hint(&ctx);
+                                let next_key = Command::Next.hint(&ctx);
+                                let save_key = Command::Save.hint(&ctx);
+                                let hint = |ui: &mut Ui, label: String| {
+                                    ui.add(egui::Label::new(RichText::new(&label).weak()).truncate())
+                                        .on_hover_text(label);
+                                };
                                 if let Some(hi) = ed.high {
                                     ui.colored_label(
                                         p.color32(idx::WARN),
                                         format!("{hi:X}_  等待第二位，Esc 取消"),
                                     );
                                 } else if self.tools.only() {
-                                    ui.weak(if ed.editing {
-                                        "仅看匹配 · 定位原文后可编辑 · 保存完整文档"
+                                    hint(ui, if ed.editing {
+                                        "仅看匹配 · 定位原文后可编辑 · 保存完整文档".into()
                                     } else {
-                                        "只读 · 仅看匹配 · Ctrl+F 查找"
+                                        format!("只读 · 仅看匹配 · {find_key} 查找 · {jump_key} 跳行")
                                     });
                                 } else if !ed.editing {
-                                    ui.weak(if hex {
-                                        "只读 · HEX 按原始字节查找 · Ctrl+F"
+                                    hint(ui, if hex {
+                                        format!("只读 · {find_key} 查找原始字节 · {jump_key} 跳行")
                                     } else if checksum {
-                                        "只读 · Intel HEX 原文 · 不自动更新校验和"
+                                        "只读 · Intel HEX 原文 · 不自动更新校验和".into()
                                     } else {
-                                        "只读 · Ctrl+F 查找 · F3 下一处"
+                                        format!("只读 · {find_key} 查找 · {next_key} 下一处 · {jump_key} 跳行")
                                     });
                                 } else if readonly {
                                     ui.weak("源文件只读 · 请另存为");
                                 } else if hex {
                                     ui.weak("输入两位 HEX 覆盖字节 · Delete 删除 · ASCII 仅展示");
                                 } else {
-                                    ui.weak(if checksum {
-                                        "原文编辑 · Intel HEX 校验和不会自动更新"
+                                    hint(ui, if checksum {
+                                        "原文编辑 · Intel HEX 校验和不会自动更新".into()
                                     } else {
-                                        "直接输入编辑 · Ctrl+F 查找 · Ctrl+S 保存"
+                                        format!("直接输入编辑 · {find_key} 查找 · {jump_key} 跳行 · {save_key} 保存")
                                     });
                                 }
                                 if ui.available_width() > 235. {
@@ -524,7 +552,7 @@ impl Reader {
                         }
                     });
             });
-        if ready && ctx.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, Key::O)) {
+        if ready && self.pending.is_none() && Command::Open.take(&ctx) {
             choose = true
         }
         if choose {
@@ -546,7 +574,14 @@ impl Reader {
             ui.scope_id().with("document_input"),
             Sense::click_and_drag(),
         );
-        if input && (self.focus_body || response.clicked() || response.drag_started()) {
+        let over_find = ui.input(|i| {
+            i.pointer
+                .hover_pos()
+                .is_some_and(|pos| self.find_rect.contains(pos))
+        });
+        let mouse = input && !over_find;
+        if input && (self.focus_body || (mouse && (response.clicked() || response.drag_started())))
+        {
             response.request_focus();
             self.focus_body = false;
         }
@@ -597,7 +632,7 @@ impl Reader {
                 }
             }
         }
-        if response.clicked() || response.drag_started() {
+        if mouse && (response.clicked() || response.drag_started()) {
             self.tools.cancel_jump()
         }
         let mut command = None;
@@ -655,7 +690,7 @@ impl Reader {
         let margin = offset_width as f32 * char_w + 28.;
         let text_area = clip.with_min_x(clip.left() + margin);
         let max_top = (ed.rows() as f64 - rows as f64).max(0.);
-        if response.hovered() {
+        if mouse && response.hovered() {
             ctx.set_cursor_icon(egui::CursorIcon::Text);
             let delta = ui.input(|i| i.smooth_scroll_delta);
             if delta != egui::Vec2::ZERO {
@@ -665,8 +700,9 @@ impl Reader {
             }
         }
         let show_cursor = ed.reveal;
+        let target = ed.hit.as_ref().map_or(ed.cursor(), |hit| hit.start);
         if ed.reveal {
-            let row = ed.display_row(ed.doc().row_of(ed.cursor())?) as f64;
+            let row = ed.display_row(ed.doc().row_of(target)?) as f64;
             if row < ed.top {
                 ed.top = row
             } else if row + 1. > ed.top + rows as f64 {
@@ -720,7 +756,7 @@ impl Reader {
                 }),
             );
         }
-        if input
+        if mouse
             && response.dragged()
             && let Some(pos) = response.interact_pointer_pos()
         {
@@ -734,7 +770,7 @@ impl Reader {
         let y0 = clip.top() - ed.top.fract() as f32 * line_h;
         let count = visible as usize + 2;
         let mut width = 0f32;
-        let cursor = ed.cursor();
+        let hit_end = ed.hit.as_ref().map(|hit| hit.end);
         let mut reveal_x = None;
         let mut invalid = false;
         let mut galleys = Vec::new();
@@ -742,19 +778,17 @@ impl Reader {
             let g = paint.layout_no_wrap(line.text.clone(), font.clone(), p.color32(idx::TEXT));
             width = width.max(g.size().x + 10.);
             invalid |= line.invalid;
-            if show_cursor && cursor >= line.start && cursor <= line.end {
-                reveal_x = Some(x_at(&g, line.column(cursor), hex))
+            if show_cursor && target >= line.start && target <= line.end {
+                let start = x_at(&g, line.column(target), hex);
+                let end = hit_end.map_or(start, |end| x_at(&g, line.column(end), hex));
+                reveal_x = Some((start, end))
             }
             galleys.push(g)
         }
         let max_left = (width - text_area.width()).max(0.);
-        if let Some(x) = reveal_x {
-            if x < ed.left {
-                ed.left = x
-            }
-            if x > ed.left + text_area.width() - 16. {
-                ed.left = x - text_area.width() + 16.
-            }
+        if let Some((start, end)) = reveal_x {
+            let span = (text_area.width() - 16.).max(1.);
+            ed.left = ed.left.max(end - span).min(start);
         }
         ed.left = ed.left.clamp(0., max_left);
         if max_left > 0. {
@@ -790,7 +824,7 @@ impl Reader {
             );
         }
         let x = text_area.left() - ed.left;
-        if input
+        if mouse
             && (response.clicked()
                 || response.dragged()
                 || response.drag_stopped()
@@ -842,6 +876,7 @@ impl Reader {
         };
         let painter = ui.painter_at(text_area);
         let mut caret = None;
+        let mut hit_rect = Rect::NOTHING;
         for (i, line) in ed.visible(first, count)?.iter().enumerate() {
             let y = y0 + i as f32 * line_h;
             let g = &galleys[i];
@@ -878,7 +913,7 @@ impl Reader {
                 FontId::monospace(size),
                 p.color32(if active { idx::ACCENT } else { idx::MUTED }),
             );
-            let draw_range = |r: &std::ops::Range<u64>, color, outline: bool| {
+            let mut draw_range = |r: &std::ops::Range<u64>, color, outline: bool| {
                 let lo = x + x_at(g, line.column(r.start), hex);
                 let hi = if !hex && r.end > line.end {
                     x + g.size().x + char_w
@@ -891,6 +926,9 @@ impl Reader {
                 );
                 painter.rect_filled(bounds, 2., color);
                 if outline {
+                    if !hit_rect.is_positive() {
+                        hit_rect = bounds.intersect(text_area);
+                    }
                     painter.rect_stroke(
                         bounds,
                         2.,
@@ -935,6 +973,8 @@ impl Reader {
                 ));
             }
         }
+        self.tools
+            .avoid_hit(&ctx, self.find_rect, hit_rect, show_cursor);
         if let Some(caret) = caret {
             painter.rect_filled(caret, 0., p.color32(idx::ACCENT));
             if !hex && editable {

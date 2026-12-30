@@ -1735,7 +1735,7 @@ fn format_count_size(count: usize, bytes: u64, empty_label: &str) -> String {
 
 fn format_bytes(bytes: u64) -> String {
     if bytes < 1024 {
-        format!("{bytes} B")
+        format!("{bytes} 字节")
     } else if bytes < 1024 * 1024 {
         format!("{:.1} KB", bytes as f64 / 1024.0)
     } else {

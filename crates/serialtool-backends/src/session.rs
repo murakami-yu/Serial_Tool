@@ -173,7 +173,7 @@ impl SessionLogger {
             } else if let Ok(mut s) = self.stats.lock() {
                 s.undrained_on_close = self.queued_bytes.load(Ordering::Acquire);
                 s.last_error = Some(format!(
-                    "关闭日志超时（>{}ms），仍有 {} B 未落盘",
+                    "关闭日志超时（>{}ms），仍有 {} 字节 未落盘",
                     self.close_timeout.as_millis(),
                     s.undrained_on_close
                 ));

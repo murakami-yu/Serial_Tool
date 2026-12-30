@@ -123,6 +123,23 @@ pub fn segmented_control_icons(
     item_min_width: f32,
     accent_active_icon: bool,
 ) -> bool {
+    segmented_control_with_keys(
+        ui, palette, id_salt, items, selected, height, item_min_width, accent_active_icon, &[],
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn segmented_control_with_keys(
+    ui: &mut Ui,
+    palette: &Palette52,
+    id_salt: impl egui::AsIdSalt,
+    items: &[(Option<IconId>, &str)],
+    selected: &mut usize,
+    height: f32,
+    item_min_width: f32,
+    accent_active_icon: bool,
+    keys: &[crate::shortcuts::Command],
+) -> bool {
     let mut changed = false;
     let trough_fill = palette.color32(idx::SEG_BG);
     let active_fill = palette.color32(idx::SEG_ACTIVE);
@@ -186,6 +203,9 @@ pub fn segmented_control_icons(
                             if resp.clicked() && *selected != i {
                                 *selected = i;
                                 changed = true;
+                            }
+                            if resp.hovered() && let Some(key) = keys.get(i) {
+                                resp.clone().on_hover_text(key.hint(ui.ctx()));
                             }
                             slots.push((rect, resp));
                         }

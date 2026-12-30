@@ -117,9 +117,9 @@ fn debug_field_and_counter_alignment() {
                     "{text} at {scale}x, shifted={shifted}: {offset:?}"
                 );
             }
-            let bar = enclosing(ink("28 B"));
+            let bar = enclosing(ink("28 字节"));
             for text in [
-                "RX", "28 B", "TX", "0 B", "速率", "0 B/s", "帧", "17", "/", "3",
+                "RX", "28 字节", "TX", "0 字节", "速率", "0 字节/s", "帧", "17", "/", "3",
             ] {
                 let glyphs = ink(text);
                 assert!(
@@ -195,7 +195,7 @@ fn debug_counter_double_click_resets_statistics() {
     app.device.debug.total_rx_bytes = 28;
     app.device.debug.total_tx_bytes = 19;
     render_frame(&mut app, &ctx, vec![]);
-    let pos = ui_frame(&mut app, &ctx, vec![], "28 B").unwrap();
+    let pos = ui_frame(&mut app, &ctx, vec![], "28 字节").unwrap();
     click_at(&mut app, &ctx, pos, PointerButton::Primary);
     assert_eq!(app.device.debug.total_rx_bytes, 28);
     click_at(&mut app, &ctx, pos, PointerButton::Primary);
@@ -393,7 +393,7 @@ fn title_flyouts_dismiss_outside_without_clicking_through_in_both_modes() {
         for (offset, expected, title) in [
             (232., ActiveFlyout::Support, "反馈与诊断日志"),
             (199., ActiveFlyout::Update, "版本与在线更新"),
-            (166., ActiveFlyout::Palette, "外观与资源管理"),
+            (166., ActiveFlyout::Palette, "设置 · 外观、资源与快捷键"),
         ] {
             let anchor = Pos2::new(1360. - offset, 22.);
             render_frame(&mut app, &ctx, vec![]);

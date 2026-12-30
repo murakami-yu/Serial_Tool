@@ -862,7 +862,13 @@ fn filter_and_find_combo_frames_share_one_column_at_each_scale() {
                     .get_mut(&input.viewport_id)
                     .unwrap()
                     .native_pixels_per_point = Some(scale);
-                let mut output = ctx.run_ui(input, |ui| reader.tools_ui(ui, &palette, hex, None));
+                let mut draw = |ui: &mut egui::Ui| {
+                    reader.filter_ui(ui, &palette, hex);
+                    reader.area = ui.available_rect_before_wrap();
+                    reader.floating_find(ui.ctx(), &palette, hex, None);
+                };
+                ctx.run_ui(input.clone(), &mut draw).textures_delta.clear();
+                let mut output = ctx.run_ui(input, &mut draw);
                 output.textures_delta.clear();
                 let frames: Vec<_> = output
                     .shapes
@@ -885,4 +891,112 @@ fn filter_and_find_combo_frames_share_one_column_at_each_scale() {
             }
         }
     }
+}
+
+#[test]
+fn line_jump_counts_original_lines_across_anchors_encodings_empty_and_tail() {
+    let tmp = tempfile::tempdir().unwrap();
+    let p = tmp.path().join("line.txt");
+    for codec in 0..4 {
+        let encode = |s: &str| -> Vec<u8> {
+            match codec {
+                0 => s.as_bytes().to_vec(),
+                1 => encoding_rs::GBK.encode(s).0.to_vec(),
+                2 => s.encode_utf16().flat_map(u16::to_le_bytes).collect(),
+                _ => s.encode_utf16().flat_map(u16::to_be_bytes).collect(),
+            }
+        };
+        let mut bytes = match codec {
+            0 => vec![239, 187, 191],
+            2 => vec![255, 254],
+            3 => vec![254, 255],
+            _ => vec![],
+        };
+        let wide = "中".repeat(250_001);
+        let mut expected = vec![bytes.len() as u64];
+        for s in ["第一行\r\n", &wide, "\n", "\r", "末行\r\n"] {
+            bytes.extend(encode(s));
+            if s.ends_with(['\n', '\r']) {
+                expected.push(bytes.len() as u64);
+            }
+        }
+        fs::write(&p, &bytes).unwrap();
+        let d = doc(&Origin::open(&p).unwrap(), false, codec);
+        assert_eq!(d.line_count, expected.len() as u64);
+        for (idx, at) in expected.into_iter().enumerate() {
+            let n = idx as u64 + 1;
+            let (row, byte) = d.line_start(n).unwrap();
+            assert_eq!(
+                (byte, d.line(row).unwrap().number, d.row_of(byte).unwrap()),
+                (at, n, row)
+            );
+        }
+        assert!(d.line_start(0).is_err());
+        assert!(d.line_start(d.line_count + 1).is_err());
+    }
+    for len in [0, 1, 15, 16, 17, 32, 255] {
+        fs::write(&p, vec![65u8; len]).unwrap();
+        let o = Origin::open(&p).unwrap();
+        for hex in [false, true] {
+            let d = doc(&o, hex, 0);
+            let n = if hex {
+                (len as u64).div_ceil(16).max(1)
+            } else {
+                1
+            };
+            assert_eq!(d.line_count, n);
+            assert_eq!(d.line_start(n).unwrap(), (n - 1, 16 * (n - 1)));
+            assert!(d.line_start(n + 1).is_err());
+        }
+    }
+}
+
+#[test]
+fn line_jump_updates_after_edit_undo_redo_and_reveals_hidden_target() {
+    let tmp = tempfile::tempdir().unwrap();
+    let p = tmp.path().join("line.log");
+    let original = "RX 123\r\nTX 隐藏\nRX 123\r".repeat(12000);
+    fs::write(&p, &original).unwrap();
+    let ctx = Context::default();
+    let mut r = Reader::default();
+    r.open(&ctx, Some(Ok(p.clone())));
+    drain(&mut r, &ctx);
+    r.find = true;
+    r.query = "123".into();
+    r.tools.filter_open = true;
+    r.tools.filter.include = "RX".into();
+    r.sync_scan(&ctx);
+    drain(&mut r, &ctx);
+    r.jump_to(3).unwrap();
+    assert!(r.tools.only());
+    r.jump_to(2).unwrap();
+    assert!(!r.tools.only());
+    assert_eq!(
+        r.message,
+        Some("已切到高亮全部以显示目标行，过滤条件已保留")
+    );
+    assert_eq!(r.tools.filter.include, "RX");
+    assert_eq!(r.query, "123");
+    assert_eq!(r.current().unwrap().0, 8);
+    r.close_filter();
+    assert!(r.message.is_none());
+    assert!(!r.dirty());
+    r.allow_edits();
+    let e = r.editor.as_mut().unwrap();
+    e.input("新增\n", true).unwrap();
+    let extra = raw(e).len() - original.len();
+    for (redo, delta) in [(None, 1), (Some(false), 0), (Some(true), 1)] {
+        if let Some(redo) = redo {
+            e.undo(redo);
+        }
+        assert_eq!(e.doc().line_count, 36001 + delta);
+        let (row, offset) = e.doc().line_start(30001 + delta).unwrap();
+        assert_eq!(e.doc().line(row).unwrap().number, 30001 + delta);
+        assert_eq!(
+            offset,
+            original.len() as u64 / 12 * 10 + delta * extra as u64
+        );
+    }
+    assert!(r.dirty());
+    assert_eq!(fs::read(p).unwrap(), original.as_bytes());
 }

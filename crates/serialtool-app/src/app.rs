@@ -751,6 +751,7 @@ impl SerialToolApp {
         let mut palette_flyout_state = PaletteFlyoutState::default();
         palette_flyout_state.sync_from_palette(&palette);
         palette_flyout_state.resources = ui_settings_raw.resource_settings.unwrap_or_default();
+        palette_flyout_state.shortcuts = serialtool_ui::shortcuts::Shortcuts::load(&ui_settings_raw.shortcuts);
         palette_flyout_state.ultra_effect =
             serialtool_ui::UltraEffect::from_key(ui_settings_raw.ultra_transition.as_deref());
         let init_dir_str = initial_session_log_dir.display().to_string();
@@ -1502,7 +1503,7 @@ impl SerialToolApp {
             self.device.debug.log_active = false;
             self.device.debug.hot_hint = Some((
                 format!(
-                    "会话日志已停止（共写入 {} B）",
+                    "会话日志已停止（共写入 {} 字节）",
                     self.device.debug.log_stats.written_bytes
                 ),
                 false,
@@ -2267,6 +2268,26 @@ impl eframe::App for SerialToolApp {
             .to_normalized_gamma_f32()
     }
 
+    fn raw_input_hook(&mut self, _ctx: &Context, raw: &mut egui::RawInput) {
+        let state = &mut self.palette_flyout_state;
+        if self.flyout_ctrl.active_flyout() == ActiveFlyout::Palette && state.main_tab == 3 {
+            let recording = state.shortcuts.recording();
+            state.shortcuts.capture(&mut raw.events);
+            // The shortcuts list has no text fields. Don't leak any keystrokes to the
+            // terminal, send field or file behind it, including repeats after capture.
+            raw.events.retain(|e| {
+                !matches!(e, egui::Event::Key { key, pressed: true, .. } if *key != Key::Escape)
+                    && !matches!(e, egui::Event::Text(_) | egui::Event::Ime(_)
+                        | egui::Event::Cut | egui::Event::Copy | egui::Event::Paste(_))
+            });
+            if recording && let Some(v) = raw.viewports.get_mut(&raw.viewport_id) {
+                v.events.retain(|e| !matches!(e, egui::ViewportEvent::Close));
+            }
+        } else {
+            state.shortcuts.cancel();
+        }
+    }
+
     fn logic(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
         // 1. UI heartbeat for CrashLogger 5s hang watchdog
         self.ui_heartbeat.beat();
@@ -2375,17 +2396,19 @@ impl eframe::App for SerialToolApp {
         // Service terminal tabs and every device, including hidden panes.
         need_repaint |= self.service_devices(ctx);
 
-        // 6. Alt+1..6 view switcher shortcuts
-        if !self.ultra.open && !self.reader.modal() && ctx.input(|i| i.modifiers.alt) {
+        // 6. Application shortcuts (the focus-specific commands run in each view).
+        use serialtool_ui::shortcuts::Command;
+        self.install_shortcuts(ctx);
+        if !self.ultra.open {
             for (k, v) in [
-                (Key::Num1, AppView::Debug),
-                (Key::Num2, AppView::Terminal),
-                (Key::Num3, AppView::Chart),
-                (Key::Num4, AppView::Template),
-                (Key::Num5, AppView::Tools),
-                (Key::Num6, AppView::Reader),
+                (Command::Debug, AppView::Debug),
+                (Command::Terminal, AppView::Terminal),
+                (Command::Chart, AppView::Chart),
+                (Command::Template, AppView::Template),
+                (Command::Tools, AppView::Tools),
+                (Command::Reader, AppView::Reader),
             ] {
-                if ctx.input(|i| i.key_pressed(k)) && self.active_view != v {
+                if k.take(ctx) && self.active_view != v {
                     self.set_active_view(ctx, v);
                 }
             }
@@ -2406,6 +2429,7 @@ impl eframe::App for SerialToolApp {
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
 
+        self.install_shortcuts(&ctx);
         self.reader.owner = self.hwnd_for_dialog();
         self.reader.poll(&ctx);
         match self.reader.take_action() {
@@ -2592,7 +2616,8 @@ impl eframe::App for SerialToolApp {
                     &mut self.perf,
                     &mut self.palette_flyout_state,
                 );
-                if self.palette_flyout_state.ultra_effect != prior_effect
+                if self.palette_flyout_state.shortcuts.changed()
+                    || self.palette_flyout_state.ultra_effect != prior_effect
                     || self.palette_flyout_state.resources != prior_resources
                 {
                     self.mark_ui_dirty();
@@ -2775,7 +2800,9 @@ impl SerialToolApp {
         };
         if in_reader {
             return Some(serialtool_platform::windows::wndproc::DropArea {
-                device: u64::MAX, pixels: pixels(self.reader.area), exclude: [0; 4],
+                device: u64::MAX,
+                pixels: pixels(self.reader.area),
+                exclude: pixels(self.reader.find_rect),
             });
         }
         let mut body = debug.drop_body;
@@ -2977,7 +3004,10 @@ impl SerialToolApp {
                     }
                     AppView::Reader => {
                         let enabled = app.flyout_ctrl.active_flyout() == ActiveFlyout::None
-                            && app.terminal.pending_host_key.is_none() && !app.reader.modal();
+                            && app.terminal.pending_host_key.is_none()
+                            && app.pending_device_removal.is_none()
+                            && app.mode_transition.is_none()
+                            && !app.reader.modal();
                         app.reader.draw(ui, &app.palette, enabled);
                         if view_animating { app.reader.area = egui::Rect::NOTHING; }
                     }
@@ -3017,6 +3047,15 @@ impl SerialToolApp {
                     |ui| render_active_view(self, ui),
                 );
             });
+    }
+
+    fn install_shortcuts(&self, ctx: &Context) {
+        let enabled = self.flyout_ctrl.active_flyout() == ActiveFlyout::None
+            && !self.reader.modal()
+            && self.terminal.pending_host_key.is_none()
+            && self.pending_device_removal.is_none()
+            && !(self.active_view == AppView::Terminal && self.terminal.input_blocked());
+        self.palette_flyout_state.shortcuts.install(ctx, enabled);
     }
 
     fn set_active_view(&mut self, ctx: &Context, next: AppView) {

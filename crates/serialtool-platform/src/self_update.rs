@@ -324,7 +324,7 @@ pub fn verify_staged_package(path: &Path, expected_sha256: &str) -> io::Result<(
     if data.len() < 4096 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            format!("安装包体积异常过小（{} B）", data.len()),
+            format!("安装包体积异常过小（{} 字节）", data.len()),
         ));
     }
     let pe_res = validate_pe64_header(&data[..data.len().min(4096)]);

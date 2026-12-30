@@ -15,6 +15,7 @@ pub mod input;
 pub mod palette;
 pub mod palette_flyout;
 pub mod performance;
+pub mod shortcuts;
 pub mod title_bar;
 pub mod waveform;
 pub mod widgets;

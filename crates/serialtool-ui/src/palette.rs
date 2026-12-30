@@ -270,9 +270,9 @@ pub const TOKEN_SPECS: [TokenSpec; 52] = [
     // 4. 高亮 (8)
     TokenSpec { index: 29, category: TokenCategory::Highlight, json_key: "FilterMatchBgHex", label: "筛选词高亮", tooltip: "接收区筛选命中关键词背景色" },
     TokenSpec { index: 30, category: TokenCategory::Highlight, json_key: "FilterMatchRowBgHex", label: "筛选命中行", tooltip: "「高亮全部」模式下命中整行底色" },
-    TokenSpec { index: 31, category: TokenCategory::Highlight, json_key: "FindMatchBgHex", label: "查找命中底", tooltip: "Ctrl+F 非当前查找命中背景色" },
-    TokenSpec { index: 32, category: TokenCategory::Highlight, json_key: "FindCurrentBgHex", label: "查找当前底", tooltip: "Ctrl+F 当前焦点查找命中背景色" },
-    TokenSpec { index: 33, category: TokenCategory::Highlight, json_key: "FindCurrentBorderHex", label: "查找当前框", tooltip: "Ctrl+F 当前焦点查找命中描边色" },
+    TokenSpec { index: 31, category: TokenCategory::Highlight, json_key: "FindMatchBgHex", label: "查找命中底", tooltip: "非当前查找命中背景色" },
+    TokenSpec { index: 32, category: TokenCategory::Highlight, json_key: "FindCurrentBgHex", label: "查找当前底", tooltip: "当前焦点查找命中背景色" },
+    TokenSpec { index: 33, category: TokenCategory::Highlight, json_key: "FindCurrentBorderHex", label: "查找当前框", tooltip: "当前焦点查找命中描边色" },
     TokenSpec { index: 34, category: TokenCategory::Highlight, json_key: "OkBgHex", label: "成功浅底", tooltip: "连接成功 / 校验通过浅底色" },
     TokenSpec { index: 35, category: TokenCategory::Highlight, json_key: "DangerBgHex", label: "错误行 / 浅底", tooltip: "校验失败 / 帧错误浅底色" },
     TokenSpec { index: 36, category: TokenCategory::Highlight, json_key: "WarnBgHex", label: "警告浅底", tooltip: "提醒横幅与警告浅底色" },

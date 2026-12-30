@@ -93,7 +93,7 @@ impl LogMenu {
                 self.all || self.selected.is_some() || self.row.is_some(),
             );
             select_all |= item(ui, p, IconId::SelectAll, "全选", "Ctrl+A", has_rows);
-            if item(ui, p, IconId::Search, "查找", "Ctrl+F", true) {
+            if item(ui, p, IconId::Search, "查找", &serialtool_ui::shortcuts::Command::RxFind.hint(ui.ctx()), true) {
                 action = Some(LogAction::Find);
             }
             ui.separator();

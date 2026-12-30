@@ -524,7 +524,7 @@ impl UpdateServiceClient {
         if candidate.asset_size > 0 && total != candidate.asset_size {
             let _ = fs::remove_file(&part_path);
             return Err(format!(
-                "安装包体积不匹配：预期 {} B，实际 {} B",
+                "安装包体积不匹配：预期 {} 字节，实际 {} 字节",
                 candidate.asset_size, total
             ));
         }

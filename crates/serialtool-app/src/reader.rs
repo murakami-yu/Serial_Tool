@@ -12,6 +12,7 @@ use document::Document;
 use editor::Editor;
 use egui::{Align, Context, Key, Layout, Margin, Rect, RichText, Ui, vec2};
 use file::{CODECS, FILTER, Origin, Result};
+use serialtool_ui::shortcuts::Command;
 use serialtool_ui::{
     ButtonKind, IconId, Palette52, borderless_icon_btn, icon_text_button, idx, segmented_control,
     tinted_button,
@@ -24,6 +25,8 @@ use std::{
         atomic::{AtomicBool, AtomicU8, Ordering},
     },
 };
+
+const REVEALED_LINE: &str = "已切到高亮全部以显示目标行，过滤条件已保留";
 
 type Reply = Result<Option<Outcome>>;
 enum Outcome {
@@ -106,6 +109,7 @@ pub(crate) enum Action {
 pub(crate) struct Reader {
     pub owner: isize,
     pub area: Rect,
+    pub find_rect: Rect,
     editor: Option<Editor>,
     worker: Option<Worker>,
     pending: Option<Pending>,
@@ -117,6 +121,7 @@ pub(crate) struct Reader {
     query: String,
     popup: bool,
     find: bool,
+    jump_line: Option<tools::JumpLine>,
     focus_find: bool,
     focus_body: bool,
 }
@@ -125,6 +130,7 @@ impl Default for Reader {
         Self {
             owner: 0,
             area: Rect::NOTHING,
+            find_rect: Rect::NOTHING,
             editor: None,
             worker: None,
             pending: None,
@@ -136,6 +142,7 @@ impl Default for Reader {
             popup: false,
             query: String::new(),
             find: false,
+            jump_line: None,
             focus_find: false,
             focus_body: false,
         }
@@ -370,6 +377,7 @@ impl Reader {
     }
     fn complete(&mut self, ctx: &Context, intent: Intent) {
         self.message = None;
+        self.jump_line = None;
         if !matches!(intent, Intent::Lock) {
             self.tools = tools::Tools::default();
             self.popup = false;
@@ -466,6 +474,23 @@ impl Reader {
         if self.saving() || self.popup {
             return;
         }
+        if self.jump_line.take().is_some() {
+            self.focus_find = self.find;
+            self.focus_body = !self.find;
+            ctx.request_repaint();
+            return;
+        }
+        if self.find && self.pending.is_none() {
+            if self.tools.list && self.tools.hits.len > 0 {
+                self.tools.list = false;
+                self.focus_find = true;
+                self.focus_body = false;
+            } else {
+                self.close_find();
+            }
+            ctx.request_repaint();
+            return;
+        }
         if self.pending.take().is_some() || self.message.take().is_some() {
             ctx.request_repaint();
             return;
@@ -475,12 +500,7 @@ impl Reader {
         {
             return;
         }
-        if self.tools.list {
-            self.tools.list = false;
-        } else if self.find {
-            self.find = false;
-            self.focus_body = true
-        } else if self.tools.filter_open {
+        if self.tools.filter_open {
             self.close_filter();
             self.focus_body = true
         } else {
@@ -510,6 +530,7 @@ impl Reader {
                 self.focus_body = true;
             }
             Ok(Some(Outcome::View(doc))) => {
+                self.jump_line = None;
                 if let Some(ed) = &mut self.editor {
                     if let Err(e) = ed.set_view(doc) {
                         self.message = Some(e)
