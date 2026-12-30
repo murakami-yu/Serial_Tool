@@ -9,7 +9,7 @@
 //! - `QuickColorPopover` (inline HSV + 8 swatches + HEX for TX/RX colors & Field Plot curve swatches).
 
 use egui::{
-    Align2, Color32, CornerRadius, FontFamily, FontId, Id, Key, Margin, Mesh, Order, Pos2, Rect,
+    Align, Color32, CornerRadius, FontFamily, FontId, Id, Key, Margin, Mesh, Order, Pos2, Rect,
     Response, RichText, Sense, Shape, Stroke, Ui, Vec2, vec2,
 };
 
@@ -24,6 +24,14 @@ use crate::palette::{
     rgb_to_hsv,
 };
 
+mod dropdown;
+mod help;
+pub use dropdown::Dropdown;
+pub use help::{help_at, help_button};
+
+#[cfg(test)]
+mod tests;
+
 /// Standard baud rate presets matching v1.8.5 `InlineBaudComboBox`.
 pub const BAUD_PRESETS: &[u32] = &[
     1200, 2400, 4800, 9600, 19200, 38400, 57600, 74880, 115200, 230400, 460800, 921600, 1500000,
@@ -32,6 +40,39 @@ pub const BAUD_PRESETS: &[u32] = &[
 
 pub const MIN_BAUD_INPUT: u32 = 50;
 pub const MAX_BAUD_INPUT: u32 = 12_000_000;
+
+pub const CONTROL_HEIGHT: f32 = 28.0;
+
+/// Align visible ink across fonts and elide long titles within their own slot.
+/// Returns true if a tooltip is needed to show the complete label.
+pub fn control_text(
+    ui: &Ui,
+    rect: Rect,
+    align: Align,
+    label: &str,
+    font: FontId,
+    color: Color32,
+) -> bool {
+    if label.is_empty() || !rect.is_positive() {
+        return false;
+    }
+    let mut job = egui::text::LayoutJob::simple_singleline(label.to_owned(), font, color);
+    job.wrap.max_width = rect.width().ceil();
+    job.wrap.max_rows = 1;
+    job.wrap.break_anywhere = true;
+    let galley = ui.fonts_mut(|f| f.layout_job(job));
+    let elided = galley.elided;
+    let x = align
+        .align_size_within_range(galley.size().x, rect.x_range())
+        .min;
+    let y = rect.center().y - galley.mesh_bounds.center().y;
+    if y.is_finite() {
+        ui.painter()
+            .with_clip_rect(rect)
+            .galley(Pos2::new(x, y), galley, color);
+    }
+    elided
+}
 
 /// Visual button variants matching `DesignSystem.xaml`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -82,26 +123,6 @@ pub fn segmented_control_icons(
     item_min_width: f32,
     accent_active_icon: bool,
 ) -> bool {
-    segmented_control_with_menu(
-        ui, palette, id_salt, items, selected, height, item_min_width, accent_active_icon, None,
-    )
-    .0
-}
-
-/// Optionally reserve a chevron and return the corresponding button as a popup anchor.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn segmented_control_with_menu(
-    ui: &mut Ui,
-    palette: &Palette52,
-    id_salt: impl egui::AsIdSalt,
-    items: &[(Option<IconId>, &str)],
-    selected: &mut usize,
-    height: f32,
-    item_min_width: f32,
-    accent_active_icon: bool,
-    menu: Option<usize>,
-) -> (bool, Option<Response>) {
-    let mut menu_response = None;
     let mut changed = false;
     let trough_fill = palette.color32(idx::SEG_BG);
     let active_fill = palette.color32(idx::SEG_ACTIVE);
@@ -114,7 +135,7 @@ pub(crate) fn segmented_control_with_menu(
 
     let radius = (height * 0.31).clamp(7.0, 11.0);
     let inner_radius = (radius - 2.0).max(5.0);
-    let btn_h = (height - 4.0).max(18.0);
+    let btn_h = (height - 4.0 - 2.0 * sep_stroke.width).max(18.0);
     let font_size = if height >= 30.0 {
         12.5
     } else {
@@ -165,9 +186,6 @@ pub(crate) fn segmented_control_with_menu(
                             if resp.clicked() && *selected != i {
                                 *selected = i;
                                 changed = true;
-                            }
-                            if menu == Some(i) {
-                                menu_response = Some(resp.clone());
                             }
                             slots.push((rect, resp));
                         }
@@ -260,18 +278,8 @@ pub(crate) fn segmented_control_with_menu(
                                         .size()
                                         .x
                                 });
-                                let arrow_w = if menu == Some(i) { 15.0 } else { 0.0 };
-                                let content_w = icon_sz + icon_gap + text_w + arrow_w;
+                                let content_w = icon_sz + icon_gap + text_w;
                                 let start_x = rect.center().x - content_w * 0.5;
-                                if menu == Some(i) {
-                                    paint_icon(
-                                        ui,
-                                        Pos2::new(start_x + content_w - 6.0, rect.center().y),
-                                        15.0,
-                                        IconId::ChevronDown,
-                                        fg,
-                                    );
-                                }
                                 let icon_tint = if accent_active_icon {
                                     let sel_t = animate_bool_cubic(
                                         ui.ctx(),
@@ -291,21 +299,11 @@ pub(crate) fn segmented_control_with_menu(
                                     icon_id,
                                     icon_tint,
                                 );
-                                ui.painter().text(
-                                    Pos2::new(start_x + icon_sz + icon_gap, rect.center().y),
-                                    Align2::LEFT_CENTER,
-                                    label,
-                                    font_id.clone(),
-                                    fg,
-                                );
+                                let mut label_rect = *rect;
+                                label_rect.min.x = start_x + icon_sz + icon_gap;
+                                control_text(ui, label_rect, Align::LEFT, label, font_id.clone(), fg);
                             } else {
-                                ui.painter().text(
-                                    rect.center(),
-                                    Align2::CENTER_CENTER,
-                                    label,
-                                    font_id.clone(),
-                                    fg,
-                                );
+                                control_text(ui, *rect, Align::Center, label, font_id.clone(), fg);
                             }
                         }
                     },
@@ -313,7 +311,7 @@ pub(crate) fn segmented_control_with_menu(
             });
     });
 
-    (changed, menu_response)
+    changed
 }
 
 /// iOS-style toggle switch (`ToggleSwitchStyle`: 38×22, `SwOn` / `SwOff` + white thumb with subtle shadow).
@@ -462,7 +460,7 @@ pub fn icon_text_button(
     label: &str,
     min_size: Vec2,
 ) -> Response {
-    let font_sz = if min_size.y >= 33.0 { 13.0 } else { 12.0 };
+    let font_sz = if min_size.y >= 33.0 { 13.0 } else { 12.5 };
     let font_id = FontId::new(font_sz, FontFamily::Proportional);
     let icon_sz = if min_size.y >= 33.0 { 15.0 } else { 13.0 };
     let gap = 5.5_f32;
@@ -482,7 +480,12 @@ pub fn icon_text_button(
     } else {
         text_w
     };
-    let desired = vec2((content_w + 20.0).max(min_size.x), min_size.y.max(24.0));
+    let padding = if min_size.y < CONTROL_HEIGHT {
+        14.0
+    } else {
+        18.0
+    };
+    let desired = vec2((content_w + padding).max(min_size.x), min_size.y.max(24.0));
     let (rect, resp) = ui.allocate_exact_size(desired, Sense::click());
     let enabled = ui.is_enabled();
 
@@ -552,8 +555,18 @@ pub fn icon_text_button(
         base_fg
     };
     if !enabled {
-        bg = Color32::from_rgba_unmultiplied(bg.r(), bg.g(), bg.b(), (u16::from(bg.a()) * 45 / 100) as u8);
-        fg = Color32::from_rgba_unmultiplied(fg.r(), fg.g(), fg.b(), (u16::from(fg.a()) * 55 / 100) as u8);
+        bg = Color32::from_rgba_unmultiplied(
+            bg.r(),
+            bg.g(),
+            bg.b(),
+            (u16::from(bg.a()) * 45 / 100) as u8,
+        );
+        fg = Color32::from_rgba_unmultiplied(
+            fg.r(),
+            fg.g(),
+            fg.b(),
+            (u16::from(fg.a()) * 55 / 100) as u8,
+        );
     } else if press_t > 0.01 {
         bg = scale_alpha(bg, lerp_f32(1.0, 0.84, press_t));
     }
@@ -590,18 +603,11 @@ pub fn icon_text_button(
             icon_tint,
             if desired.y >= 33.0 { 1.75 } else { 1.65 },
         );
-        if !label.is_empty() {
-            ui.painter().text(
-                Pos2::new(start_x + icon_sz + gap, rect.center().y),
-                Align2::LEFT_CENTER,
-                label,
-                font_id,
-                fg,
-            );
-        }
-    } else if !label.is_empty() {
-        ui.painter()
-            .text(rect.center(), Align2::CENTER_CENTER, label, font_id, fg);
+        let mut label_rect = rect;
+        label_rect.min.x = start_x + icon_sz + gap;
+        control_text(ui, label_rect, Align::LEFT, label, font_id, fg);
+    } else {
+        control_text(ui, rect, Align::Center, label, font_id, fg);
     }
 
     resp
@@ -747,7 +753,7 @@ pub fn compute_combo_popup_width(trigger_w: f32, max_option_text_w: f32) -> f32 
         80.0
     };
     let content = if max_option_text_w.is_finite() && max_option_text_w > 0.0 {
-        (max_option_text_w + 26.0).min(360.0)
+        (max_option_text_w.ceil() + 30.0).min(360.0)
     } else {
         0.0
     };
@@ -821,6 +827,204 @@ pub fn paint_rotated_refresh(
     ));
 }
 
+/// Center short values on the entire control. Longer ones can use the space
+/// on the left, while always leaving the chevron clear.
+fn combo_label_rect(
+    ui: &Ui,
+    rect: Rect,
+    text: &str,
+    font: &FontId,
+    left: bool,
+    gutter: f32,
+) -> Rect {
+    let mut slot = rect.shrink2(vec2(8.0, 0.0));
+    slot.max.x -= 12.0;
+    if !left {
+        let width = ui.fonts_mut(|f| {
+            f.layout_no_wrap(text.to_owned(), font.clone(), Color32::WHITE)
+                .size()
+                .x
+        });
+        // The row ends before the track, but its center still matches the trigger.
+        slot.min.x = (slot.right() - width.ceil()).clamp(slot.left(), rect.left() + 20.0 + gutter);
+    }
+    slot
+}
+
+struct ComboRows {
+    font: FontId,
+    align: Align,
+    gutter: f32,
+}
+
+impl ComboRows {
+    const GAP: f32 = 2.0;
+
+    fn height(count: usize, row_height: f32) -> f32 {
+        count as f32 * row_height + count.saturating_sub(1) as f32 * Self::GAP
+    }
+}
+
+fn combo_option(
+    ui: &mut Ui,
+    palette: &Palette52,
+    text: &str,
+    rows: &ComboRows,
+    selected: bool,
+    highlighted: bool,
+) -> Response {
+    let (rect, response) = ui.allocate_exact_size(
+        vec2(ui.available_width(), ui.spacing().interact_size.y),
+        Sense::click(),
+    );
+    // Undo only the popup padding and stroke. The scroll track stays outside
+    // the selectable row, its highlight and its checkmark.
+    let outer = rect.expand2(vec2(5.0, 0.0));
+    let fg = palette.color32(if selected { idx::TINT_TEXT } else { idx::TEXT });
+    if selected {
+        ui.painter()
+            .rect_filled(rect, 7.0, palette.color32(idx::TINT_BG));
+        paint_icon(
+            ui,
+            outer.right_center() - vec2(12.0, 0.0),
+            12.0,
+            IconId::Check,
+            fg,
+        );
+    } else if response.hovered() || highlighted {
+        ui.painter().rect(
+            rect,
+            7.0,
+            palette.color32(idx::HOVER),
+            Stroke::new(1.0, palette.color32(idx::CONTROL_BORDER)),
+            egui::StrokeKind::Inside,
+        );
+    }
+    let label = combo_label_rect(
+        ui,
+        outer,
+        text,
+        &rows.font,
+        rows.align == Align::LEFT,
+        rows.gutter,
+    );
+    if control_text(ui, label, rows.align, text, rows.font.clone(), fg) {
+        response.on_hover_text(text)
+    } else {
+        response
+    }
+}
+
+fn combo_popup_pos(screen: Rect, trigger: Rect, size: Vec2, left: bool) -> (Pos2, bool) {
+    let x = if left {
+        trigger.left()
+    } else {
+        trigger.center().x - size.x * 0.5
+    };
+    let x = x.clamp(
+        screen.left() + 4.0,
+        (screen.right() - size.x - 4.0).max(screen.left() + 4.0),
+    );
+    let below = screen.bottom() - trigger.bottom();
+    let above = trigger.top() - screen.top();
+    let opens_above = below < size.y + 6.0 && above > below;
+    let y = if opens_above {
+        trigger.top() - 4.
+    } else {
+        trigger.bottom() + 4.
+    };
+    (Pos2::new(x, y), opens_above)
+}
+
+fn combo_list(ui: &Ui, max_height: f32, selected: Option<usize>) -> egui::ScrollArea {
+    let list = egui::ScrollArea::vertical()
+        .max_height(max_height)
+        .auto_shrink([false, true]);
+    // Scroll to the value only on entry, so manual scrolling remains undisturbed.
+    if !ui.memory(|m| m.areas().visible_last_frame(&ui.layer_id())) {
+        let height = ui.spacing().interact_size.y;
+        let center = selected.unwrap_or_default() as f32 * (height + ComboRows::GAP) + height * 0.5;
+        list.vertical_scroll_offset((center - max_height * 0.5).max(0.0))
+    } else {
+        list
+    }
+}
+
+/// Stateless chrome shared by list selectors and buttons with custom popups.
+fn paint_combo_frame(
+    ui: &Ui,
+    palette: &Palette52,
+    id: Id,
+    rect: Rect,
+    hovered: bool,
+    open_t: f32,
+    has_options: bool,
+) {
+    let border_t = animate_hover(ui.ctx(), id.with("cmb_bd"), open_t > 0. || hovered);
+    let border_col = lerp_color(
+        palette.color32(idx::CONTROL_BORDER),
+        palette.color32(idx::ACCENT),
+        border_t,
+    );
+    let bg = if !has_options {
+        idx::SUB_CARD
+    } else {
+        idx::INPUT_BG
+    };
+    ui.painter()
+        .rect_filled(rect, CornerRadius::same(8), palette.color32(bg));
+    ui.painter().rect_stroke(
+        rect,
+        CornerRadius::same(8),
+        Stroke::new(lerp_f32(1.0, 1.35, open_t), border_col),
+        egui::StrokeKind::Inside,
+    );
+    if has_options {
+        let chev_col = lerp_color(
+            palette.color32(idx::MUTED),
+            palette.color32(idx::ACCENT),
+            open_t,
+        );
+        paint_rotated_chevron(
+            ui,
+            Pos2::new(rect.right() - 12.0, rect.center().y),
+            11.5,
+            open_t * std::f32::consts::PI,
+            chev_col,
+            1.65,
+        );
+    }
+}
+
+/// An anchor for an egui menu. The caller owns the popup contents and selection.
+pub fn combo_menu_button(
+    ui: &mut Ui,
+    palette: &Palette52,
+    id_salt: impl egui::AsIdSalt,
+    rect: Rect,
+    label: &str,
+) -> Response {
+    let id = ui.make_persistent_id(id_salt);
+    let resp = ui.interact(rect, id, Sense::click());
+    let open = Dropdown::menu_open(&resp);
+    let t = dropdown::progress(ui.ctx(), egui::Popup::default_response_id(&resp), open);
+    paint_combo_frame(ui, palette, id, rect, resp.hovered(), t, true);
+    let font = FontId::proportional(12.5);
+    let slot = combo_label_rect(ui, rect, label, &font, false, 0.);
+    if control_text(
+        ui,
+        slot,
+        Align::Center,
+        label,
+        font,
+        palette.color32(idx::TEXT),
+    ) {
+        resp.on_hover_text(label)
+    } else {
+        resp
+    }
+}
+
 /// Clean v1.8.5 `Style A` ComboBox with rounded border and smooth 150ms rotating `ChevronDown`
 /// (compact popup matching trigger/content width). Returns `true` if `selected` changed.
 #[allow(clippy::too_many_arguments)]
@@ -840,167 +1044,110 @@ pub fn styled_combo(
     let id = ui.make_persistent_id(id_salt);
     let popup_id = id.with("styled_combo_popup");
     let open_id = id.with("styled_combo_open");
-    let mut is_open = ui.ctx().data_mut(|d| d.get_temp::<bool>(open_id).unwrap_or(false));
-
+    let enabled = ui.is_enabled() && !options.is_empty();
+    let mut is_open = enabled
+        && ui
+            .ctx()
+            .data_mut(|d| d.get_temp::<bool>(open_id).unwrap_or(false));
     let desired = vec2(width.max(48.0), height.max(24.0));
-    let (rect, resp) = ui.allocate_exact_size(desired, Sense::click());
-    let border_t = animate_hover(ui.ctx(), id.with("cmb_bd"), is_open || resp.hovered());
-    let open_t = animate_bool_cubic(ui.ctx(), id.with("cmb_op"), is_open, 0.15, 0.15);
-    let border_col = lerp_color(
-        palette.color32(idx::CONTROL_BORDER),
-        palette.color32(idx::ACCENT),
-        border_t,
-    );
-    ui.painter()
-        .rect_filled(rect, CornerRadius::same(8), palette.color32(idx::INPUT_BG));
-    ui.painter().rect_stroke(
+    let sense = if enabled {
+        Sense::click()
+    } else {
+        Sense::hover()
+    };
+    let (rect, resp) = ui.allocate_exact_size(desired, sense);
+    if resp.clicked() && enabled {
+        is_open = !is_open;
+    }
+    let dropdown = Dropdown::begin(ui.ctx(), popup_id, is_open);
+    paint_combo_frame(
+        ui,
+        palette,
+        id,
         rect,
-        CornerRadius::same(8),
-        Stroke::new(lerp_f32(1.0, 1.35, open_t), border_col),
-        egui::StrokeKind::Inside,
+        enabled && resp.hovered(),
+        dropdown.amount,
+        !options.is_empty(),
     );
 
     let show_placeholder = display_text.is_empty();
-    let shown = if show_placeholder { placeholder } else { display_text };
-    let text_col = if show_placeholder {
-        let m = palette.color32(idx::MUTED);
-        Color32::from_rgba_unmultiplied(m.r(), m.g(), m.b(), 170)
+    let shown = if show_placeholder {
+        placeholder
     } else {
-        palette.color32(idx::TEXT)
+        display_text
     };
-    let font_id = FontId::new(12.0, FontFamily::Proportional);
-    let text_clip = Rect::from_min_max(
-        Pos2::new(rect.left() + 8.0, rect.top()),
-        Pos2::new((rect.right() - 22.0).max(rect.left() + 12.0), rect.bottom()),
-    );
-    let painter_clip = ui.painter().with_clip_rect(text_clip);
-    if align_left {
-        painter_clip.text(
-            Pos2::new(text_clip.left(), rect.center().y),
-            Align2::LEFT_CENTER,
-            shown,
-            font_id.clone(),
-            text_col,
-        );
+    let text_col = palette.color32(if show_placeholder || !enabled {
+        idx::MUTED
     } else {
-        painter_clip.text(
-            Pos2::new((rect.left() + rect.right() - 14.0) * 0.5, rect.center().y),
-            Align2::CENTER_CENTER,
-            shown,
-            font_id.clone(),
-            text_col,
-        );
+        idx::TEXT
+    });
+    let font_id = FontId::proportional(12.5);
+    let mut text_clip = rect.shrink2(vec2(8.0, 0.0));
+    if !options.is_empty() {
+        text_clip = combo_label_rect(ui, rect, shown, &font_id, align_left, 0.);
     }
-
-    let chev_col = lerp_color(
-        palette.color32(idx::MUTED),
-        palette.color32(idx::ACCENT),
-        open_t,
-    );
-    paint_rotated_chevron(
-        ui,
-        Pos2::new(rect.right() - 12.0, rect.center().y),
-        11.5,
-        open_t * std::f32::consts::PI,
-        chev_col,
-        1.65,
-    );
-
-    if resp.clicked() {
-        is_open = !is_open;
+    let align = if align_left && !options.is_empty() {
+        Align::LEFT
+    } else {
+        Align::Center
+    };
+    if control_text(ui, text_clip, align, shown, font_id.clone(), text_col) {
+        resp.clone().on_hover_text(shown);
     }
-
     if is_open {
-        let (pop_op, pop_y) = animate_entrance(ui.ctx(), popup_id.with("ent"), true, -4.0, 0.13, 0.15);
         let max_opt_w = ui.fonts_mut(|f| {
             options
                 .iter()
-                .map(|&s| f.layout_no_wrap(s.to_owned(), font_id.clone(), text_col).size().x)
+                .map(|&s| {
+                    f.layout_no_wrap(s.to_owned(), font_id.clone(), text_col)
+                        .size()
+                        .x
+                })
                 .fold(0.0_f32, f32::max)
         });
-        let popup_w = compute_combo_popup_width(desired.x, max_opt_w);
-        let inner_w = (popup_w - 8.0).max(52.0);
+        const MAX_HEIGHT: f32 = 220.;
+        let row_height = desired.y.max(CONTROL_HEIGHT);
+        let content_h = ComboRows::height(options.len(), row_height);
+        let rows = ComboRows {
+            font: font_id,
+            align,
+            gutter: Dropdown::scroll_gutter(ui, content_h, MAX_HEIGHT),
+        };
         let screen_r = ui.ctx().viewport_rect();
-        let clamped_x = rect
-            .left()
-            .min((screen_r.right() - popup_w - 6.0).max(screen_r.left() + 4.0))
-            .max(screen_r.left() + 4.0);
-        let popup_pos = Pos2::new(clamped_x, rect.bottom() + 4.0 + pop_y);
-        let area_resp = egui::Area::new(popup_id)
-            .order(Order::Foreground)
-            .fade_in(false)
-            .fixed_pos(popup_pos)
-            .show(ui.ctx(), |ui| {
-                ui.multiply_opacity(pop_op);
-                egui::Frame::new()
-                    .fill(palette.color32(idx::POP_BG))
-                    .stroke(Stroke::new(1.0, palette.color32(idx::BORDER)))
-                    .corner_radius(CornerRadius::same(10))
-                    .inner_margin(Margin::same(4))
-                    .shadow(ui.style().visuals.popup_shadow)
-                    .show(ui, |ui| {
-                        ui.set_width(inner_w);
-                        ui.set_max_width(inner_w);
-                        egui::ScrollArea::vertical()
-                            .max_height(220.0)
-                            .auto_shrink([false, true])
-                            .show(ui, |ui| {
-                                ui.set_width(inner_w);
-                                if options.is_empty() {
-                                    ui.label(
-                                        RichText::new(if placeholder.is_empty() {
-                                            "（无选项）"
-                                        } else {
-                                            placeholder
-                                        })
-                                        .size(11.5)
-                                        .color(palette.color32(idx::MUTED)),
-                                    );
-                                }
-                                for (i, &opt) in options.iter().enumerate() {
-                                    let is_cur = *selected == i;
-                                    let (r, b_resp) = ui.allocate_exact_size(
-                                        vec2(inner_w, 26.0),
-                                        Sense::click(),
-                                    );
-                                    let bg = if is_cur {
-                                        palette.color32(idx::TINT_BG)
-                                    } else if b_resp.hovered() {
-                                        palette.color32(idx::HOVER)
-                                    } else {
-                                        Color32::TRANSPARENT
-                                    };
-                                    if bg != Color32::TRANSPARENT {
-                                        ui.painter()
-                                            .rect_filled(r, CornerRadius::same(7), bg);
-                                    }
-                                    let fg = if is_cur {
-                                        palette.color32(idx::TINT_TEXT)
-                                    } else {
-                                        palette.color32(idx::TEXT)
-                                    };
-                                    let row_clip = Rect::from_min_max(
-                                        Pos2::new(r.left() + 8.0, r.top()),
-                                        Pos2::new((r.right() - 6.0).max(r.left() + 12.0), r.bottom()),
-                                    );
-                                    ui.painter().with_clip_rect(row_clip).text(
-                                        Pos2::new(row_clip.left(), r.center().y),
-                                        Align2::LEFT_CENTER,
-                                        opt,
-                                        font_id.clone(),
-                                        fg,
-                                    );
-                                    if b_resp.clicked() {
-                                        if *selected != i {
-                                            *selected = i;
-                                            changed = true;
-                                        }
-                                        is_open = false;
-                                    }
-                                }
-                            });
-                    });
+        let popup_w = compute_combo_popup_width(desired.x, max_opt_w + rows.gutter)
+            .min((screen_r.width() - 12.0).max(60.0));
+        let inner_w = popup_w - 10.0;
+        let popup_h = content_h.min(MAX_HEIGHT) + 14.0;
+        let (pos, above) = combo_popup_pos(screen_r, rect, vec2(popup_w, popup_h), align_left);
+        let frame = egui::Frame::new()
+            .fill(palette.get(idx::POP_BG).opaque().to_color32())
+            .stroke(Stroke::new(1.0, palette.color32(idx::BORDER)))
+            .corner_radius(CornerRadius::same(10))
+            .inner_margin(Margin::symmetric(4, 6))
+            .shadow(ui.style().visuals.popup_shadow);
+        let area_resp = dropdown.show_area(ui.ctx(), pos, above, frame, |ui| {
+            ui.set_width(inner_w);
+            ui.set_max_width(inner_w);
+            ui.spacing_mut().interact_size.y = row_height;
+            combo_list(
+                ui,
+                MAX_HEIGHT,
+                (*selected < options.len()).then_some(*selected),
+            )
+            .show(ui, |ui| {
+                ui.set_width(inner_w - rows.gutter);
+                ui.spacing_mut().item_spacing.y = ComboRows::GAP;
+                for (i, &opt) in options.iter().enumerate() {
+                    if combo_option(ui, palette, opt, &rows, *selected == i, false).clicked() {
+                        if *selected != i {
+                            *selected = i;
+                            changed = true;
+                        }
+                        is_open = false;
+                    }
+                }
             });
+        });
 
         if ui.input(|i| i.key_pressed(Key::Escape)) {
             is_open = false;
@@ -1168,11 +1315,23 @@ pub fn inline_baud_combo(
     let mut committed: Option<u32> = None;
     let popup_id = ui.make_persistent_id(id_salt).with("baud_popup");
 
-    let desired = vec2(width.max(92.0), 29.0);
+    let desired = vec2(width.max(92.0), CONTROL_HEIGHT);
     let (rect, resp) = ui.allocate_exact_size(desired, Sense::click());
 
-    let border_t = animate_hover(ui.ctx(), popup_id.with("bd"), state.is_open || resp.hovered());
-    let open_t = animate_bool_cubic(ui.ctx(), popup_id.with("op"), state.is_open, 0.15, 0.15);
+    if resp.clicked() {
+        if state.is_open {
+            state.close();
+        } else {
+            state.open();
+        }
+    }
+    let dropdown = Dropdown::begin(ui.ctx(), popup_id, state.is_open);
+    let border_t = animate_hover(
+        ui.ctx(),
+        popup_id.with("bd"),
+        state.is_open || resp.hovered(),
+    );
+    let open_t = dropdown.amount;
     let border_col = lerp_color(
         palette.color32(idx::CONTROL_BORDER),
         palette.color32(idx::ACCENT),
@@ -1186,11 +1345,14 @@ pub fn inline_baud_combo(
         Stroke::new(lerp_f32(1.0, 1.4, open_t), border_col),
         egui::StrokeKind::Inside,
     );
-    ui.painter().text(
-        Pos2::new((rect.left() + rect.right() - 16.0) * 0.5, rect.center().y),
-        Align2::CENTER_CENTER,
+    let font = FontId::monospace(12.5);
+    let label = combo_label_rect(ui, rect, &state.baud_text, &font, false, 0.);
+    control_text(
+        ui,
+        label,
+        Align::Center,
         &state.baud_text,
-        FontId::new(12.5, FontFamily::Monospace),
+        font.clone(),
         palette.color32(idx::TEXT),
     );
     let chev_col = lerp_color(
@@ -1207,102 +1369,110 @@ pub fn inline_baud_combo(
         1.65,
     );
 
-    if resp.clicked() {
-        if state.is_open {
-            state.close();
-        } else {
-            state.open();
-        }
-    }
-
     if state.is_open {
-        let (pop_op, pop_y) = animate_entrance(ui.ctx(), popup_id.with("ent"), true, -5.0, 0.14, 0.15);
-        let popup_w = desired.x.clamp(182.0, 280.0);
-        let inner_w = (popup_w - 12.0).max(168.0);
-        let screen_r = ui.ctx().viewport_rect();
-        let clamped_x = rect
-            .left()
-            .min((screen_r.right() - popup_w - 6.0).max(screen_r.left() + 4.0))
-            .max(screen_r.left() + 4.0);
-        let popup_pos = Pos2::new(clamped_x, rect.bottom() + 4.0 + pop_y);
-        let area_resp = egui::Area::new(popup_id)
-            .order(Order::Foreground)
-            .fade_in(false)
-            .fixed_pos(popup_pos)
-            .show(ui.ctx(), |ui| {
-                ui.multiply_opacity(pop_op);
-                egui::Frame::new()
-                    .fill(palette.color32(idx::POP_BG))
-                    .stroke(Stroke::new(1.0, palette.color32(idx::BORDER)))
-                    .corner_radius(CornerRadius::same(11))
-                    .inner_margin(Margin::same(6))
-                    .shadow(ui.style().visuals.popup_shadow)
-                    .show(ui, |ui| {
-                        ui.set_width(inner_w);
-                        ui.set_max_width(inner_w);
-                        egui::ScrollArea::vertical()
-                            .max_height(210.0)
-                            .auto_shrink([false, true])
-                            .show(ui, |ui| {
-                                ui.set_width(inner_w);
-                                let pointer_in_list = ui.rect_contains_pointer(ui.clip_rect());
-                                for (i, &preset) in BAUD_PRESETS.iter().enumerate() {
-                                    let is_cur = preset == state.baud_value;
-                                    let row_fg = if is_cur {
-                                        palette.color32(idx::TINT_TEXT)
-                                    } else {
-                                        palette.color32(idx::TEXT)
-                                    };
-                                    let mut row_btn = egui::Button::new(
-                                        RichText::new(preset.to_string())
-                                            .monospace()
-                                            .color(row_fg),
-                                    )
-                                    // Keep the theme's hover fill and outline on the whole row.
-                                    .frame_when_inactive(false)
-                                    .corner_radius(CornerRadius::same(6))
-                                    .min_size(vec2(inner_w, 24.0));
-                                    if is_cur {
-                                        row_btn = row_btn.fill(palette.color32(idx::TINT_BG));
-                                    } else if !pointer_in_list && i == state.highlight_idx {
-                                        row_btn = row_btn.fill(palette.color32(idx::HOVER));
-                                    }
-                                    if ui.add(row_btn).clicked() {
-                                        committed = Some(state.commit_preset(preset));
-                                    }
-                                }
-                            });
-                        ui.separator();
-                        ui.label(
-                            RichText::new("自定义波特率 (50–12M)")
-                                .size(11.0)
-                                .color(palette.color32(idx::MUTED)),
-                        );
-                        ui.horizontal(|ui| {
-                            let ed = ui.add(
-                                input::mono(&mut state.custom_input)
-                                    .desired_width((inner_w - 56.0).max(96.0)),
-                            );
-                            let enter = ed.lost_focus()
-                                && ui.input(|inp| inp.key_pressed(Key::Enter));
-                            if primary_button(ui, palette, "应用", vec2(48.0, 24.0)).clicked()
-                                || enter
-                            {
-                                let raw = state.custom_input.clone();
-                                if let Some(b) = state.try_commit_custom(&raw) {
-                                    committed = Some(b);
-                                }
-                            }
-                        });
-                        if let Some(ref err) = state.error_hint {
-                            ui.label(
-                                RichText::new(err)
-                                    .size(11.0)
-                                    .color(palette.color32(idx::ERR)),
-                            );
-                        }
-                    });
+        let popup_w = rect.width();
+        let inner_w = popup_w - 10.0;
+        let compact = inner_w < 156.0;
+        let popup_size = vec2(popup_w, if compact { 312.0 } else { 280.0 });
+        let (pos, above) = combo_popup_pos(ui.ctx().viewport_rect(), rect, popup_size, false);
+        let frame = egui::Frame::new()
+            .fill(palette.get(idx::POP_BG).opaque().to_color32())
+            .stroke(Stroke::new(1.0, palette.color32(idx::BORDER)))
+            .corner_radius(CornerRadius::same(10))
+            .inner_margin(Margin::same(4))
+            .shadow(ui.style().visuals.popup_shadow);
+        let area_resp = dropdown.show_area(ui.ctx(), pos, above, frame, |ui| {
+            ui.set_width(inner_w);
+            ui.set_max_width(inner_w);
+            ui.spacing_mut().item_spacing = vec2(6., 4.);
+            ui.spacing_mut().interact_size.y = CONTROL_HEIGHT;
+            let current = BAUD_PRESETS.iter().position(|&b| b == state.baud_value);
+            const MAX_HEIGHT: f32 = 208.;
+            let content_h = ComboRows::height(BAUD_PRESETS.len(), CONTROL_HEIGHT);
+            let rows = ComboRows {
+                font,
+                align: Align::Center,
+                gutter: Dropdown::scroll_gutter(ui, content_h, MAX_HEIGHT),
+            };
+            combo_list(ui, MAX_HEIGHT, current).show(ui, |ui| {
+                ui.set_width(inner_w - rows.gutter);
+                ui.spacing_mut().item_spacing.y = ComboRows::GAP;
+                let pointer_in_list = ui.rect_contains_pointer(ui.clip_rect());
+                for (i, &preset) in BAUD_PRESETS.iter().enumerate() {
+                    let is_cur = preset == state.baud_value;
+                    if combo_option(
+                        ui,
+                        palette,
+                        &preset.to_string(),
+                        &rows,
+                        is_cur,
+                        !pointer_in_list && i == state.highlight_idx,
+                    )
+                    .clicked()
+                    {
+                        committed = Some(state.commit_preset(preset));
+                    }
+                }
             });
+            ui.separator();
+            let (id, r) = ui.allocate_space(vec2(inner_w, 22.));
+            let help = r.with_min_x(r.right() - 22.);
+            let hint = ui.interact(help, id, Sense::click());
+            control_text(
+                ui,
+                r.with_max_x(help.left()),
+                Align::Center,
+                if compact {
+                    "自定义"
+                } else {
+                    "自定义波特率"
+                },
+                FontId::proportional(11.),
+                palette.color32(idx::MUTED),
+            );
+            help_at(
+                ui,
+                palette,
+                r,
+                hint,
+                "自定义波特率",
+                "可输入 50 到 12000000 之间的整数。",
+            );
+            let layout = if compact {
+                egui::Layout::top_down(Align::Center)
+            } else {
+                egui::Layout::left_to_right(Align::Center)
+            };
+            ui.allocate_ui_with_layout(
+                vec2(inner_w, if compact { 60. } else { CONTROL_HEIGHT }),
+                layout,
+                |ui| {
+                    let (edit_width, button_width) = if compact {
+                        (inner_w, inner_w)
+                    } else {
+                        (inner_w - 54., 48.)
+                    };
+                    let ed = ui.add_sized(
+                        vec2(edit_width, CONTROL_HEIGHT),
+                        input::centered_value(ui, &mut state.custom_input),
+                    );
+                    let enter = ed.lost_focus() && ui.input(|inp| inp.key_pressed(Key::Enter));
+                    if primary_button(ui, palette, "应用", vec2(button_width, CONTROL_HEIGHT))
+                        .clicked()
+                        || enter
+                    {
+                        committed = state.try_commit_custom(&state.custom_input.clone());
+                    }
+                },
+            );
+            if let Some(ref err) = state.error_hint {
+                ui.label(
+                    RichText::new(err)
+                        .size(11.0)
+                        .color(palette.color32(idx::ERR)),
+                );
+            }
+        });
 
         if ui.input(|i| i.key_pressed(Key::Escape)) {
             state.close();
@@ -1361,6 +1531,110 @@ impl QuickColorPopoverState {
     pub fn current_color(&self) -> ARGBColor {
         hsv_to_argb(self.hsv_h, self.hsv_s, self.hsv_v, 255)
     }
+}
+
+/// Stateless saturation/value plane and hue strip. Keep the fractional HSV
+/// values between drags even when several positions round to the same RGB.
+pub fn hsv_picker(
+    ui: &mut Ui,
+    palette: &Palette52,
+    (mut hue, mut saturation, mut value): (f64, f64, f64),
+    height: f32,
+) -> Option<(f64, f64, f64)> {
+    let mut changed = false;
+    // 2D SV square
+    let sv_w = ui.available_width();
+    let (sv_rect, sv_resp) = ui.allocate_exact_size(vec2(sv_w, height), Sense::click_and_drag());
+    let pure = hsv_to_argb(hue, 1.0, 1.0, 255).to_color32();
+    let mut m1 = Mesh::default();
+    m1.colored_vertex(sv_rect.left_top(), Color32::WHITE);
+    m1.colored_vertex(sv_rect.right_top(), pure);
+    m1.colored_vertex(sv_rect.right_bottom(), pure);
+    m1.colored_vertex(sv_rect.left_bottom(), Color32::WHITE);
+    m1.add_triangle(0, 1, 2);
+    m1.add_triangle(0, 2, 3);
+    ui.painter().add(Shape::mesh(m1));
+    let mut m2 = Mesh::default();
+    m2.colored_vertex(sv_rect.left_top(), Color32::TRANSPARENT);
+    m2.colored_vertex(sv_rect.right_top(), Color32::TRANSPARENT);
+    m2.colored_vertex(sv_rect.right_bottom(), Color32::BLACK);
+    m2.colored_vertex(sv_rect.left_bottom(), Color32::BLACK);
+    m2.add_triangle(0, 1, 2);
+    m2.add_triangle(0, 2, 3);
+    ui.painter().add(Shape::mesh(m2));
+    ui.painter().rect_stroke(
+        sv_rect,
+        CornerRadius::same(6),
+        Stroke::new(0.9, palette.color32(idx::CONTROL_BORDER)),
+        egui::StrokeKind::Inside,
+    );
+    if (sv_resp.clicked() || sv_resp.dragged())
+        && let Some(pos) = sv_resp.interact_pointer_pos()
+    {
+        saturation = ((pos.x - sv_rect.left()) / sv_rect.width()).clamp(0.0, 1.0) as f64;
+        value = (1.0 - (pos.y - sv_rect.top()) / sv_rect.height()).clamp(0.0, 1.0) as f64;
+        changed = true;
+    }
+    let tx = sv_rect.left() + saturation as f32 * sv_rect.width();
+    let ty = sv_rect.top() + (1.0 - value as f32) * sv_rect.height();
+    ui.painter().circle_filled(
+        Pos2::new(tx, ty),
+        5.5,
+        hsv_to_argb(hue, saturation, value, 255).to_color32(),
+    );
+    ui.painter()
+        .circle_stroke(Pos2::new(tx, ty), 6.0, Stroke::new(2.0, Color32::WHITE));
+    ui.painter().circle_stroke(
+        Pos2::new(tx, ty),
+        7.0,
+        Stroke::new(1.0, Color32::from_black_alpha(120)),
+    );
+
+    ui.add_space(6.0);
+    // Hue bar
+    let (h_rect, h_resp) = ui.allocate_exact_size(vec2(sv_w, 13.0), Sense::click_and_drag());
+    let stops = [
+        Color32::from_rgb(255, 0, 0),
+        Color32::from_rgb(255, 255, 0),
+        Color32::from_rgb(0, 255, 0),
+        Color32::from_rgb(0, 255, 255),
+        Color32::from_rgb(0, 0, 255),
+        Color32::from_rgb(255, 0, 255),
+        Color32::from_rgb(255, 0, 0),
+    ];
+    let seg_w = h_rect.width() / 6.0;
+    let mut hm = Mesh::default();
+    for i in 0..6 {
+        let x0 = h_rect.left() + i as f32 * seg_w;
+        let x1 = x0 + seg_w;
+        let base = (i * 4) as u32;
+        hm.colored_vertex(Pos2::new(x0, h_rect.top()), stops[i]);
+        hm.colored_vertex(Pos2::new(x1, h_rect.top()), stops[i + 1]);
+        hm.colored_vertex(Pos2::new(x1, h_rect.bottom()), stops[i + 1]);
+        hm.colored_vertex(Pos2::new(x0, h_rect.bottom()), stops[i]);
+        hm.add_triangle(base, base + 1, base + 2);
+        hm.add_triangle(base, base + 2, base + 3);
+    }
+    ui.painter().add(Shape::mesh(hm));
+    if (h_resp.clicked() || h_resp.dragged())
+        && let Some(pos) = h_resp.interact_pointer_pos()
+    {
+        hue = (((pos.x - h_rect.left()) / h_rect.width()).clamp(0.0, 1.0) * 360.0) as f64;
+        ensure_chromatic_for_hue_pick(&mut saturation, &mut value);
+        changed = true;
+    }
+    let hx = h_rect.left() + (hue as f32 / 360.0) * h_rect.width();
+    ui.painter().circle_filled(
+        Pos2::new(hx, h_rect.center().y),
+        6.0,
+        hsv_to_argb(hue, 1.0, 1.0, 255).to_color32(),
+    );
+    ui.painter().circle_stroke(
+        Pos2::new(hx, h_rect.center().y),
+        6.5,
+        Stroke::new(2.0, Color32::WHITE),
+    );
+    changed.then_some((hue, saturation, value))
 }
 
 /// Draw inline `QuickColorPopover` and return `Some(new_color)` whenever the user picks/drags a color.
@@ -1455,104 +1729,12 @@ pub fn draw_quick_color_popover(
                     });
 
                     ui.add_space(6.0);
-                    // 2D SV square
-                    let sv_w = ui.available_width();
-                    let (sv_rect, sv_resp) =
-                        ui.allocate_exact_size(vec2(sv_w, 112.0), Sense::click_and_drag());
-                    let pure = hsv_to_argb(state.hsv_h, 1.0, 1.0, 255).to_color32();
-                    let mut m1 = Mesh::default();
-                    m1.colored_vertex(sv_rect.left_top(), Color32::WHITE);
-                    m1.colored_vertex(sv_rect.right_top(), pure);
-                    m1.colored_vertex(sv_rect.right_bottom(), pure);
-                    m1.colored_vertex(sv_rect.left_bottom(), Color32::WHITE);
-                    m1.add_triangle(0, 1, 2);
-                    m1.add_triangle(0, 2, 3);
-                    ui.painter().add(Shape::mesh(m1));
-                    let mut m2 = Mesh::default();
-                    m2.colored_vertex(sv_rect.left_top(), Color32::TRANSPARENT);
-                    m2.colored_vertex(sv_rect.right_top(), Color32::TRANSPARENT);
-                    m2.colored_vertex(sv_rect.right_bottom(), Color32::BLACK);
-                    m2.colored_vertex(sv_rect.left_bottom(), Color32::BLACK);
-                    m2.add_triangle(0, 1, 2);
-                    m2.add_triangle(0, 2, 3);
-                    ui.painter().add(Shape::mesh(m2));
-                    ui.painter().rect_stroke(
-                        sv_rect,
-                        CornerRadius::same(6),
-                        Stroke::new(0.9, palette.color32(idx::CONTROL_BORDER)),
-                        egui::StrokeKind::Inside,
-                    );
-                    if (sv_resp.clicked() || sv_resp.dragged())
-                        && let Some(pos) = sv_resp.interact_pointer_pos()
-                    {
-                        state.hsv_s =
-                            ((pos.x - sv_rect.left()) / sv_rect.width()).clamp(0.0, 1.0) as f64;
-                        state.hsv_v =
-                            (1.0 - (pos.y - sv_rect.top()) / sv_rect.height()).clamp(0.0, 1.0) as f64;
-                        let nc = state.current_color();
-                        state.hex_buf = nc.to_hex();
-                        picked = Some(nc);
+                    if let Some(hsv) = hsv_picker(ui, palette, (state.hsv_h, state.hsv_s, state.hsv_v), 112.) {
+                        (state.hsv_h, state.hsv_s, state.hsv_v) = hsv;
+                        let color = state.current_color();
+                        state.hex_buf = color.to_hex();
+                        picked = Some(color);
                     }
-                    let tx = sv_rect.left() + state.hsv_s as f32 * sv_rect.width();
-                    let ty = sv_rect.top() + (1.0 - state.hsv_v as f32) * sv_rect.height();
-                    ui.painter()
-                        .circle_filled(Pos2::new(tx, ty), 5.5, state.current_color().to_color32());
-                    ui.painter()
-                        .circle_stroke(Pos2::new(tx, ty), 6.0, Stroke::new(2.0, Color32::WHITE));
-                    ui.painter().circle_stroke(
-                        Pos2::new(tx, ty),
-                        7.0,
-                        Stroke::new(1.0, Color32::from_black_alpha(120)),
-                    );
-
-                    ui.add_space(6.0);
-                    // Hue bar
-                    let (h_rect, h_resp) =
-                        ui.allocate_exact_size(vec2(sv_w, 13.0), Sense::click_and_drag());
-                    let stops = [
-                        Color32::from_rgb(255, 0, 0),
-                        Color32::from_rgb(255, 255, 0),
-                        Color32::from_rgb(0, 255, 0),
-                        Color32::from_rgb(0, 255, 255),
-                        Color32::from_rgb(0, 0, 255),
-                        Color32::from_rgb(255, 0, 255),
-                        Color32::from_rgb(255, 0, 0),
-                    ];
-                    let seg_w = h_rect.width() / 6.0;
-                    let mut hm = Mesh::default();
-                    for i in 0..6 {
-                        let x0 = h_rect.left() + i as f32 * seg_w;
-                        let x1 = x0 + seg_w;
-                        let base = (i * 4) as u32;
-                        hm.colored_vertex(Pos2::new(x0, h_rect.top()), stops[i]);
-                        hm.colored_vertex(Pos2::new(x1, h_rect.top()), stops[i + 1]);
-                        hm.colored_vertex(Pos2::new(x1, h_rect.bottom()), stops[i + 1]);
-                        hm.colored_vertex(Pos2::new(x0, h_rect.bottom()), stops[i]);
-                        hm.add_triangle(base, base + 1, base + 2);
-                        hm.add_triangle(base, base + 2, base + 3);
-                    }
-                    ui.painter().add(Shape::mesh(hm));
-                    if (h_resp.clicked() || h_resp.dragged())
-                        && let Some(pos) = h_resp.interact_pointer_pos()
-                    {
-                        state.hsv_h = (((pos.x - h_rect.left()) / h_rect.width()).clamp(0.0, 1.0)
-                            * 360.0) as f64;
-                        ensure_chromatic_for_hue_pick(&mut state.hsv_s, &mut state.hsv_v);
-                        let nc = state.current_color();
-                        state.hex_buf = nc.to_hex();
-                        picked = Some(nc);
-                    }
-                    let hx = h_rect.left() + (state.hsv_h as f32 / 360.0) * h_rect.width();
-                    ui.painter().circle_filled(
-                        Pos2::new(hx, h_rect.center().y),
-                        6.0,
-                        hsv_to_argb(state.hsv_h, 1.0, 1.0, 255).to_color32(),
-                    );
-                    ui.painter().circle_stroke(
-                        Pos2::new(hx, h_rect.center().y),
-                        6.5,
-                        Stroke::new(2.0, Color32::WHITE),
-                    );
 
                     ui.add_space(7.0);
                     ui.horizontal(|ui| {
@@ -1562,7 +1744,7 @@ pub fn draw_quick_color_popover(
                                 .color(palette.color32(idx::MUTED)),
                         );
                         let ed = ui.add(
-                            input::mono(&mut state.hex_buf)
+                            input::centered_value(ui, &mut state.hex_buf)
                                 .desired_width(ui.available_width()),
                         );
                         if (ed.changed() || (ed.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter))))

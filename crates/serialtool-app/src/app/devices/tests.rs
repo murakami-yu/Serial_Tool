@@ -154,6 +154,39 @@ fn debug_field_caret_stays_in_the_editor() {
 }
 
 #[test]
+fn ssh_sidebar_fields_center_text_and_keep_carets_inside() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (mut app, ctx) = test_app(StorageRoots::resolve_for_exe_dir(tmp.path()));
+    app.perf.set_mode(serialtool_ui::PerformanceMode::LowPower);
+    app.device.debug.conn_type_index = 2;
+    app.device.debug.show_right_drawer = false;
+    for value in ["192.168.1.100", "22", "root"] {
+        click(&mut app, &ctx, value);
+        let out = render_frame(&mut app, &ctx, vec![]);
+        let id = ctx.memory(|m| m.focused()).expect("focused SSH field");
+        let field = ctx.read_response(id).unwrap().rect;
+        let caret = out.platform_output.ime.expect("caret").cursor_rect;
+        let ink = out
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                Shape::Text(t) if t.galley.text() == value => Some(t.visual_bounding_rect()),
+                _ => None,
+            })
+            .expect("visible SSH value");
+        assert!(
+            field.contains_rect(caret),
+            "{value}: {caret:?} in {field:?}"
+        );
+        let offset = ink.center() - field.center();
+        assert!(
+            offset.x.abs() <= 1.25 && offset.y.abs() <= 1.5,
+            "{value}: {offset:?}"
+        );
+    }
+}
+
+#[test]
 fn debug_counter_double_click_resets_statistics() {
     let tmp = tempfile::tempdir().unwrap();
     let (mut app, ctx) = test_app(StorageRoots::resolve_for_exe_dir(tmp.path()));
@@ -173,8 +206,8 @@ fn debug_counter_double_click_resets_statistics() {
 fn device_name_hint_text_and_caret_stay_centered() {
     let tmp = tempfile::tempdir().unwrap();
     let (mut app, ctx) = test_app(StorageRoots::resolve_for_exe_dir(tmp.path()));
-    click(&mut app, &ctx, "调试");
-    click(&mut app, &ctx, "自定义名称");
+    click(&mut app, &ctx, "设备 1");
+    click_dropdown_item(&mut app, &ctx, "自定义名称");
     for label in ["自定义名称", "温度节点 01"] {
         if label != "自定义名称" {
             render_frame(&mut app, &ctx, vec![Event::Text(label.into())]);
@@ -197,6 +230,29 @@ fn device_name_hint_text_and_caret_stay_centered() {
             );
         }
     }
+}
+
+// A label can already be laid out below the moving clip. Wait for a fully
+// visible label and one hit-test pass, bounded by 12 simulated 60 Hz frames.
+fn click_dropdown_item(app: &mut SerialToolApp, ctx: &Context, name: &str) {
+    for _ in 0..12 {
+        let frame = render_frame(app, ctx, vec![]);
+        if let Some(rect) = frame.shapes.iter().find_map(|s| {
+            label_rect(&s.shape, name).filter(|r| s.clip_rect.expand(1.).contains_rect(*r))
+        }) {
+            click_at(app, ctx, rect.center(), PointerButton::Primary);
+            return;
+        }
+    }
+    panic!("dropdown item never became visible: {name}");
+}
+
+fn click_main_composer(app: &mut SerialToolApp, ctx: &Context) {
+    // The multi-frame drawer can contain identical text and HEX placeholders.
+    render_frame(app, ctx, vec![]);
+    render_frame(app, ctx, vec![]);
+    let pos = app.device.debug.last_composer_rect.center();
+    click_at(app, ctx, pos, PointerButton::Primary);
 }
 
 fn click(app: &mut SerialToolApp, ctx: &Context, name: &str) {
@@ -396,7 +452,7 @@ fn choosing_update_source_keeps_parent_flyout_open() {
     app.perf.set_mode(serialtool_ui::PerformanceMode::LowPower);
     app.flyout_ctrl.set_active_flyout(ActiveFlyout::Update);
     render_frame(&mut app, &ctx, vec![]);
-    click(&mut app, &ctx, "自动（优先镜像）");
+    click(&mut app, &ctx, "自动选择");
     click(&mut app, &ctx, "GitHub Releases");
     assert_eq!(app.flyout_ctrl.active_flyout(), ActiveFlyout::Update);
     assert!(app.dirty_update_since.is_some());
@@ -982,7 +1038,7 @@ fn debug_menu_enables_one_device_at_a_time_and_preserves_inactive_profiles() {
     }];
     app.device.debug.tx_input = "POLL 02".into();
     assert!(ui_frame(&mut app, &ctx, vec![], "温度节点").is_none());
-    click(&mut app, &ctx, "调试");
+    click(&mut app, &ctx, "主控");
     assert!(ui_frame(&mut app, &ctx, vec![], "温度节点").is_none());
     click(&mut app, &ctx, "添加设备");
     assert_eq!(app.sessions().count(), 2);
@@ -996,10 +1052,10 @@ fn debug_menu_enables_one_device_at_a_time_and_preserves_inactive_profiles() {
         Some(("请先选择串口".into(), true))
     );
     click(&mut app, &ctx, "请选择串口");
-    click(&mut app, &ctx, "COM91 · 测试串口");
+    click_dropdown_item(&mut app, &ctx, "COM91 · 测试串口");
     assert_eq!(app.device.debug.selected_port_name, "COM91");
     app.device.debug.tx_input = "TEMP?".into();
-    click(&mut app, &ctx, "调试 2");
+    click(&mut app, &ctx, "温度节点");
     click(&mut app, &ctx, "主控");
     assert_eq!(app.device.debug.tx_input, "POLL 02");
     app.save_devices();
@@ -1048,7 +1104,7 @@ fn device_menu_can_remove_first_device_and_open_ultra_for_the_current_one() {
     let name = ui_frame(&mut app, &ctx, vec![], "BLE-TX").unwrap();
     assert!(name.x < app.parked[0].session.debug.last_composer_rect.left());
     click(&mut app, &ctx, "退出 Ultra Mode");
-    click(&mut app, &ctx, "调试 2");
+    click(&mut app, &ctx, "BLE-TX");
     click_menu_delete(&mut app, &ctx, 0);
     assert_eq!(app.pending_device_removal, Some(0));
     assert!(ui_frame(&mut app, &ctx, vec![], "删除设备 1？").is_some());
@@ -1072,7 +1128,7 @@ fn deleting_active_device_requires_confirmation_and_clears_its_profile() {
     app.device.debug.selected_port_name = "COM91".into();
     app.device.debug.tx_input = "TEMP?".into();
     app.save_devices();
-    click(&mut app, &ctx, "调试 2");
+    click(&mut app, &ctx, "温度节点");
     click_menu_delete(&mut app, &ctx, 1);
     assert_eq!(app.pending_device_removal, Some(1));
     click(&mut app, &ctx, "取消");
@@ -1085,7 +1141,7 @@ fn deleting_active_device_requires_confirmation_and_clears_its_profile() {
     assert_eq!(app.terminal.tabs[0].id, app.session_id());
     app.remove_device(&ctx, 0);
     assert_eq!(app.sessions().count(), 1);
-    click(&mut app, &ctx, "调试");
+    click(&mut app, &ctx, "设备 1");
     click_menu_delete(&mut app, &ctx, 0);
     assert!(app.pending_device_removal.is_none());
     assert!(ui_frame(&mut app, &ctx, vec![], "确认删除").is_none());
@@ -1128,7 +1184,7 @@ fn removing_background_device_only_closes_its_own_connection() {
     app.device.debug.tx_input = "TEST".into();
     app.device.alias = "网关".into();
     app.save_devices();
-    click(&mut app, &ctx, "调试 3");
+    click(&mut app, &ctx, "网关");
     click_menu_delete(&mut app, &ctx, 1);
     assert!(ui_frame(&mut app, &ctx, vec![], "该设备的连接").is_some());
     click(&mut app, &ctx, "确认删除");

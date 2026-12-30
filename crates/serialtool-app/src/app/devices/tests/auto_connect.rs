@@ -190,7 +190,7 @@ fn hardware_ultra_opens_com4_and_preserves_it_across_mode_switches() {
     enter_and_wait(&mut app);
     click(&mut app, &ctx, "退出 Ultra Mode");
     app.device.debug.tx_is_hex = false;
-    click(&mut app, &ctx, "输入要发送的文本");
+    click_main_composer(&mut app, &ctx);
     render_frame(&mut app, &ctx, vec![Event::Paste("PASTE ONLY".into())]);
     assert_eq!(app.device.debug.tx_input, "PASTE ONLY");
     assert_eq!(app.device.debug.total_tx_bytes, 0);

@@ -725,6 +725,9 @@ impl SerialToolApp {
         palette_flyout_state.session_log_is_default = init_is_default;
         palette_flyout_state.session_log_active = false;
         let mut support_flyout = support_flyout;
+        if qa_runner.is_none() && bench_phase == BenchPhase::None {
+            support_flyout.restore_drafts(&opts.roots.config_dir);
+        }
         support_flyout.session_log_dir = init_dir_str;
         support_flyout.session_log_is_default = init_is_default;
         support_flyout.session_log_active = false;
@@ -1901,7 +1904,7 @@ impl SerialToolApp {
                     self.update_flyout.headline =
                         format!("当前已是最新版本 (v{})", self.update_flyout.current_version_label);
                     self.update_flyout.sub_status =
-                        "上次检查：刚刚 · 自动（优先镜像） · 正式版".into();
+                        "上次检查：刚刚 · 自动 · 正式版".into();
                 }
                 _ => {}
             }
@@ -2176,6 +2179,8 @@ impl SerialToolApp {
         for f in &mut self.device.debug.send_frames {
             f.is_cyclic = false;
         }
+        self.support_flyout.pump();
+        self.support_flyout.sync_drafts();
         self.flush_dirty_configs(true);
         self.shutdown_devices();
         self.terminal.dispose_all_for_exit();
@@ -2253,6 +2258,7 @@ impl eframe::App for SerialToolApp {
                     self.escape_ultra_editor(ctx);
                 }
             } else if self.active_view == AppView::Debug
+                && !egui::Popup::is_any_open(ctx)
                 && self.device.debug.is_connecting
                 && !self.device.debug.rx_model.find_open
                 && !self.device.debug.quick_color_pop.open
@@ -2446,10 +2452,6 @@ impl eframe::App for SerialToolApp {
             ctx.send_viewport_cmd(ViewportCommand::Close);
         }
 
-        if let Some(anchor) = &tb_out.device_menu {
-            self.device_menu(anchor);
-        }
-
         // A separate layer also shields Ultra's pane-wide container clicks.
         // Keep the title bar and the flyouts' foreground menus interactive.
         if self.flyout_ctrl.active_flyout() != ActiveFlyout::None {
@@ -2477,7 +2479,6 @@ impl eframe::App for SerialToolApp {
         // A new command must always operate on the live view. Device I/O keeps
         // running in logic() even on frames that reuse both workspaces.
         if tb_out.toggle_ultra
-            || tb_out.device_menu.as_ref().is_some_and(egui::Response::clicked)
             || tb_out.toggle_flyout.is_some()
             || tb_out.toggle_right_drawer
         {
@@ -2614,7 +2615,7 @@ impl eframe::App for SerialToolApp {
                     );
                     if let Some(path) = pick_save_file(
                         self.hwnd_for_dialog(),
-                        "导出脱敏诊断包",
+                        "导出诊断包",
                         &def_name,
                         "zip",
                         &[("ZIP 诊断包 (*.zip)", "*.zip")],
@@ -2644,6 +2645,8 @@ impl eframe::App for SerialToolApp {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.support_flyout.pump();
+        self.support_flyout.sync_drafts();
         self.flush_dirty_configs(true);
         self.shutdown_devices();
         // CRITICAL: ConPTY Loader Lock exit guard — wait bounded on main thread before LdrShutdownProcess!
@@ -2789,11 +2792,13 @@ impl SerialToolApp {
                 let render_active_view = |app: &mut Self, ui: &mut Ui| match app.active_view {
                     AppView::Debug => {
                         app.device.debug.view_transitioning = view_animating;
+                        let device_name = app.device.display_name();
                         let dbg_out = draw_debug_view(
                             ui,
                             &mut app.palette,
                             &app.perf,
                             &mut app.device.debug,
+                            &device_name,
                             &app.templates,
                         );
                         app.handle_debug_output(&ctx, dbg_out);
@@ -2890,6 +2895,9 @@ impl SerialToolApp {
             self.terminal.cancel_preedit();
         }
         if self.active_view == AppView::Debug {
+            if !self.ultra.open {
+                self.pending_device_removal = None;
+            }
             // Match WPF v1.8.5 SwitchActiveView: close transient Debug popovers and snap any
             // in-flight sidebar/drawer width animations before leaving Debug so returning never
             // sees stale mid-flight sizes.
@@ -3062,6 +3070,10 @@ impl SerialToolApp {
         }
         if out.settings_changed {
             self.mark_ui_dirty();
+        }
+        // Finish all edits on the current session before the menu can switch it.
+        if let Some(anchor) = out.device_menu {
+            self.device_menu(&anchor);
         }
     }
 

@@ -1541,6 +1541,7 @@ impl SidebarCardDragState {
 /// Actions emitted by `draw_debug_view` for the coordinator (`SerialToolApp`) to execute.
 #[derive(Debug, Clone, Default)]
 pub struct DebugViewOutput {
+    pub device_menu: Option<egui::Response>,
     pub toggle_connect: bool,
     pub cancel_connect: bool,
     pub refresh_ports: bool,
@@ -1659,6 +1660,7 @@ pub fn draw_debug_view(
     palette: &mut Palette52,
     perf: &PerformanceProfile,
     state: &mut DebugViewState,
+    device_name: &str,
     templates: &[FrameTemplate],
 ) -> DebugViewOutput {
     let mut out = DebugViewOutput::default();
@@ -1716,10 +1718,10 @@ pub fn draw_debug_view(
                         .connecting_since
                         .map_or(0.0, |t| t.elapsed().as_secs_f32());
                     if state.connecting_target.is_empty() {
-                        format!("正在连接... ({elapsed:.1}s) · 点击「取消连接」或按 Esc 可随时打断")
+                        format!("正在连接... ({elapsed:.1}s)")
                     } else {
                         format!(
-                            "正在连接 {}... ({elapsed:.1}s) · 点击「取消连接」或按 Esc 可随时打断",
+                            "正在连接 {}... ({elapsed:.1}s)",
                             state.connecting_target
                         )
                     }
@@ -1735,6 +1737,9 @@ pub fn draw_debug_view(
                         .size(11.5)
                         .color(palette.color32(idx::TEXT)),
                 );
+                if state.is_connecting {
+                    serialtool_ui::widgets::help_button(ui, palette, "取消连接", "按 Esc 或点击「取消连接」可中断连接。");
+                }
 
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     draw_status_counters(ui, palette, state, bar_r.center().y);
@@ -1744,7 +1749,9 @@ pub fn draw_debug_view(
 
     // 1. Left collapsible & reorderable 5-card sidebar (exact v1.8.5 260ms CubicOut: 276px ↔ 54px)
     let total_w = ui.available_width();
-    state.last_left_sidebar_rect = draw_session_sidebar(ui, palette, state, templates, None, &mut out);
+    state.last_left_sidebar_rect = draw_session_sidebar(
+        ui, palette, state, templates, SidebarHost::Debug(device_name), &mut out,
+    );
     let left_w = state.last_left_sidebar_rect.width();
 
     // 2. Right collapsible drawer (exact WPF v1.8.5 `ToolsColDef`: default 444px, min 404px,
@@ -1969,29 +1976,31 @@ pub fn draw_debug_view(
     out
 }
 
-pub(crate) struct UltraSidebar<'a> {
-    pub slot: usize,
-    pub alias: &'a mut String,
-    pub collapsed: &'a mut bool,
+/// Only the main view selects devices here. Ultra edits the selected pane inline.
+pub(crate) enum SidebarHost<'a> {
+    Debug(&'a str),
+    Ultra {
+        slot: usize,
+        alias: &'a mut String,
+        collapsed: &'a mut bool,
+    },
 }
 
-/// Both views use the same left panel and card order. Ultra adds an inline
-/// device name and keeps its collapse toggle independent of the main view.
 pub(crate) fn draw_session_sidebar(
     ui: &mut Ui,
     palette: &mut Palette52,
     state: &mut DebugViewState,
     templates: &[FrameTemplate],
-    mut ultra: Option<UltraSidebar<'_>>,
+    mut host: SidebarHost<'_>,
     out: &mut DebugViewOutput,
 ) -> Rect {
-    let (panel, width_id, mut collapsed) = match &ultra {
-        Some(host) => (
-            Panel::left(Id::NULL.with(("ultra_sidebar", host.slot))),
+    let (panel, width_id, mut collapsed) = match &host {
+        SidebarHost::Ultra { slot, collapsed, .. } => (
+            Panel::left(Id::NULL.with(("ultra_sidebar", *slot))),
             Id::NULL.with("ultra_sidebar_width"),
-            *host.collapsed,
+            **collapsed,
         ),
-        None => (
+        SidebarHost::Debug(_) => (
             Panel::left("debug_left_sidebar"),
             Id::NULL.with("debug_sidebar_width"),
             state.sidebar_collapsed,
@@ -2011,11 +2020,12 @@ pub(crate) fn draw_session_sidebar(
                 .inner_margin(Margin { left: 8, right: 2, top: 6, bottom: 8 }),
         )
         .show(ui, |ui| {
-            let name = ultra.as_mut().map(|host| (host.slot, &mut *host.alias));
-            collapsed = draw_sidebar_contents(ui, palette, state, templates, expand_t, collapsed, name, out);
+            collapsed = draw_sidebar_contents(
+                ui, palette, state, templates, expand_t, collapsed, &mut host, out,
+            );
         });
-    if let Some(host) = ultra {
-        *host.collapsed = collapsed;
+    if let SidebarHost::Ultra { collapsed: saved, .. } = host {
+        *saved = collapsed;
     } else if state.sidebar_collapsed != collapsed {
         state.sidebar_collapsed = collapsed;
         out.settings_changed = true;
@@ -2045,7 +2055,7 @@ fn draw_sidebar_contents(
     templates: &[FrameTemplate],
     expand_t: f32,
     mut collapsed: bool,
-    name: Option<(usize, &mut String)>,
+    host: &mut SidebarHost<'_>,
     out: &mut DebugViewOutput,
 ) -> bool {
     let now_sec = ui.ctx().input(|i| i.time);
@@ -2125,20 +2135,26 @@ fn draw_sidebar_contents(
         Pos2::new(btn_x, hdr_r.center().y - btn_sz * 0.5),
         vec2(btn_sz, btn_sz),
     );
-    let is_ultra = name.is_some();
-    if let Some((slot, alias)) = name
-        && !collapsed && expand_t > 0.95
-    {
+    let is_ultra = matches!(host, SidebarHost::Ultra { .. });
+    if !collapsed && expand_t > 0.95 {
         let field = hdr_r.with_min_x(hdr_r.left() + 68.).with_max_x(btn_r.left() - 6.);
-        let edit = ui.place(
-            field,
-            egui::TextEdit::singleline(alias)
-                .id_salt(("ultra-device-name", slot))
-                .align(Align2::LEFT_CENTER)
-                .hint_text(format!("设备 {}", slot + 1))
-                .char_limit(18),
-        );
-        out.settings_changed |= edit.on_hover_text("编辑设备名称").changed();
+        match host {
+            SidebarHost::Debug(name) => {
+                out.device_menu = Some(serialtool_ui::widgets::combo_menu_button(
+                    ui, palette, "debug_device_menu", field, name,
+                ));
+            }
+            SidebarHost::Ultra { slot, alias, .. } => {
+                let edit = ui.place(
+                    field,
+                    input::centered_text(*alias)
+                        .id_salt(("ultra-device-name", *slot))
+                        .hint_text(format!("设备 {}", *slot + 1))
+                        .char_limit(18),
+                );
+                out.settings_changed |= edit.on_hover_text("编辑设备名称").changed();
+            }
+        }
     }
     let _ = paint_clipped_child(ui, "sidebar_toggle_btn_host", hdr_r, btn_r, 1.0, false, |ui| {
         if borderless_icon_btn(
@@ -2564,6 +2580,15 @@ fn draw_sidebar_contents(
                     ui.set_min_height((rail_rect.height() - 20.0).max(160.0));
                     ui.vertical_centered(|ui| {
                         ui.spacing_mut().item_spacing.y = 8.0;
+                        if let SidebarHost::Debug(name) = host {
+                            let switch = borderless_icon_btn(
+                                ui, palette, IconId::Swap, 34., 17.,
+                                &format!("切换设备 · {name}"), false, false,
+                            );
+                            if rail_interactive {
+                                out.device_menu = Some(switch);
+                            }
+                        }
                         let rail_order = state.sidebar_card_order.clone();
                         for key in &rail_order {
                             if key == "pins" && state.conn_type_index != 0 {
@@ -3377,11 +3402,14 @@ fn draw_conn_form_slot(
         }
         1 => {
             // TCP form matching MainWindow.xaml
-            ui.label(RichText::new("服务器地址").size(11.5).color(palette.color32(idx::MUTED)));
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("服务器地址").size(11.5).color(palette.color32(idx::MUTED)));
+                serialtool_ui::widgets::help_button(ui, palette, "TCP", "TCP 透传无需设置波特率或流控。已连接时，修改地址或端口后按回车切换连接。");
+            });
             let r1 = ui.add(
                 input::centered_value(ui, &mut state.tcp_host)
                     .desired_width(ui.available_width())
-                    .hint_text("127.0.0.1 / 192.168.1.100"),
+                    .hint_text("IP 地址或域名"),
             );
             ui.add_space(6.0);
             let half = ((ui.available_width() - 8.0) * 0.5).max(80.0);
@@ -3419,20 +3447,13 @@ fn draw_conn_form_slot(
                     out.live_hot_switch_endpoint = true;
                 }
             }
-            ui.add_space(8.0);
-            palette.subcard_frame().show(ui, |ui| {
-                ui.label(
-                    RichText::new("TCP 透传模式 · 无需波特率与流控，已连接时修改地址/端口按回车自动热切换")
-                        .size(11.0)
-                        .color(palette.color32(idx::MUTED)),
-                );
-            });
+
         }
         _ => {
             // SSH form matching MainWindow.xaml (with dual-layer cross-slide for 密码 / 私钥!)
             let total = ui.available_width();
             // Reserve five port digits and give the rest to the longer host name.
-            let port_w = ((total - 8.0) * 0.28).max(52.0);
+            let port_w = ((total - 8.0) * 0.28).max(input::port_width(ui));
             let host_w = (total - port_w - 8.0).max(110.0);
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 8.0;
@@ -3441,7 +3462,7 @@ fn draw_conn_form_slot(
                     ui.label(RichText::new("主机").size(11.5).color(palette.color32(idx::MUTED)));
                     if ui
                         .add(
-                            input::mono(&mut state.ssh_host)
+                            input::centered_value(ui, &mut state.ssh_host)
                                 .desired_width(host_w),
                         )
                         .changed()
@@ -3454,7 +3475,7 @@ fn draw_conn_form_slot(
                     ui.label(RichText::new("端口").size(11.5).color(palette.color32(idx::MUTED)));
                     if ui
                         .add(
-                            input::mono(&mut state.ssh_port)
+                            input::centered_value(ui, &mut state.ssh_port)
                                 .desired_width(port_w),
                         )
                         .changed()
@@ -3472,7 +3493,7 @@ fn draw_conn_form_slot(
                     ui.label(RichText::new("用户").size(11.5).color(palette.color32(idx::MUTED)));
                     if ui
                         .add(
-                            input::mono(&mut state.ssh_user)
+                            input::centered_value(ui, &mut state.ssh_user)
                                 .desired_width(half),
                         )
                         .changed()
@@ -3515,20 +3536,19 @@ fn draw_conn_form_slot(
                 0.180,
             );
             let draw_auth_pane = |ui: &mut Ui, st: &mut DebugViewState, o: &mut DebugViewOutput, idx_a: usize| {
+                let label = if idx_a == 0 { "密码" } else { "私钥文件" };
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(label).size(11.5).color(palette.color32(idx::MUTED)));
+                    serialtool_ui::widgets::help_button(ui, palette, label, "密码和私钥口令仅保存在内存中。私钥未加密时，口令可留空。");
+                });
                 if idx_a == 0 {
-                    ui.label(
-                        RichText::new("密码（仅内存，不落盘）")
-                            .size(11.5)
-                            .color(palette.color32(idx::MUTED)),
-                    );
                     ui.add(
-                        egui::TextEdit::singleline(&mut st.ssh_password)
+                        input::centered_text(&mut st.ssh_password)
                             .password(true)
-                            .align(Align2::LEFT_CENTER)
                             .desired_width(ui.available_width()),
                     );
                 } else {
-                    ui.label(RichText::new("私钥文件").size(11.5).color(palette.color32(idx::MUTED)));
+
                     ui.horizontal(|ui| {
                         if ui
                             .add(
@@ -3558,10 +3578,9 @@ fn draw_conn_form_slot(
                     });
                     ui.add_space(4.0);
                     ui.add(
-                        egui::TextEdit::singleline(&mut st.ssh_key_passphrase)
+                        input::centered_text(&mut st.ssh_key_passphrase)
                             .password(true)
-                            .align(Align2::LEFT_CENTER)
-                            .hint_text("口令（可选，仅存内存）")
+                            .hint_text("私钥口令")
                             .desired_width(ui.available_width()),
                     );
                 }
@@ -3872,7 +3891,7 @@ fn draw_rxcfg_card_body(
             &enc_opts,
             &mut enc_idx,
             cw,
-            25.0,
+            28.0,
             false,
         ) {
             let next = match enc_idx {
@@ -4228,7 +4247,7 @@ fn draw_rx_card(
                             let info_resp = borderless_icon_btn(
                                 ui,
                                 palette,
-                                IconId::Info,
+                                IconId::Question,
                                 26.0,
                                 14.5,
                                 "接收筛选与查找使用说明",
@@ -4579,12 +4598,7 @@ fn draw_rx_card(
                                     .strong()
                                     .color(palette.color32(idx::TEXT)),
                             );
-                            ui.add_space(4.0);
-                            ui.label(
-                                RichText::new("打开连接后，收发报文与热切换事件将在此实时显示")
-                                    .size(12.0)
-                                    .color(palette.color32(idx::MUTED)),
-                            );
+
                         });
                     },
                 );
@@ -4798,7 +4812,7 @@ fn draw_rx_filter_help_popover(
                     egui::Frame::new().inner_margin(Margin::symmetric(12, 9)).show(ui, |ui| {
                         ui.horizontal(|ui| {
                             let (ir, _) = ui.allocate_exact_size(vec2(15.0, 15.0), Sense::hover());
-                            paint_icon(ui, ir.center(), 15.0, IconId::Info, palette.color32(idx::TINT_TEXT));
+                            paint_icon(ui, ir.center(), 15.0, IconId::Question, palette.color32(idx::TINT_TEXT));
                             ui.label(RichText::new("接收筛选与查找 · 说明").size(13.0).strong());
                             pill_badge(ui, "仅影响显示", palette.color32(idx::FILL), palette.color32(idx::MUTED));
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -4946,7 +4960,7 @@ pub(crate) fn draw_tx_composer_card(
                                     &ENDINGS,
                                     &mut le,
                                     68.0,
-                                    26.0,
+                                    28.0,
                                     false,
                                 ) {
                                     state.tx_line_ending_idx = le;
@@ -4955,11 +4969,11 @@ pub(crate) fn draw_tx_composer_card(
                             } else {
                                 let cur_w = 68.0 * le_t;
                                 let (slot_r, _) =
-                                    ui.allocate_exact_size(vec2(cur_w, 26.0), Sense::hover());
+                                    ui.allocate_exact_size(vec2(cur_w, 28.0), Sense::hover());
                                 let shift_x = -(1.0 - le_t) * 68.0;
                                 let inner_r = Rect::from_min_size(
                                     Pos2::new(slot_r.left() + shift_x, slot_r.top()),
-                                    vec2(68.0, 26.0),
+                                    vec2(68.0, 28.0),
                                 );
                                 let le_op = if !state.tx_is_hex {
                                     le_t
@@ -4983,7 +4997,7 @@ pub(crate) fn draw_tx_composer_card(
                                             &ENDINGS,
                                             &mut le,
                                             68.0,
-                                            26.0,
+                                            28.0,
                                             false,
                                         );
                                     },
@@ -5010,7 +5024,7 @@ pub(crate) fn draw_tx_composer_card(
                             },
                             Some(IconId::Repeat),
                             if compact { "" } else { "定时发送" },
-                            vec2(if compact { 32. } else { 82. }, 26.0),
+                            vec2(if compact { 32. } else { 82. }, 28.0),
                         )
                         .on_hover_text(if state.tx_cyclic { "关闭定时发送" } else { "开启定时发送" })
                         .clicked()
@@ -5036,13 +5050,13 @@ pub(crate) fn draw_tx_composer_card(
                         }
                         ui.label(RichText::new("ms").size(12.0).color(palette.color32(idx::MUTED)));
 
-                        if ui.available_width() > 170.0 {
+                        if ui.available_width() >= 22.0 {
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                ui.label(
-                                    RichText::new("Enter 发送 · Shift+Enter 换行")
-                                        .size(11.5)
-                                        .color(palette.color32(idx::MUTED)),
-                                );
+                                serialtool_ui::widgets::help_button(ui, palette, "发送", if state.tx_is_hex {
+                                    "输入 HEX 字节，例如 01 03 00 00 00 02 C4 0B。按 Enter 发送，Shift+Enter 换行。"
+                                } else {
+                                    "输入文本命令，例如 AT+RST。按 Enter 发送，Shift+Enter 换行。"
+                                });
                             });
                         }
                     });
@@ -5087,9 +5101,9 @@ pub(crate) fn draw_tx_composer_card(
                 } })
                 .show(ui, |ui| {
                     let hint = if state.tx_is_hex {
-                        "输入要发送的 HEX 字节（如 01 03 00 00 00 02 C4 0B）…"
+                        "HEX 字节"
                     } else {
-                        "输入要发送的文本内容（如 AT+RST）…"
+                        "发送文本"
                     };
                     let edit_h = (ui.available_height() - button_size - 4.).max(17.);
                     let mut output = ScrollArea::vertical()
@@ -5250,9 +5264,7 @@ pub(crate) fn draw_tx_composer_card(
         });
 
     // Floating TxHistoryPopup (exact MainWindow.xaml)
-    if state.tx_history_open {
-        draw_tx_history_popover(ui.ctx(), ui.scope_id(), palette, state, history_anchor, out);
-    }
+    draw_tx_history_popover(ui.ctx(), ui.scope_id(), palette, state, history_anchor, out);
 }
 
 fn draw_tx_history_popover(
@@ -5263,99 +5275,144 @@ fn draw_tx_history_popover(
     anchor: Option<Rect>,
     out: &mut DebugViewOutput,
 ) {
+    let popup_id = id.with("tx_history_popover");
+    let dropdown = serialtool_ui::widgets::Dropdown::begin(ctx, popup_id, state.tx_history_open);
+    if !state.tx_history_open {
+        return;
+    }
     let screen = ctx.content_rect();
-    let w = 340.0_f32;
-    let est_h = 250.0_f32;
+    let w = 340.0_f32.min((screen.width() - 24.).max(100.));
     let pos = anchor.map_or_else(
-        || Pos2::new((screen.center().x - w * 0.5).max(12.0), (screen.bottom() - est_h - 60.0).max(48.0)),
+        || {
+            Pos2::new(
+                (screen.center().x - w * 0.5).max(12.0),
+                screen.bottom() - 60.0,
+            )
+        },
         |r| {
             Pos2::new(
                 (r.right() - w).clamp(12.0, (screen.right() - w - 12.0).max(12.0)),
-                (r.top() - est_h - 6.0).max(48.0),
+                r.top() - 6.0,
             )
         },
     );
-    let (pop_op, pop_y) = animate_entrance(
-        ctx,
-        id.with("tx_history_ent"),
-        true,
-        6.0,
-        0.14,
-        0.16,
-    );
-    let area = egui::Area::new(id.with("tx_history_popover"))
-        .order(Order::Foreground)
-        .fade_in(false)
-        .fixed_pos(Pos2::new(pos.x, pos.y + pop_y))
-        .show(ctx, |ui| {
-            ui.multiply_opacity(pop_op);
-            egui::Frame::new()
-                .fill(palette.color32(idx::POP_BG))
-                .stroke(Stroke::new(1.0, palette.color32(idx::CONTROL_BORDER)))
-                .corner_radius(CornerRadius::same(12))
-                .inner_margin(Margin::same(0))
-                .shadow(ui.style().visuals.popup_shadow)
+    let frame = egui::Frame::new()
+        .fill(palette.get(idx::POP_BG).opaque().to_color32())
+        .stroke(Stroke::new(1.0, palette.color32(idx::CONTROL_BORDER)))
+        .corner_radius(CornerRadius::same(12))
+        .shadow(ctx.global_style().visuals.popup_shadow);
+    let area = dropdown.show_area(ctx, pos, true, frame, |ui| {
+        ui.set_width(w);
+        egui::Frame::new()
+            .inner_margin(Margin::symmetric(11, 7))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    let (ir, _) = ui.allocate_exact_size(vec2(14.0, 14.0), Sense::hover());
+                    paint_icon(
+                        ui,
+                        ir.center(),
+                        13.5,
+                        IconId::History,
+                        palette.color32(idx::MUTED),
+                    );
+                    ui.label(RichText::new("发送历史").size(12.5).strong());
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if !state.send_history.is_empty()
+                            && icon_text_button(
+                                ui,
+                                palette,
+                                ButtonKind::Ghost,
+                                None,
+                                "清空",
+                                vec2(40.0, 22.0),
+                            )
+                            .clicked()
+                        {
+                            state.send_history.clear();
+                            out.settings_changed = true;
+                        }
+                    });
+                });
+            });
+        ui.separator();
+        if state.send_history.is_empty() {
+            ui.add_space(16.0);
+            ui.vertical_centered(|ui| {
+                ui.label(
+                    RichText::new("暂无发送历史")
+                        .size(12.0)
+                        .color(palette.color32(idx::MUTED)),
+                );
+            });
+            ui.add_space(16.0);
+        } else {
+            const MAX_HEIGHT: f32 = 210.;
+            const ROW_HEIGHT: f32 = 28.;
+            let gap = ui.spacing().item_spacing.y;
+            let content_h = state.send_history.len() as f32 * (ROW_HEIGHT + gap) - gap + 10.;
+            let gutter = serialtool_ui::widgets::Dropdown::scroll_gutter(ui, content_h, MAX_HEIGHT);
+            ScrollArea::vertical()
+                .max_height(MAX_HEIGHT)
+                .auto_shrink([false, true])
                 .show(ui, |ui| {
-                    ui.set_width(w);
-                    egui::Frame::new().inner_margin(Margin::symmetric(11, 7)).show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            let (ir, _) = ui.allocate_exact_size(vec2(14.0, 14.0), Sense::hover());
-                            paint_icon(ui, ir.center(), 13.5, IconId::History, palette.color32(idx::MUTED));
-                            ui.label(RichText::new("发送历史").size(12.5).strong());
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                if !state.send_history.is_empty()
-                                    && icon_text_button(ui, palette, ButtonKind::Ghost, None, "清空", vec2(40.0, 22.0)).clicked()
-                                {
-                                    state.send_history.clear();
+                    ui.set_width(w - gutter);
+                    egui::Frame::new()
+                        .inner_margin(Margin::same(5))
+                        .show(ui, |ui| {
+                            for entry in &state.send_history {
+                                let (r, resp) = ui.allocate_exact_size(
+                                    vec2(ui.available_width(), ROW_HEIGHT),
+                                    Sense::click(),
+                                );
+                                if resp.hovered() {
+                                    ui.painter().rect_filled(
+                                        r,
+                                        CornerRadius::same(7),
+                                        palette.color32(idx::HOVER),
+                                    );
+                                }
+                                let badge_r = Rect::from_min_size(
+                                    Pos2::new(r.left() + 6.0, r.center().y - 8.0),
+                                    vec2(34.0, 16.0),
+                                );
+                                ui.painter().rect_filled(
+                                    badge_r,
+                                    CornerRadius::same(5),
+                                    palette.color32(idx::FILL),
+                                );
+                                ui.painter().text(
+                                    badge_r.center(),
+                                    Align2::CENTER_CENTER,
+                                    if entry.is_hex { "HEX" } else { "TXT" },
+                                    FontId::new(10.0, FontFamily::Monospace),
+                                    palette.color32(idx::MUTED),
+                                );
+                                let preview: String = entry
+                                    .content
+                                    .chars()
+                                    .take(80)
+                                    .map(|ch| if ch.is_control() { ' ' } else { ch })
+                                    .collect();
+                                serialtool_ui::widgets::control_text(
+                                    ui,
+                                    r.with_min_x(badge_r.right() + 8.)
+                                        .with_max_x(r.right() - 5.),
+                                    Align::LEFT,
+                                    &preview,
+                                    FontId::new(12.0, FontFamily::Monospace),
+                                    palette.color32(idx::TEXT),
+                                );
+                                if resp.clicked() {
+                                    state.tx_input.clone_from(&entry.content);
+                                    state.tx_is_hex = entry.is_hex;
+                                    state.tx_history_open = false;
                                     out.settings_changed = true;
                                 }
-                            });
+                            }
                         });
-                    });
-                    ui.separator();
-                    if state.send_history.is_empty() {
-                        ui.add_space(16.0);
-                        ui.vertical_centered(|ui| {
-                            ui.label(RichText::new("暂无发送历史").size(12.0).color(palette.color32(idx::MUTED)));
-                        });
-                        ui.add_space(16.0);
-                    } else {
-                        ScrollArea::vertical().max_height(210.0).show(ui, |ui| {
-                            egui::Frame::new().inner_margin(Margin::same(5)).show(ui, |ui| {
-                                for entry in state.send_history.clone() {
-                                    let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 28.0), Sense::click());
-                                    if resp.hovered() {
-                                        ui.painter().rect_filled(r, CornerRadius::same(7), palette.color32(idx::HOVER));
-                                    }
-                                    let badge_r = Rect::from_min_size(Pos2::new(r.left() + 6.0, r.center().y - 8.0), vec2(34.0, 16.0));
-                                    ui.painter().rect_filled(badge_r, CornerRadius::same(5), palette.color32(idx::FILL));
-                                    ui.painter().text(
-                                        badge_r.center(),
-                                        Align2::CENTER_CENTER,
-                                        if entry.is_hex { "HEX" } else { "TXT" },
-                                        FontId::new(10.0, FontFamily::Monospace),
-                                        palette.color32(idx::MUTED),
-                                    );
-                                    let preview: String = entry.content.chars().take(34).collect();
-                                    ui.painter().text(
-                                        Pos2::new(badge_r.right() + 8.0, r.center().y),
-                                        Align2::LEFT_CENTER,
-                                        preview,
-                                        FontId::new(12.0, FontFamily::Monospace),
-                                        palette.color32(idx::TEXT),
-                                    );
-                                    if resp.clicked() {
-                                        state.tx_input = entry.content;
-                                        state.tx_is_hex = entry.is_hex;
-                                        state.tx_history_open = false;
-                                        out.settings_changed = true;
-                                    }
-                                }
-                            });
-                        });
-                    }
                 });
-        });
+        }
+    });
 
     if ctx.input(|i| i.key_pressed(Key::Escape)) {
         state.tx_history_open = false;
@@ -5683,9 +5740,9 @@ fn draw_right_drawer_tab_body(
                                     let bad_hex = f.is_hex
                                         && !f.content.trim().is_empty()
                                         && !hex::diagnose(Some(&f.content)).is_valid;
-                                    let mut ed = input::mono(&mut f.content)
+                                    let mut ed = input::data_line(ui, &mut f.content)
                                         .desired_width(col_content_w)
-                                        .hint_text(if f.is_hex { "HEX 字节（如 AA…" } else { "文本指令…" });
+                                        .hint_text(if f.is_hex { "HEX 字节" } else { "文本指令" });
                                     if bad_hex {
                                         ed = ed.text_color(palette.color32(idx::ERR));
                                     }
@@ -5856,7 +5913,8 @@ fn draw_right_drawer_tab_body(
                             ui.horizontal(|ui| {
                                 let (ir, _) = ui.allocate_exact_size(vec2(15.0, 15.0), Sense::hover());
                                 paint_icon(ui, ir.center(), 14.5, IconId::Warn, palette.color32(idx::WARN));
-                                ui.label(RichText::new("自动应答依赖「帧解析」校验后的完整帧").size(11.5));
+                                ui.label(RichText::new("帧解析未开启").size(11.5));
+                                serialtool_ui::widgets::help_button(ui, palette, "自动应答", "自动应答只匹配通过校验的完整帧。匹配和回复均填写 HEX 字节，例如 AA 55。");
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                     if tinted_button(ui, palette, "开启帧解析", vec2(74.0, 24.0)).clicked() {
                                         state.parse_enabled = true;
@@ -5914,9 +5972,8 @@ fn draw_right_drawer_tab_body(
                                         }
                                         if ui
                                             .add(
-                                                egui::TextEdit::singleline(&mut r.name)
+                                                input::centered_text(&mut r.name)
                                                     .desired_width((ui.available_width() - 108.0).max(70.0))
-                                                    .align(Align2::LEFT_CENTER)
                                                     .hint_text("规则名"),
                                             )
                                             .changed()
@@ -5938,9 +5995,9 @@ fn draw_right_drawer_tab_body(
                                         ui.label(RichText::new("匹配").size(11.5).color(palette.color32(idx::MUTED)));
                                         if ui
                                             .add(
-                                                input::mono(&mut r.match_hex)
+                                                input::data_line(ui, &mut r.match_hex)
                                                     .desired_width(ui.available_width())
-                                                    .hint_text("匹配 HEX（如 AA 55）"),
+                                                    .hint_text("匹配 HEX"),
                                             )
                                             .changed()
                                         {
@@ -5951,9 +6008,9 @@ fn draw_right_drawer_tab_body(
                                         ui.label(RichText::new("回复").size(11.5).color(palette.color32(idx::MUTED)));
                                         if ui
                                             .add(
-                                                input::mono(&mut r.reply_hex)
+                                                input::data_line(ui, &mut r.reply_hex)
                                                     .desired_width(ui.available_width())
-                                                    .hint_text("回复 HEX（如 55 AA 00）"),
+                                                    .hint_text("回复 HEX"),
                                             )
                                             .changed()
                                         {

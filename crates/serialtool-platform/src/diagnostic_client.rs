@@ -4,7 +4,7 @@
 //! 1:1 wire contract & host-scoped `X-SerialTool-App-Key` guard matching `DiagnosticSupportService.cs`.
 
 use std::fs::{self, File};
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{Read, Seek, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, UNIX_EPOCH};
 
@@ -26,7 +26,8 @@ const MAX_APP_LOG_FILES: usize = 10;
 const MAX_CRASH_LOG_FILES: usize = 10;
 const MAX_CRASH_DUMP_FILES: usize = 5;
 const MAX_SESSION_LOG_FILES: usize = 20;
-const MAX_TAIL_READ_BYTES: u64 = 262_144;
+mod attachments;
+pub use attachments::DiagnosticSelection;
 const FIRST_RUN_CRASH_LOOKBACK_DAYS: i64 = 7;
 
 #[derive(Debug, Clone, Default)]
@@ -68,21 +69,30 @@ pub struct DiagnosticServiceConfig {
 
 pub struct DiagnosticSupportService {
     cfg: DiagnosticServiceConfig,
+    approved: Option<DiagnosticLogInventory>,
     http: std::sync::OnceLock<Result<reqwest::Client, String>>,
 }
 
 impl DiagnosticSupportService {
     pub fn new(cfg: DiagnosticServiceConfig) -> Result<Self, String> {
-        Ok(Self { cfg, http: Default::default() })
+        Ok(Self {
+            cfg,
+            approved: None,
+            http: Default::default(),
+        })
     }
 
     fn client(&self) -> Result<&reqwest::Client, String> {
-        self.http.get_or_init(|| {
-            reqwest::Client::builder()
-                .timeout(Duration::from_secs(60))
-                .build()
-                .map_err(|e| format!("初始化诊断 HTTP 客户端失败: {e}"))
-        }).as_ref().map_err(Clone::clone)
+        self.http
+            .get_or_init(|| {
+                reqwest::Client::builder()
+                    .redirect(reqwest::redirect::Policy::none())
+                    .timeout(Duration::from_secs(60))
+                    .build()
+                    .map_err(|e| format!("初始化诊断 HTTP 客户端失败: {e}"))
+            })
+            .as_ref()
+            .map_err(Clone::clone)
     }
 
     fn upload_client(&self, id: &str) -> Result<&reqwest::Client, DirectSubmissionResult> {
@@ -100,10 +110,13 @@ impl DiagnosticSupportService {
     /// Resolve effective submission endpoint: custom setting -> built-in -> env `SERIALTOOL_FEEDBACK_ENDPOINT`.
     #[must_use]
     pub fn effective_endpoint(&self, settings: &FeedbackSettingsData) -> Option<String> {
-        if let Some(ref custom) = settings.submission_endpoint_url
-            && let Ok(norm) = DiagnosticEndpointValidator::try_normalize(Some(custom))
+        if let Some(custom) = settings
+            .submission_endpoint_url
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
         {
-            return Some(norm);
+            // Invalid explicit overrides must not silently route data to the official service.
+            return DiagnosticEndpointValidator::try_normalize(Some(custom)).ok();
         }
         if let Some(ref built_in) = self.cfg.built_in_endpoint_url
             && let Ok(norm) = DiagnosticEndpointValidator::try_normalize(Some(built_in))
@@ -199,23 +212,25 @@ impl DiagnosticSupportService {
             );
             for item in items {
                 let name = item.file_name.to_ascii_lowercase();
-                if !name.starts_with("app_")
-                    && !name.starts_with("crash_")
-                    && name != "session.log"
+                if !name.starts_with("app_") && !name.starts_with("crash_") && name != "session.log"
                 {
                     session_logs.push(item);
                 }
             }
         }
         session_logs.sort_by(|a, b| b.last_write_utc_secs.cmp(&a.last_write_utc_secs));
+        let mut seen = std::collections::HashSet::new();
+        session_logs.retain(|item| seen.insert(item.file_path.to_lowercase()));
         session_logs.truncate(MAX_SESSION_LOG_FILES);
 
-        DiagnosticLogInventory {
+        let mut inventory = DiagnosticLogInventory {
             app_logs,
             crash_logs,
             crash_dumps,
             session_logs,
-        }
+        };
+        inventory.prepare_names(&self.cfg.redaction_options);
+        inventory
     }
 
     /// Detect unread crash logs newer than `last_acknowledged_crash_utc` (or within 7 days on first run).
@@ -272,145 +287,6 @@ impl DiagnosticSupportService {
         })
     }
 
-    /// Export a sanitized offline diagnostic `.zip` containing `summary.md` and selected logs.
-    pub fn export_diagnostic_zip(
-        &self,
-        draft: &LogSubmissionDraft,
-        env: &DiagnosticEnvironmentInfo,
-        output_zip_path: &Path,
-    ) -> DiagnosticExportResult {
-        let inv = self.scan_logs();
-        let mut selected: Vec<DiagnosticLogFileItem> = Vec::new();
-        if draft.include_app_logs {
-            selected.extend(inv.app_logs.clone());
-        }
-        if draft.include_crash_logs {
-            selected.extend(inv.crash_logs.clone());
-        }
-        if draft.include_crash_dumps {
-            selected.extend(inv.crash_dumps.clone());
-        }
-        if draft.include_session_logs {
-            selected.extend(inv.session_logs.clone());
-        }
-
-        let app_tail = if draft.include_app_logs {
-            inv.app_logs.first().and_then(|f| read_tail_utf8(&f.file_path))
-        } else {
-            None
-        };
-        let crash_tail = if draft.include_crash_logs {
-            inv.crash_logs
-                .iter()
-                .find(|f| f.kind == DiagnosticLogKind::CrashLog)
-                .and_then(|f| read_tail_utf8(&f.file_path))
-        } else {
-            None
-        };
-
-        let zip_name = output_zip_path.file_name().and_then(|n| n.to_str());
-        let (summary_md, mut total_redactions) =
-            DiagnosticReportBuilder::build_log_submission_markdown(
-                draft,
-                env,
-                app_tail.as_deref(),
-                crash_tail.as_deref(),
-                zip_name,
-                Some(&self.cfg.redaction_options),
-            );
-
-        if let Some(parent) = output_zip_path.parent()
-            && let Err(e) = fs::create_dir_all(parent)
-        {
-            return DiagnosticExportResult {
-                success: false,
-                zip_path: None,
-                packaged_file_count: 0,
-                zip_size_bytes: 0,
-                redaction_count: total_redactions,
-                error_message: Some(format!("创建导出目录失败: {e}")),
-            };
-        }
-
-        let file = match File::create(output_zip_path) {
-            Ok(f) => f,
-            Err(e) => {
-                return DiagnosticExportResult {
-                    success: false,
-                    zip_path: None,
-                    packaged_file_count: 0,
-                    zip_size_bytes: 0,
-                    redaction_count: total_redactions,
-                    error_message: Some(format!("创建诊断压缩包失败: {e}")),
-                };
-            }
-        };
-
-        let mut zip = zip::ZipWriter::new(file);
-        let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
-        if let Err(e) = zip
-            .start_file("summary.md", opts)
-            .and_then(|()| zip.write_all(summary_md.as_bytes()).map_err(Into::into))
-        {
-            return DiagnosticExportResult {
-                success: false,
-                zip_path: None,
-                packaged_file_count: 0,
-                zip_size_bytes: 0,
-                redaction_count: total_redactions,
-                error_message: Some(format!("写入 summary.md 失败: {e}")),
-            };
-        }
-
-        let mut packaged = 1usize;
-        for item in &selected {
-            let Ok(raw_bytes) = fs::read(&item.file_path) else {
-                continue;
-            };
-            let entry_bytes = if item.kind == DiagnosticLogKind::CrashDump {
-                raw_bytes
-            } else {
-                let text = String::from_utf8_lossy(&raw_bytes);
-                if draft.redact_privacy {
-                    let red = PrivacyRedactor::redact_with_stats(
-                        Some(&text),
-                        Some(&self.cfg.redaction_options),
-                    );
-                    total_redactions += red.replacement_count;
-                    red.text.into_bytes()
-                } else {
-                    text.into_owned().into_bytes()
-                }
-            };
-            if zip.start_file(&item.archive_entry_path, opts).is_ok()
-                && zip.write_all(&entry_bytes).is_ok()
-            {
-                packaged += 1;
-            }
-        }
-
-        if let Err(e) = zip.finish() {
-            return DiagnosticExportResult {
-                success: false,
-                zip_path: None,
-                packaged_file_count: packaged,
-                zip_size_bytes: 0,
-                redaction_count: total_redactions,
-                error_message: Some(format!("完成压缩包失败: {e}")),
-            };
-        }
-
-        let zip_size = fs::metadata(output_zip_path).map_or(0, |m| m.len());
-        DiagnosticExportResult {
-            success: true,
-            zip_path: Some(output_zip_path.to_path_buf()),
-            packaged_file_count: packaged,
-            zip_size_bytes: zip_size,
-            redaction_count: total_redactions,
-            error_message: None,
-        }
-    }
-
     /// Probe `GET /api/v1/health` (10s timeout).
     pub async fn test_endpoint(
         &self,
@@ -449,13 +325,15 @@ impl DiagnosticSupportService {
         let url = format!("{base_url}{}", DirectSubmissionProtocol::HEALTH_PATH);
         let client = match self.client() {
             Ok(client) => client,
-            Err(message) => return EndpointHealthResult {
-                is_reachable: false,
-                service_name: None,
-                service_version: None,
-                max_upload_bytes: None,
-                message,
-            },
+            Err(message) => {
+                return EndpointHealthResult {
+                    is_reachable: false,
+                    service_name: None,
+                    service_version: None,
+                    max_upload_bytes: None,
+                    message,
+                };
+            }
         };
         let resp = client
             .get(&url)
@@ -519,17 +397,19 @@ impl DiagnosticSupportService {
             now.month(),
             now.day(),
         );
+        // The relay already uses the structured title as the Issue heading.
+        let mut body = draft.clone();
+        body.title.clear();
         let (markdown, _) = DiagnosticReportBuilder::build_feedback_markdown(
-            draft,
+            &body,
             env,
             Some(&self.cfg.redaction_options),
         );
         let category_label = DiagnosticReportBuilder::category_display_name(draft.category);
-        let labels: Vec<String> =
-            DiagnosticReportBuilder::category_github_labels(draft.category)
-                .iter()
-                .map(|s| (*s).to_string())
-                .collect();
+        let labels: Vec<String> = DiagnosticReportBuilder::category_github_labels(draft.category)
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect();
 
         let raw_title = if draft.title.trim().is_empty() {
             format!("[意见反馈] {category_label}")
@@ -656,57 +536,49 @@ impl DiagnosticSupportService {
             now.day(),
         );
         let bundle_file_name = format!("SerialTool_Diag_{submission_id}.zip");
-        let temp_zip = std::env::temp_dir().join(&bundle_file_name);
-
-        let export = self.export_diagnostic_zip(draft, env, &temp_zip);
-        if !export.success {
-            let _ = fs::remove_file(&temp_zip);
-            return DirectSubmissionResult {
-                success: false,
-                submission_id: Some(submission_id),
-                issue_number: None,
-                bundle_uploaded: false,
-                http_status_code: 0,
-                message: export
-                    .error_message
-                    .unwrap_or_else(|| "打包诊断日志失败。".into()),
-                error_detail: None,
-            };
-        }
-
-        if export.zip_size_bytes > self.cfg.max_upload_bytes {
-            let _ = fs::remove_file(&temp_zip);
-            return DirectSubmissionResult {
-                success: false,
-                submission_id: Some(submission_id),
-                issue_number: None,
-                bundle_uploaded: false,
-                http_status_code: 0,
-                message: format!(
-                    "诊断包体积（{}）超过直传上限（{}），请取消勾选内存转储 (.dmp) 或改用离线导出诊断包 (.zip)。",
-                    DiagnosticReportBuilder::format_file_size(export.zip_size_bytes as i64),
-                    DiagnosticReportBuilder::format_file_size(self.cfg.max_upload_bytes as i64)
-                ),
-                error_detail: Some("payload_too_large".into()),
-            };
-        }
-
-        let zip_bytes = match fs::read(&temp_zip) {
-            Ok(b) => b,
-            Err(e) => {
-                let _ = fs::remove_file(&temp_zip);
-                return DirectSubmissionResult {
-                    success: false,
-                    submission_id: Some(submission_id),
-                    issue_number: None,
-                    bundle_uploaded: false,
-                    http_status_code: 0,
-                    message: format!("读取临时诊断包失败: {e}"),
-                    error_detail: None,
-                };
-            }
+        let selection = self.resolve_selection(draft);
+        let fail = |message: String| DirectSubmissionResult {
+            success: false,
+            submission_id: Some(submission_id.clone()),
+            issue_number: None,
+            bundle_uploaded: false,
+            http_status_code: 0,
+            message,
+            error_detail: None,
         };
-        let _ = fs::remove_file(&temp_zip);
+        // Anonymous temporary file: cleaned up even on cancellation or panic.
+        let archive = tempfile::tempfile()
+            .map_err(|e| e.to_string())
+            .and_then(|file| {
+                selection.write_zip(
+                    file,
+                    env,
+                    &self.cfg.redaction_options,
+                    Some(&bundle_file_name),
+                )
+            });
+        let (mut file, redaction_count) = match archive {
+            Ok(zip) => zip,
+            Err(e) => return fail(format!("打包诊断日志失败：{e}")),
+        };
+        let size = match file.metadata() {
+            Ok(meta) => meta.len(),
+            Err(e) => return fail(format!("读取诊断包大小失败：{e}")),
+        };
+        if size > self.cfg.max_upload_bytes {
+            let mut result = fail(format!(
+                "诊断包体积（{}）超过直传上限（{}），请减少附件或改用离线导出。",
+                DiagnosticReportBuilder::format_file_size(size as i64),
+                DiagnosticReportBuilder::format_file_size(self.cfg.max_upload_bytes as i64)
+            ));
+            result.error_detail = Some("payload_too_large".into());
+            return result;
+        }
+        let mut zip_bytes = Vec::with_capacity(size as usize);
+        if let Err(e) = file.rewind().and_then(|_| file.read_to_end(&mut zip_bytes)) {
+            return fail(format!("读取诊断包失败：{e}"));
+        }
+        drop(file);
 
         let clean_ver = env.app_version.split('+').next().unwrap_or("1.9.0").trim();
         let raw_title = if draft.title.trim().is_empty() {
@@ -722,15 +594,12 @@ impl DiagnosticSupportService {
             }
         };
 
-        let (summary_md, _) = DiagnosticReportBuilder::build_log_submission_markdown(
-            draft,
+        let (summary_md, _) = selection.summary(
             env,
-            None,
-            None,
+            &self.cfg.redaction_options,
             Some(&bundle_file_name),
-            Some(&self.cfg.redaction_options),
+            false,
         );
-
         let metadata = DirectLogMetadataPayload {
             submission_id: submission_id.clone(),
             title: maybe_redact(&raw_title),
@@ -739,12 +608,40 @@ impl DiagnosticSupportService {
             app_version: env.app_version.trim().to_string(),
             os_version: maybe_redact(env.os_version.trim()),
             redacted: draft.redact_privacy,
-            redaction_count: export.redaction_count,
-            packaged_file_count: export.packaged_file_count,
+            redaction_count,
+            packaged_file_count: selection.files.len() + 1,
             bundle_file_name: bundle_file_name.clone(),
             markdown: summary_md,
         };
-        let metadata_json = serde_json::to_string(&metadata).unwrap_or_else(|_| "{}".into());
+        #[derive(serde::Serialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Manifest<'a> {
+            #[serde(flatten)]
+            metadata: DirectLogMetadataPayload,
+            attachments: Vec<&'a str>,
+            session_log_count: usize,
+            include_app_logs: bool,
+            include_crash_logs: bool,
+            include_crash_dumps: bool,
+            include_session_logs: bool,
+        }
+        let actual = &selection.draft;
+        let metadata_json = match serde_json::to_string(&Manifest {
+            metadata,
+            attachments: selection
+                .files
+                .iter()
+                .map(|f| f.archive_entry_path.as_str())
+                .collect(),
+            session_log_count: actual.selected_session_log_paths.len(),
+            include_app_logs: actual.include_app_logs,
+            include_crash_logs: actual.include_crash_logs,
+            include_crash_dumps: actual.include_crash_dumps,
+            include_session_logs: actual.include_session_logs,
+        }) {
+            Ok(json) => json,
+            Err(e) => return fail(format!("序列化诊断摘要失败：{e}")),
+        };
 
         let meta_part = match Part::text(metadata_json).mime_str("application/json") {
             Ok(p) => p,
@@ -836,8 +733,7 @@ fn same_origin(a: &str, b: &str) -> bool {
         return false;
     };
     ua.scheme().eq_ignore_ascii_case(ub.scheme())
-        && ua.host_str().map(str::to_ascii_lowercase)
-            == ub.host_str().map(str::to_ascii_lowercase)
+        && ua.host_str().map(str::to_ascii_lowercase) == ub.host_str().map(str::to_ascii_lowercase)
         && ua.port_or_known_default() == ub.port_or_known_default()
 }
 
@@ -883,8 +779,8 @@ fn make_log_item(
     kind: DiagnosticLogKind,
     is_included_by_default: bool,
 ) -> Option<DiagnosticLogFileItem> {
-    let meta = fs::metadata(path).ok()?;
-    if !meta.is_file() {
+    let meta = fs::symlink_metadata(path).ok()?;
+    if !meta.is_file() || File::open(path).is_err() {
         return None;
     }
     let secs = meta
@@ -902,15 +798,4 @@ fn make_log_item(
         last_write_utc_secs: secs,
         is_included_by_default,
     })
-}
-
-fn read_tail_utf8(path: &str) -> Option<String> {
-    let mut file = File::open(path).ok()?;
-    let len = file.metadata().ok()?.len();
-    if len > MAX_TAIL_READ_BYTES {
-        let _ = file.seek(SeekFrom::Start(len - MAX_TAIL_READ_BYTES));
-    }
-    let mut buf = Vec::new();
-    file.read_to_end(&mut buf).ok()?;
-    Some(String::from_utf8_lossy(&buf).into_owned())
 }

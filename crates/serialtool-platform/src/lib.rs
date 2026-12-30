@@ -3,6 +3,7 @@
 pub mod app_log;
 pub mod crash_logger;
 pub mod diagnostic_client;
+pub mod local_drafts;
 pub mod paths;
 pub mod process_metrics;
 pub mod self_update;

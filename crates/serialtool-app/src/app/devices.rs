@@ -396,8 +396,7 @@ impl SerialToolApp {
             .clicked()
             {
                 Some(true)
-            } else if ui
-                .add_sized([76., 30.], egui::Button::new("取消"))
+            } else if serialtool_ui::subtle_button(ui, &self.palette, "取消", egui::vec2(98., 30.))
                 .clicked()
             {
                 Some(false)
@@ -448,12 +447,16 @@ impl SerialToolApp {
         let frame = egui::Frame::menu(&anchor.ctx.global_style())
             .fill(self.palette.get(idx::POP_BG).opaque().to_color32())
             .inner_margin(Margin::same(8));
+        // Line up the menu with the connection card, including when the rail is narrow.
+        let left = self.device.debug.last_left_sidebar_rect.left() + 8.;
+        let dropdown = serialtool_ui::widgets::Dropdown::menu(anchor);
         let popup = egui::Popup::menu(anchor)
-            .frame(frame)
+            .anchor(anchor.rect.with_min_x(left))
+            .frame(egui::Frame::NONE)
             .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
             .gap(6.0)
-            .width(296.)
-            .show(|ui| {
+            .width(262.)
+            .show(dropdown.frame(frame, false, |ui| {
                 ui.spacing_mut().item_spacing.y = 4.;
                 ui.spacing_mut().button_padding.x = 7.;
                 if let Some(slot) = pending
@@ -538,9 +541,8 @@ impl SerialToolApp {
                 ui.separator();
                 ui.label(format!("设备 {} 的名称", self.device.slot + 1));
                 let edit = ui.add(
-                    egui::TextEdit::singleline(&mut self.device.alias)
+                    serialtool_ui::input::centered_text(&mut self.device.alias)
                         .id_salt(("device-name", self.device.slot))
-                        .align(egui::Align2::LEFT_CENTER)
                         .hint_text("自定义名称")
                         .char_limit(18),
                 );
@@ -550,7 +552,7 @@ impl SerialToolApp {
                 if edit.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
                     ui.close();
                 }
-            });
+            }));
         self.pending_device_removal = popup.and(pending);
         if let Some(slot) = remove {
             self.remove_device(&anchor.ctx, slot);
@@ -635,7 +637,7 @@ impl SerialToolApp {
     }
 
     fn ultra_editor(&mut self, ui: &mut Ui) {
-        use crate::debug_view::{DebugViewOutput, UltraSidebar, draw_session_sidebar};
+        use crate::debug_view::{DebugViewOutput, SidebarHost, draw_session_sidebar};
         let mut out = DebugViewOutput::default();
         let device = &mut *self.device;
         let mut collapsed = self.ultra.sidebar == Sidebar::Collapsed;
@@ -644,11 +646,11 @@ impl SerialToolApp {
             &mut self.palette,
             &mut device.debug,
             &self.templates,
-            Some(UltraSidebar {
+            SidebarHost::Ultra {
                 slot: device.slot,
                 alias: &mut device.alias,
                 collapsed: &mut collapsed,
-            }),
+            },
             &mut out,
         );
         let sidebar = if collapsed {

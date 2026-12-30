@@ -222,6 +222,15 @@ impl DirectSubmissionProtocol {
             });
 
         if is_2xx {
+            if parsed.has_json && parsed.ok == Some(true)
+                && fallback_submission_id.starts_with("LOG-") && parsed.bundle_uploaded == Some(false) {
+                return DirectSubmissionResult {
+                    success: false, submission_id: resolved_id, issue_number: parsed.issue_number,
+                    bundle_uploaded: false, http_status_code: status_code,
+                    message: "服务器只接收了摘要，未保存诊断包。草稿已保留，请核对后再提交。".into(),
+                    error_detail: Some("bundle_not_saved".into()),
+                };
+            }
             if parsed.has_json && parsed.ok == Some(false) {
                 let fail_msg = parsed
                     .server_message
@@ -244,8 +253,7 @@ impl DirectSubmissionProtocol {
                 && (parsed.ok == Some(true)
                     || (parsed.error_code.is_none()
                         && (parsed.submission_id.is_some()
-                            || parsed.issue_number.is_some()
-                            || parsed.server_message.is_some())))
+                            || parsed.issue_number.is_some())))
             {
                 let success_msg = parsed
                     .server_message

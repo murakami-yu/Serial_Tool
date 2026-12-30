@@ -40,7 +40,7 @@ use serialtool_core::framing::TerminalFrameBreakTracker;
 use serialtool_core::text_decode::{StreamTextDecoder, TextEncodingMode};
 use serialtool_platform::windows::conpty::preferred_shell_command;
 use serialtool_ui::{
-    input,
+    input, widgets::control_text,
     ARGBColor, ButtonKind, IconId, Palette52, PerformanceProfile, TERMINAL_FONT_FAMILY,
     borderless_icon_btn, derive_ansi_bright_white, icon_text_button, idx, paint_icon,
     paint_icon_stroke, pick_high_contrast_badge_colors, primary_button, rounded_checkbox,
@@ -48,6 +48,7 @@ use serialtool_ui::{
 };
 
 mod preedit;
+mod session_menu;
 #[cfg(test)]
 pub(crate) mod tests;
 
@@ -1064,14 +1065,16 @@ impl TerminalWorkspaceState {
         }
     }
 
-    fn input_blocked(&self) -> bool {
+    fn modal_open(&self) -> bool {
         self.ssh_dialog.open
             || self.telnet_dialog.open
             || self.rtt_dialog.open
             || self.pending_host_key.is_some()
             || self.pending_multiline_paste.is_some()
-            || self.new_menu_open
-            || self.save_popup_open
+    }
+
+    fn input_blocked(&self) -> bool {
+        self.modal_open() || self.new_menu_open || self.save_popup_open
     }
 
     #[must_use]
@@ -1474,6 +1477,144 @@ pub struct TerminalViewOutput {
     pub start_live_log_tab_idx: Option<usize>,
 }
 
+const TAB_HEIGHT: f32 = 34.0;
+
+fn terminal_tab(
+    ui: &mut Ui,
+    palette: &Palette52,
+    tab: &TerminalSessionTab,
+    active: bool,
+) -> (bool, bool, Rect) {
+    let badge = match &tab.reconnect_spec {
+        Some(ReconnectSpec::LocalShell(cmd)) if cmd.eq_ignore_ascii_case("cmd.exe") => "CMD",
+        _ => tab.kind.badge_text(),
+    };
+    let fg = palette.color32(idx::TERM_TEXT);
+    let muted = palette.color32(idx::TERM_MUTED);
+    let badge_font = FontId::proportional(10.0);
+    let font = FontId::proportional(12.5);
+    let (badge_w, title_w) = ui.fonts_mut(|fonts| {
+        let badge_w = fonts
+            .layout_no_wrap(badge.into(), badge_font.clone(), fg)
+            .size()
+            .x;
+        let title_w = fonts
+            .layout_no_wrap(tab.title.clone(), font.clone(), fg)
+            .size()
+            .x;
+        ((badge_w + 12.0).ceil().max(26.0), title_w.ceil().min(164.0))
+    });
+    let log_w = if tab.live_logger.is_some() { 12.0 } else { 0.0 };
+    let width = 10.0 + badge_w + 7.0 + title_w + log_w + 5.0 + 22.0 + 5.0;
+    let (_, rect) = ui.allocate_space(vec2(width, TAB_HEIGHT));
+    let action = Rect::from_center_size(rect.right_center() - vec2(16.0, 0.0), vec2(22.0, 22.0));
+    let mut body = rect;
+    if !tab.is_pinned {
+        body.max.x = action.left();
+    }
+    let response = ui.interact(body, Id::unique(("term-tab", tab.id)), Sense::click());
+    let highlight = serialtool_ui::animate_bool_cubic(
+        ui.ctx(),
+        ui.make_persistent_id(("tab_fill", tab.id)),
+        active,
+        0.16,
+        0.13,
+    );
+    if highlight > 0.0 {
+        let radius = CornerRadius {
+            nw: 8,
+            ne: 8,
+            sw: 0,
+            se: 0,
+        };
+        let fill = serialtool_ui::lerp_color(
+            palette.color32(idx::TERM_TAB_STRIP_BG),
+            palette.color32(idx::TERM_CONTENT_BG),
+            highlight,
+        );
+        ui.painter().rect_filled(rect, radius, fill);
+    } else if response.hovered() {
+        ui.painter()
+            .rect_filled(rect.shrink(1.0), 7.0, fg.gamma_multiply(0.08));
+    }
+
+    let badge_rect = Rect::from_center_size(
+        rect.left_center() + vec2(10.0 + badge_w * 0.5, 0.0),
+        vec2(badge_w, 18.0),
+    );
+    let (bg, color) = if tab.is_pinned {
+        (fg.gamma_multiply(0.12), fg)
+    } else {
+        let (bg, color) = pick_high_contrast_badge_colors(tab.kind.badge_base_color(palette), 7.2);
+        (bg.to_color32(), color.to_color32())
+    };
+    ui.painter().rect_filled(badge_rect, 5.0, bg);
+    control_text(ui, badge_rect, Align::Center, badge, badge_font, color);
+    let title_rect = Rect::from_min_size(
+        Pos2::new(badge_rect.right() + 7.0, rect.top()),
+        vec2(title_w, TAB_HEIGHT),
+    );
+    let title_color = if response.hovered() {
+        fg
+    } else {
+        serialtool_ui::lerp_color(muted, fg, 0.42 + 0.58 * highlight)
+    };
+    let select = response.clicked();
+    if control_text(ui, title_rect, Align::LEFT, &tab.title, font, title_color) {
+        response.on_hover_text(&tab.title);
+    }
+    if tab.live_logger.is_some() {
+        ui.painter().circle_filled(
+            title_rect.right_center() + vec2(8.0, 0.0),
+            3.0,
+            palette.color32(idx::ERR),
+        );
+    }
+    if tab.is_pinned {
+        paint_icon(ui, action.center(), 12.0, IconId::Lock, muted);
+        return (select, false, rect);
+    }
+    let close = ui
+        .interact(action, Id::unique(("term-close", tab.id)), Sense::click())
+        .on_hover_text("关闭此会话");
+    if close.hovered() {
+        ui.painter()
+            .rect_filled(action, 6.0, fg.gamma_multiply(0.14));
+    }
+    paint_icon(
+        ui,
+        action.center(),
+        12.0,
+        IconId::Xmark,
+        if close.hovered() { fg } else { muted },
+    );
+    (select, close.clicked(), rect)
+}
+
+/// Animate in strip-local coordinates, so horizontal scrolling doesn't move the
+/// target. This paints over the tab backgrounds and never moves the PTY canvas.
+fn tab_indicator(ui: &mut Ui, palette: &Palette52, origin: f32, id: u64, rect: Rect) {
+    let key = ui.make_persistent_id("active_session");
+    let previous = ui.data_mut(|d| {
+        let previous = d.get_temp::<u64>(key);
+        d.insert_temp(key, id);
+        previous
+    });
+    if previous != Some(id) {
+        ui.scroll_to_rect(rect, None);
+    }
+    let (x, width) = serialtool_ui::animate_segment_pill(
+        ui.ctx(),
+        key.with("indicator"),
+        id as usize,
+        rect.left() - origin + 10.,
+        rect.width() - 20.,
+    );
+    let marker = Rect::from_min_size(Pos2::new(origin + x, rect.top()), vec2(width, 2.));
+    ui.painter()
+        .rect_filled(marker, 1., palette.color32(idx::ACCENT));
+}
+
 /// Draw View 2 (`TerminalView`) faithfully matching `TerminalViewPanel.xaml` (`02_terminal.png`).
 pub fn draw_terminal_view(
     ui: &mut Ui,
@@ -1517,13 +1658,13 @@ pub fn draw_terminal_view(
                         } else if tab.is_connected {
                             format!("{} · 只读透传监控", tab.title)
                         } else {
-                            "主连接未连接 · 在「调试」视图打开串口/TCP/SSH 后实时透传".to_owned()
+                            "主连接未连接".to_owned()
                         },
                     )
                 } else if tab.is_pending_start {
                     (
                         palette.color32(idx::MUTED),
-                        format!("本地 {} 已就绪 · 按任意键或点击启动", tab.title),
+                        format!("{} 已就绪", tab.title),
                     )
                 } else if tab.is_connecting {
                     let elapsed = tab
@@ -1553,6 +1694,11 @@ pub fn draw_terminal_view(
                         .size(11.5)
                         .color(palette.color32(idx::TEXT)),
                 );
+                if tab.is_pinned && !tab.is_connected {
+                    serialtool_ui::widgets::help_button(ui, palette, "主连接", "在调试页打开串口、TCP 或 SSH 连接后，可在这里查看主连接的终端输出。");
+                } else if tab.is_pending_start {
+                    serialtool_ui::widgets::help_button(ui, palette, "启动终端", "点击「启动终端」或按 Enter、空格键启动。启动前不会创建后台进程。");
+                }
                 if tab.is_pinned && tab.dropped_display_bytes > 0 {
                     ui.label(
                         RichText::new("历史已截断").size(11.0).color(palette.color32(idx::WARN)),
@@ -1636,13 +1782,12 @@ pub fn draw_terminal_view(
                         .size(12.0)
                         .color(palette.color32(idx::MUTED)),
                 );
-                let saved_labels: Vec<String> = state
+                let saved_refs: Vec<&str> = state
                     .saved_sessions
                     .iter()
-                    .map(|s| s.name.clone())
+                    .map(|s| s.name.as_str())
                     .collect();
-                let saved_refs: Vec<&str> = saved_labels.iter().map(String::as_str).collect();
-                let mut sel_i = state.selected_saved_idx.unwrap_or(0);
+                let mut sel_i = state.selected_saved_idx.unwrap_or(saved_refs.len());
                 let disp = state
                     .selected_saved_idx
                     .and_then(|i| state.saved_sessions.get(i))
@@ -1652,10 +1797,14 @@ pub fn draw_terminal_view(
                     palette,
                     "term_saved_combo",
                     disp,
-                    "暂无已保存会话",
+                    if saved_refs.is_empty() {
+                        "暂无已保存会话"
+                    } else {
+                        "选择会话"
+                    },
                     &saved_refs,
                     &mut sel_i,
-                    224.0,
+                    (ui.available_width() - 544.0).clamp(124.0, 208.0),
                     30.0,
                     true,
                 ) && sel_i < state.saved_sessions.len()
@@ -1878,8 +2027,8 @@ pub fn draw_terminal_view(
                             .size(11.5)
                             .color(palette.color32(idx::MUTED)),
                     );
-                    ui.add(egui::TextEdit::singleline(&mut state.save_name_buf).desired_width(200.0));
-                    if primary_button(ui, palette, "确定保存", vec2(74.0, 26.0)).clicked() {
+                    ui.add(input::centered_text(&mut state.save_name_buf).desired_width(200.0));
+                    if primary_button(ui, palette, "确定保存", vec2(74.0, 28.0)).clicked() {
                         if let Some(dto) = build_saved_dto_from_tab(
                             &state.tabs[state.active_tab_idx],
                             &state.save_name_buf,
@@ -1893,7 +2042,7 @@ pub fn draw_terminal_view(
                             state.status_toast = Some("仅 SSH / Telnet / RTT 会话支持保存收藏".into());
                         }
                     }
-                    if subtle_button(ui, palette, "取消", vec2(52.0, 26.0)).clicked() {
+                    if subtle_button(ui, palette, "取消", vec2(74.0, 28.0)).clicked() {
                         state.save_popup_open = false;
                     }
                 });
@@ -1904,7 +2053,7 @@ pub fn draw_terminal_view(
     let term_bg = palette.color32(idx::TERM_CONTENT_BG);
     let strip_bg = palette.color32(idx::TERM_TAB_STRIP_BG);
     let term_fg = palette.color32(idx::TERM_TEXT);
-    let term_muted = palette.color32(idx::TERM_MUTED);
+
 
     egui::Frame::new()
         .fill(term_bg)
@@ -1920,7 +2069,7 @@ pub fn draw_terminal_view(
         .show(ui, |ui| {
             ui.set_min_size(ui.available_size());
 
-            // Windows Terminal-style integrated tab strip (38px tall, active tab flush to bottom zero-seam!)
+            // Reserve a fixed slot for the new-session menu outside the scrolling tabs.
             let mut close_tab_idx: Option<usize> = None;
             egui::Frame::new()
                 .fill(strip_bg)
@@ -1940,209 +2089,88 @@ pub fn draw_terminal_view(
                     ui.set_width(ui.available_width());
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 2.0;
-                        for i in 0..state.tabs.len() {
-                            let is_active = i == state.active_tab_idx;
-                            let t = &state.tabs[i];
-                            let (badge_bg, badge_fg) = if t.kind == TerminalTabKind::MainMonitor {
-                                (
-                                    ARGBColor::rgb(0x3A, 0x3D, 0x45),
-                                    ARGBColor::rgb(0xD8, 0xDC, 0xE6),
-                                )
-                            } else {
-                                pick_high_contrast_badge_colors(
-                                    t.kind.badge_base_color(palette),
-                                    7.2,
-                                )
-                            };
-
-                            let tab_fill = if is_active {
-                                term_bg
-                            } else {
-                                Color32::TRANSPARENT
-                            };
-                            let mut close_left = None;
-                            let mut tab_rect = egui::Frame::new()
-                                .fill(tab_fill)
-                                .corner_radius(CornerRadius {
-                                    nw: 8,
-                                    ne: 8,
-                                    sw: 0,
-                                    se: 0,
-                                })
-                                .inner_margin(Margin {
-                                    left: 10,
-                                    right: if t.is_pinned { 10 } else { 7 },
-                                    top: 7,
-                                    bottom: 7,
-                                })
-                                .show(ui, |ui| {
-                                    ui.horizontal(|ui| {
-                                        ui.spacing_mut().item_spacing.x = 6.0;
-                                        egui::Frame::new()
-                                            .fill(badge_bg.to_color32())
-                                            .corner_radius(CornerRadius::same(4))
-                                            .inner_margin(Margin::symmetric(5, 1))
-                                            .show(ui, |ui| {
-                                                ui.label(
-                                                    RichText::new(t.kind.badge_text())
-                                                        .size(9.5)
-                                                        .strong()
-                                                        .color(badge_fg.to_color32()),
-                                                );
-                                            });
-                                        ui.label(
-                                            RichText::new(&t.title)
-                                                .size(12.0)
-                                                .strong()
-                                                .color(if is_active { term_fg } else { term_muted }),
-                                        );
-                                        if t.live_logger.is_some() {
-                                            status_dot(ui, palette.color32(idx::ERR), 6.0);
+                        let available = (ui.available_width() - 44.0).max(64.0);
+                        egui::ScrollArea::horizontal()
+                            .id_salt("terminal_tabs")
+                            .max_width(available)
+                            .max_height(TAB_HEIGHT)
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    let origin = ui.cursor().left();
+                                    let mut selected_rect = Rect::NOTHING;
+                                    let active = state.active_tab_idx;
+                                    for (i, tab) in state.tabs.iter_mut().enumerate() {
+                                        let (select, close, rect) = terminal_tab(ui, palette, tab, i == active);
+                                        if select {
+                                            state.active_tab_idx = i;
+                                            tab.focus_requested = true;
+                                            ui.ctx().request_repaint();
                                         }
-                                        if t.is_pinned {
-                                            let (lr, _) = ui.allocate_exact_size(vec2(13.0, 13.0), Sense::hover());
-                                            paint_icon(ui, lr.center(), 11.5, IconId::Lock, term_muted);
-                                        } else {
-                                            let (_, xr) = ui.allocate_space(vec2(18.0, 18.0));
-                                            close_left = Some(xr.left());
-                                            let x_resp = ui.interact(
-                                                xr, Id::unique(("term-close", t.id)), Sense::click(),
-                                            ).on_hover_text("关闭此会话");
-                                            if x_resp.hovered() {
-                                                ui.painter().rect_filled(
-                                                    xr,
-                                                    CornerRadius::same(4),
-                                                    Color32::from_white_alpha(24),
-                                                );
-                                            }
-                                            paint_icon(
-                                                ui,
-                                                xr.center(),
-                                                10.0,
-                                                IconId::Xmark,
-                                                if x_resp.hovered() { term_fg } else { term_muted },
-                                            );
-                                            if x_resp.clicked() {
-                                                close_tab_idx = Some(i);
-                                            }
+                                        if state.active_tab_idx == i {
+                                            selected_rect = rect;
                                         }
-                                    });
-                                })
-                                .response
-                                .rect;
-                            // A later click target covering the X would steal its clicks.
-                            if let Some(left) = close_left {
-                                tab_rect.max.x = left;
-                            }
-                            let resp = ui.interact(tab_rect, Id::unique(("term-tab", t.id)), Sense::click());
-                            if resp.clicked() {
-                                state.active_tab_idx = i;
-                                state.tabs[i].focus_requested = true;
-                            }
-                        }
+                                        if close {
+                                            close_tab_idx = Some(i);
+                                        }
+                                    }
+                                    tab_indicator(
+                                        ui,
+                                        palette,
+                                        origin,
+                                        state.tabs[state.active_tab_idx].id,
+                                        selected_rect,
+                                    );
+                                });
+                            });
 
                         // Thin divider + crisp `+` New Session button (`02_terminal.png`)
-                        let (div_r, _) = ui.allocate_exact_size(vec2(10.0, 26.0), Sense::hover());
+                        let (div_r, _) = ui.allocate_exact_size(vec2(10.0, TAB_HEIGHT), Sense::hover());
                         ui.painter().line_segment(
                             [
                                 Pos2::new(div_r.center().x, div_r.center().y - 7.0),
                                 Pos2::new(div_r.center().x, div_r.center().y + 7.0),
                             ],
-                            Stroke::new(1.0, Color32::from_white_alpha(38)),
+                            Stroke::new(1.0, term_fg.gamma_multiply(0.18)),
                         );
 
                         let (pr, plus_resp) =
-                            ui.allocate_exact_size(vec2(26.0, 26.0), Sense::click());
+                            ui.allocate_exact_size(vec2(28.0, 28.0), Sense::click());
                         if state.new_menu_open || plus_resp.hovered() {
                             ui.painter().rect_filled(
                                 pr,
                                 CornerRadius::same(6),
-                                Color32::from_white_alpha(26),
+                                term_fg.gamma_multiply(0.12),
                             );
                         }
-                        paint_icon(ui, pr.center(), 13.0, IconId::Plus, term_fg);
-                        if plus_resp
-                            .on_hover_text("新建会话（SSH / Telnet / 本地终端 / RTT）")
-                            .clicked()
-                        {
+                        paint_icon(ui, pr.center(), 15.0, IconId::Plus, term_fg);
+                        if plus_resp.on_hover_text("新建会话").clicked() {
                             state.new_menu_open = !state.new_menu_open;
                         }
 
-                        if state.new_menu_open {
-                            let menu_pos = Pos2::new(pr.left(), pr.bottom() + 6.0);
-                            let area = egui::Area::new(Id::NULL.with("term_new_session_menu"))
-                                .order(Order::Foreground)
-                                .fade_in(false)
-                                .fixed_pos(menu_pos)
-                                .show(&ctx, |ui| {
-                                    egui::Frame::new()
-                                        .fill(palette.color32(idx::POP_BG))
-                                        .stroke(Stroke::new(1.0, palette.color32(idx::CONTROL_BORDER)))
-                                        .corner_radius(CornerRadius::same(12))
-                                        .inner_margin(Margin::same(5))
-                                        .shadow(ui.style().visuals.popup_shadow)
-                                        .show(ui, |ui| {
-                                            ui.set_width(296.0);
-                                            let menu_items: [(IconId, &str, &str); 5] = [
-                                                (IconId::Globe, "SSH 远程会话", "密码 / 私钥 · Host key TOFU · resize 跟随"),
-                                                (IconId::Telnet, "Telnet", "RFC 854 IAC 协商，自动接受服务器回显"),
-                                                (IconId::Terminal, "本地 PowerShell", "ConPTY · 自动优先 PowerShell 7 / Windows PowerShell"),
-                                                (IconId::Terminal, "本地命令提示符 (cmd)", "ConPTY · 经典 Windows cmd.exe"),
-                                                (IconId::Cpu, "RTT（J-Link）", "SEGGER Real-Time Transfer · 同时仅一个连接"),
-                                            ];
-                                            for (mi, (ico, title, sub)) in menu_items.iter().enumerate() {
-                                                let (mr, mresp) = ui.allocate_exact_size(vec2(286.0, 44.0), Sense::click());
-                                                if mresp.hovered() {
-                                                    ui.painter().rect_filled(mr, CornerRadius::same(8), palette.color32(idx::HOVER));
-                                                }
-                                                let box_r = Rect::from_min_size(Pos2::new(mr.left() + 8.0, mr.center().y - 14.0), vec2(28.0, 28.0));
-                                                ui.painter().rect_filled(box_r, CornerRadius::same(7), palette.color32(idx::FILL));
-                                                paint_icon(ui, box_r.center(), 15.0, *ico, palette.color32(idx::TEXT));
-                                                ui.painter().text(
-                                                    Pos2::new(box_r.right() + 10.0, mr.top() + 14.0),
-                                                    Align2::LEFT_CENTER,
-                                                    *title,
-                                                    FontId::new(12.5, FontFamily::Proportional),
-                                                    palette.color32(idx::TEXT),
-                                                );
-                                                ui.painter().text(
-                                                    Pos2::new(box_r.right() + 10.0, mr.bottom() - 12.0),
-                                                    Align2::LEFT_CENTER,
-                                                    *sub,
-                                                    FontId::new(11.0, FontFamily::Proportional),
-                                                    palette.color32(idx::MUTED),
-                                                );
-                                                if mresp.clicked() {
-                                                    state.new_menu_open = false;
-                                                    match mi {
-                                                        0 => {
-                                                            state.ssh_dialog.error = None;
-                                                            state.ssh_dialog.open = true;
-                                                        }
-                                                        1 => {
-                                                            state.telnet_dialog.error = None;
-                                                            state.telnet_dialog.open = true;
-                                                        }
-                                                        2 => state.open_local_shell(&ctx, perf.terminal_scrollback()),
-                                                        3 => state.open_cmd_shell(&ctx, perf.terminal_scrollback()),
-                                                        _ => {
-                                                            state.rtt_dialog.error = None;
-                                                            state.rtt_dialog.open = true;
-                                                            state.rtt_dialog.trigger_async_scan(&ctx);
-                                                        }
-                                                    }
-                                                }
-                                            }
-                                        });
-                                });
-                            if ctx.input(|i| i.key_pressed(Key::Escape)) {
-                                state.new_menu_open = false;
-                            } else if ctx.input(|i| i.pointer.any_pressed())
-                                && let Some(pos) = ctx.input(|i| i.pointer.interact_pos())
-                                && !pr.contains(pos)
-                                && !area.response.rect.contains(pos)
-                            {
-                                state.new_menu_open = false;
+                        if let Some(session) =
+                            session_menu::show(&ctx, palette, pr, &mut state.new_menu_open)
+                        {
+                            use session_menu::Session;
+                            match session {
+                                Session::Ssh => {
+                                    state.ssh_dialog.error = None;
+                                    state.ssh_dialog.open = true;
+                                }
+                                Session::Telnet => {
+                                    state.telnet_dialog.error = None;
+                                    state.telnet_dialog.open = true;
+                                }
+                                Session::PowerShell => {
+                                    state.open_local_shell(&ctx, perf.terminal_scrollback())
+                                }
+                                Session::Cmd => {
+                                    state.open_cmd_shell(&ctx, perf.terminal_scrollback())
+                                }
+                                Session::Rtt => {
+                                    state.rtt_dialog.error = None;
+                                    state.rtt_dialog.open = true;
+                                    state.rtt_dialog.trigger_async_scan(&ctx);
+                                }
                             }
                         }
                     });
@@ -2239,16 +2267,16 @@ pub fn draw_terminal_view(
             {
                 let avail_h = ui.available_height().max(200.0);
                 let title_copy = tab.title.clone();
-                let cmd_hint = match tab.reconnect_spec {
-                    Some(ReconnectSpec::LocalShell(ref c)) => c.clone(),
-                    _ => "powershell.exe -NoLogo".to_owned(),
-                };
                 ui.allocate_ui_with_layout(
                     vec2(ui.available_width(), avail_h),
                     Layout::centered_and_justified(egui::Direction::TopDown),
                     |ui| {
+                        // Keep the canvas size without showing a second action under the sheet.
+                        if state.modal_open() {
+                            ui.set_invisible();
+                        }
                         ui.vertical_centered(|ui| {
-                            ui.add_space(((avail_h - 170.0) * 0.5).max(20.0));
+                            ui.add_space(((avail_h - 126.0) * 0.5).max(20.0));
                             let (br, _) = ui.allocate_exact_size(vec2(48.0, 48.0), Sense::hover());
                             ui.painter().rect_filled(
                                 br,
@@ -2265,23 +2293,13 @@ pub fn draw_terminal_view(
                             );
                             ui.add_space(12.0);
                             ui.label(
-                                RichText::new(format!("本地 {title_copy} 终端已就绪"))
+                                RichText::new(format!("{title_copy} 已就绪"))
                                     .size(14.0)
                                     .strong()
                                     .color(term_fg),
                             );
-                            ui.add_space(6.0);
-                            ui.label(
-                                RichText::new(format!("按任意键或点击「启动终端」立即开启 ({cmd_hint})"))
-                                    .size(12.0)
-                                    .color(term_muted),
-                            );
-                            ui.label(
-                                RichText::new("未启动前不派生后台进程，保持零额外内存占用。")
-                                    .size(11.5)
-                                    .color(term_muted),
-                            );
-                            ui.add_space(14.0);
+
+                            ui.add_space(8.0);
                             if icon_text_button(
                                 ui,
                                 palette,
@@ -2779,7 +2797,7 @@ fn draw_active_terminal_canvas(
                     let ed = ui.add(
                         egui::TextEdit::singleline(&mut tab.fallback_input_buf)
                             .desired_width((ui.available_width() - 90.0).max(160.0))
-                            .hint_text("输入中文或命令后按回车发送至终端"),
+                            .hint_text("输入命令"),
                     );
                     let enter = ed.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
                     if (primary_button(ui, palette, "发送", vec2(54.0, 24.0)).clicked() || enter)
@@ -2987,6 +3005,106 @@ fn draw_multiline_paste_modal(
     }
 }
 
+const SESSION_ROW_H: f32 = 30.0;
+const SESSION_LABEL_W: f32 = 60.0;
+const SESSION_GAP: f32 = 8.0;
+
+fn session_row(ui: &mut Ui, palette: &Palette52, label: &str, fields: impl FnOnce(&mut Ui, f32)) {
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = SESSION_GAP;
+        let (rect, _) =
+            ui.allocate_exact_size(vec2(SESSION_LABEL_W, SESSION_ROW_H), Sense::hover());
+        control_text(
+            ui,
+            rect,
+            Align::RIGHT,
+            label,
+            FontId::proportional(12.5),
+            palette.color32(idx::MUTED),
+        );
+        fields(ui, ui.available_width());
+    });
+}
+
+fn session_name(ui: &mut Ui, palette: &Palette52, name: &mut String, detail: &str) {
+    session_row(ui, palette, "名称", |ui, w| {
+        ui.add_sized(
+            vec2(w - SESSION_GAP - 22.0, SESSION_ROW_H),
+            input::centered_text(name).hint_text("会话名称"),
+        );
+        serialtool_ui::widgets::help_button(ui, palette, "会话名称", detail);
+    });
+}
+
+fn connection_address(ui: &mut Ui, palette: &Palette52, host: &mut String, port: &mut String) {
+    session_row(ui, palette, "主机", |ui, w| {
+        let port_w = input::port_width(ui).max(76.0);
+        let host_w = w - port_w - 32.0 - 2.0 * SESSION_GAP;
+        ui.add_sized(
+            vec2(host_w, SESSION_ROW_H),
+            input::centered_value(ui, host).hint_text("IP 地址或域名"),
+        );
+        let (r, _) = ui.allocate_exact_size(vec2(32.0, SESSION_ROW_H), Sense::hover());
+        control_text(
+            ui,
+            r,
+            Align::Center,
+            "端口",
+            FontId::proportional(12.5),
+            palette.color32(idx::MUTED),
+        );
+        ui.add_sized(vec2(port_w, SESSION_ROW_H), input::centered_value(ui, port));
+    });
+}
+
+fn session_option(ui: &mut Ui, palette: &Palette52, checked: &mut bool, text: &str) {
+    ui.horizontal(|ui| {
+        ui.spacing_mut().interact_size.y = 22.0;
+        ui.add_space(SESSION_LABEL_W + SESSION_GAP);
+        rounded_checkbox(ui, palette, checked);
+        if ui
+            .add(
+                egui::Label::new(
+                    RichText::new(text)
+                        .size(12.0)
+                        .color(palette.color32(idx::TEXT)),
+                )
+                .selectable(false)
+                .sense(Sense::click())
+                .wrap(),
+            )
+            .clicked()
+        {
+            *checked = !*checked;
+        }
+    });
+}
+
+fn session_actions(ui: &mut Ui, palette: &Palette52, error: Option<&str>) -> (bool, bool) {
+    if let Some(err) = error {
+        ui.label(
+            RichText::new(err)
+                .size(12.0)
+                .color(palette.color32(idx::ERR)),
+        );
+    }
+    ui.add_space(4.0);
+    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+        let size = vec2(82.0, SESSION_ROW_H);
+        let connect = icon_text_button(
+            ui,
+            palette,
+            ButtonKind::Primary,
+            Some(IconId::Plug),
+            "连接",
+            size,
+        );
+        let cancel = subtle_button(ui, palette, "取消", size);
+        (connect.clicked(), cancel.clicked())
+    })
+    .inner
+}
+
 fn draw_ssh_connect_modal(
     ctx: &Context,
     palette: &Palette52,
@@ -3007,194 +3125,65 @@ fn draw_ssh_connect_modal(
         IconId::Globe,
         palette.color32(idx::TINT_TEXT),
         "新建 SSH 会话",
-        436.0,
+        412.0,
         true,
         |ui| {
             let d = &mut state.ssh_dialog;
-            let lbl_w = 54.0;
-            let auth_opts = ["密码", "私钥"];
-
-            palette
-                .card_frame()
-                .inner_margin(Margin::symmetric(14, 12))
-                .show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    let inner_w = ui.available_width();
-                    let field_w = (inner_w - lbl_w - 8.0).max(180.0);
-
-                    // Row 0: 名称
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 8.0;
-                        ui.add_sized(
-                            vec2(lbl_w, 30.0),
-                            egui::Label::new(
-                                RichText::new("名称").color(palette.color32(idx::MUTED)),
-                            ),
-                        );
-                        ui.add_sized(
-                            vec2(field_w, 30.0),
-                            egui::TextEdit::singleline(&mut d.favorite_name)
-                                .hint_text("留空则使用 user@host"),
-                        );
-                    });
-                    ui.add_space(6.0);
-
-                    // Row 1: 主机 + 端口
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 8.0;
-                        ui.add_sized(
-                            vec2(lbl_w, 30.0),
-                            egui::Label::new(
-                                RichText::new("主机").color(palette.color32(idx::MUTED)),
-                            ),
-                        );
-                        let host_w = (field_w - 108.0).max(120.0);
-                        ui.add_sized(
-                            vec2(host_w, 30.0),
-                            input::mono(&mut d.host)
-                                .hint_text("主机 IP 或域名"),
-                        );
-                        ui.label(RichText::new("端口").color(palette.color32(idx::MUTED)));
-                        ui.add_sized(
-                            vec2(64.0, 30.0),
-                            input::centered(&mut d.port),
-                        );
-                    });
-                    ui.add_space(6.0);
-
-                    // Row 2: 用户名
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 8.0;
-                        ui.add_sized(
-                            vec2(lbl_w, 30.0),
-                            egui::Label::new(
-                                RichText::new("用户名").color(palette.color32(idx::MUTED)),
-                            ),
-                        );
-                        ui.add_sized(
-                            vec2(field_w, 30.0),
-                            input::mono(&mut d.user).hint_text("root"),
-                        );
-                    });
-                    ui.add_space(6.0);
-
-                    // Row 3: 认证 (`PasswordBox` / `AuthBox` styled_combo)
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 8.0;
-                        ui.add_sized(
-                            vec2(lbl_w, 30.0),
-                            egui::Label::new(
-                                RichText::new("认证").color(palette.color32(idx::MUTED)),
-                            ),
-                        );
-                        let pw_w = (field_w - 92.0).max(110.0);
-                        if d.auth_index == 0 {
-                            ui.add_sized(
-                                vec2(pw_w, 30.0),
-                                egui::TextEdit::singleline(&mut d.password)
-                                    .password(true)
-                                    .hint_text("登录密码（不落盘）"),
-                            );
-                        } else {
-                            ui.add_sized(
-                                vec2(pw_w, 30.0),
-                                egui::TextEdit::singleline(&mut d.key_passphrase)
-                                    .password(true)
-                                    .hint_text("私钥口令（无口令可留空）"),
-                            );
-                        }
-                        styled_combo(
-                            ui,
-                            palette,
-                            "modal_ssh_auth_combo",
-                            auth_opts[d.auth_index.min(1)],
-                            "密码",
-                            &auth_opts,
-                            &mut d.auth_index,
-                            84.0,
-                            30.0,
-                            true,
-                        );
-                    });
-
-                    // Row 4: 私钥路径 (only when KeyFile auth selected)
-                    if d.auth_index == 1 {
-                        ui.add_space(6.0);
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 8.0;
-                            ui.add_sized(
-                                vec2(lbl_w, 30.0),
-                                egui::Label::new(
-                                    RichText::new("私钥").color(palette.color32(idx::MUTED)),
-                                ),
-                            );
-                            let kp_w = (field_w - 68.0).max(120.0);
-                            ui.add_sized(
-                                vec2(kp_w, 30.0),
-                                egui::TextEdit::singleline(&mut d.key_path)
-                                    .hint_text("id_ed25519 / OpenSSH / PEM"),
-                            );
-                            if icon_text_button(
-                                ui,
-                                palette,
-                                ButtonKind::Tinted,
-                                None,
-                                "浏览…",
-                                vec2(60.0, 30.0),
-                            )
-                            .clicked()
-                            {
-                                out.browse_ssh_key = true;
-                            }
-                        });
-                    }
-
-                    ui.add_space(10.0);
-                    ui.horizontal(|ui| {
-                        rounded_checkbox(ui, palette, &mut d.save_favorite);
-                        ui.label(
-                            RichText::new("保存到会话列表（不含密码/口令）")
-                                .size(12.0)
-                                .color(palette.color32(idx::TEXT)),
-                        );
-                    });
-                });
-
-            if let Some(ref err) = d.error {
-                ui.add_space(7.0);
-                ui.label(RichText::new(err).size(12.0).color(palette.color32(idx::ERR)));
-            }
-
-            ui.add_space(12.0);
-            ui.horizontal(|ui| {
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.spacing_mut().item_spacing.x = 8.0;
-                    if icon_text_button(
-                        ui,
-                        palette,
-                        ButtonKind::Primary,
-                        None,
-                        "连接",
-                        vec2(88.0, 32.0),
-                    )
-                    .clicked()
-                    {
-                        do_connect = true;
-                    }
-                    if icon_text_button(
-                        ui,
-                        palette,
-                        ButtonKind::Ghost,
-                        None,
-                        "取消",
-                        vec2(74.0, 32.0),
-                    )
-                    .clicked()
-                    {
-                        do_cancel = true;
-                    }
-                });
+            ui.spacing_mut().item_spacing.y = SESSION_GAP;
+            session_name(ui, palette, &mut d.favorite_name, "名称留空时使用 user@host。保存会话时仅保存连接配置，不保存密码或私钥口令。");
+            connection_address(ui, palette, &mut d.host, &mut d.port);
+            session_row(ui, palette, "用户名", |ui, w| {
+                ui.add_sized(
+                    vec2(w, SESSION_ROW_H),
+                    input::centered_value(ui, &mut d.user).hint_text("root"),
+                );
             });
+            session_row(ui, palette, "认证", |ui, w| {
+                let auth_opts = ["密码", "私钥"];
+                let (secret, hint) = if d.auth_index == 0 {
+                    (&mut d.password, "登录密码")
+                } else {
+                    (&mut d.key_passphrase, "私钥口令")
+                };
+                ui.add_sized(
+                    vec2(w - 84.0 - SESSION_GAP, SESSION_ROW_H),
+                    input::centered_text(secret).password(true).hint_text(hint),
+                );
+                styled_combo(
+                    ui,
+                    palette,
+                    "modal_ssh_auth_combo",
+                    auth_opts[d.auth_index.min(1)],
+                    "密码",
+                    &auth_opts,
+                    &mut d.auth_index,
+                    84.0,
+                    SESSION_ROW_H,
+                    false,
+                );
+            });
+            if d.auth_index == 1 {
+                session_row(ui, palette, "私钥", |ui, w| {
+                    ui.add_sized(
+                        vec2(w - 84.0 - SESSION_GAP, SESSION_ROW_H),
+                        egui::TextEdit::singleline(&mut d.key_path).hint_text("选择私钥文件"),
+                    );
+                    if icon_text_button(
+                        ui,
+                        palette,
+                        ButtonKind::Tinted,
+                        Some(IconId::Folder),
+                        "浏览",
+                        vec2(84.0, SESSION_ROW_H),
+                    )
+                    .clicked()
+                    {
+                        out.browse_ssh_key = true;
+                    }
+                });
+            }
+            session_option(ui, palette, &mut d.save_favorite, "保存到会话列表");
+            (do_connect, do_cancel) = session_actions(ui, palette, d.error.as_deref());
         },
     );
 
@@ -3277,101 +3266,15 @@ fn draw_telnet_connect_modal(
         IconId::Telnet,
         palette.color32(idx::TINT_TEXT),
         "新建 Telnet 会话",
-        388.0,
+        412.0,
         true,
         |ui| {
             let d = &mut state.telnet_dialog;
-            let lbl_w = 46.0;
-            palette
-                .card_frame()
-                .inner_margin(Margin::symmetric(14, 12))
-                .show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    let field_w = (ui.available_width() - lbl_w - 8.0).max(160.0);
-
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 8.0;
-                        ui.add_sized(
-                            vec2(lbl_w, 30.0),
-                            egui::Label::new(
-                                RichText::new("名称").color(palette.color32(idx::MUTED)),
-                            ),
-                        );
-                        ui.add_sized(
-                            vec2(field_w, 30.0),
-                            egui::TextEdit::singleline(&mut d.favorite_name)
-                                .hint_text("留空则使用 host:port"),
-                        );
-                    });
-                    ui.add_space(6.0);
-
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 8.0;
-                        ui.add_sized(
-                            vec2(lbl_w, 30.0),
-                            egui::Label::new(
-                                RichText::new("主机").color(palette.color32(idx::MUTED)),
-                            ),
-                        );
-                        let host_w = (field_w - 108.0).max(110.0);
-                        ui.add_sized(
-                            vec2(host_w, 30.0),
-                            input::mono(&mut d.host)
-                                .hint_text("主机 IP 或域名"),
-                        );
-                        ui.label(RichText::new("端口").color(palette.color32(idx::MUTED)));
-                        ui.add_sized(
-                            vec2(64.0, 30.0),
-                            input::centered(&mut d.port),
-                        );
-                    });
-
-                    ui.add_space(10.0);
-                    ui.horizontal(|ui| {
-                        rounded_checkbox(ui, palette, &mut d.save_favorite);
-                        ui.label(
-                            RichText::new("保存到会话列表")
-                                .size(12.0)
-                                .color(palette.color32(idx::TEXT)),
-                        );
-                    });
-                });
-
-            if let Some(ref err) = d.error {
-                ui.add_space(7.0);
-                ui.label(RichText::new(err).size(12.0).color(palette.color32(idx::ERR)));
-            }
-
-            ui.add_space(12.0);
-            ui.horizontal(|ui| {
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.spacing_mut().item_spacing.x = 8.0;
-                    if icon_text_button(
-                        ui,
-                        palette,
-                        ButtonKind::Primary,
-                        None,
-                        "连接",
-                        vec2(88.0, 32.0),
-                    )
-                    .clicked()
-                    {
-                        do_connect = true;
-                    }
-                    if icon_text_button(
-                        ui,
-                        palette,
-                        ButtonKind::Ghost,
-                        None,
-                        "取消",
-                        vec2(74.0, 32.0),
-                    )
-                    .clicked()
-                    {
-                        do_cancel = true;
-                    }
-                });
-            });
+            ui.spacing_mut().item_spacing.y = SESSION_GAP;
+            session_name(ui, palette, &mut d.favorite_name, "名称留空时使用 host:port。");
+            connection_address(ui, palette, &mut d.host, &mut d.port);
+            session_option(ui, palette, &mut d.save_favorite, "保存到会话列表");
+            (do_connect, do_cancel) = session_actions(ui, palette, d.error.as_deref());
         },
     );
 
@@ -3432,22 +3335,25 @@ fn draw_rtt_connect_modal(
         IconId::Cpu,
         palette.color32(idx::TINT_TEXT),
         "新建 RTT 会话",
-        452.0,
+        412.0,
         true,
         |ui| {
             let d = &mut state.rtt_dialog;
-            let lbl_w = 64.0;
+            ui.spacing_mut().item_spacing.y = SESSION_GAP;
             let iface_opts = ["SWD", "JTAG"];
 
             // Top probe detection SubCard (`RttConnectDialog.xaml`)
             palette
                 .subcard_frame()
-                .inner_margin(Margin::symmetric(10, 7))
+                .inner_margin(Margin::symmetric(10, 4))
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     ui.horizontal(|ui| {
                         let (status_txt, status_col) = if d.scan_in_flight {
-                            ("正在检测 J-Link 探针…".to_owned(), palette.color32(idx::TINT_TEXT))
+                            (
+                                "正在检测 J-Link 探针…".to_owned(),
+                                palette.color32(idx::TINT_TEXT),
+                            )
                         } else if let Some(ref res) = d.scan_result {
                             (
                                 res.diagnostic_message.clone(),
@@ -3458,9 +3364,25 @@ fn draw_rtt_connect_modal(
                                 },
                             )
                         } else {
-                            ("等待检测本机 J-Link 探针".to_owned(), palette.color32(idx::MUTED))
+                            (
+                                "等待检测本机 J-Link 探针".to_owned(),
+                                palette.color32(idx::MUTED),
+                            )
                         };
-                        ui.label(RichText::new(status_txt).size(11.8).color(status_col));
+                        let (label, hover) = ui.allocate_exact_size(
+                            vec2((ui.available_width() - 78.0).max(90.0), 28.0),
+                            Sense::hover(),
+                        );
+                        if control_text(
+                            ui,
+                            label,
+                            Align::LEFT,
+                            &status_txt,
+                            FontId::proportional(12.0),
+                            status_col,
+                        ) {
+                            hover.on_hover_text(status_txt);
+                        }
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             if icon_text_button(
                                 ui,
@@ -3468,7 +3390,7 @@ fn draw_rtt_connect_modal(
                                 ButtonKind::Ghost,
                                 Some(IconId::Refresh),
                                 "重扫",
-                                vec2(58.0, 24.0),
+                                vec2(66.0, 28.0),
                             )
                             .clicked()
                             {
@@ -3477,206 +3399,111 @@ fn draw_rtt_connect_modal(
                         });
                     });
                 });
-            ui.add_space(9.0);
-
-            palette
-                .card_frame()
-                .inner_margin(Margin::symmetric(14, 12))
-                .show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    let field_w = (ui.available_width() - lbl_w - 8.0).max(180.0);
-
-                    // Row 0: 名称
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 8.0;
-                        ui.add_sized(
-                            vec2(lbl_w, 30.0),
-                            egui::Label::new(
-                                RichText::new("名称").color(palette.color32(idx::MUTED)),
-                            ),
-                        );
-                        ui.add_sized(
-                            vec2(field_w, 30.0),
-                            egui::TextEdit::singleline(&mut d.favorite_name)
-                                .hint_text("留空则用 器件 · RTT通道"),
-                        );
-                    });
-                    ui.add_space(6.0);
-
-                    // Row 1: 器件 + SWD/JTAG combo
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 8.0;
-                        ui.add_sized(
-                            vec2(lbl_w, 30.0),
-                            egui::Label::new(
-                                RichText::new("器件").color(palette.color32(idx::MUTED)),
-                            ),
-                        );
-                        let dev_w = (field_w - 92.0).max(120.0);
-                        ui.add_sized(
-                            vec2(dev_w, 30.0),
-                            input::mono(&mut d.device)
-                                .hint_text("如 nRF52840_xxAA / STM32F407VG"),
-                        );
-                        styled_combo(
-                            ui,
-                            palette,
-                            "modal_rtt_iface",
-                            iface_opts[d.iface_idx.min(1)],
-                            "SWD",
-                            &iface_opts,
-                            &mut d.iface_idx,
-                            84.0,
-                            30.0,
-                            true,
-                        );
-                    });
-                    ui.add_space(6.0);
-
-                    // Row 2: 探针 S/N (probe picker + manual S/N)
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 8.0;
-                        ui.add_sized(
-                            vec2(lbl_w, 30.0),
-                            egui::Label::new(
-                                RichText::new("探针 S/N").color(palette.color32(idx::MUTED)),
-                            ),
-                        );
-                        if let Some(ref res) = d.scan_result
-                            && !res.probes.is_empty()
-                        {
-                            let mut labels: Vec<String> = vec!["自动选择默认探针".into()];
-                            let mut sns: Vec<String> = vec![String::new()];
-                            for p in &res.probes {
-                                labels.push(p.display_name.clone());
-                                sns.push(p.serial_number.to_string());
-                            }
-                            let label_refs: Vec<&str> =
-                                labels.iter().map(String::as_str).collect();
-                            let mut sel_i = sns
-                                .iter()
-                                .position(|s| s == &d.selected_sn)
-                                .unwrap_or(0);
-                            if styled_combo(
-                                ui,
-                                palette,
-                                "modal_rtt_probe_combo",
-                                label_refs[sel_i],
-                                "自动选择默认探针",
-                                &label_refs,
-                                &mut sel_i,
-                                field_w,
-                                30.0,
-                                true,
-                            ) {
-                                d.selected_sn = sns[sel_i].clone();
-                            }
-                        } else {
-                            ui.add_sized(
-                                vec2(field_w, 30.0),
-                                input::mono(&mut d.selected_sn)
-                                    .hint_text("留空 = 默认 USB 探针"),
-                            );
-                        }
-                    });
-                    ui.add_space(6.0);
-
-                    // Row 3: 速度 (kHz) + 通道
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 8.0;
-                        ui.add_sized(
-                            vec2(lbl_w, 30.0),
-                            egui::Label::new(
-                                RichText::new("速度").color(palette.color32(idx::MUTED)),
-                            ),
-                        );
-                        let mut spd_s = d.speed_khz.to_string();
-                        if ui
-                            .add_sized(
-                                vec2(96.0, 30.0),
-                                input::centered(&mut spd_s),
-                            )
-                            .changed()
-                            && let Ok(v) = spd_s.trim().parse::<i32>()
-                        {
-                            d.speed_khz = v.clamp(1, 50_000);
-                        }
-                        ui.label(RichText::new("kHz").color(palette.color32(idx::MUTED)));
-                        ui.add_space(8.0);
-                        ui.label(RichText::new("通道").color(palette.color32(idx::MUTED)));
-                        let ch_opts = ["0", "1", "2", "3"];
-                        let mut ch_i = (d.channel.clamp(0, 3)) as usize;
-                        if styled_combo(
-                            ui,
-                            palette,
-                            "modal_rtt_ch_combo",
-                            ch_opts[ch_i],
-                            "0",
-                            &ch_opts,
-                            &mut ch_i,
-                            64.0,
-                            30.0,
-                            false,
-                        ) {
-                            d.channel = ch_i as i32;
-                        }
-                    });
-
-                    ui.add_space(10.0);
-                    ui.horizontal(|ui| {
-                        rounded_checkbox(ui, palette, &mut d.reset_target);
-                        ui.label(
-                            RichText::new("连接后复位目标并运行（推荐：目标停机自愈）")
-                                .size(12.0)
-                                .color(palette.color32(idx::TEXT)),
-                        );
-                    });
-                    ui.add_space(6.0);
-                    ui.horizontal(|ui| {
-                        rounded_checkbox(ui, palette, &mut d.save_favorite);
-                        ui.label(
-                            RichText::new("保存到会话列表")
-                                .size(12.0)
-                                .color(palette.color32(idx::TEXT)),
-                        );
-                    });
-                });
-
-            if let Some(ref err) = d.error {
-                ui.add_space(7.0);
-                ui.label(RichText::new(err).size(12.0).color(palette.color32(idx::ERR)));
-            }
-
-            ui.add_space(12.0);
-            ui.horizontal(|ui| {
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.spacing_mut().item_spacing.x = 8.0;
-                    if icon_text_button(
-                        ui,
-                        palette,
-                        ButtonKind::Primary,
-                        None,
-                        "连接",
-                        vec2(88.0, 32.0),
-                    )
-                    .clicked()
-                    {
-                        do_connect = true;
-                    }
-                    if icon_text_button(
-                        ui,
-                        palette,
-                        ButtonKind::Ghost,
-                        None,
-                        "取消",
-                        vec2(74.0, 32.0),
-                    )
-                    .clicked()
-                    {
-                        do_cancel = true;
-                    }
-                });
+            session_name(
+                ui,
+                palette,
+                &mut d.favorite_name,
+                "名称留空时使用器件名和 RTT 通道。",
+            );
+            session_row(ui, palette, "器件", |ui, w| {
+                ui.add_sized(
+                    vec2(w - 84.0 - SESSION_GAP, SESSION_ROW_H),
+                    input::centered_value(ui, &mut d.device).hint_text("器件型号"),
+                );
+                styled_combo(
+                    ui,
+                    palette,
+                    "modal_rtt_iface",
+                    iface_opts[d.iface_idx.min(1)],
+                    "SWD",
+                    &iface_opts,
+                    &mut d.iface_idx,
+                    84.0,
+                    SESSION_ROW_H,
+                    false,
+                );
             });
+            session_row(ui, palette, "探针 S/N", |ui, w| {
+                if let Some(ref res) = d.scan_result
+                    && !res.probes.is_empty()
+                {
+                    let mut labels = vec!["默认探针"];
+                    labels.extend(res.probes.iter().map(|p| p.display_name.as_str()));
+                    let mut selected = res
+                        .probes
+                        .iter()
+                        .position(|p| p.serial_number.to_string() == d.selected_sn)
+                        .map_or(0, |i| i + 1);
+                    if styled_combo(
+                        ui,
+                        palette,
+                        "modal_rtt_probe_combo",
+                        labels[selected],
+                        labels[0],
+                        &labels,
+                        &mut selected,
+                        w,
+                        SESSION_ROW_H,
+                        false,
+                    ) {
+                        d.selected_sn = if selected == 0 {
+                            String::new()
+                        } else {
+                            res.probes[selected - 1].serial_number.to_string()
+                        };
+                    }
+                } else {
+                    ui.add_sized(
+                        vec2(w, SESSION_ROW_H),
+                        input::centered_value(ui, &mut d.selected_sn)
+                            .hint_text("默认 USB 探针"),
+                    );
+                }
+            });
+            session_row(ui, palette, "速度", |ui, w| {
+                let mut speed = d.speed_khz.to_string();
+                let field_w = (w - 72.0 - 3.0 * SESSION_GAP) * 0.5;
+                if ui
+                    .add_sized(
+                        vec2(field_w, SESSION_ROW_H),
+                        input::centered_value(ui, &mut speed),
+                    )
+                    .changed()
+                    && let Ok(v) = speed.trim().parse::<i32>()
+                {
+                    d.speed_khz = v.clamp(1, 50_000);
+                }
+                for caption in ["kHz", "通道"] {
+                    let (r, _) = ui.allocate_exact_size(vec2(36.0, SESSION_ROW_H), Sense::hover());
+                    control_text(
+                        ui,
+                        r,
+                        Align::Center,
+                        caption,
+                        FontId::proportional(12.5),
+                        palette.color32(idx::MUTED),
+                    );
+                }
+                let channels = ["0", "1", "2", "3"];
+                let mut ch = d.channel.clamp(0, 3) as usize;
+                if styled_combo(
+                    ui,
+                    palette,
+                    "modal_rtt_ch_combo",
+                    channels[ch],
+                    "0",
+                    &channels,
+                    &mut ch,
+                    field_w,
+                    SESSION_ROW_H,
+                    false,
+                ) {
+                    d.channel = ch as i32;
+                }
+            });
+            session_option(ui, palette, &mut d.reset_target, "连接后复位目标并运行");
+            session_option(ui, palette, &mut d.save_favorite, "保存到会话列表");
+            (do_connect, do_cancel) = session_actions(ui, palette, d.error.as_deref());
         },
     );
 

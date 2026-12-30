@@ -24,6 +24,7 @@ fn main() {
             "https://serialtool-intake.cor2m4tes.workers.dev".to_owned()
         }))
         .unwrap_or_default();
+    println!("cargo:rustc-env=SERIALTOOL_LABELED_BUILD={}", release_label.is_some());
     let release_label = release_label.unwrap_or_else(|| pkg_ver.clone());
     let feedback_app_key = std::env::var("SERIALTOOL_FEEDBACK_APP_KEY")
         .ok()

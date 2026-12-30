@@ -25,6 +25,13 @@ $kbDir = Join-Path $dir 'Knowledge'
 $repo = 'example/test'
 New-Item -ItemType Directory -Path $root,"$kbDir\root" -Force | Out-Null
 try {
+    $fake = Join-Path $dir 'sample.bin'
+    [IO.File]::WriteAllText($fake, 'http://127.0.0.1:1234', $utf8)
+    $rejected = $false
+    try { Assert-OfficialEndpoint $fake } catch { $rejected = $true }
+    Assert-ReleaseTest $rejected '缺少官方地址时应中止发布'
+    [IO.File]::WriteAllText($fake, 'https://serialtool-intake.cor2m4tes.workers.dev', $utf8)
+    Assert-OfficialEndpoint $fake
     $line = '**当前公开版本：v1.9.4** [下载](/v1.9.4/SerialTool.exe)'
     [IO.File]::WriteAllText("$root\README.md", "$line`n`n## 功能", $utf8)
     [IO.File]::WriteAllText("$root\Cargo.toml", "[workspace.package]`nversion = `"1.9.4`"`n", $utf8)

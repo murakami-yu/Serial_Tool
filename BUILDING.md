@@ -101,7 +101,8 @@ powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -File .\scripts\test-rel
 - 输出路径为 `dist/v<版本号或标签>/SerialTool.exe`（重复发布同版本号或标签时自动追加 `_yyyyMMdd_HHmmss` 后缀，不覆盖历史产物），并在 `dist/LATEST.txt` 记录最新输出目录。
 - 默认采用 `glow`（OpenGL）渲染后端与 `opt-level = "s"` + `lto = true` + `strip = "symbols"` 优化配置，单文件体积约 16 MiB。
 - 发布脚本打包的预览版与正式版均会注入 `SERIALTOOL_RELEASE_LABEL`，默认内置官方日志与反馈服务。未指定标签的普通 Cargo 构建保留手动配置方式。
-- 可通过 `-FeedbackEndpointUrl` / `-FeedbackAppKey` 或环境变量 `SERIALTOOL_FEEDBACK_ENDPOINT` / `SERIALTOOL_FEEDBACK_APP_KEY` 覆盖打包配置。本地参数可放在 Git 忽略的 `scripts/publish.local.ps1` 中。用户在应用中保存的自定义地址优先于包内地址。
+- 两个一键发布入口均使用 `publish.ps1 -Official`，忽略本地私有打包配置，验证产物含有 `https://serialtool-intake.cor2m4tes.workers.dev`。测试使用回环地址，无需向官方服务提交。
+- 仅在本地独立打包时，可通过 `-FeedbackEndpointUrl` / `-FeedbackAppKey` 或环境变量 `SERIALTOOL_FEEDBACK_ENDPOINT` / `SERIALTOOL_FEEDBACK_APP_KEY` 覆盖打包配置。本地参数可放在 Git 忽略的 `scripts/publish.local.ps1` 中。用户在应用中保存的自定义地址优先于包内地址。
 
 ## 5. 多设备验证和官方镜像
 

@@ -370,17 +370,11 @@ impl Ultra {
                 }
             } else {
                 ui.colored_label(p.color32(idx::OK), "● 实时");
-                ui.label(
-                    RichText::new(if self.merged {
-                        "右键记录切换显示格式 · 点击时间戳同步回看"
-                    } else if devices.len() == 1 {
-                        "点击「配置连接」打开设置 · 点击时间戳回看 · 点击 ASCII / HEX 切换格式"
-                    } else {
-                        "点击窗格切换设备 · 点击「配置连接」打开设置 · 拖动标题排版 · 点击时间戳同步回看"
-                    })
-                    .color(p.color32(idx::MUTED))
-                    .size(12.),
-                );
+                serialtool_ui::widgets::help_button(ui, p, "Ultra Mode", if self.merged {
+                    "右键点击记录可切换显示格式。点击时间戳可同步回看。"
+                } else {
+                    "点击窗格切换设备，点击「配置连接」打开设置。拖动标题可调整布局，点击时间戳可同步回看。"
+                });
             }
             let hidden = devices
                 .iter()

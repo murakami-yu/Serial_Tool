@@ -26,6 +26,7 @@
 | `bytes` / `memchr` | 1.x / 2.x | MIT / Unlicense OR MIT | `serialtool-backends`、`serialtool-platform`、`serialtool-app` | 零拷贝字节缓冲与 Telnet IAC / 分帧高速扫描 |
 | `chrono` | 0.4 | MIT OR Apache-2.0 | `serialtool-core`、`serialtool-platform`、`serialtool-app` | 本地时间戳格式化、RTC/时间戳换算与按天滚动日志命名 |
 | `sha2` / `hex` / `base64` | 0.10 / 0.4 / 0.22 | MIT OR Apache-2.0 | `serialtool-core`、`serialtool-platform`、`serialtool-backends` | 更新包流式 SHA-256 校验、HEX 编解码与 Base64 转换 |
+| `tempfile` | 3.x | MIT OR Apache-2.0 | `serialtool-platform` | 诊断包临时文件与原子导出，也用于隔离配置和日志测试 |
 | `zip` | 2.x | MIT | `serialtool-platform` | 离线脱敏诊断包 `.zip` 打包（deflate） |
 | `url` / `thiserror` / `tracing` / `raw-window-handle` | 2.x / 2.x / 0.1 / 0.6 | MIT OR Apache-2.0 | 全工作区 | URL 校验、错误类型定义、结构化日志与窗口句柄提取 |
 | `clap` | 4.x | MIT OR Apache-2.0 | `serialtool-cli` | 无头自检与基准 CLI 参数解析 |
@@ -35,13 +36,12 @@
 | 组件 | 版本 | 许可 | 用途 |
 |---|---|---|---|
 | `winres` | 0.1 | MIT | 为 `SerialTool.exe` 嵌入应用图标与 Windows PE `VERSIONINFO` 资源 |
-| `tempfile` | 3.x | MIT OR Apache-2.0 | 隔离临时目录测试（配置持久化、升级演练、诊断打包与会话日志测试） |
 
 ## 外部与系统组件（不随仓库分发）
 
 | 组件 | 获取方式 | 说明 |
 |---|---|---|
 | SEGGER J-Link DLL（64 位 `JLink_x64.dll` / `JLinkARM.dll`） | 用户自行安装 64 位 SEGGER J-Link 驱动或放置于程序目录 | 仅 RTT 终端会话在运行时通过 `libloading` 动态加载（不兼容 32 位 DLL）；按 SEGGER 许可要求不随本仓库或单文件发行包分发 |
-| Windows 系统动态库（`kernel32.dll`、`user32.dll`、`dwmapi.dll`、`setupapi.dll`、`comdlg32.dll`、`ole32.dll`、`shell32.dll`、`dbghelp.dll`） | Windows 10 / 11 系统自带 | 用于 ConPTY 本地伪终端、SetupAPI 串口枚举、`CancelSynchronousIo` 串口中断、USB 热插拔监听、Win11 DWM 原生圆角、原生文件/目录选择器与 MiniDump 转储 |
+| Windows 系统动态库（`kernel32.dll`、`user32.dll`、`dwmapi.dll`、`setupapi.dll`、`comdlg32.dll`、`ole32.dll`、`shell32.dll`、`crypt32.dll`、`dbghelp.dll`） | Windows 10 / 11 系统自带 | 用于 ConPTY 本地伪终端、SetupAPI 串口枚举、`CancelSynchronousIo` 串口中断、USB 热插拔监听、Win11 DWM 原生圆角、原生文件/目录选择器、当前用户 DPAPI 草稿加密与 MiniDump 转储 |
 
 另注：`legacy/` 目录保存早期 Go 原型代码归档（`legacy/go.mod`），不参与当前 Cargo Workspace 的编译、测试与发行打包；v1.8.5 C# WPF 终版源码完整归档于 `archive/v1.8.5-wpf` 分支。

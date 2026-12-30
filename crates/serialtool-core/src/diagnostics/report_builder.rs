@@ -124,6 +124,7 @@ impl DiagnosticReportBuilder {
     ) -> (String, usize) {
         let mut sb = String::with_capacity(2048);
 
+        append_title(&mut sb, &draft.title);
         sb.push_str("## 问题描述\n");
         if draft.problem_description.trim().is_empty() {
             sb.push_str("（请补充问题现象与发生时机）\n\n");
@@ -174,7 +175,7 @@ impl DiagnosticReportBuilder {
             let safe_zip_name = zip.rsplit(['/', '\\']).next().unwrap_or(zip);
             if !safe_zip_name.is_empty() {
                 sb.push_str(&format!(
-                    "- **诊断压缩包**: `{safe_zip_name}`（请在 GitHub Issue 编辑框中直接拖拽上传该附件）\n"
+                    "- **诊断压缩包**: `{safe_zip_name}`\n"
                 ));
             }
         }
@@ -211,6 +212,7 @@ impl DiagnosticReportBuilder {
         redaction_options: Option<&PrivacyRedactionOptions>,
     ) -> (String, usize) {
         let mut sb = String::with_capacity(1024);
+        append_title(&mut sb, &draft.title);
         sb.push_str("## 反馈类别\n");
         sb.push_str(Self::category_display_name(draft.category));
         sb.push_str("\n\n");
@@ -342,6 +344,14 @@ impl DiagnosticReportBuilder {
             }
         }
         false
+    }
+}
+
+fn append_title(sb: &mut String, title: &str) {
+    if !title.trim().is_empty() {
+        sb.push_str("# ");
+        sb.push_str(title.trim());
+        sb.push_str("\n\n");
     }
 }
 

@@ -9,6 +9,7 @@ param(
     [string]$ReleaseLabel = "",
     [string]$FeedbackEndpointUrl = "",
     [string]$FeedbackAppKey = "",
+    [switch]$Official,
     [ValidateSet("glow", "wgpu")]
     [string]$Renderer = "glow"
 )
@@ -18,7 +19,10 @@ Set-Location (Join-Path $PSScriptRoot "..")
 
 # 可选本地私有配置脚本（已在 .gitignore 中忽略）
 $localOverrides = Join-Path $PSScriptRoot "publish.local.ps1"
-if (Test-Path $localOverrides) {
+if ($Official) {
+    . "$PSScriptRoot\release-tools.ps1"
+    if ($FeedbackEndpointUrl -or $FeedbackAppKey) { throw '官方打包不接受地址或密钥覆盖' }
+} elseif (Test-Path $localOverrides) {
     . $localOverrides
 }
 
@@ -44,7 +48,9 @@ if (Test-Path $dest) {
     Write-Host "dist/v$pkgLabel 已存在 → 改发布到 $dest（不覆盖历史版本）" -ForegroundColor Yellow
 }
 
-$resolvedEndpoint = if (-not [string]::IsNullOrWhiteSpace($FeedbackEndpointUrl)) {
+$resolvedEndpoint = if ($Official) {
+    "" # 由 build.rs 的发布标签分支注入官方地址
+} elseif (-not [string]::IsNullOrWhiteSpace($FeedbackEndpointUrl)) {
     $FeedbackEndpointUrl.Trim()
 } elseif (-not [string]::IsNullOrWhiteSpace($env:SERIALTOOL_FEEDBACK_ENDPOINT)) {
     $env:SERIALTOOL_FEEDBACK_ENDPOINT.Trim()
@@ -52,7 +58,9 @@ $resolvedEndpoint = if (-not [string]::IsNullOrWhiteSpace($FeedbackEndpointUrl))
     ""
 }
 
-$resolvedAppKey = if (-not [string]::IsNullOrWhiteSpace($FeedbackAppKey)) {
+$resolvedAppKey = if ($Official) {
+    ""
+} elseif (-not [string]::IsNullOrWhiteSpace($FeedbackAppKey)) {
     $FeedbackAppKey.Trim()
 } elseif (-not [string]::IsNullOrWhiteSpace($env:SERIALTOOL_FEEDBACK_APP_KEY)) {
     $env:SERIALTOOL_FEEDBACK_APP_KEY.Trim()
@@ -106,6 +114,7 @@ finally {
 $builtExe = "target/release/serialtool-app.exe"
 if (-not (Test-Path $builtExe)) { throw "未找到编译产物: $builtExe" }
 
+if ($Official) { Assert-OfficialEndpoint $builtExe }
 New-Item -ItemType Directory -Force -Path $dest | Out-Null
 $targetExe = Join-Path $dest "SerialTool.exe"
 Copy-Item $builtExe $targetExe -Force

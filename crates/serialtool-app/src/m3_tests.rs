@@ -243,6 +243,67 @@ fn support_pages_slide_both_ways_without_moving_the_flyout_or_losing_drafts() {
 }
 
 #[test]
+fn template_help_preserves_selection_and_shows_the_complete_name() {
+    let ctx = egui::Context::default();
+    serialtool_ui::load_system_fonts_with_terminal_cjk(&ctx, "");
+    let palette = Palette52::default();
+    palette.apply_to_ctx(&ctx);
+    let mut templates = FrameTemplate::default_presets();
+    let long_name = "Temperature sensor with two long channel identifiers";
+    templates[1].name = long_name.to_owned();
+    let enabled = templates[1].enabled;
+    let mut state = TemplateStudioState::default();
+    let mut frame = |click: Option<egui::Pos2>| {
+        let mut input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1360., 820.),
+            )),
+            ..Default::default()
+        };
+        if let Some(pos) = click {
+            input.events.push(egui::Event::PointerMoved(pos));
+            for pressed in [true, false] {
+                input.events.push(egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                });
+            }
+        }
+        let mut output = ctx.run_ui(input, |ui| {
+            draw_template_studio_view(ui, &palette, &mut templates, &mut state);
+        });
+        output.textures_delta.clear();
+        (output, state.selected_idx, templates[1].enabled)
+    };
+    frame(None);
+    let (before, _, _) = frame(None);
+    let (name, help) = before
+        .shapes
+        .iter()
+        .find_map(|shape| match &shape.shape {
+            egui::Shape::Text(t) if t.galley.text() == long_name && t.galley.elided => {
+                let ink = t.visual_bounding_rect();
+                assert!(ink.right() <= shape.clip_rect.right() + 1.);
+                Some((
+                    ink.center(),
+                    egui::pos2(shape.clip_rect.right() + 15., ink.center().y),
+                ))
+            }
+            _ => None,
+        })
+        .expect("long template name fits the label slot");
+    frame(Some(help));
+    let (shown, selected, active) = frame(None);
+    assert_eq!((selected, active), (0, enabled));
+    assert!(shown.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t)
+        if t.galley.text().starts_with(long_name) && t.galley.text().contains("帧头") && !t.galley.elided)));
+    assert_eq!(frame(Some(name)).1, 1);
+}
+
+#[test]
 fn d_flyout_12_headless_views_4_5_and_update_support_flyouts_render_cleanly() {
     let ctx = egui::Context::default();
     let palette = Palette52::default();
@@ -300,7 +361,7 @@ fn d_flyout_12_headless_views_4_5_and_update_support_flyouts_render_cleanly() {
 // (1:1 parity with `tests/SerialTool.Core.Tests/DiagnosticSupportTests.cs`)
 // =========================================================================
 
-fn make_test_diag_cfg(
+pub(crate) fn make_test_diag_cfg(
     root: &std::path::Path,
     built_in_url: Option<String>,
     built_in_key: Option<String>,
@@ -326,7 +387,7 @@ fn make_test_diag_cfg(
     }
 }
 
-fn sample_env_info() -> DiagnosticEnvironmentInfo {
+pub(crate) fn sample_env_info() -> DiagnosticEnvironmentInfo {
     DiagnosticEnvironmentInfo {
         app_version: "1.9.0".into(),
         os_version: "Windows x86_64".into(),
@@ -524,8 +585,11 @@ fn b_diag_04_feedback_settings_backward_compatible_json_preserves_unknown_fields
 fn b_diag_packaged_support_uses_builtin_server_until_overridden() {
     let label = env!("SERIALTOOL_RELEASE_LABEL");
     let endpoint = env!("SERIALTOOL_BUILTIN_FEEDBACK_ENDPOINT");
-    if label != env!("CARGO_PKG_VERSION") {
-        assert!(!endpoint.is_empty(), "preview package missing feedback endpoint");
+    if env!("SERIALTOOL_LABELED_BUILD") == "true" {
+        assert!(!endpoint.is_empty(), "package missing feedback endpoint");
+        if std::env::var("SERIALTOOL_FEEDBACK_ENDPOINT").ok().is_none_or(|s| s.trim().is_empty()) {
+            assert_eq!(endpoint, "https://serialtool-intake.cor2m4tes.workers.dev");
+        }
     }
     let dir = tempfile::tempdir().unwrap();
     let cfg = make_test_diag_cfg(dir.path(), Some(endpoint.to_owned()), None);
@@ -1041,7 +1105,7 @@ fn anim_headless_debug_sidebar_drawer_and_find_bar_settle_with_zero_idle_repaint
             egui::vec2(1280.0, 820.0),
         ));
         let mut out = ctx.run_ui(raw, |ui| {
-            let _ = draw_debug_view(ui, pal, pf, st, &templates);
+            let _ = draw_debug_view(ui, pal, pf, st, "设备 1", &templates);
         });
         out.textures_delta.clear();
         out.viewport_output
@@ -1189,7 +1253,7 @@ fn anim_headless_minimized_zero_viewport_during_active_transitions_never_panics(
         raw.time = Some(t);
         raw.screen_rect = Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size));
         let mut out = ctx.run_ui(raw, |ui| {
-            let _ = draw_debug_view(ui, &mut palette, &perf, &mut dbg, &templates);
+            let _ = draw_debug_view(ui, &mut palette, &perf, &mut dbg, "设备 1", &templates);
         });
         out.textures_delta.clear();
     }
@@ -1320,7 +1384,7 @@ fn sidebar_pins_slide_and_parse_log_expand_settle_with_zero_idle_repaints() {
             egui::vec2(1280.0, 820.0),
         ));
         let mut out = ctx.run_ui(raw, |ui| {
-            let _ = draw_debug_view(ui, pal, pf, st, &templates);
+            let _ = draw_debug_view(ui, pal, pf, st, "设备 1", &templates);
         });
         out.textures_delta.clear();
         out.viewport_output
@@ -1439,7 +1503,7 @@ fn v185_parity_sidebar_parse_log_zero_horizontal_width_bounce() {
             egui::vec2(1280.0, 760.0),
         ));
         let mut out = ctx.run_ui(raw, |ui| {
-            let _ = draw_debug_view(ui, pal, pf, st, &templates);
+            let _ = draw_debug_view(ui, pal, pf, st, "设备 1", &templates);
         });
         out.textures_delta.clear();
     };
@@ -1538,7 +1602,7 @@ fn v185_parity_dual_cross_slide_conn_drawer_and_sidebar_stagger_settle_zero_idle
             egui::vec2(1280.0, 820.0),
         ));
         let mut out = ctx2.run_ui(raw, |ui| {
-            let _ = draw_debug_view(ui, pal, pf, st, &templates);
+            let _ = draw_debug_view(ui, pal, pf, st, "设备 1", &templates);
         });
         out.textures_delta.clear();
         out.viewport_output
@@ -1602,7 +1666,7 @@ fn dual_cross_slide_conn_form_zero_width_and_monotonic_height_every_frame() {
             egui::vec2(1280.0, 820.0),
         ));
         let mut out = ctx.run_ui(raw, |ui| {
-            let _ = draw_debug_view(ui, pal, &perf, st, &templates);
+            let _ = draw_debug_view(ui, pal, &perf, st, "设备 1", &templates);
         });
         out.textures_delta.clear();
         out.viewport_output
@@ -1677,7 +1741,7 @@ fn dual_cross_slide_right_drawer_zero_width_border_shift_every_frame() {
             egui::vec2(1280.0, 820.0),
         ));
         let mut out = ctx.run_ui(raw, |ui| {
-            let _ = draw_debug_view(ui, pal, &perf, st, &templates);
+            let _ = draw_debug_view(ui, pal, &perf, st, "设备 1", &templates);
         });
         out.textures_delta.clear();
         out.viewport_output
@@ -2295,7 +2359,7 @@ fn debug_tab_switch_back_preserves_three_column_layout_and_right_drawer_width() 
                         |ui| match view {
                             AppView::Debug => {
                                 st.view_transitioning = view_animating;
-                                let _ = draw_debug_view(ui, pal, &perf, st, &templates);
+                                let _ = draw_debug_view(ui, pal, &perf, st, "设备 1", &templates);
                             }
                             AppView::Terminal => {
                                 let _ = draw_terminal_view(ui, pal, &perf, &mut term);
@@ -2575,7 +2639,7 @@ fn multi_frame_column_resize_drag_clamp_double_click_drawer_and_tab_switch() {
                         |ui| {
                             if view_idx == 0 {
                                 st.view_transitioning = anim;
-                                let o = draw_debug_view(ui, pal, &perf, st, &templates);
+                                let o = draw_debug_view(ui, pal, &perf, st, "设备 1", &templates);
                                 settings_changed = o.settings_changed;
                             } else {
                                 ui.label("Other tab");
@@ -2779,7 +2843,7 @@ fn debug_composer_splitter_clamps_within_v185_bounds() {
             egui::vec2(1360.0, 820.0),
         ));
         let mut out = ctx.run_ui(raw, |ui| {
-            let _ = draw_debug_view(ui, pal, &perf, st, &templates);
+            let _ = draw_debug_view(ui, pal, &perf, st, "设备 1", &templates);
         });
         out.textures_delta.clear();
     };
@@ -2908,7 +2972,7 @@ fn debug_view_blocked_serial_connect_stays_responsive_and_cancel_button_aborts_i
         ));
         let mut dbg_out = None;
         let mut out = ctx.run_ui(raw, |ui| {
-            dbg_out = Some(draw_debug_view(ui, pal, &perf, st, &templates));
+            dbg_out = Some(draw_debug_view(ui, pal, &perf, st, "设备 1", &templates));
         });
         out.textures_delta.clear();
         dbg_out.unwrap()

@@ -10,6 +10,109 @@ fn sidebar_label(app: &mut SerialToolApp, ctx: &Context, label: &str) -> Option<
 }
 
 #[test]
+fn device_selector_expands_from_the_top_and_restarts_on_reopen() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (mut app, ctx) = test_app(StorageRoots::resolve_for_exe_dir(tmp.path()));
+    app.perf.set_mode(serialtool_ui::PerformanceMode::Standard);
+    let anchor = sidebar_label(&mut app, &ctx, "设备 1").unwrap();
+    let menu_rect = |app: &mut SerialToolApp| {
+        render_frame(app, &ctx, vec![]);
+        let layer = ctx.layer_id_at(anchor + vec2(0., 26.)).unwrap();
+        assert_eq!(layer.order, egui::Order::Foreground);
+        ctx.memory(|m| m.area_rect(layer.id)).unwrap()
+    };
+    click_at(&mut app, &ctx, anchor, PointerButton::Primary);
+    let start = menu_rect(&mut app);
+    let middle = menu_rect(&mut app);
+    for _ in 0..10 {
+        render_frame(&mut app, &ctx, vec![]);
+    }
+    let end = menu_rect(&mut app);
+    assert_eq!(start.left_top(), end.left_top());
+    assert_eq!(start.width(), end.width());
+    assert!(start.height() < middle.height() && middle.height() < end.height());
+    assert_eq!(menu_rect(&mut app), end);
+
+    fn panel(shape: &Shape, full: Rect) -> Option<Rect> {
+        match shape {
+            Shape::Vec(v) => v.iter().find_map(|s| panel(s, full)),
+            Shape::Rect(r)
+                if r.rect.left_top().distance(full.left_top()) < 1.
+                    && (r.rect.width() - full.width()).abs() < 1.
+                    && r.stroke.width > 0. =>
+            {
+                Some(r.rect)
+            }
+            _ => None,
+        }
+    }
+    let painted = |app: &mut SerialToolApp| {
+        render_frame(app, &ctx, vec![])
+            .shapes
+            .iter()
+            .find_map(|s| panel(&s.shape, end))
+    };
+    click_at(&mut app, &ctx, anchor, PointerButton::Primary);
+    assert!(!egui::Popup::is_any_open(&ctx));
+    let closing = painted(&mut app).unwrap();
+    assert!(closing.height() < end.height());
+    assert!(painted(&mut app).unwrap().height() < closing.height());
+    click_at(&mut app, &ctx, anchor, PointerButton::Primary);
+    assert!(menu_rect(&mut app).height() < end.height());
+    app.perf.set_mode(serialtool_ui::PerformanceMode::LowPower);
+    assert_eq!(menu_rect(&mut app), end);
+    click_at(&mut app, &ctx, anchor, PointerButton::Primary);
+    assert!(painted(&mut app).is_none());
+}
+
+#[test]
+fn device_selector_sits_in_the_sidebar_and_the_title_tab_only_navigates() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (mut app, ctx) = test_app(StorageRoots::resolve_for_exe_dir(tmp.path()));
+    app.perf.set_mode(serialtool_ui::PerformanceMode::LowPower);
+    app.device.alias = "BLE-RX".into();
+    click(&mut app, &ctx, "终端");
+    click(&mut app, &ctx, "调试");
+    assert_eq!(app.active_view, AppView::Debug);
+    assert!(!egui::Popup::is_any_open(&ctx));
+
+    let title = sidebar_label(&mut app, &ctx, "会话配置").unwrap();
+    let name = sidebar_label(&mut app, &ctx, "BLE-RX").unwrap();
+    assert!(name.x > title.x && name.x < 240.);
+    assert!((name.y - title.y).abs() < 2.);
+    click_at(&mut app, &ctx, name, PointerButton::Primary);
+    let row = sidebar_label(&mut app, &ctx, "添加设备").unwrap();
+    assert!(row.y > name.y);
+    let remove = sidebar_label(&mut app, &ctx, "删除").unwrap();
+    assert!(remove.x < app.device.debug.last_left_sidebar_rect.right());
+
+    click(&mut app, &ctx, "调试");
+    assert!(sidebar_label(&mut app, &ctx, "添加设备").is_none());
+    assert_eq!(app.sessions().count(), 1);
+}
+
+#[test]
+fn device_selector_remains_available_in_the_collapsed_debug_rail() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (mut app, ctx) = test_app(StorageRoots::resolve_for_exe_dir(tmp.path()));
+    app.perf.set_mode(serialtool_ui::PerformanceMode::LowPower);
+    app.device.alias = "BLE-RX".into();
+    app.device.debug.sidebar_collapsed = true;
+    app.add_device(&ctx);
+    app.device.alias = "BLE-TX".into();
+    app.device.debug.sidebar_collapsed = true;
+    render_frame(&mut app, &ctx, vec![]);
+    let rail = app.device.debug.last_left_sidebar_rect;
+    let switch = rail.left_top() + vec2(29., 70.);
+    click_at(&mut app, &ctx, switch, PointerButton::Primary);
+    assert!(sidebar_label(&mut app, &ctx, "添加设备").is_some());
+    click(&mut app, &ctx, "BLE-RX");
+    assert_eq!(app.device.slot, 0);
+    assert!(app.device.debug.sidebar_collapsed);
+    assert!(sidebar_label(&mut app, &ctx, "会话配置").is_none());
+}
+
+#[test]
 fn baud_hover_previews_the_whole_row_without_changing_the_current_rate() {
     let tmp = tempfile::tempdir().unwrap();
     let (mut app, ctx) = test_app(StorageRoots::resolve_for_exe_dir(tmp.path()));
@@ -33,7 +136,11 @@ fn baud_hover_previews_the_whole_row_without_changing_the_current_rate() {
         click(&mut app, &ctx, "19200");
         render_frame(&mut app, &ctx, vec![]);
         let label = sidebar_label(&mut app, &ctx, "9600").unwrap();
-        let row = label + vec2(120., 0.);
+        // Probe both blank edges of the row, not just the centered text.
+        let left = label - vec2(90., 0.);
+        let preview = render_frame(&mut app, &ctx, vec![Event::PointerMoved(left)]);
+        assert!(painted(&preview, left, hover));
+        let row = label + vec2(90., 0.);
         let next = sidebar_label(&mut app, &ctx, "38400").unwrap();
         let current_row = label.lerp(next, 0.5);
         let hovered = render_frame(&mut app, &ctx, vec![Event::PointerMoved(row)]);

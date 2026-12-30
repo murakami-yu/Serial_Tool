@@ -1,10 +1,14 @@
 //! Interactive `SupportFlyout` — 1:1 visual & functional port of v1.8.5 `Controls/SupportFlyout.xaml(.cs)`
 //! matching `parity_audit/v185/10_support_flyout.png`.
 
+mod drafts;
+#[cfg(test)]
+mod tests;
+
 use std::path::PathBuf;
 
 use chrono::Utc;
-use crossbeam_channel::{Receiver, Sender, bounded};
+use crossbeam_channel::{Receiver, TryRecvError, bounded};
 use egui::{
     Align, Align2, CornerRadius, FontFamily, FontId, Id, Layout, Margin, Order, Pos2, Rect,
     RichText, ScrollArea, Sense, Stroke, Ui, vec2,
@@ -13,14 +17,15 @@ use serialtool_core::config::FeedbackSettingsData;
 use serialtool_core::diagnostics::{
     DiagnosticEndpointValidator, DiagnosticEnvironmentInfo, DiagnosticReportBuilder,
     DirectSubmissionResult, EndpointHealthResult, FeedbackCategory, FeedbackDraft,
-    LogSubmissionDraft, PrivacyRedactionOptions,
+    LogSubmissionDraft,
 };
 use serialtool_platform::diagnostic_client::{
-    DiagnosticLogInventory, DiagnosticServiceConfig, DiagnosticSupportService, UnreadCrashSummary,
+    DiagnosticLogInventory, DiagnosticSelection, DiagnosticServiceConfig, DiagnosticSupportService,
+    UnreadCrashSummary,
 };
 use serialtool_ui::{
-    ButtonKind, EaseKind, IconId, Palette52, animate_entrance, animate_scalar, paint_clipped_child,
-    borderless_icon_btn, icon_text_button, idx, ios_switch_xs, paint_icon, pill_badge,
+    ButtonKind, EaseKind, IconId, Palette52, animate_entrance, animate_scalar, borderless_icon_btn,
+    icon_text_button, idx, ios_switch_xs, paint_clipped_child, paint_icon, pill_badge,
     rounded_checkbox, segmented_control_icons,
 };
 
@@ -35,8 +40,8 @@ const FEEDBACK_CATEGORIES: &[(FeedbackCategory, &str)] = &[
 #[derive(Debug)]
 enum SupportWorkerMsg {
     HealthDone(EndpointHealthResult),
-    SubmitLogsDone(DirectSubmissionResult),
-    SubmitFeedbackDone(DirectSubmissionResult),
+    SubmitLogsDone(u64, LogSubmissionDraft, DirectSubmissionResult),
+    SubmitFeedbackDone(u64, FeedbackDraft, DirectSubmissionResult),
 }
 
 /// Persistent & runtime state for `SupportFlyout`.
@@ -56,7 +61,8 @@ pub struct SupportFlyoutState {
     // Tab 0: Diagnostic Log Submission Draft
     pub log_title: String,
     pub log_desc: String,
-    pub log_repro: String,
+    drafts: drafts::DraftStore,
+    pub selected_session_log_paths: Vec<String>,
     pub include_app_logs: bool,
     pub include_crash_logs: bool,
     pub include_session_logs: bool,
@@ -78,9 +84,9 @@ pub struct SupportFlyoutState {
     pub copied_session_dir_until: Option<f64>,
     pub busy_label: Option<String>,
     pub status_banner: Option<(String, bool)>,
-    msg_tx: Sender<SupportWorkerMsg>,
-    msg_rx: Receiver<SupportWorkerMsg>,
+    worker: Option<Receiver<Result<SupportWorkerMsg, String>>>,
     pub last_flyout_rect: Option<Rect>,
+    last_inventory_check: Option<std::time::Instant>,
 }
 
 impl SupportFlyoutState {
@@ -95,7 +101,6 @@ impl SupportFlyoutState {
         let unread_crash = DiagnosticSupportService::new(service_cfg.clone())
             .ok()
             .and_then(|svc| svc.detect_unread_crash(&norm, Utc::now().timestamp()));
-        let (msg_tx, msg_rx) = bounded(16);
         Self {
             settings: norm,
             service_cfg,
@@ -108,7 +113,8 @@ impl SupportFlyoutState {
             unread_crash,
             log_title: String::new(),
             log_desc: String::new(),
-            log_repro: String::new(),
+            drafts: drafts::DraftStore::default(),
+            selected_session_log_paths: Vec::new(),
             include_app_logs: true,
             include_crash_logs: true,
             include_session_logs: false,
@@ -119,22 +125,50 @@ impl SupportFlyoutState {
             fb_title: String::new(),
             fb_desc: String::new(),
             fb_expected: String::new(),
-            fb_include_env: true,
+            fb_include_env: false,
             session_log_dir: String::new(),
             session_log_is_default: true,
             session_log_active: false,
             copied_session_dir_until: None,
             busy_label: None,
             status_banner: None,
-            msg_tx,
-            msg_rx,
+            worker: None,
             last_flyout_rect: None,
+            last_inventory_check: None,
         }
+    }
+
+    fn selection(&self) -> DiagnosticSelection {
+        self.inventory.select(&self.build_log_draft())
+    }
+
+    fn prune_unavailable(&mut self) {
+        self.inventory.retain_readable();
+        self.selected_session_log_paths.retain(|p| {
+            self.inventory
+                .session_logs
+                .iter()
+                .any(|f| &f.file_path == p)
+        });
+        self.include_session_logs &= !self.selected_session_log_paths.is_empty();
+        if self.inventory.crash_dumps.is_empty() {
+            self.include_crash_dumps = false;
+            self.confirm_unredacted_dumps = false;
+        }
+        self.last_inventory_check = Some(std::time::Instant::now());
     }
 
     pub fn refresh_inventory(&mut self) {
         if let Ok(svc) = DiagnosticSupportService::new(self.service_cfg.clone()) {
-            self.inventory = svc.scan_logs();
+            let next = svc.scan_logs();
+            if self.inventory.crash_dumps != next.crash_dumps {
+                self.include_crash_dumps = false;
+                self.confirm_unredacted_dumps = false;
+            }
+            self.selected_session_log_paths
+                .retain(|p| next.session_logs.iter().any(|f| &f.file_path == p));
+            self.include_session_logs &= !self.selected_session_log_paths.is_empty();
+            self.inventory = next;
             self.unread_crash = DiagnosticSupportService::unread_from_logs(
                 &self.inventory.crash_logs,
                 &self.settings,
@@ -169,14 +203,20 @@ impl SupportFlyoutState {
         LogSubmissionDraft {
             title: self.log_title.clone(),
             problem_description: self.log_desc.clone(),
-            reproduction_steps: self.log_repro.clone(),
+            // The single description editor holds the complete reproduction text.
+            reproduction_steps: String::new(),
             redact_privacy: self.settings.prefer_redact_privacy,
             include_app_logs: self.include_app_logs,
             include_crash_logs: self.include_crash_logs,
             // Enforce double-consent gate for unredacted binary .dmp files!
             include_crash_dumps: self.include_crash_dumps && self.confirm_unredacted_dumps,
-            include_session_logs: self.include_session_logs,
-            selected_session_log_paths: Vec::new(),
+            include_session_logs: self.include_session_logs
+                && !self.selected_session_log_paths.is_empty(),
+            selected_session_log_paths: if self.include_session_logs {
+                self.selected_session_log_paths.clone()
+            } else {
+                Vec::new()
+            },
         }
     }
 
@@ -196,138 +236,120 @@ impl SupportFlyoutState {
         self.include_crash_dumps && !self.confirm_unredacted_dumps
     }
 
-    pub fn trigger_health_check(&mut self, ctx: &egui::Context) {
-        self.busy_label = Some("正在测试提交服务器连通性…".into());
-        self.endpoint_test_msg = None;
+    // Exactly one operation is in flight. A detached sender cannot leave the
+    // panel busy forever, even if the worker fails to start or exits early.
+    fn start_worker(
+        &mut self,
+        ctx: &egui::Context,
+        label: &str,
+        job: impl FnOnce(tokio::runtime::Runtime, DiagnosticSupportService) -> SupportWorkerMsg
+        + Send
+        + 'static,
+    ) {
+        if self.worker.is_some() {
+            return;
+        }
+        let (tx, rx) = bounded(1);
         let cfg = self.service_cfg.clone();
-        let settings = self.settings.clone();
-        let cand = self.endpoint_input.trim().to_owned();
-        let ver = self.current_version_label.clone();
-        let tx = self.msg_tx.clone();
         let wake = ctx.clone();
-
-        std::thread::Builder::new()
-            .name("SupportHealthCheck".into())
+        self.status_banner = None;
+        match std::thread::Builder::new()
+            .name("SupportRequest".into())
             .spawn(move || {
-                let res = tokio::runtime::Builder::new_current_thread()
+                let result = tokio::runtime::Builder::new_current_thread()
                     .enable_all()
                     .build()
-                    .map_err(|e| format!("初始化运行时失败: {e}"))
-                    .and_then(|rt| {
-                        let svc = DiagnosticSupportService::new(cfg)?;
-                        let cand_opt = if cand.is_empty() {
-                            None
-                        } else {
-                            Some(cand.as_str())
-                        };
-                        Ok(rt.block_on(svc.test_endpoint(&settings, cand_opt, &ver)))
-                    })
-                    .unwrap_or_else(|e| EndpointHealthResult {
-                        is_reachable: false,
-                        service_name: None,
-                        service_version: None,
-                        max_upload_bytes: None,
-                        message: e,
-                    });
-                let _ = tx.send(SupportWorkerMsg::HealthDone(res));
+                    .map_err(|_| "无法初始化提交服务，请重试。".to_owned())
+                    .and_then(|rt| DiagnosticSupportService::new(cfg).map(|svc| job(rt, svc)));
+                let _ = tx.send(result);
                 wake.request_repaint();
-            })
-            .ok();
+            }) {
+            Ok(_) => {
+                self.busy_label = Some(label.to_owned());
+                self.worker = Some(rx);
+                ctx.request_repaint_after(std::time::Duration::from_millis(200));
+            }
+            Err(_) => self.status_banner = Some(("无法启动提交任务，请重试。".into(), true)),
+        }
+    }
+
+    pub fn trigger_health_check(&mut self, ctx: &egui::Context) {
+        if self.worker.is_some() {
+            return;
+        }
+        self.endpoint_test_msg = None;
+        let settings = self.settings.clone();
+        let candidate = self.endpoint_input.trim().to_owned();
+        let ver = self.current_version_label.clone();
+        self.start_worker(
+            ctx,
+            "正在测试提交服务器连通性…",
+            move |rt, svc| {
+                SupportWorkerMsg::HealthDone(rt.block_on(svc.test_endpoint(
+                    &settings,
+                    Some(&candidate),
+                    &ver,
+                )))
+            },
+        );
+    }
+
+    fn ready_to_submit(&mut self) -> bool {
+        if self.worker.is_some() {
+            return false;
+        }
+        if self.endpoint_input.trim()
+            != self
+                .settings
+                .submission_endpoint_url
+                .as_deref()
+                .unwrap_or_default()
+            || self.effective_endpoint().is_none()
+        {
+            self.server_config_open = true;
+            self.status_banner = Some(("请先保存有效的提交地址，或选择恢复默认。".into(), true));
+            return false;
+        }
+        self.sync_drafts();
+        true
     }
 
     pub fn trigger_submit_logs(&mut self, ctx: &egui::Context, env: DiagnosticEnvironmentInfo) {
+        if !self.ready_to_submit() {
+            return;
+        }
         if self.dumps_need_confirmation() {
-            self.status_banner = Some((
-                "您勾选了二进制内存转储 (.dmp)，请先勾选下方的「我已了解转储文件不会脱敏」确认项。"
-                    .into(),
-                true,
-            ));
+            self.status_banner = Some(("请先确认 .dmp 文件不会脱敏。".into(), true));
             return;
         }
-        if self.effective_endpoint().is_none() {
-            self.server_config_open = true;
-            self.status_banner = Some((
-                "尚未配置提交服务器地址，请先填写服务器地址或使用「导出诊断包 (.zip)」。".into(),
-                true,
-            ));
-            return;
-        }
-
-        self.busy_label = Some("正在脱敏打包并上传诊断日志…".into());
-        self.status_banner = None;
-        let cfg = self.service_cfg.clone();
         let settings = self.settings.clone();
         let draft = self.build_log_draft();
-        let tx = self.msg_tx.clone();
-        let wake = ctx.clone();
-
-        std::thread::Builder::new()
-            .name("SupportLogUpload".into())
-            .spawn(move || {
-                let res = tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build()
-                    .map_err(|e| format!("初始化运行时失败: {e}"))
-                    .and_then(|rt| {
-                        let svc = DiagnosticSupportService::new(cfg)?;
-                        Ok(rt.block_on(svc.submit_logs_direct(&settings, &draft, &env)))
-                    })
-                    .unwrap_or_else(|e| DirectSubmissionResult {
-                        success: false,
-                        submission_id: None,
-                        issue_number: None,
-                        bundle_uploaded: false,
-                        http_status_code: 0,
-                        message: e,
-                        error_detail: None,
-                    });
-                let _ = tx.send(SupportWorkerMsg::SubmitLogsDone(res));
-                wake.request_repaint();
-            })
-            .ok();
+        let revision = self.drafts.revision[0];
+        let inventory = self.inventory.clone();
+        self.start_worker(
+            ctx,
+            "正在打包并上传诊断日志…",
+            move |rt, svc| {
+                let result = rt.block_on(
+                    svc.with_inventory(inventory)
+                        .submit_logs_direct(&settings, &draft, &env),
+                );
+                SupportWorkerMsg::SubmitLogsDone(revision, draft, result)
+            },
+        );
     }
 
     pub fn trigger_submit_feedback(&mut self, ctx: &egui::Context, env: DiagnosticEnvironmentInfo) {
-        if self.effective_endpoint().is_none() {
-            self.server_config_open = true;
-            self.status_banner = Some((
-                "尚未配置提交服务器地址，请先配置服务器或点击「复制 Markdown」。".into(),
-                true,
-            ));
+        if !self.ready_to_submit() {
             return;
         }
-        self.busy_label = Some("正在提交意见反馈…".into());
-        self.status_banner = None;
-        let cfg = self.service_cfg.clone();
         let settings = self.settings.clone();
         let draft = self.build_feedback_draft();
-        let tx = self.msg_tx.clone();
-        let wake = ctx.clone();
-
-        std::thread::Builder::new()
-            .name("SupportFeedbackUpload".into())
-            .spawn(move || {
-                let res = tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build()
-                    .map_err(|e| format!("初始化运行时失败: {e}"))
-                    .and_then(|rt| {
-                        let svc = DiagnosticSupportService::new(cfg)?;
-                        Ok(rt.block_on(svc.submit_feedback_direct(&settings, &draft, &env)))
-                    })
-                    .unwrap_or_else(|e| DirectSubmissionResult {
-                        success: false,
-                        submission_id: None,
-                        issue_number: None,
-                        bundle_uploaded: false,
-                        http_status_code: 0,
-                        message: e,
-                        error_detail: None,
-                    });
-                let _ = tx.send(SupportWorkerMsg::SubmitFeedbackDone(res));
-                wake.request_repaint();
-            })
-            .ok();
+        let revision = self.drafts.revision[1];
+        self.start_worker(ctx, "正在提交意见反馈…", move |rt, svc| {
+            let result = rt.block_on(svc.submit_feedback_direct(&settings, &draft, &env));
+            SupportWorkerMsg::SubmitFeedbackDone(revision, draft, result)
+        });
     }
 
     pub fn export_offline_zip(&mut self, env: &DiagnosticEnvironmentInfo, zip_path: &PathBuf) {
@@ -341,7 +363,9 @@ impl SupportFlyoutState {
         match DiagnosticSupportService::new(self.service_cfg.clone()) {
             Ok(svc) => {
                 let draft = self.build_log_draft();
-                let res = svc.export_diagnostic_zip(&draft, env, zip_path);
+                let res = svc
+                    .with_inventory(self.inventory.clone())
+                    .export_diagnostic_zip(&draft, env, zip_path);
                 if res.success {
                     self.status_banner = Some((
                         format!(
@@ -353,10 +377,8 @@ impl SupportFlyoutState {
                         false,
                     ));
                 } else {
-                    self.status_banner = Some((
-                        res.error_message.unwrap_or_else(|| "导出失败".into()),
-                        true,
-                    ));
+                    self.status_banner =
+                        Some((res.error_message.unwrap_or_else(|| "导出失败".into()), true));
                 }
             }
             Err(err) => self.status_banner = Some((err, true)),
@@ -364,34 +386,57 @@ impl SupportFlyoutState {
     }
 
     pub fn pump(&mut self) -> bool {
-        let mut any = false;
-        while let Ok(msg) = self.msg_rx.try_recv() {
-            any = true;
-            self.busy_label = None;
-            match msg {
-                SupportWorkerMsg::HealthDone(h) => {
-                    self.endpoint_test_msg = Some((h.message, !h.is_reachable));
+        let Some(rx) = &self.worker else {
+            return false;
+        };
+        let msg = match rx.try_recv() {
+            Ok(msg) => msg,
+            Err(TryRecvError::Empty) => return false,
+            Err(TryRecvError::Disconnected) => Err("提交任务异常中断，草稿已保留。".into()),
+        };
+        self.worker = None;
+        self.busy_label = None;
+        match msg {
+            Err(message) => self.status_banner = Some((message, true)),
+            Ok(SupportWorkerMsg::HealthDone(h)) => {
+                self.endpoint_test_msg = Some((h.message, !h.is_reachable));
+            }
+            Ok(SupportWorkerMsg::SubmitLogsDone(version, sent, res)) => {
+                let unchanged =
+                    self.drafts.revision[0] == version && self.build_log_draft() == sent;
+                self.status_banner = Some(submission_status(res.message, res.success, unchanged));
+                if res.success && unchanged {
+                    self.log_title.clear();
+                    self.log_desc.clear();
+                    self.include_session_logs = false;
+                    self.selected_session_log_paths.clear();
+                    self.include_crash_dumps = false;
+                    self.confirm_unredacted_dumps = false;
                 }
-                SupportWorkerMsg::SubmitLogsDone(res) => {
-                    self.status_banner = Some((res.message, !res.success));
-                    if res.success {
-                        self.log_title.clear();
-                        self.log_desc.clear();
-                        self.log_repro.clear();
-                    }
-                }
-                SupportWorkerMsg::SubmitFeedbackDone(res) => {
-                    self.status_banner = Some((res.message, !res.success));
-                    if res.success {
-                        self.fb_title.clear();
-                        self.fb_desc.clear();
-                        self.fb_expected.clear();
-                    }
+            }
+            Ok(SupportWorkerMsg::SubmitFeedbackDone(version, sent, res)) => {
+                let unchanged =
+                    self.drafts.revision[1] == version && self.build_feedback_draft() == sent;
+                self.status_banner = Some(submission_status(res.message, res.success, unchanged));
+                if res.success && unchanged {
+                    self.fb_title.clear();
+                    self.fb_desc.clear();
+                    self.fb_expected.clear();
+                    self.fb_category = FeedbackCategory::FeatureSuggestion;
+                    self.fb_include_env = false;
                 }
             }
         }
-        any
+        self.sync_drafts();
+        true
     }
+}
+
+fn submission_status(mut message: String, success: bool, unchanged: bool) -> (String, bool) {
+    if success && !unchanged {
+        message.push_str(" 提交后编辑的内容已保留。");
+    }
+    (message, !success)
 }
 
 /// Output actions emitted by `draw_support_flyout`.
@@ -420,16 +465,16 @@ pub fn draw_support_flyout(
     let x = (screen.right() - w - 154.0).max(12.0);
     let y = 46.0;
 
-    let draft = state.build_log_draft();
-    let opts = PrivacyRedactionOptions::default();
-    let (preview_md, redact_cnt) = DiagnosticReportBuilder::build_log_submission_markdown(
-        &draft,
-        env,
-        None,
-        None,
-        None,
-        Some(&opts),
-    );
+    if state.busy_label.is_some() {
+        ctx.request_repaint_after(std::time::Duration::from_millis(200));
+    }
+    if state.active_tab == 0
+        && state
+            .last_inventory_check
+            .is_none_or(|t| t.elapsed().as_secs() >= 1)
+    {
+        state.prune_unavailable();
+    }
 
     let (ent_op, ent_y) = animate_entrance(
         ctx,
@@ -553,7 +598,8 @@ pub fn draw_support_flyout(
                     );
                     let moving = pos != state.active_tab as f32;
                     let height = ui.available_height().clamp(158.0, 680.0);
-                    let (viewport, _) = ui.allocate_exact_size(vec2(inner_w, height), Sense::hover());
+                    let (viewport, _) =
+                        ui.allocate_exact_size(vec2(inner_w, height), Sense::hover());
                     let dpi = ui.ctx().pixels_per_point();
                     let stride = inner_w + 12.0;
                     let opacity = ui.opacity();
@@ -579,7 +625,7 @@ pub fn draw_support_flyout(
                                     .show_separator_line(false)
                                     .show(ui, |ui| {
                                         draw_support_actions(
-                                            ui, palette, state, env, tab, &preview_md, &mut out,
+                                            ui, palette, state, env, tab, &mut out,
                                         );
                                     });
                                 ScrollArea::vertical()
@@ -588,7 +634,7 @@ pub fn draw_support_flyout(
                                     .show(ui, |ui| {
                                         ui.set_width(ui.available_width());
                                         if tab == 0 {
-                                            draw_logs_tab(ui, palette, state, &preview_md, redact_cnt, &mut out);
+                                            draw_logs_tab(ui, palette, state, env, &mut out);
                                         } else {
                                             draw_feedback_tab(ui, palette, state);
                                         }
@@ -599,6 +645,7 @@ pub fn draw_support_flyout(
                 });
         });
 
+    state.sync_drafts();
     state.last_flyout_rect = Some(area_resp.response.rect);
     out
 }
@@ -609,10 +656,11 @@ fn draw_support_actions(
     state: &mut SupportFlyoutState,
     env: &DiagnosticEnvironmentInfo,
     tab: usize,
-    preview_md: &str,
     out: &mut SupportFlyoutOutput,
 ) {
     let inner_w = ui.available_width();
+    // These actions share one worker. Editing, copying and changing tabs remain available.
+    let idle = state.worker.is_none();
     // Inline busy or result status banner
     if let Some(ref busy) = state.busy_label {
         ui.add_space(6.0);
@@ -624,18 +672,13 @@ fn draw_support_actions(
     } else if let Some((ref msg, is_err)) = state.status_banner {
         ui.add_space(6.0);
         egui::Frame::new()
-            .fill(palette.color32(if is_err {
-                idx::DANGER_BG
-            } else {
-                idx::OK_BG
-            }))
+            .fill(palette.color32(if is_err { idx::DANGER_BG } else { idx::OK_BG }))
             .corner_radius(CornerRadius::same(9))
             .inner_margin(Margin::symmetric(9, 6))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.horizontal(|ui| {
-                    let (ir, _) =
-                        ui.allocate_exact_size(vec2(14.0, 14.0), Sense::hover());
+                    let (ir, _) = ui.allocate_exact_size(vec2(14.0, 14.0), Sense::hover());
                     paint_icon(
                         ui,
                         ir.center(),
@@ -647,13 +690,11 @@ fn draw_support_actions(
                         },
                         palette.color32(if is_err { idx::ERR } else { idx::OK }),
                     );
-                    ui.label(
-                        RichText::new(msg).size(11.5).color(if is_err {
-                            palette.color32(idx::ERR)
-                        } else {
-                            palette.ok_text_color()
-                        }),
-                    );
+                    ui.label(RichText::new(msg).size(11.5).color(if is_err {
+                        palette.color32(idx::ERR)
+                    } else {
+                        palette.ok_text_color()
+                    }));
                 });
             });
     }
@@ -677,9 +718,15 @@ fn draw_support_actions(
             )
             .clicked()
             {
-                ui.ctx().copy_text(preview_md.to_owned());
-                state.status_banner =
-                    Some(("已复制脱敏诊断摘要到剪贴板".into(), false));
+                state.prune_unavailable();
+                let (md, _) = state.selection().summary(
+                    env,
+                    &state.service_cfg.redaction_options,
+                    None,
+                    true,
+                );
+                ui.ctx().copy_text(md);
+                state.status_banner = Some(("已复制诊断摘要到剪贴板".into(), false));
             }
             if icon_text_button(
                 ui,
@@ -711,15 +758,19 @@ fn draw_support_actions(
             {
                 out.export_zip_requested = true;
             }
-            if icon_text_button(
-                ui,
-                palette,
-                ButtonKind::Primary,
-                Some(IconId::PaperPlane),
-                "一键提交日志",
-                vec2(half_w, 32.0),
-            )
-            .clicked()
+            if ui
+                .add_enabled_ui(idle, |ui| {
+                    icon_text_button(
+                        ui,
+                        palette,
+                        ButtonKind::Primary,
+                        Some(IconId::PaperPlane),
+                        "一键提交日志",
+                        vec2(half_w, 32.0),
+                    )
+                    .clicked()
+                })
+                .inner
             {
                 out.submit_logs_requested = true;
             }
@@ -740,22 +791,25 @@ fn draw_support_actions(
                 let (md, _) = DiagnosticReportBuilder::build_feedback_markdown(
                     &fb_draft,
                     env,
-                    Some(&PrivacyRedactionOptions::default()),
+                    Some(&state.service_cfg.redaction_options),
                 );
                 ui.ctx().copy_text(md);
-                state.status_banner =
-                    Some(("已复制反馈 Markdown 到剪贴板".into(), false));
+                state.status_banner = Some(("已复制反馈 Markdown 到剪贴板".into(), false));
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if icon_text_button(
-                    ui,
-                    palette,
-                    ButtonKind::Primary,
-                    Some(IconId::PaperPlane),
-                    "提交反馈",
-                    vec2(108.0, 31.0),
-                )
-                .clicked()
+                if ui
+                    .add_enabled_ui(idle, |ui| {
+                        icon_text_button(
+                            ui,
+                            palette,
+                            ButtonKind::Primary,
+                            Some(IconId::PaperPlane),
+                            "提交反馈",
+                            vec2(108.0, 31.0),
+                        )
+                        .clicked()
+                    })
+                    .inner
                 {
                     out.submit_feedback_requested = true;
                 }
@@ -778,11 +832,25 @@ fn draw_server_config_drawer(
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
                 ui.label(RichText::new("提交服务器地址").size(11.5).strong());
+                serialtool_ui::widgets::help_button(
+                    ui,
+                    palette,
+                    "提交服务器",
+                    "配置中转地址后可免登录提交。离线时仍可导出诊断包或复制反馈。",
+                );
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     let (txt, bg, fg) = if eff.is_some() {
-                        ("已配置直传", palette.color32(idx::OK_BG), palette.ok_text_color())
+                        (
+                            "已配置直传",
+                            palette.color32(idx::OK_BG),
+                            palette.ok_text_color(),
+                        )
                     } else {
-                        ("未配置提交服务器", palette.color32(idx::WARN_BG), palette.color32(idx::WARN))
+                        (
+                            "未配置提交服务器",
+                            palette.color32(idx::WARN_BG),
+                            palette.color32(idx::WARN),
+                        )
                     };
                     pill_badge(ui, txt, bg, fg);
                 });
@@ -792,23 +860,41 @@ fn draw_server_config_drawer(
                 vec2(ui.available_width(), 28.0),
                 egui::TextEdit::singleline(&mut state.endpoint_input)
                     .align(Align2::LEFT_CENTER)
-                    .hint_text(state.service_cfg.built_in_endpoint_url.as_deref().unwrap_or("https://…")),
+                    .hint_text(
+                        state
+                            .service_cfg
+                            .built_in_endpoint_url
+                            .as_deref()
+                            .unwrap_or("https://…"),
+                    ),
             );
             ui.add_space(6.0);
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
-                if icon_text_button(ui, palette, ButtonKind::Tinted, None, "保存", vec2(54.0, 25.0))
-                    .clicked()
+                if icon_text_button(
+                    ui,
+                    palette,
+                    ButtonKind::Tinted,
+                    None,
+                    "保存",
+                    vec2(54.0, 28.0),
+                )
+                .clicked()
                 {
                     let trimmed = state.endpoint_input.trim();
                     if trimmed.is_empty() {
                         state.settings.submission_endpoint_url = None;
+                        state.settings.submission_app_key = None;
                         state.endpoint_test_msg =
                             Some(("已清除自定义地址，恢复默认策略".into(), false));
                         out.settings_changed = true;
                     } else {
                         match DiagnosticEndpointValidator::try_normalize(Some(trimmed)) {
                             Ok(norm) => {
+                                if state.settings.submission_endpoint_url.as_deref() != Some(&norm)
+                                {
+                                    state.settings.submission_app_key = None;
+                                }
                                 state.endpoint_input = norm.clone();
                                 state.settings.submission_endpoint_url = Some(norm);
                                 state.endpoint_test_msg =
@@ -821,15 +907,19 @@ fn draw_server_config_drawer(
                         }
                     }
                 }
-                if icon_text_button(
-                    ui,
-                    palette,
-                    ButtonKind::Subtle,
-                    None,
-                    "测试连接",
-                    vec2(68.0, 25.0),
-                )
-                .clicked()
+                if ui
+                    .add_enabled_ui(state.worker.is_none(), |ui| {
+                        icon_text_button(
+                            ui,
+                            palette,
+                            ButtonKind::Subtle,
+                            None,
+                            "测试连接",
+                            vec2(68.0, 28.0),
+                        )
+                        .clicked()
+                    })
+                    .inner
                 {
                     out.test_health_requested = true;
                 }
@@ -840,7 +930,7 @@ fn draw_server_config_drawer(
                         ButtonKind::Ghost,
                         None,
                         "恢复默认",
-                        vec2(64.0, 25.0),
+                        vec2(64.0, 28.0),
                     )
                     .clicked()
                     {
@@ -855,22 +945,12 @@ fn draw_server_config_drawer(
             });
             if let Some((ref msg, is_err)) = state.endpoint_test_msg {
                 ui.add_space(5.0);
-                ui.label(
-                    RichText::new(msg).size(11.0).color(if is_err {
-                        palette.color32(idx::ERR)
-                    } else {
-                        palette.ok_text_color()
-                    }),
-                );
+                ui.label(RichText::new(msg).size(11.0).color(if is_err {
+                    palette.color32(idx::ERR)
+                } else {
+                    palette.ok_text_color()
+                }));
             }
-            ui.add_space(4.0);
-            ui.label(
-                RichText::new(
-                    "配置 Cloudflare Workers 中转地址后即可免登录一键直传；断网时仍可使用下方离线导出。",
-                )
-                .size(10.8)
-                .color(palette.color32(idx::MUTED)),
-            );
         });
 }
 
@@ -878,8 +958,7 @@ fn draw_logs_tab(
     ui: &mut Ui,
     palette: &Palette52,
     state: &mut SupportFlyoutState,
-    preview_md: &str,
-    redact_cnt: usize,
+    env: &DiagnosticEnvironmentInfo,
     out: &mut SupportFlyoutOutput,
 ) {
     // Conditional unread crash banner
@@ -902,19 +981,18 @@ fn draw_logs_tab(
                     );
                     ui.vertical(|ui| {
                         ui.label(
-                            RichText::new(format!(
-                                "检测到上次异常/卡顿日志（{} 份）",
-                                uc.crash_count
-                            ))
-                            .size(12.0)
-                            .strong()
-                            .color(palette.color32(idx::WARN)),
+                            RichText::new(format!("异常与卡顿日志 · {} 份", uc.crash_count))
+                                .size(12.0)
+                                .strong()
+                                .color(palette.color32(idx::WARN)),
                         );
-                        ui.label(
-                            RichText::new("已默认勾选崩溃日志，可一键直接提交或离线导出诊断包排查")
-                                .size(11.0)
-                                .color(palette.color32(idx::MUTED)),
-                        );
+                        if state.include_crash_logs {
+                            ui.label(
+                                RichText::new("已勾选崩溃日志")
+                                    .size(11.0)
+                                    .color(palette.color32(idx::MUTED)),
+                            );
+                        }
                     });
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if icon_text_button(
@@ -944,26 +1022,21 @@ fn draw_logs_tab(
                 .strong()
                 .color(palette.color32(idx::MUTED)),
         );
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            ui.label(
-                RichText::new("选填，留空将自动生成摘要标题")
-                    .size(10.5)
-                    .color(palette.color32(idx::MUTED)),
-            );
-        });
+        serialtool_ui::widgets::help_button(ui, palette, "问题标题", "标题留空时自动生成。描述中可写明发生问题的操作和复现步骤，例如高频接收时切换 HEX 显示出现卡顿。");
     });
     ui.add_space(3.0);
     ui.add_sized(
         vec2(ui.available_width(), 30.0),
         egui::TextEdit::singleline(&mut state.log_title)
+            .id(Id::unique("support_log_title"))
             .align(Align2::LEFT_CENTER)
             .margin(Margin::symmetric(9, 4))
-            .hint_text("例如：高频接收时切换 HEX 模式偶发卡顿"),
+            .hint_text("选填"),
     );
 
     ui.add_space(8.0);
     ui.label(
-        RichText::new("问题描述与复现步骤")
+        RichText::new("问题描述")
             .size(11.5)
             .strong()
             .color(palette.color32(idx::MUTED)),
@@ -971,10 +1044,11 @@ fn draw_logs_tab(
     ui.add_space(3.0);
     ui.add(
         egui::TextEdit::multiline(&mut state.log_desc)
+            .id(Id::unique("support_log_desc"))
             .desired_width(ui.available_width())
             .desired_rows(3)
             .margin(Margin::symmetric(9, 7))
-            .hint_text("描述遇到的现象、触发条件与复现步骤（例如：1. 打开 COM3 115200bps；2. 开启接收过滤后…）"),
+            .hint_text("现象与复现步骤"),
     );
 
     ui.add_space(9.0);
@@ -984,25 +1058,6 @@ fn draw_logs_tab(
     let (crash_n, crash_sz) = sum_files(&state.inventory.crash_logs);
     let (dmp_n, dmp_sz) = sum_files(&state.inventory.crash_dumps);
     let (sess_n, sess_sz) = sum_files(&state.inventory.session_logs);
-
-    let mut sel_files = 0usize;
-    let mut sel_bytes = 0u64;
-    if state.include_app_logs {
-        sel_files += app_n;
-        sel_bytes += app_sz;
-    }
-    if state.include_crash_logs {
-        sel_files += crash_n;
-        sel_bytes += crash_sz;
-    }
-    if state.include_crash_dumps && state.confirm_unredacted_dumps {
-        sel_files += dmp_n;
-        sel_bytes += dmp_sz;
-    }
-    if state.include_session_logs {
-        sel_files += sess_n;
-        sel_bytes += sess_sz;
-    }
 
     palette
         .subcard_frame()
@@ -1033,20 +1088,22 @@ fn draw_logs_tab(
             });
             ui.add_space(5.0);
 
+            state.include_app_logs &= app_n > 0;
+            state.include_crash_logs &= crash_n > 0;
             draw_log_scope_row(
                 ui,
                 palette,
                 &mut state.include_app_logs,
-                true,
-                "运行日志 (AppLog)",
+                app_n > 0,
+                "运行日志",
                 format_count_size(app_n, app_sz, "暂无运行日志"),
             );
             draw_log_scope_row(
                 ui,
                 palette,
                 &mut state.include_crash_logs,
-                true,
-                "崩溃与卡顿日志 (CrashLogger)",
+                crash_n > 0,
+                "崩溃与卡顿日志",
                 format_count_size(crash_n, crash_sz, "暂无崩溃记录"),
             );
             let dmp_enabled = dmp_n > 0 || state.include_crash_dumps;
@@ -1093,14 +1150,18 @@ fn draw_logs_tab(
                 ui.add_space(4.0);
             }
 
-            draw_log_scope_row(
-                ui,
-                palette,
-                &mut state.include_session_logs,
-                true,
-                "附带串口/终端收发日志",
-                format_count_size(sess_n, sess_sz, "暂无收发日志"),
-            );
+            let session_count = if state.include_session_logs {
+                format!("已选 {} / {sess_n} 份", state.selected_session_log_paths.len())
+            } else { format_count_size(sess_n, sess_sz, "暂无收发日志") };
+            if draw_log_scope_row(
+                ui, palette, &mut state.include_session_logs, sess_n > 0,
+                "附带串口/终端收发日志", session_count,
+            ) {
+                state.selected_session_log_paths.clear();
+                if state.include_session_logs {
+                    state.selected_session_log_paths.extend(state.inventory.session_logs.iter().map(|f| f.file_path.clone()));
+                }
+            }
 
             if !state.session_log_dir.trim().is_empty() {
                 ui.add_space(5.0);
@@ -1177,6 +1238,17 @@ fn draw_logs_tab(
             }
 
             if state.include_session_logs {
+                for f in &state.inventory.session_logs {
+                    let mut checked = state.selected_session_log_paths.contains(&f.file_path);
+                    if draw_log_scope_row(ui, palette, &mut checked, true, &f.archive_entry_path, format_bytes(f.size_bytes)) {
+                        if checked {
+                            state.selected_session_log_paths.push(f.file_path.clone());
+                        } else {
+                            state.selected_session_log_paths.retain(|p| *p != f.file_path);
+                        }
+                    }
+                }
+                state.include_session_logs = !state.selected_session_log_paths.is_empty();
                 ui.add_space(4.0);
                 egui::Frame::new()
                     .fill(palette.color32(idx::WARN_BG))
@@ -1207,9 +1279,7 @@ fn draw_logs_tab(
             ui.separator();
             ui.add_space(6.0);
             ui.horizontal(|ui| {
-                ui.vertical(|ui| {
-                    ui.spacing_mut().item_spacing.y = 2.0;
-                    ui.horizontal(|ui| {
+
                         ui.spacing_mut().item_spacing.x = 5.0;
                         let (ir, _) = ui.allocate_exact_size(vec2(14.0, 14.0), Sense::hover());
                         paint_icon(
@@ -1225,13 +1295,7 @@ fn draw_logs_tab(
                                 .strong()
                                 .color(palette.color32(idx::TEXT)),
                         );
-                    });
-                    ui.label(
-                        RichText::new("隐藏用户名路径、主机名、IP、SSH 账号与 J-Link 序列号")
-                            .size(10.8)
-                            .color(palette.color32(idx::MUTED)),
-                    );
-                });
+                    serialtool_ui::widgets::help_button(ui, palette, "自动隐私脱敏", "隐藏用户名路径、主机名、IP、SSH 账号与 J-Link 序列号。内存转储无法脱敏。");
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if ios_switch_xs(ui, palette, &mut state.settings.prefer_redact_privacy)
                         .changed()
@@ -1242,6 +1306,10 @@ fn draw_logs_tab(
             });
         });
 
+    let selected = state.selection();
+    let (sel_files, sel_bytes) = sum_files(&selected.files);
+    let (preview_md, redact_cnt) =
+        selected.summary(env, &state.service_cfg.redaction_options, None, true);
     // Collapsible `预览脱敏摘要` bar (`10_support_flyout.png`)
     ui.add_space(8.0);
     let bar_w = ui.available_width();
@@ -1273,16 +1341,20 @@ fn draw_logs_tab(
     ui.painter().text(
         Pos2::new(bar_r.left() + 26.0, bar_r.center().y),
         Align2::LEFT_CENTER,
-        "预览脱敏摘要",
+        "预览诊断摘要",
         FontId::new(12.0, FontFamily::Proportional),
         palette.color32(idx::TEXT),
     );
-    let stats_txt = format!("{sel_files} 份 · {}", format_bytes(sel_bytes));
+    let stats_txt = format!("附件 {sel_files} 份 · {}", format_bytes(sel_bytes));
     let stats_fid = FontId::new(10.5, FontFamily::Monospace);
     let stats_w = ui.fonts_mut(|f| {
-        f.layout_no_wrap(stats_txt.clone(), stats_fid.clone(), palette.color32(idx::MUTED))
-            .size()
-            .x
+        f.layout_no_wrap(
+            stats_txt.clone(),
+            stats_fid.clone(),
+            palette.color32(idx::MUTED),
+        )
+        .size()
+        .x
     });
     ui.painter().text(
         Pos2::new(bar_r.right() - 10.0, bar_r.center().y),
@@ -1291,12 +1363,20 @@ fn draw_logs_tab(
         stats_fid,
         palette.color32(idx::MUTED),
     );
-    let pill_txt = format!("已脱敏 {redact_cnt} 处");
+    let pill_txt = if state.settings.prefer_redact_privacy {
+        format!("摘要脱敏 {redact_cnt} 处")
+    } else {
+        "脱敏已关闭".into()
+    };
     let pill_fid = FontId::new(10.5, FontFamily::Proportional);
     let pill_tw = ui.fonts_mut(|f| {
-        f.layout_no_wrap(pill_txt.clone(), pill_fid.clone(), palette.color32(idx::TINT_TEXT))
-            .size()
-            .x
+        f.layout_no_wrap(
+            pill_txt.clone(),
+            pill_fid.clone(),
+            palette.color32(idx::TINT_TEXT),
+        )
+        .size()
+        .x
     });
     let pill_w = pill_tw + 14.0;
     let pill_r = Rect::from_min_size(
@@ -1306,11 +1386,8 @@ fn draw_logs_tab(
         ),
         vec2(pill_w, 18.0),
     );
-    ui.painter().rect_filled(
-        pill_r,
-        CornerRadius::same(9),
-        palette.color32(idx::TINT_BG),
-    );
+    ui.painter()
+        .rect_filled(pill_r, CornerRadius::same(9), palette.color32(idx::TINT_BG));
     ui.painter().text(
         pill_r.center(),
         Align2::CENTER_CENTER,
@@ -1362,13 +1439,15 @@ fn draw_log_scope_row(
             if rounded_checkbox(ui, palette, checked).changed() {
                 changed = true;
             }
-            ui.label(
-                RichText::new(label).size(12.0).color(if enabled {
+            ui.add(
+                egui::Label::new(RichText::new(label).size(12.0).color(if enabled {
                     palette.color32(idx::TEXT)
                 } else {
                     palette.color32(idx::MUTED)
-                }),
-            );
+                }))
+                .truncate(),
+            )
+            .on_hover_text(label);
         });
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             ui.label(
@@ -1384,6 +1463,12 @@ fn draw_log_scope_row(
 }
 
 fn draw_feedback_tab(ui: &mut Ui, palette: &Palette52, state: &mut SupportFlyoutState) {
+    ui.label(
+        RichText::new("官方服务会公开发布反馈，请勿填写私密信息。")
+            .size(11.5)
+            .color(palette.color32(idx::WARN)),
+    );
+    ui.add_space(4.0);
     ui.label(
         RichText::new("反馈类型")
             .size(11.5)
@@ -1419,19 +1504,17 @@ fn draw_feedback_tab(ui: &mut Ui, palette: &Palette52, state: &mut SupportFlyout
     });
 
     ui.add_space(9.0);
-    ui.label(
-        RichText::new("反馈标题")
-            .size(11.5)
-            .strong()
-            .color(palette.color32(idx::MUTED)),
-    );
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("反馈标题").size(11.5).strong().color(palette.color32(idx::MUTED)));
+        serialtool_ui::widgets::help_button(ui, palette, "问题反馈", "简要概括问题或建议，在详细描述中补充操作场景和改进想法。例如，希望导出图表时保留通道配色和时间范围。");
+    });
     ui.add_space(3.0);
     ui.add_sized(
         vec2(ui.available_width(), 30.0),
         egui::TextEdit::singleline(&mut state.fb_title)
+            .id(Id::unique("support_fb_title"))
             .align(Align2::LEFT_CENTER)
-            .margin(Margin::symmetric(9, 4))
-            .hint_text("简明概括您的建议或遇到的问题"),
+            .margin(Margin::symmetric(9, 4)),
     );
 
     ui.add_space(8.0);
@@ -1444,16 +1527,16 @@ fn draw_feedback_tab(ui: &mut Ui, palette: &Palette52, state: &mut SupportFlyout
     ui.add_space(3.0);
     ui.add(
         egui::TextEdit::multiline(&mut state.fb_desc)
+            .id(Id::unique("support_fb_desc"))
             .desired_width(ui.available_width())
             .desired_rows(4)
-            .margin(Margin::symmetric(9, 7))
-            .hint_text("请描述具体场景、痛点或改进想法…"),
+            .margin(Margin::symmetric(9, 7)),
     );
 
     ui.add_space(8.0);
     ui.horizontal(|ui| {
         ui.label(
-            RichText::new("期望效果 / 使用场景")
+            RichText::new("期望效果与场景")
                 .size(11.5)
                 .strong()
                 .color(palette.color32(idx::MUTED)),
@@ -1469,10 +1552,10 @@ fn draw_feedback_tab(ui: &mut Ui, palette: &Palette52, state: &mut SupportFlyout
     ui.add_space(3.0);
     ui.add(
         egui::TextEdit::multiline(&mut state.fb_expected)
+            .id(Id::unique("support_fb_expected"))
             .desired_width(ui.available_width())
             .desired_rows(2)
-            .margin(Margin::symmetric(9, 7))
-            .hint_text("例如：期望在图表导出时保留自定义通道配色与时间范围"),
+            .margin(Margin::symmetric(9, 7)),
     );
 
     ui.add_space(9.0);
@@ -1482,20 +1565,18 @@ fn draw_feedback_tab(ui: &mut Ui, palette: &Palette52, state: &mut SupportFlyout
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
-                ui.vertical(|ui| {
-                    ui.spacing_mut().item_spacing.y = 2.0;
-                    ui.label(
-                        RichText::new("附带脱敏环境信息")
-                            .size(12.0)
-                            .strong()
-                            .color(palette.color32(idx::TEXT)),
-                    );
-                    ui.label(
-                        RichText::new("附加版本号、系统与运行环境、性能档位及当前视图（自动脱敏）")
-                            .size(10.8)
-                            .color(palette.color32(idx::MUTED)),
-                    );
-                });
+                ui.label(
+                    RichText::new("附带脱敏环境信息")
+                        .size(12.0)
+                        .strong()
+                        .color(palette.color32(idx::TEXT)),
+                );
+                serialtool_ui::widgets::help_button(
+                    ui,
+                    palette,
+                    "附带脱敏环境信息",
+                    "附加应用版本、系统与运行环境、性能档位及当前视图。",
+                );
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     ios_switch_xs(ui, palette, &mut state.fb_include_env);
                 });

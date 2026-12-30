@@ -14,7 +14,7 @@ use egui::{
 use crate::anim::{animate_bool_cubic, animate_hover, lerp_color};
 use crate::icons::{IconId, paint_app_logo, paint_icon};
 use crate::palette::{Palette52, idx};
-use crate::widgets::{borderless_icon_btn, segmented_control_with_menu, status_dot};
+use crate::widgets::{borderless_icon_btn, segmented_control_icons, status_dot};
 
 /// Five primary views of Serial Tool v1.9.0 (`Alt+1..5`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -104,7 +104,6 @@ pub struct TitleBarProps<'a> {
 #[derive(Debug, Clone, Default)]
 pub struct TitleBarOutput {
     pub toggle_ultra: bool,
-    pub device_menu: Option<egui::Response>,
     pub next_view: Option<AppView>,
     pub toggle_right_drawer: bool,
     pub toggle_flyout: Option<ActiveFlyout>,
@@ -206,7 +205,7 @@ pub fn draw_title_bar(
                     if show_subtitle {
                         ui.add_space(6.0);
                         ui.label(
-                            RichText::new(format!("通用串口调试工具 · v{}", props.version_str))
+                            RichText::new(format!("v{}", props.version_str))
                                 .size(11.5)
                                 .color(palette.color32(idx::MUTED)),
                         );
@@ -484,7 +483,7 @@ pub fn draw_title_bar(
                         debug_label = format!("调试 {number}");
                         items[0].1 = &debug_label;
                     }
-                    let (changed, menu) = segmented_control_with_menu(
+                    let changed = segmented_control_icons(
                         ui,
                         palette,
                         "main_view_switcher",
@@ -493,9 +492,7 @@ pub fn draw_title_bar(
                         31.0,
                         75.0,
                         true,
-                        Some(AppView::Debug as usize),
                     );
-                    out.device_menu = menu;
                     if changed {
                         out.next_view = Some(AppView::from_index(idx_sel));
                     }

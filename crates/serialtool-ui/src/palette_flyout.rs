@@ -341,6 +341,7 @@ pub fn draw_palette_flyout(
                                 .strong()
                                 .color(palette.color32(idx::TEXT)),
                         );
+                        crate::widgets::help_button(ui, palette, "外观与资源管理", "更改会实时生效，无需手动保存。");
                         let badge_label = palette.match_preset().unwrap_or("自定义");
                         pill_badge(
                             ui,
@@ -402,16 +403,12 @@ pub fn draw_palette_flyout(
                             }
                         });
 
-                    // Footer divider + exact v1.8.5 actions (`所有更改实时生效` | `IcoFolder 打开日志目录` `恢复默认`)
+                    // Footer actions.
                     ui.add_space(8.0);
                     ui.separator();
                     ui.add_space(4.0);
                     ui.horizontal(|ui| {
-                        ui.label(
-                            RichText::new("所有更改实时生效")
-                                .size(11.0)
-                                .color(palette.color32(idx::MUTED)),
-                        );
+
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             if icon_text_button(
                                 ui,
@@ -470,16 +467,20 @@ fn draw_resources_tab(ui: &mut Ui, palette: &Palette52, state: &mut PaletteFlyou
             "{} 台设备  ·  主终端 {}  ·  波形缓存 {}  ·  解析器 {}",
             usage.devices, usage.monitors, usage.waves, usage.parsers
         )));
+        crate::widgets::help_button(ui, palette, "资源管理", "设置适用于所有设备。独立终端会话、日志、自动应答和定时发送照常运行。");
     });
     ui.add_space(4.0);
     ui.separator();
     let mut choice = |name: &str, labels: &[&str], index: usize, hint: &str| {
         ui.add_space(5.0);
-        ui.label(RichText::new(name).size(12.5).strong().color(text));
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(name).size(12.5).strong().color(text));
+            crate::widgets::help_button(ui, palette, name, hint);
+        });
         let mut selected = index;
         let width = ((ui.available_width() - 10.0) / labels.len() as f32).floor();
         segmented_control(ui, palette, name, labels, &mut selected, 28.0, width);
-        ui.add(egui::Label::new(subtitle(hint)).wrap());
+
         selected
     };
     let policy = &mut state.resources;
@@ -508,14 +509,12 @@ fn draw_resources_tab(ui: &mut Ui, palette: &Palette52, state: &mut PaletteFlyou
     ];
     let index = lifetimes.iter().position(|&p| p == policy.wave_cache).unwrap_or(1);
     policy.wave_cache = lifetimes[choice(
-        "离开时序页后释放波形缓存",
+        "波形缓存释放",
         &["立即", "60 秒后", "保留"],
         index,
-        "仅释放可重建的边沿和解码结果，保留原始数据和图表设置。",
+        "离开时序页后，仅释放可重建的边沿和解码结果，保留原始数据和图表设置。",
     )];
-    ui.add_space(6.0);
-    ui.separator();
-    ui.add(egui::Label::new(subtitle("以上设置适用于所有设备。独立终端会话、日志、自动应答和定时发送照常运行。")).wrap());
+
 }
 
 fn draw_presets_tab(
@@ -656,7 +655,8 @@ fn draw_presets_tab(
             state.custom_font_size_open = !state.custom_font_size_open;
         }
     }
-    if state.custom_font_size_open {
+    let font_list = ui.make_persistent_id("custom_font_sizes");
+    crate::widgets::Dropdown::inline(ui, font_list, state.custom_font_size_open, |ui| {
         ui.add_space(5.0);
         egui::Frame::new()
             .fill(palette.color32(idx::SUB_CARD))
@@ -692,7 +692,7 @@ fn draw_presets_tab(
                     }
                 });
             });
-    }
+    });
 
     ui.add_space(4.0);
     // 4. Ultra Mode transition
@@ -1325,7 +1325,7 @@ fn draw_custom_52_tab(
         ui.vertical(|ui| {
             ui.set_width(hex_w);
             let ed = ui.add(
-                input::centered(&mut state.hex_buf)
+                input::centered_value(ui, &mut state.hex_buf)
                     .desired_width(hex_w)
                     .char_limit(9),
             );
@@ -1353,7 +1353,7 @@ fn draw_custom_52_tab(
             ui.vertical(|ui| {
                 ui.set_width(rgb_w);
                 let ed = ui.add(
-                    input::centered(buf)
+                    input::centered_value(ui, buf)
                         .desired_width(rgb_w)
                         .char_limit(3),
                 );

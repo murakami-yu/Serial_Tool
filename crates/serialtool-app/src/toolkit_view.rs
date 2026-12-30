@@ -6,10 +6,20 @@
 //! - Only preferences (`ToolsSettingsDto`) are persisted to `Config/tools_settings.json` (300ms debounce).
 //! - User input drafts (text, HEX, Modbus frames, IP, MAC, etc.) are strictly kept in memory and NEVER saved!
 
+mod endian;
+mod hardware;
+mod layout;
+mod protocol;
+mod rgb;
+mod time;
+mod transition;
+#[cfg(test)]
+mod tests;
+
 use std::time::{Duration, Instant};
 
 use egui::{
-    Align, Align2, Color32, CornerRadius, FontFamily, FontId, Id, Layout, Margin, Order, Pos2,
+    Align, Align2, Color32, CornerRadius, FontId, Id, Layout, Margin, Order, Pos2,
     Rect, RichText, ScrollArea, Sense, Stroke, Ui, vec2,
 };
 use serialtool_core::config::ToolsSettingsDto;
@@ -21,21 +31,21 @@ use serialtool_core::toolkit::{
     UartParityMode, UartTimingCalculator,
 };
 use serialtool_ui::{
-    input,
-    ButtonKind, IconId, Palette52, animate_bool_cubic, animate_dual_cross_slide, animate_hover,
-    animations_enabled, borderless_icon_btn, eval_toast_anim, icon_text_button, idx, ios_switch_xs,
-    lerp_color, paint_clipped_child, paint_icon, pill_badge, rounded_checkbox, scale_alpha,
-    segmented_control, styled_combo,
+    ButtonKind, IconId, Palette52, animate_bool_cubic, animate_hover, animate_segment_pill,
+    animations_enabled, borderless_icon_btn, eval_toast_anim, icon_text_button, idx, input,
+    ios_switch_xs, lerp_color, paint_icon, pill_badge, rounded_checkbox, segmented_control,
+    styled_combo,
+    widgets::{CONTROL_HEIGHT, control_text, help_at, help_button},
 };
 
 const TOOL_NAV_ITEMS: &[(IconId, &str, &str)] = &[
-    (IconId::ToolEncode, "编码互转", "ASCII / UTF-8 / GBK · HEX · B…"),
-    (IconId::ToolChecksum, "校验与 CRC", "XOR / Sum / LRC / CRC + 自…"),
-    (IconId::ToolBits, "进制与位图", "BIN / OCT / DEC / HEX · 位段"),
-    (IconId::ToolFloat, "浮点与字节序", "IEEE-754 · ABCD / CDAB 四序"),
-    (IconId::ToolTime, "时间与字符", "时间戳 / BCD RTC · ASCII 表"),
-    (IconId::ToolProtocol, "串口与协议", "Modbus 帧助手 · UART 时序"),
-    (IconId::ToolHardware, "硬件与网络", "RGB565 · ADC 分压 · IP / MAC"),
+    (IconId::ToolEncode, "编码互转", "在文本、HEX 和 Base64 之间转换，并生成 C 数组等格式。"),
+    (IconId::ToolChecksum, "校验与 CRC", "计算 XOR、累加和、LRC 和 CRC，可自定义 CRC 参数。"),
+    (IconId::ToolBits, "进制与位图", "转换二、八、十和十六进制数，查看寄存器并提取位段。"),
+    (IconId::ToolFloat, "浮点与字节序", "对比不同字节序的整数和浮点数，查看 IEEE-754 位结构。"),
+    (IconId::ToolTime, "时间与字符", "转换时间戳和 BCD 时钟数据，查找 ASCII 字符。"),
+    (IconId::ToolProtocol, "串口与协议", "构造或解析 Modbus 报文，计算 UART 时序与波特率误差。"),
+    (IconId::ToolHardware, "硬件与网络", "转换 RGB565、ADC 采样值、IPv4 地址和 MAC 地址。"),
 ];
 
 /// Persistent & ephemeral UI state for View 5 (`ToolkitView`).
@@ -94,8 +104,7 @@ pub struct ToolkitViewState {
     pub mb_decode_input: String,
 
     // Tool 7: Hardware & Network
-    pub rgb_input: String,
-    pub rgb_error: Option<String>,
+    rgb: rgb::Picker,
     pub adc_mode: usize,
     pub adc_raw_buf: String,
     pub adc_pin_v_buf: String,
@@ -161,8 +170,7 @@ impl ToolkitViewState {
             mb_tx_id: 1,
             mb_decode_input: "01 03 00 00 00 02 C4 0B".into(),
 
-            rgb_input: "#007AFF".into(),
-            rgb_error: None,
+            rgb: rgb::Picker::default(),
             adc_mode: 0,
             adc_raw_buf: "2048".into(),
             adc_pin_v_buf: "1.65".into(),
@@ -175,6 +183,7 @@ impl ToolkitViewState {
     }
 
     fn sync_reg_text_buffers(&mut self) {
+        self.reg_error = None;
         let w = bit_width_from_idx(self.settings.bit_width_index.unwrap_or(2));
         let signed = self.settings.bit_signed.unwrap_or(false);
         self.reg_value = BitRegisterModel::mask(self.reg_value, w);
@@ -237,11 +246,7 @@ pub fn draw_toolkit_view(
 ) -> ToolkitViewOutput {
     let mut out = ToolkitViewOutput::default();
     let bg = palette.color32(idx::TOOLS_BG);
-    let selected_tool = state
-        .settings
-        .selected_tool_index
-        .unwrap_or(0)
-        .clamp(0, 6) as usize;
+    let mut selected_tool = state.settings.selected_tool_index.unwrap_or(0).clamp(0, 6) as usize;
 
     // Evaluate v1.8.5 Copy Toast curve (150ms fade/160ms slide-up -> 1.6s static hold -> 220ms fade/slide-down)
     let toast_sample = if let Some((_, ts)) = state.copy_toast {
@@ -253,7 +258,8 @@ pub fn draw_toolkit_view(
             if sample.animating {
                 ui.ctx().request_repaint();
             } else if let Some(wait_s) = sample.next_wake_sec {
-                ui.ctx().request_repaint_after(Duration::from_secs_f32(wait_s));
+                ui.ctx()
+                    .request_repaint_after(Duration::from_secs_f32(wait_s));
             }
             Some(sample)
         }
@@ -266,14 +272,12 @@ pub fn draw_toolkit_view(
         .resizable(false)
         .show_separator_line(false)
         .exact_size(244.0)
-        .frame(
-            egui::Frame::new().fill(bg).inner_margin(Margin {
-                left: 10,
-                right: 4,
-                top: 10,
-                bottom: 10,
-            }),
-        )
+        .frame(egui::Frame::new().fill(bg).inner_margin(Margin {
+            left: 10,
+            right: 4,
+            top: 10,
+            bottom: 10,
+        }))
         .show(ui, |ui| {
             egui::Frame::new()
                 .fill(palette.color32(idx::PANEL))
@@ -309,161 +313,129 @@ pub fn draw_toolkit_view(
                     });
                     ui.add_space(10.0);
 
-                    // 7 rounded nav cards with 32x32 vector-icon boxes (`06_toolkit.png`)
-                    for (i, &(ico, title, sub)) in TOOL_NAV_ITEMS.iter().enumerate() {
-                        let active = i == selected_tool;
-                        let card_w = ui.available_width();
-                        let (rect, resp) =
-                            ui.allocate_exact_size(vec2(card_w, 54.0), Sense::click());
-                        let sel_t = animate_bool_cubic(
-                            ui.ctx(),
-                            Id::NULL.with(("tk_nav_sel", i)),
-                            active,
-                            0.16,
-                            0.14,
-                        );
-                        let hov_t = animate_hover(
-                            ui.ctx(),
-                            Id::NULL.with(("tk_nav_hov", i)),
-                            !active && resp.hovered(),
-                        );
-                        let fill = lerp_color(
-                            lerp_color(Color32::TRANSPARENT, palette.color32(idx::HOVER), hov_t),
-                            palette.color32(idx::TINT_BG),
-                            sel_t,
-                        );
-                        if fill != Color32::TRANSPARENT {
-                            ui.painter()
-                                .rect_filled(rect, CornerRadius::same(11), fill);
-                        }
-                        if sel_t > 0.01 {
-                            ui.painter().rect_stroke(
-                                rect,
+                    ScrollArea::vertical()
+                        .id_salt("toolkit_nav_cards")
+                        .auto_shrink([false, true])
+                        .show(ui, |ui| {
+                            // Resolve clicks before painting so the indicator and the page start together.
+                            let mut slots = Vec::with_capacity(TOOL_NAV_ITEMS.len());
+                            for i in 0..TOOL_NAV_ITEMS.len() {
+                                let (id, rect) = ui.allocate_space(vec2(ui.available_width(), 44.));
+                                let help = rect.with_min_x(rect.right() - 32.);
+                                let resp = ui.interact(rect.with_max_x(help.left()), id, Sense::click())
+                                    .on_hover_cursor(egui::CursorIcon::PointingHand);
+                                let hint = ui.interact(help, id.with("help"), Sense::click());
+                                if resp.clicked() && selected_tool != i {
+                                    selected_tool = i;
+                                    state.settings.selected_tool_index = Some(i as i32);
+                                    out.settings_changed = true;
+                                }
+                                slots.push((rect, resp.hovered(), hint));
+                                ui.add_space(4.);
+                            }
+                            let first_y = slots[0].0.top();
+                            let target = slots[selected_tool].0;
+                            let (y, _) = animate_segment_pill(
+                                ui.ctx(),
+                                ui.make_persistent_id("selection"),
+                                selected_tool,
+                                target.top() - first_y,
+                                target.height(),
+                            );
+                            let active_rect =
+                                target.translate(vec2(0., first_y + y - target.top()));
+                            ui.painter().rect(
+                                active_rect,
                                 CornerRadius::same(11),
-                                Stroke::new(1.5, scale_alpha(palette.color32(idx::ACCENT), sel_t)),
+                                palette.color32(idx::TINT_BG),
+                                Stroke::new(1.5, palette.color32(idx::ACCENT)),
                                 egui::StrokeKind::Inside,
                             );
-                        }
+                            for (i, &(ico, title, detail)) in TOOL_NAV_ITEMS.iter().enumerate() {
+                                let (rect, hovered, hint) = slots[i].clone();
+                                let active = i == selected_tool;
+                                let sel_t = animate_bool_cubic(
+                                    ui.ctx(),
+                                    ui.make_persistent_id(("tk_nav_sel", i)),
+                                    active,
+                                    0.16,
+                                    0.14,
+                                );
+                                let hov_t = animate_hover(
+                                    ui.ctx(),
+                                    ui.make_persistent_id(("tk_nav_hov", i)),
+                                    !active && hovered,
+                                );
+                                if hov_t > 0.01 {
+                                    ui.painter().rect_filled(
+                                        rect,
+                                        CornerRadius::same(11),
+                                        lerp_color(
+                                            Color32::TRANSPARENT,
+                                            palette.color32(idx::HOVER),
+                                            hov_t,
+                                        ),
+                                    );
+                                }
+                                // 32x32 rounded icon box
+                                let ico_box = Rect::from_min_size(
+                                    Pos2::new(rect.left() + 9.0, rect.center().y - 16.0),
+                                    vec2(32.0, 32.0),
+                                );
+                                let ico_bg = lerp_color(
+                                    palette.color32(idx::FILL),
+                                    palette.color32(idx::PANEL),
+                                    sel_t,
+                                );
+                                let ico_fg = lerp_color(
+                                    palette.color32(idx::MUTED),
+                                    palette.color32(idx::ACCENT),
+                                    sel_t,
+                                );
+                                ui.painter()
+                                    .rect_filled(ico_box, CornerRadius::same(9), ico_bg);
+                                paint_icon(ui, ico_box.center(), 16.0, ico, ico_fg);
 
-                        // 32x32 rounded icon box
-                        let ico_box = Rect::from_min_size(
-                            Pos2::new(rect.left() + 9.0, rect.center().y - 16.0),
-                            vec2(32.0, 32.0),
-                        );
-                        let ico_bg = lerp_color(
-                            palette.color32(idx::FILL),
-                            palette.color32(idx::PANEL),
-                            sel_t,
-                        );
-                        let ico_fg = lerp_color(
-                            palette.color32(idx::MUTED),
-                            palette.color32(idx::ACCENT),
-                            sel_t,
-                        );
-                        ui.painter()
-                            .rect_filled(ico_box, CornerRadius::same(9), ico_bg);
-                        paint_icon(ui, ico_box.center(), 16.0, ico, ico_fg);
 
-                        // Title + clipped muted 1-line subtitle (never touches right border!)
-                        let text_x = ico_box.right() + 10.0;
-                        let title_col = lerp_color(
-                            palette.color32(idx::TEXT),
-                            palette.color32(idx::TINT_TEXT),
-                            sel_t,
-                        );
-                        let clip_r = Rect::from_min_max(
-                            Pos2::new(text_x, rect.top()),
-                            Pos2::new((rect.right() - 8.0).max(text_x + 10.0), rect.bottom()),
-                        );
-                        let p = ui.painter_at(clip_r);
-                        p.text(
-                            Pos2::new(text_x, rect.center().y - 8.5),
-                            Align2::LEFT_CENTER,
-                            title,
-                            FontId::new(12.8, FontFamily::Proportional),
-                            title_col,
-                        );
-                        p.text(
-                            Pos2::new(text_x, rect.center().y + 9.5),
-                            Align2::LEFT_CENTER,
-                            sub,
-                            FontId::new(10.5, FontFamily::Proportional),
-                            palette.color32(idx::MUTED),
-                        );
-
-                        if resp.clicked() && selected_tool != i {
-                            state.settings.selected_tool_index = Some(i as i32);
-                            out.settings_changed = true;
-                        }
-                        ui.add_space(4.0);
-                    }
+                                let text_x = ico_box.right() + 10.0;
+                                let title_col = lerp_color(
+                                    palette.color32(idx::TEXT),
+                                    palette.color32(idx::TINT_TEXT),
+                                    sel_t,
+                                );
+                                let label = rect.with_min_x(text_x).with_max_x(hint.rect.left());
+                                control_text(ui, label, Align::LEFT, title, FontId::proportional(12.8), title_col);
+                                help_at(ui, palette, rect, hint, title, detail);
+                            }
+                        });
                 });
         });
 
     // Right active tool workspace with smooth directional switch transition
     egui::CentralPanel::default()
-        .frame(
-            egui::Frame::new().fill(bg).inner_margin(Margin {
-                left: 4,
-                right: 10,
-                top: 10,
-                bottom: 10,
-            }),
-        )
+        .frame(egui::Frame::new().fill(bg).inner_margin(Margin {
+            left: 4,
+            right: 10,
+            top: 10,
+            bottom: 10,
+        }))
         .show(ui, |ui| {
-            let avail = ui.available_size().max(vec2(1.0, 1.0));
-            let (avail_r, _) = ui.allocate_exact_size(avail, Sense::hover());
-            let travel = (avail_r.width() * 0.14).clamp(48.0, 120.0);
-            let slide = animate_dual_cross_slide(
-                ui.ctx(),
-                Id::NULL.with("toolkit_active_pane_transition"),
-                selected_tool,
-                travel,
-                0.55,
-                0.18,
-                0.15,
-                0.21,
-                0.18,
-            );
-            let draw_tool_scroll =
-                |ui: &mut Ui, tool_i: usize, state: &mut ToolkitViewState, out: &mut ToolkitViewOutput| {
-                    ScrollArea::vertical()
-                        .id_salt(("toolkit_body", tool_i))
-                        .auto_shrink([false, false])
-                        .show(ui, |ui| {
-                            ui.set_width(ui.available_width());
-                            match tool_i {
-                                0 => draw_tool_encoding(ui, palette, state, out),
-                                1 => draw_tool_checksum(ui, palette, state, out),
-                                2 => draw_tool_bit_register(ui, palette, state, out),
-                                3 => draw_tool_float_endian(ui, palette, state, out),
-                                4 => draw_tool_time_ascii(ui, palette, state, out),
-                                5 => draw_tool_modbus_uart(ui, palette, state, out),
-                                _ => draw_tool_hardware_net(ui, palette, state, out),
-                            }
-                            ui.add_space(10.0);
-                        });
-                };
-            if let Some((out_i, out_x, out_op)) = slide.outgoing {
-                let mut dummy_out = ToolkitViewOutput::default();
-                let _ = paint_clipped_child(
-                    ui,
-                    ("toolkit_pane_slot", out_i),
-                    avail_r,
-                    avail_r.translate(vec2(out_x, 0.0)),
-                    out_op,
-                    true,
-                    |ui| draw_tool_scroll(ui, out_i, state, &mut dummy_out),
-                );
-            }
-            let _ = paint_clipped_child(
+            transition::slide(
                 ui,
-                ("toolkit_pane_slot", selected_tool),
-                avail_r,
-                avail_r.translate(vec2(slide.in_x, 0.0)),
-                slide.in_opacity,
-                false,
-                |ui| draw_tool_scroll(ui, selected_tool, state, &mut out),
+                "toolkit_pages",
+                selected_tool,
+                egui::Vec2::Y,
+                |ui, tool| match tool {
+                    4 => draw_tool_time_ascii(ui, palette, state, &mut out),
+                    5 => draw_tool_modbus_uart(ui, palette, state, &mut out),
+                    6 => draw_tool_hardware_net(ui, palette, state, &mut out),
+                    _ => transition::scroll(ui, |ui| match tool {
+                        0 => draw_tool_encoding(ui, palette, state, &mut out),
+                        1 => draw_tool_checksum(ui, palette, state, &mut out),
+                        2 => draw_tool_bit_register(ui, palette, state, &mut out),
+                        _ => endian::draw(ui, palette, state, &mut out),
+                    }),
+                },
             );
         });
 
@@ -484,8 +456,7 @@ pub fn draw_toolkit_view(
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 6.0;
-                            let (ir, _) =
-                                ui.allocate_exact_size(vec2(14.0, 14.0), Sense::hover());
+                            let (ir, _) = ui.allocate_exact_size(vec2(14.0, 14.0), Sense::hover());
                             paint_icon(
                                 ui,
                                 ir.center(),
@@ -590,7 +561,7 @@ fn draw_tool_encoding(
                         ButtonKind::Subtle,
                         Some(IconId::Eraser),
                         "清空",
-                        vec2(64.0, 27.0),
+                        vec2(64.0, CONTROL_HEIGHT),
                     )
                     .clicked()
                     {
@@ -606,7 +577,7 @@ fn draw_tool_encoding(
                         ButtonKind::Subtle,
                         None,
                         "示例",
-                        vec2(52.0, 27.0),
+                        vec2(52.0, CONTROL_HEIGHT),
                     )
                     .clicked()
                     {
@@ -619,7 +590,7 @@ fn draw_tool_encoding(
                         "tk_enc_charset",
                         &["ASCII", "UTF-8", "GBK"],
                         &mut charset_idx,
-                        27.0,
+                        CONTROL_HEIGHT,
                         48.0,
                     ) {
                         state.settings.encode_charset_index = Some(charset_idx as i32);
@@ -703,7 +674,7 @@ fn draw_tool_encoding(
                                 vec2(half_w, 118.0),
                                 input::mono_multiline(&mut state.enc_text_input)
                                     .margin(Margin::symmetric(10, 8))
-                                    .hint_text("输入或粘贴文本，右侧实时同步 HEX..."),
+                                    .hint_text("文本"),
                             )
                             .changed()
                         {
@@ -719,10 +690,11 @@ fn draw_tool_encoding(
                     |ui| {
                         ui.horizontal(|ui| {
                             ui.label(
-                                RichText::new("HEX 字节流（兼容 0x / 逗号 / C 数组）")
+                                RichText::new("HEX 字节流")
                                     .size(11.5)
                                     .color(palette.color32(idx::MUTED)),
                             );
+                            help_button(ui, palette, "HEX 字节流", "支持空格、逗号、0x 前缀和 C 数组，例如 AA 55 或 0xAA, 0x55。编辑后会同步更新文本和 Base64。");
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                 if borderless_icon_btn(
                                     ui,
@@ -747,7 +719,7 @@ fn draw_tool_encoding(
                                 vec2(half_w, 118.0),
                                 input::mono_multiline(&mut state.enc_hex_input)
                                     .margin(Margin::symmetric(10, 8))
-                                    .hint_text("如 AA 55 0D 0A、0xAA, 0x55 或 const uint8_t buf[] = { 0xAA, 0x55 };"),
+                                    .hint_text("HEX 字节"),
                             )
                             .changed()
                         {
@@ -778,18 +750,12 @@ fn draw_tool_encoding(
             ui.add_space(10.0);
             ui.horizontal(|ui| {
                 ui.label(
-                    RichText::new("多格式快捷输出")
+                    RichText::new("多格式输出")
                         .size(11.5)
                         .strong()
                         .color(palette.color32(idx::TEXT)),
                 );
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.label(
-                        RichText::new("点击行末图标即可一键复制")
-                            .size(11.0)
-                            .color(palette.color32(idx::MUTED)),
-                    );
-                });
+
             });
             ui.add_space(5.0);
 
@@ -900,11 +866,7 @@ fn draw_tool_encoding(
                         .strong()
                         .color(palette.color32(idx::TEXT)),
                 );
-                ui.label(
-                    RichText::new("与上方字节缓冲区实时双向同步")
-                        .size(11.5)
-                        .color(palette.color32(idx::MUTED)),
-                );
+                help_button(ui, palette, "Base64", "输入 Base64 可将内容解码为文本和 HEX。修改文本或 HEX 也会更新这里的内容。");
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = 6.0;
                     if icon_text_button(
@@ -913,7 +875,7 @@ fn draw_tool_encoding(
                         ButtonKind::Subtle,
                         None,
                         "清空",
-                        vec2(48.0, 27.0),
+                        vec2(48.0, CONTROL_HEIGHT),
                     )
                     .clicked()
                     {
@@ -929,7 +891,7 @@ fn draw_tool_encoding(
                         ButtonKind::Tinted,
                         Some(IconId::Copy),
                         "复制 Base64",
-                        vec2(102.0, 27.0),
+                        vec2(102.0, CONTROL_HEIGHT),
                     )
                     .clicked()
                         && !state.enc_base64_input.is_empty()
@@ -945,7 +907,7 @@ fn draw_tool_encoding(
                     vec2(ui.available_width(), 68.0),
                     input::mono_multiline(&mut state.enc_base64_input)
                         .margin(Margin::symmetric(10, 8))
-                        .hint_text("实时输出 Base64；也可直接粘贴 Base64 反向解码至上方文本与 HEX..."),
+                        .hint_text("Base64"),
                 )
                 .changed()
             {
@@ -1001,7 +963,8 @@ fn draw_tool_checksum(
                 IconId::ToolChecksum,
                 palette.color32(idx::TINT_TEXT),
             );
-            ui.label(RichText::new("校验与 CRC 实时计算").size(13.0).strong());
+            ui.label(RichText::new("校验与 CRC").size(13.0).strong());
+            help_button(ui, palette, "校验与 CRC", "HEX 输入支持 0x 前缀、逗号和 C 数组。编辑内容后自动重新计算校验值。");
             ui.separator();
             if segmented_control(
                 ui,
@@ -1009,11 +972,14 @@ fn draw_tool_checksum(
                 "tk_ck_mode",
                 &["HEX 字节", "文本"],
                 &mut mode_idx,
-                27.0,
+                CONTROL_HEIGHT,
                 68.0,
             ) {
                 state.settings.checksum_input_is_hex = Some(mode_idx == 0);
                 out.settings_changed = true;
+            }
+            if mode_idx == 1 && ui.available_size_before_wrap().x < 188. {
+                ui.end_row();
             }
             if mode_idx == 1
                 && segmented_control(
@@ -1022,7 +988,7 @@ fn draw_tool_checksum(
                     "tk_ck_cs",
                     &["ASCII", "UTF-8", "GBK"],
                     &mut cs_idx,
-                    27.0,
+                    CONTROL_HEIGHT,
                     54.0,
                 )
             {
@@ -1036,7 +1002,7 @@ fn draw_tool_checksum(
                 .desired_width(ui.available_width())
                 .desired_rows(3)
                 .margin(Margin::symmetric(10, 7))
-                .hint_text("输入待校验 HEX（支持 0x/逗号/C数组）或文本"),
+                .hint_text(if mode_idx == 0 { "HEX 字节" } else { "文本" }),
         );
     });
 
@@ -1059,7 +1025,7 @@ fn draw_tool_checksum(
             palette.card_frame().show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("16 种常用校验实时全表").size(12.5).strong());
+                    ui.label(RichText::new("校验结果").size(12.5).strong());
                     pill_badge(
                         ui,
                         &format!("输入 {} 字节", bytes.len()),
@@ -1068,44 +1034,39 @@ fn draw_tool_checksum(
                     );
                 });
                 ui.add_space(8.0);
-                egui::Grid::new("tk_ck_table")
-                    .num_columns(5)
-                    .spacing([14.0, 6.0])
-                    .striped(true)
-                    .show(ui, |ui| {
-                        for h in ["算法", "数值 HEX", "大端序 (BE)", "小端序 (LE)", "快捷复制"] {
-                            ui.label(
-                                RichText::new(h)
-                                    .size(11.0)
-                                    .strong()
-                                    .color(palette.color32(idx::MUTED)),
-                            );
-                        }
-                        ui.end_row();
-                        for r in &rows {
-                            ui.label(RichText::new(&r.name).size(12.0));
-                            ui.label(
-                                RichText::new(&r.value_hex)
-                                    .monospace()
-                                    .size(12.0)
-                                    .strong()
-                                    .color(palette.color32(idx::TINT_TEXT)),
-                            );
-                            ui.label(RichText::new(&r.big_endian_hex).monospace().size(11.5));
-                            ui.label(RichText::new(&r.little_endian_hex).monospace().size(11.5));
-                            ui.horizontal(|ui| {
-                                ui.spacing_mut().item_spacing.x = 4.0;
-                                if borderless_icon_btn(
-                                    ui,
-                                    palette,
-                                    IconId::Copy,
-                                    24.0,
-                                    12.5,
-                                    &format!("复制 {} 校验值", r.name),
-                                    false,
-                                    false,
-                                )
-                                .clicked()
+                const TABLE_MIN: f32 = 500.;
+                let split = layout::can_pair(ui, TABLE_MIN);
+                let draw = |ui: &mut Ui, col: usize| {
+                    ui.spacing_mut().item_spacing.y = 2.;
+                    let table = layout::Table {
+                        weights: [35., 21., 22., 22.],
+                        action: 76.,
+                    };
+                    table.header(
+                        ui,
+                        palette,
+                        ["算法", "HEX", "大端 BE", "小端 LE"],
+                        "快捷复制",
+                    );
+                    let n = if split {
+                        rows.len().div_ceil(2)
+                    } else {
+                        rows.len()
+                    };
+                    for (i, r) in rows.iter().skip(n * col).take(n).enumerate() {
+                        table.row(
+                            ui,
+                            palette,
+                            Some(i),
+                            [
+                                layout::caption(&r.name),
+                                layout::mono(&r.value_hex).color(palette.color32(idx::TINT_TEXT)),
+                                layout::mono(&r.big_endian_hex),
+                                layout::mono(&r.little_endian_hex),
+                            ],
+                            |ui| {
+                                ui.spacing_mut().item_spacing.x = 4.;
+                                if layout::copy_button(ui, palette, &format!("{} 校验值", r.name))
                                 {
                                     copy_text_with_toast(ui, state, &r.name, r.default_wire_hex());
                                 }
@@ -1115,7 +1076,7 @@ fn draw_tool_checksum(
                                     ButtonKind::Subtle,
                                     None,
                                     "整帧",
-                                    vec2(44.0, 22.0),
+                                    vec2(46., 24.),
                                 )
                                 .clicked()
                                 {
@@ -1126,10 +1087,11 @@ fn draw_tool_checksum(
                                         r.default_full_frame(),
                                     );
                                 }
-                            });
-                            ui.end_row();
-                        }
-                    });
+                            },
+                        );
+                    }
+                };
+                layout::pair(ui, TABLE_MIN, draw);
             });
 
             // Collapsible Rocksoft custom CRC panel
@@ -1147,12 +1109,8 @@ fn draw_tool_checksum(
                         } else {
                             IconId::ChevronRight
                         }),
-                        if expanded {
-                            "收起 Rocksoft 自定义 CRC"
-                        } else {
-                            "展开 Rocksoft 自定义 CRC"
-                        },
-                        vec2(190.0, 27.0),
+                        "自定义 CRC",
+                        vec2(116.0, CONTROL_HEIGHT),
                     )
                     .clicked()
                     {
@@ -1194,7 +1152,7 @@ fn draw_tool_checksum(
                             "tk_crc_w",
                             &["8-bit", "16-bit", "32-bit"],
                             &mut w_idx,
-                            26.0,
+                            CONTROL_HEIGHT,
                             56.0,
                         ) {
                             state.settings.custom_crc_width = Some(match w_idx {
@@ -1207,8 +1165,8 @@ fn draw_tool_checksum(
                         ui.label("Poly:");
                         if ui
                             .add_sized(
-                                vec2(74.0, 26.0),
-                                input::mono(&mut poly),
+                                vec2(74.0, CONTROL_HEIGHT),
+                                input::centered_value(ui, &mut poly),
                             )
                             .changed()
                         {
@@ -1218,8 +1176,8 @@ fn draw_tool_checksum(
                         ui.label("Init:");
                         if ui
                             .add_sized(
-                                vec2(74.0, 26.0),
-                                input::mono(&mut init),
+                                vec2(74.0, CONTROL_HEIGHT),
+                                input::centered_value(ui, &mut init),
                             )
                             .changed()
                         {
@@ -1229,8 +1187,8 @@ fn draw_tool_checksum(
                         ui.label("XorOut:");
                         if ui
                             .add_sized(
-                                vec2(74.0, 26.0),
-                                input::mono(&mut xor_out),
+                                vec2(74.0, CONTROL_HEIGHT),
+                                input::centered_value(ui, &mut xor_out),
                             )
                             .changed()
                         {
@@ -1330,6 +1288,78 @@ fn draw_tool_checksum(
 // =========================================================================
 // Tool 3: 进制与位图 (8/16/32/64-bit, Synced Radices, Interactive Bit Grid)
 // =========================================================================
+/// Uniform columns for the editable representations of a register. Leave the
+/// current draft alone when the other three representations are updated.
+fn register_row(ui: &mut Ui, palette: &Palette52, label: &str, text: &mut String) -> (bool, bool) {
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 8.;
+        let (caption, _) = ui.allocate_exact_size(vec2(40., CONTROL_HEIGHT), Sense::hover());
+        control_text(
+            ui,
+            caption,
+            Align::Center,
+            label,
+            FontId::monospace(12.5),
+            palette.color32(idx::MUTED),
+        );
+        let width = ui.available_width() - 8. - CONTROL_HEIGHT;
+        let field = ui.add_sized(vec2(width, CONTROL_HEIGHT), input::centered_value(ui, text));
+        let changed = field.changed();
+        if text.len() > 32 {
+            field.on_hover_text(egui::RichText::new(text.as_str()).monospace());
+        }
+        let copy = borderless_icon_btn(
+            ui,
+            palette,
+            IconId::Copy,
+            CONTROL_HEIGHT,
+            14.,
+            &format!("复制 {label}"),
+            false,
+            false,
+        )
+        .clicked();
+        (changed, copy)
+    })
+    .inner
+}
+
+fn register_actions(
+    ui: &mut Ui,
+    palette: &Palette52,
+    state: &mut ToolkitViewState,
+    width: BitWidth,
+) {
+    ui.spacing_mut().item_spacing.x = 6.;
+    let mut button = |name, w| {
+        icon_text_button(
+            ui,
+            palette,
+            ButtonKind::Subtle,
+            None,
+            name,
+            vec2(w, CONTROL_HEIGHT),
+        )
+        .clicked()
+    };
+    let clear = button("清零", 52.);
+    let all = button("全 1", 52.);
+    let reverse = button("按位取反", 74.);
+    let swap = button("字节序翻转", 84.);
+    state.reg_value = if clear {
+        BitRegisterModel::clear_all()
+    } else if all {
+        BitRegisterModel::set_all(width)
+    } else if reverse {
+        BitRegisterModel::bitwise_not(state.reg_value, width)
+    } else if swap {
+        BitRegisterModel::endian_swap(state.reg_value, width)
+    } else {
+        return;
+    };
+    state.sync_reg_text_buffers();
+}
+
 fn draw_tool_bit_register(
     ui: &mut Ui,
     palette: &Palette52,
@@ -1338,11 +1368,13 @@ fn draw_tool_bit_register(
 ) {
     let mut w_idx = state.settings.bit_width_index.unwrap_or(2).clamp(0, 3) as usize;
     let mut signed = state.settings.bit_signed.unwrap_or(false);
-    let width = bit_width_from_idx(w_idx as i32);
+    let mut width = bit_width_from_idx(w_idx as i32);
 
     palette.card_frame().show(ui, |ui| {
         ui.set_width(ui.available_width());
+        let stacked = ui.available_width() < 824.;
         ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 8.;
             let (ir, _) = ui.allocate_exact_size(vec2(16.0, 16.0), Sense::hover());
             paint_icon(
                 ui,
@@ -1352,225 +1384,122 @@ fn draw_tool_bit_register(
                 palette.color32(idx::TINT_TEXT),
             );
             ui.label(RichText::new("进制转换与寄存器位图").size(13.0).strong());
-            ui.separator();
+            if ui.available_width() < 510. {
+                ui.end_row();
+            } else {
+                ui.separator();
+            }
             if segmented_control(
                 ui,
                 palette,
                 "tk_bit_width",
                 &["8 位", "16 位", "32 位", "64 位"],
                 &mut w_idx,
-                27.0,
+                CONTROL_HEIGHT,
                 54.0,
             ) {
+                width = bit_width_from_idx(w_idx as i32);
                 state.settings.bit_width_index = Some(w_idx as i32);
                 state.sync_reg_text_buffers();
                 out.settings_changed = true;
             }
-            ui.separator();
             ui.label(RichText::new("有符号").size(12.0));
             if ios_switch_xs(ui, palette, &mut signed).changed() {
                 state.settings.bit_signed = Some(signed);
                 state.sync_reg_text_buffers();
                 out.settings_changed = true;
             }
-            ui.separator();
-            if icon_text_button(ui, palette, ButtonKind::Subtle, None, "清零", vec2(44.0, 26.0))
-                .clicked()
-            {
-                state.reg_value = BitRegisterModel::clear_all();
-                state.sync_reg_text_buffers();
-            }
-            if icon_text_button(ui, palette, ButtonKind::Subtle, None, "全 1", vec2(44.0, 26.0))
-                .clicked()
-            {
-                state.reg_value = BitRegisterModel::set_all(width);
-                state.sync_reg_text_buffers();
-            }
-            if icon_text_button(
-                ui,
-                palette,
-                ButtonKind::Subtle,
-                None,
-                "按位取反",
-                vec2(66.0, 26.0),
-            )
-            .clicked()
-            {
-                state.reg_value = BitRegisterModel::bitwise_not(state.reg_value, width);
-                state.sync_reg_text_buffers();
-            }
-            if icon_text_button(
-                ui,
-                palette,
-                ButtonKind::Subtle,
-                None,
-                "字节序翻转",
-                vec2(78.0, 26.0),
-            )
-            .clicked()
-            {
-                state.reg_value = BitRegisterModel::endian_swap(state.reg_value, width);
-                state.sync_reg_text_buffers();
+            if !stacked {
+                ui.add_space((ui.available_size_before_wrap().x - 281.).max(0.));
+                register_actions(ui, palette, state, width);
             }
         });
-
-        ui.add_space(9.0);
+        if stacked {
+            ui.horizontal(|ui| register_actions(ui, palette, state, width));
+        }
+        ui.add_space(3.);
         ui.vertical(|ui| {
-            ui.spacing_mut().item_spacing.y = 6.0;
-            let input_w = (ui.available_width() - 96.0).clamp(240.0, 560.0);
-
-            // HEX
-            ui.horizontal(|ui| {
-                ui.add_sized(
-                    vec2(40.0, 26.0),
-                    egui::Label::new(
-                        RichText::new("HEX")
-                            .monospace()
-                            .strong()
-                            .color(palette.color32(idx::MUTED)),
-                    ),
-                );
-                if ui
-                    .add_sized(
-                        vec2(input_w, 28.0),
-                        input::mono(&mut state.reg_hex_buf),
-                    )
-                    .changed()
-                {
-                    match BitRegisterModel::try_parse_hex(Some(&state.reg_hex_buf), width) {
-                        Ok(v) => {
-                            state.reg_value = v;
-                            state.reg_dec_buf = BitRegisterModel::format_dec(v, width, signed);
-                            state.reg_oct_buf = BitRegisterModel::format_oct(v, width);
-                            state.reg_bin_buf = BitRegisterModel::format_bin(v, width, true);
-                            state.reg_error = None;
-                        }
-                        Err(e) => state.reg_error = Some(e),
+            ui.spacing_mut().item_spacing.y = 6.;
+            let (changed, copy) = register_row(ui, palette, "HEX", &mut state.reg_hex_buf);
+            if changed {
+                match BitRegisterModel::try_parse_hex(Some(&state.reg_hex_buf), width) {
+                    Ok(v) => {
+                        state.reg_value = v;
+                        state.reg_dec_buf = BitRegisterModel::format_dec(v, width, signed);
+                        state.reg_oct_buf = BitRegisterModel::format_oct(v, width);
+                        state.reg_bin_buf = BitRegisterModel::format_bin(v, width, true);
+                        state.reg_error = None;
                     }
+                    Err(e) => state.reg_error = Some(e),
                 }
-                if borderless_icon_btn(ui, palette, IconId::Copy, 26.0, 13.0, "复制 HEX", false, false)
-                    .clicked()
-                {
-                    let s = format!("0x{}", state.reg_hex_buf);
-                    copy_text_with_toast(ui, state, "HEX", &s);
-                }
-            });
+            }
+            if copy {
+                let s = format!("0x{}", state.reg_hex_buf);
+                copy_text_with_toast(ui, state, "HEX", &s);
+            }
 
-            // DEC
-            ui.horizontal(|ui| {
-                ui.add_sized(
-                    vec2(40.0, 26.0),
-                    egui::Label::new(
-                        RichText::new("DEC")
-                            .monospace()
-                            .strong()
-                            .color(palette.color32(idx::MUTED)),
-                    ),
-                );
-                if ui
-                    .add_sized(
-                        vec2(input_w, 28.0),
-                        input::mono(&mut state.reg_dec_buf),
-                    )
-                    .changed()
-                {
-                    match BitRegisterModel::try_parse_dec(Some(&state.reg_dec_buf), width, signed) {
-                        Ok(v) => {
-                            state.reg_value = v;
-                            state.reg_hex_buf = BitRegisterModel::format_hex(v, width, false, true);
-                            state.reg_oct_buf = BitRegisterModel::format_oct(v, width);
-                            state.reg_bin_buf = BitRegisterModel::format_bin(v, width, true);
-                            state.reg_error = None;
-                        }
-                        Err(e) => state.reg_error = Some(e),
+            let (changed, copy) = register_row(ui, palette, "DEC", &mut state.reg_dec_buf);
+            if changed {
+                match BitRegisterModel::try_parse_dec(Some(&state.reg_dec_buf), width, signed) {
+                    Ok(v) => {
+                        state.reg_value = v;
+                        state.reg_hex_buf = BitRegisterModel::format_hex(v, width, false, true);
+                        state.reg_oct_buf = BitRegisterModel::format_oct(v, width);
+                        state.reg_bin_buf = BitRegisterModel::format_bin(v, width, true);
+                        state.reg_error = None;
                     }
+                    Err(e) => state.reg_error = Some(e),
                 }
-                if borderless_icon_btn(ui, palette, IconId::Copy, 26.0, 13.0, "复制 DEC", false, false)
-                    .clicked()
-                {
-                    let s = state.reg_dec_buf.clone();
-                    copy_text_with_toast(ui, state, "DEC", &s);
-                }
-            });
+            }
+            if copy {
+                let s = state.reg_dec_buf.clone();
+                copy_text_with_toast(ui, state, "DEC", &s);
+            }
 
-            // OCT
-            ui.horizontal(|ui| {
-                ui.add_sized(
-                    vec2(40.0, 26.0),
-                    egui::Label::new(
-                        RichText::new("OCT")
-                            .monospace()
-                            .strong()
-                            .color(palette.color32(idx::MUTED)),
-                    ),
-                );
-                if ui
-                    .add_sized(
-                        vec2(input_w, 28.0),
-                        input::mono(&mut state.reg_oct_buf),
-                    )
-                    .changed()
-                {
-                    match BitRegisterModel::try_parse_oct(Some(&state.reg_oct_buf), width) {
-                        Ok(v) => {
-                            state.reg_value = v;
-                            state.reg_hex_buf = BitRegisterModel::format_hex(v, width, false, true);
-                            state.reg_dec_buf = BitRegisterModel::format_dec(v, width, signed);
-                            state.reg_bin_buf = BitRegisterModel::format_bin(v, width, true);
-                            state.reg_error = None;
-                        }
-                        Err(e) => state.reg_error = Some(e),
+            let (changed, copy) = register_row(ui, palette, "OCT", &mut state.reg_oct_buf);
+            if changed {
+                match BitRegisterModel::try_parse_oct(Some(&state.reg_oct_buf), width) {
+                    Ok(v) => {
+                        state.reg_value = v;
+                        state.reg_hex_buf = BitRegisterModel::format_hex(v, width, false, true);
+                        state.reg_dec_buf = BitRegisterModel::format_dec(v, width, signed);
+                        state.reg_bin_buf = BitRegisterModel::format_bin(v, width, true);
+                        state.reg_error = None;
                     }
+                    Err(e) => state.reg_error = Some(e),
                 }
-                if borderless_icon_btn(ui, palette, IconId::Copy, 26.0, 13.0, "复制 OCT", false, false)
-                    .clicked()
-                {
-                    let s = state.reg_oct_buf.clone();
-                    copy_text_with_toast(ui, state, "OCT", &s);
-                }
-            });
+            }
+            if copy {
+                let s = state.reg_oct_buf.clone();
+                copy_text_with_toast(ui, state, "OCT", &s);
+            }
 
-            // BIN
-            ui.horizontal(|ui| {
-                ui.add_sized(
-                    vec2(40.0, 26.0),
-                    egui::Label::new(
-                        RichText::new("BIN")
-                            .monospace()
-                            .strong()
-                            .color(palette.color32(idx::MUTED)),
-                    ),
-                );
-                if ui
-                    .add_sized(
-                        vec2(input_w, 28.0),
-                        input::mono(&mut state.reg_bin_buf),
-                    )
-                    .changed()
-                {
-                    match BitRegisterModel::try_parse_bin(Some(&state.reg_bin_buf), width) {
-                        Ok(v) => {
-                            state.reg_value = v;
-                            state.reg_hex_buf = BitRegisterModel::format_hex(v, width, false, true);
-                            state.reg_dec_buf = BitRegisterModel::format_dec(v, width, signed);
-                            state.reg_oct_buf = BitRegisterModel::format_oct(v, width);
-                            state.reg_error = None;
-                        }
-                        Err(e) => state.reg_error = Some(e),
+            let (changed, copy) = register_row(ui, palette, "BIN", &mut state.reg_bin_buf);
+            if changed {
+                match BitRegisterModel::try_parse_bin(Some(&state.reg_bin_buf), width) {
+                    Ok(v) => {
+                        state.reg_value = v;
+                        state.reg_hex_buf = BitRegisterModel::format_hex(v, width, false, true);
+                        state.reg_dec_buf = BitRegisterModel::format_dec(v, width, signed);
+                        state.reg_oct_buf = BitRegisterModel::format_oct(v, width);
+                        state.reg_error = None;
                     }
+                    Err(e) => state.reg_error = Some(e),
                 }
-                if borderless_icon_btn(ui, palette, IconId::Copy, 26.0, 13.0, "复制 BIN", false, false)
-                    .clicked()
-                {
-                    let s = state.reg_bin_buf.clone();
-                    copy_text_with_toast(ui, state, "BIN", &s);
-                }
-            });
+            }
+            if copy {
+                let s = state.reg_bin_buf.clone();
+                copy_text_with_toast(ui, state, "BIN", &s);
+            }
         });
 
         if let Some(ref err) = state.reg_error {
             ui.add_space(4.0);
-            ui.label(RichText::new(err).size(11.5).color(palette.color32(idx::ERR)));
+            ui.label(
+                RichText::new(err)
+                    .size(11.5)
+                    .color(palette.color32(idx::ERR)),
+            );
         }
     });
 
@@ -1579,22 +1508,28 @@ fn draw_tool_bit_register(
     // Interactive byte-grouped bit toggle grid
     palette.card_frame().show(ui, |ui| {
         ui.set_width(ui.available_width());
-        ui.label(
-            RichText::new("交互式位图网格（点击任意位翻转，按字节分组）")
-                .size(12.5)
-                .strong(),
-        );
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("寄存器位图").size(12.5).strong());
+            help_button(ui, palette, "寄存器位图", "按字节分组显示。点击任意位可在 0 和 1 之间切换。");
+        });
         ui.add_space(7.0);
 
         let total_bits = width.bits();
-        let rows = if total_bits <= 16 { 1 } else { total_bits / 16 };
+        let per_row = if ui.available_width() < 504. { 8 } else { 16 };
+        let rows = total_bits.div_ceil(per_row);
+        let cols = per_row.min(total_bits);
+        let extra_gaps = if cols == 16 { 18. } else { 4. };
+        let spacing = extra_gaps + (cols - 1) as f32 * 3.5;
+        let cell_w = ((ui.available_width() - spacing) / cols as f32).min(64.);
+        let offset = (ui.available_width() - cell_w * cols as f32 - spacing) * 0.5;
         let mut toggled_bit: Option<usize> = None;
 
         for r in 0..rows {
-            let row_hi = total_bits - 1 - r * 16;
-            let row_lo = row_hi.saturating_sub(15);
+            let row_hi = total_bits - 1 - r * per_row;
+            let row_lo = row_hi.saturating_sub(per_row - 1);
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 3.5;
+                ui.add_space(offset.max(0.));
                 for bit in (row_lo..=row_hi).rev() {
                     let is_set = BitRegisterModel::get_bit(state.reg_value, bit, width);
                     let in_slice = bit >= state.reg_slice_lo && bit <= state.reg_slice_hi;
@@ -1616,11 +1551,15 @@ fn draw_tool_bit_register(
                         Stroke::new(0.7, palette.color32(idx::CONTROL_BORDER))
                     };
                     ui.vertical(|ui| {
-                        ui.label(
-                            RichText::new(format!("{bit:02}"))
-                                .monospace()
-                                .size(9.5)
-                                .color(palette.color32(idx::MUTED)),
+                        ui.spacing_mut().item_spacing.y = 3.;
+                        let (number, _) = ui.allocate_exact_size(vec2(cell_w, 15.), Sense::hover());
+                        control_text(
+                            ui,
+                            number,
+                            Align::Center,
+                            &format!("{bit:02}"),
+                            FontId::monospace(10.5),
+                            palette.color32(idx::MUTED),
                         );
                         let btn = egui::Button::new(
                             RichText::new(if is_set { "1" } else { "0" })
@@ -1632,8 +1571,8 @@ fn draw_tool_bit_register(
                         .fill(fill)
                         .stroke(stroke)
                         .corner_radius(CornerRadius::same(6))
-                        .min_size(vec2(27.0, 27.0));
-                        if ui.add(btn).clicked() {
+                        .min_size(vec2(cell_w, CONTROL_HEIGHT));
+                        if ui.add_sized(vec2(cell_w, CONTROL_HEIGHT), btn).clicked() {
                             toggled_bit = Some(bit);
                         }
                     });
@@ -1668,14 +1607,14 @@ fn draw_tool_bit_register(
             ui.separator();
             ui.label("移位:");
             ui.add(egui::DragValue::new(&mut state.reg_shift_cnt).range(1..=max_bit.max(1)));
-            if icon_text_button(ui, palette, ButtonKind::Subtle, None, "<< 左移", vec2(60.0, 25.0))
+            if icon_text_button(ui, palette, ButtonKind::Subtle, None, "<< 左移", vec2(60.0, CONTROL_HEIGHT))
                 .clicked()
             {
                 state.reg_value =
                     BitRegisterModel::shift_left(state.reg_value, width, state.reg_shift_cnt);
                 state.sync_reg_text_buffers();
             }
-            if icon_text_button(ui, palette, ButtonKind::Subtle, None, ">> 右移", vec2(60.0, 25.0))
+            if icon_text_button(ui, palette, ButtonKind::Subtle, None, ">> 右移", vec2(60.0, CONTROL_HEIGHT))
                 .clicked()
             {
                 state.reg_value = BitRegisterModel::shift_right_logical(
@@ -1736,359 +1675,6 @@ fn draw_tool_bit_register(
 }
 
 // =========================================================================
-// Tool 4: 浮点与字节序 (2/4/8B Int & IEEE-754 + 4 Byte Orders + Bit Anatomy)
-// =========================================================================
-fn draw_tool_float_endian(
-    ui: &mut Ui,
-    palette: &Palette52,
-    state: &mut ToolkitViewState,
-    out: &mut ToolkitViewOutput,
-) {
-    let mut bw_idx = state
-        .settings
-        .float_byte_width_index
-        .unwrap_or(1)
-        .clamp(0, 2) as usize;
-    let byte_len = match bw_idx {
-        0 => 2,
-        2 => 8,
-        _ => 4,
-    };
-
-    palette.card_frame().show(ui, |ui| {
-        ui.set_width(ui.available_width());
-        ui.horizontal_wrapped(|ui| {
-            let (ir, _) = ui.allocate_exact_size(vec2(16.0, 16.0), Sense::hover());
-            paint_icon(
-                ui,
-                ir.center(),
-                15.0,
-                IconId::ToolFloat,
-                palette.color32(idx::TINT_TEXT),
-            );
-            ui.label(RichText::new("浮点与多字节序转换").size(13.0).strong());
-            ui.separator();
-            if segmented_control(
-                ui,
-                palette,
-                "tk_flt_width",
-                &["2 字节 (i16/u16)", "4 字节 (f32/i32)", "8 字节 (f64/i64)"],
-                &mut bw_idx,
-                27.0,
-                104.0,
-            ) {
-                state.settings.float_byte_width_index = Some(bw_idx as i32);
-                state.flt_hex_input = match bw_idx {
-                    0 => "01 2C".into(),
-                    2 => "40 39 00 00 00 00 00 00".into(),
-                    _ => "41 C8 00 00".into(),
-                };
-                state.flt_error = None;
-                out.settings_changed = true;
-            }
-        });
-        ui.add_space(9.0);
-
-        ui.horizontal_wrapped(|ui| {
-            ui.label(format!("{byte_len}B HEX 字节:"));
-            ui.add_sized(
-                vec2(240.0, 28.0),
-                input::mono(&mut state.flt_hex_input),
-            );
-            ui.separator();
-            ui.label("或输入数值编码:");
-            ui.add_sized(
-                vec2(140.0, 28.0),
-                input::mono(&mut state.flt_num_input),
-            );
-            if icon_text_button(
-                ui,
-                palette,
-                ButtonKind::Tinted,
-                None,
-                "数值 → HEX",
-                vec2(86.0, 27.0),
-            )
-            .clicked()
-            {
-                match bw_idx {
-                    0 => match state.flt_num_input.trim().parse::<i16>() {
-                        Ok(v) => {
-                            let rows = FloatEndianConverter::encode_all_16_i16(v);
-                            state.flt_hex_input = rows[0].hex_bytes.clone();
-                            state.flt_error = None;
-                        }
-                        Err(_) => state.flt_error = Some("请输入合法 16 位整数".into()),
-                    },
-                    1 => match state.flt_num_input.trim().parse::<f32>() {
-                        Ok(v) => {
-                            let rows = FloatEndianConverter::encode_all_32_f32(v);
-                            state.flt_hex_input = rows[0].hex_bytes.clone();
-                            state.flt_error = None;
-                        }
-                        Err(_) => state.flt_error = Some("请输入合法单精度浮点数值".into()),
-                    },
-                    _ => match state.flt_num_input.trim().parse::<f64>() {
-                        Ok(v) => {
-                            let rows = FloatEndianConverter::encode_all_64_f64(v);
-                            state.flt_hex_input = rows[0].hex_bytes.clone();
-                            state.flt_error = None;
-                        }
-                        Err(_) => state.flt_error = Some("请输入合法双精度浮点数值".into()),
-                    },
-                }
-            }
-        });
-    });
-
-    ui.add_space(10.0);
-    match FloatEndianConverter::try_parse_fixed_bytes(Some(&state.flt_hex_input), byte_len) {
-        Ok(bytes) => {
-            state.flt_error = None;
-            palette.card_frame().show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.label(RichText::new("多字节序对比表").size(12.5).strong());
-                ui.add_space(7.0);
-                match bw_idx {
-                    0 => {
-                        let rows = FloatEndianConverter::decode_all_16(&bytes);
-                        egui::Grid::new("tk_flt16_grid")
-                            .num_columns(4)
-                            .spacing([14.0, 6.0])
-                            .striped(true)
-                            .show(ui, |ui| {
-                                for h in ["字节序", "RAW HEX", "Int16", "UInt16"] {
-                                    ui.label(
-                                        RichText::new(h)
-                                            .size(11.0)
-                                            .strong()
-                                            .color(palette.color32(idx::MUTED)),
-                                    );
-                                }
-                                ui.end_row();
-                                for r in &rows {
-                                    ui.label(r.label_zh);
-                                    ui.label(RichText::new(r.raw_hex()).monospace());
-                                    ui.label(
-                                        RichText::new(r.int16_value.to_string()).monospace().strong(),
-                                    );
-                                    ui.label(RichText::new(r.uint16_value.to_string()).monospace());
-                                    ui.end_row();
-                                }
-                            });
-                    }
-                    1 => {
-                        let rows = FloatEndianConverter::decode_all_32(&bytes);
-                        egui::Grid::new("tk_flt32_grid")
-                            .num_columns(5)
-                            .spacing([14.0, 6.0])
-                            .striped(true)
-                            .show(ui, |ui| {
-                                for h in ["字节序", "Float32", "Int32", "UInt32", "复制"] {
-                                    ui.label(
-                                        RichText::new(h)
-                                            .size(11.0)
-                                            .strong()
-                                            .color(palette.color32(idx::MUTED)),
-                                    );
-                                }
-                                ui.end_row();
-                                for r in &rows {
-                                    ui.label(r.label_zh);
-                                    ui.label(
-                                        RichText::new(&r.float32_text)
-                                            .monospace()
-                                            .strong()
-                                            .color(palette.color32(idx::TINT_TEXT)),
-                                    );
-                                    ui.label(RichText::new(r.int32_value.to_string()).monospace());
-                                    ui.label(RichText::new(r.uint32_value.to_string()).monospace());
-                                    if borderless_icon_btn(
-                                        ui,
-                                        palette,
-                                        IconId::Copy,
-                                        24.0,
-                                        12.5,
-                                        "复制",
-                                        false,
-                                        false,
-                                    )
-                                    .clicked()
-                                    {
-                                        copy_text_with_toast(ui, state, r.order_code, &r.float32_text);
-                                    }
-                                    ui.end_row();
-                                }
-                            });
-
-                        let bd = FloatEndianConverter::analyze_float32(rows[0].float32_value);
-                        ui.add_space(10.0);
-                        draw_ieee754_anatomy(
-                            ui,
-                            palette,
-                            "IEEE-754 单精度位解剖（按大端 ABCD）",
-                            &bd,
-                        );
-                    }
-                    _ => {
-                        let rows = FloatEndianConverter::decode_all_64(&bytes);
-                        egui::Grid::new("tk_flt64_grid")
-                            .num_columns(4)
-                            .spacing([14.0, 6.0])
-                            .striped(true)
-                            .show(ui, |ui| {
-                                for h in ["字节序", "Double64", "Int64", "复制"] {
-                                    ui.label(
-                                        RichText::new(h)
-                                            .size(11.0)
-                                            .strong()
-                                            .color(palette.color32(idx::MUTED)),
-                                    );
-                                }
-                                ui.end_row();
-                                for r in &rows {
-                                    ui.label(r.label_zh);
-                                    ui.label(
-                                        RichText::new(&r.double64_text)
-                                            .monospace()
-                                            .strong()
-                                            .color(palette.color32(idx::TINT_TEXT)),
-                                    );
-                                    ui.label(RichText::new(r.int64_value.to_string()).monospace());
-                                    if borderless_icon_btn(
-                                        ui,
-                                        palette,
-                                        IconId::Copy,
-                                        24.0,
-                                        12.5,
-                                        "复制",
-                                        false,
-                                        false,
-                                    )
-                                    .clicked()
-                                    {
-                                        copy_text_with_toast(
-                                            ui,
-                                            state,
-                                            r.order_code,
-                                            &r.double64_text,
-                                        );
-                                    }
-                                    ui.end_row();
-                                }
-                            });
-
-                        let bd = FloatEndianConverter::analyze_double64(rows[0].double64_value);
-                        ui.add_space(10.0);
-                        draw_ieee754_anatomy(
-                            ui,
-                            palette,
-                            "IEEE-754 双精度位解剖（按大端 ABCDEFGH）",
-                            &bd,
-                        );
-                    }
-                }
-            });
-        }
-        Err(err) => {
-            palette.card_frame().show(ui, |ui| {
-                ui.label(RichText::new(err).color(palette.color32(idx::ERR)));
-            });
-        }
-    }
-    if let Some(ref err) = state.flt_error {
-        ui.add_space(4.0);
-        ui.label(RichText::new(err).size(11.5).color(palette.color32(idx::ERR)));
-    }
-}
-
-fn draw_ieee754_anatomy(
-    ui: &mut Ui,
-    palette: &Palette52,
-    title: &str,
-    bd: &serialtool_core::toolkit::Ieee754Breakdown,
-) {
-    palette.subcard_frame().show(ui, |ui| {
-        ui.set_width(ui.available_width());
-        ui.horizontal(|ui| {
-            ui.label(RichText::new(title).size(12.0).strong());
-            pill_badge(
-                ui,
-                bd.classification_zh(),
-                palette.color32(idx::TINT_BG),
-                palette.color32(idx::TINT_TEXT),
-            );
-        });
-        ui.add_space(7.0);
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing.x = 6.0;
-            egui::Frame::new()
-                .fill(palette.color32(idx::DANGER_BG))
-                .corner_radius(CornerRadius::same(7))
-                .inner_margin(Margin::symmetric(9, 5))
-                .show(ui, |ui| {
-                    ui.vertical(|ui| {
-                        ui.label(
-                            RichText::new("符号位 S")
-                                .size(10.5)
-                                .color(palette.color32(idx::ERR)),
-                        );
-                        ui.label(
-                            RichText::new(bd.sign_bits)
-                                .monospace()
-                                .strong()
-                                .color(palette.color32(idx::ERR)),
-                        );
-                    });
-                });
-            egui::Frame::new()
-                .fill(palette.color32(idx::OK_BG))
-                .corner_radius(CornerRadius::same(7))
-                .inner_margin(Margin::symmetric(9, 5))
-                .show(ui, |ui| {
-                    ui.vertical(|ui| {
-                        ui.label(
-                            RichText::new(format!(
-                                "指数位 E (raw={}, 无偏={}, bias={})",
-                                bd.raw_exponent,
-                                bd.unbiased_exponent,
-                                bd.bias()
-                            ))
-                            .size(10.5)
-                            .color(palette.ok_text_color()),
-                        );
-                        ui.label(
-                            RichText::new(&bd.exponent_bits)
-                                .monospace()
-                                .strong()
-                                .color(palette.ok_text_color()),
-                        );
-                    });
-                });
-            egui::Frame::new()
-                .fill(palette.color32(idx::TINT_BG))
-                .corner_radius(CornerRadius::same(7))
-                .inner_margin(Margin::symmetric(9, 5))
-                .show(ui, |ui| {
-                    ui.vertical(|ui| {
-                        ui.label(
-                            RichText::new(format!("尾数位 M (0x{:X})", bd.raw_mantissa))
-                                .size(10.5)
-                                .color(palette.color32(idx::TINT_TEXT)),
-                        );
-                        ui.label(
-                            RichText::new(&bd.mantissa_bits)
-                                .monospace()
-                                .strong()
-                                .color(palette.color32(idx::TINT_TEXT)),
-                        );
-                    });
-                });
-        });
-    });
-}
-
-// =========================================================================
 // Tool 5: 时间与字符 (Sub-tab 1 Unix/BCD RTC + Sub-tab 2 128-entry ASCII Table)
 // =========================================================================
 fn draw_tool_time_ascii(
@@ -2100,7 +1686,7 @@ fn draw_tool_time_ascii(
     let mut sub_tab = state.settings.time_ascii_sub_tab.unwrap_or(0).clamp(0, 1) as usize;
     palette.card_frame().show(ui, |ui| {
         ui.set_width(ui.available_width());
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             let (ir, _) = ui.allocate_exact_size(vec2(16.0, 16.0), Sense::hover());
             paint_icon(
                 ui,
@@ -2110,14 +1696,14 @@ fn draw_tool_time_ascii(
                 palette.color32(idx::TINT_TEXT),
             );
             ui.label(RichText::new("时间与字符工具").size(13.0).strong());
-            ui.separator();
+            layout::before_tabs(ui, 272.);
             if segmented_control(
                 ui,
                 palette,
                 "tk_time_subtab",
                 &["时间戳 / BCD RTC", "ASCII 速查表 (128)"],
                 &mut sub_tab,
-                27.0,
+                CONTROL_HEIGHT,
                 122.0,
             ) {
                 state.settings.time_ascii_sub_tab = Some(sub_tab as i32);
@@ -2127,295 +1713,10 @@ fn draw_tool_time_ascii(
     });
     ui.add_space(10.0);
 
-    if sub_tab == 0 {
-        let mut seven_byte = state.settings.rtc_seven_byte_mode.unwrap_or(false);
-        palette.card_frame().show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.horizontal_wrapped(|ui| {
-                if icon_text_button(
-                    ui,
-                    palette,
-                    ButtonKind::Primary,
-                    Some(IconId::Refresh),
-                    "取当前时间",
-                    vec2(100.0, 28.0),
-                )
-                .clicked()
-                {
-                    let snap = TimestampRtcConverter::from_now(state.ts_use_utc_bcd);
-                    state.sync_timestamp_buffers(snap);
-                }
-                ui.separator();
-                ui.label("BCD 7 字节(含星期):");
-                if ios_switch_xs(ui, palette, &mut seven_byte).changed() {
-                    state.settings.rtc_seven_byte_mode = Some(seven_byte);
-                    let snap = state.ts_snapshot.clone();
-                    state.sync_timestamp_buffers(snap);
-                    out.settings_changed = true;
-                }
-                if rounded_checkbox(ui, palette, &mut state.ts_use_utc_bcd).changed()
-                    && let Ok(snap) = TimestampRtcConverter::try_from_unix_milliseconds(
-                        state.ts_snapshot.unix_milliseconds,
-                        state.ts_use_utc_bcd,
-                    )
-                {
-                    state.sync_timestamp_buffers(snap);
-                }
-                ui.label("BCD 使用 UTC");
-            });
-            ui.add_space(9.0);
-            ui.vertical(|ui| {
-                ui.spacing_mut().item_spacing.y = 6.0;
-                ui.horizontal(|ui| {
-                    ui.add_sized(vec2(96.0, 26.0), egui::Label::new("Unix 秒 (s)"));
-                    ui.add_sized(
-                        vec2(280.0, 28.0),
-                        input::mono(&mut state.ts_unix_s_buf),
-                    );
-                    if icon_text_button(
-                        ui,
-                        palette,
-                        ButtonKind::Subtle,
-                        None,
-                        "转换",
-                        vec2(54.0, 26.0),
-                    )
-                    .clicked()
-                    {
-                        match TimestampRtcConverter::try_from_unix_seconds_str(
-                            Some(&state.ts_unix_s_buf),
-                            state.ts_use_utc_bcd,
-                        ) {
-                            Ok(s) => state.sync_timestamp_buffers(s),
-                            Err(e) => state.ts_error = Some(e),
-                        }
-                    }
-                });
-                ui.horizontal(|ui| {
-                    ui.add_sized(vec2(96.0, 26.0), egui::Label::new("Unix 毫秒 (ms)"));
-                    ui.add_sized(
-                        vec2(280.0, 28.0),
-                        input::mono(&mut state.ts_unix_ms_buf),
-                    );
-                    if icon_text_button(
-                        ui,
-                        palette,
-                        ButtonKind::Subtle,
-                        None,
-                        "转换",
-                        vec2(54.0, 26.0),
-                    )
-                    .clicked()
-                    {
-                        match TimestampRtcConverter::try_from_unix_milliseconds_str(
-                            Some(&state.ts_unix_ms_buf),
-                            state.ts_use_utc_bcd,
-                        ) {
-                            Ok(s) => state.sync_timestamp_buffers(s),
-                            Err(e) => state.ts_error = Some(e),
-                        }
-                    }
-                });
-                ui.horizontal(|ui| {
-                    ui.add_sized(vec2(96.0, 26.0), egui::Label::new("日期时间文本"));
-                    ui.add_sized(
-                        vec2(280.0, 28.0),
-                        input::mono(&mut state.ts_dt_buf),
-                    );
-                    if icon_text_button(
-                        ui,
-                        palette,
-                        ButtonKind::Subtle,
-                        None,
-                        "转换",
-                        vec2(54.0, 26.0),
-                    )
-                    .clicked()
-                    {
-                        match TimestampRtcConverter::try_from_datetime_text(
-                            Some(&state.ts_dt_buf),
-                            false,
-                            state.ts_use_utc_bcd,
-                        ) {
-                            Ok(s) => state.sync_timestamp_buffers(s),
-                            Err(e) => state.ts_error = Some(e),
-                        }
-                    }
-                });
-                ui.horizontal(|ui| {
-                    ui.add_sized(
-                        vec2(96.0, 26.0),
-                        egui::Label::new(if seven_byte {
-                            "7B BCD RTC"
-                        } else {
-                            "6B BCD RTC"
-                        }),
-                    );
-                    ui.add_sized(
-                        vec2(280.0, 28.0),
-                        input::mono(&mut state.ts_bcd_buf),
-                    );
-                    if icon_text_button(
-                        ui,
-                        palette,
-                        ButtonKind::Subtle,
-                        None,
-                        "解析 BCD",
-                        vec2(72.0, 26.0),
-                    )
-                    .clicked()
-                    {
-                        let layout = if seven_byte {
-                            RtcBcdLayout::SevenByteYmdDowHms
-                        } else {
-                            RtcBcdLayout::SixByteYmdHms
-                        };
-                        match TimestampRtcConverter::try_from_bcd_str(
-                            Some(&state.ts_bcd_buf),
-                            layout,
-                            state.ts_use_utc_bcd,
-                        ) {
-                            Ok(s) => state.sync_timestamp_buffers(s),
-                            Err(e) => state.ts_error = Some(e),
-                        }
-                    }
-                });
-            });
-
-            if let Some(ref err) = state.ts_error {
-                ui.add_space(4.0);
-                ui.label(RichText::new(err).color(palette.color32(idx::ERR)));
-            }
-
-            ui.add_space(9.0);
-            ui.separator();
-            ui.add_space(7.0);
-            let snap = state.ts_snapshot.clone();
-            let rows = [
-                ("本地时间", snap.local_time_with_ms_text),
-                ("UTC 时间", snap.utc_time_text),
-                ("ISO-8601 (UTC)", snap.iso8601_utc),
-                (
-                    "UInt32 秒 (BE)",
-                    snap.hex32_seconds_big_endian
-                        .unwrap_or_else(|| "超出 32 位范围".into()),
-                ),
-                (
-                    "UInt32 秒 (LE)",
-                    snap.hex32_seconds_little_endian
-                        .unwrap_or_else(|| "超出 32 位范围".into()),
-                ),
-                (
-                    "6 字节 BCD (YYMMDD HHMMSS)",
-                    snap.bcd6_hex.unwrap_or_else(|| "超出 BCD 年份范围".into()),
-                ),
-                (
-                    "7 字节 BCD (含 ISO 星期)",
-                    snap.bcd7_hex.unwrap_or_else(|| "超出 BCD 年份范围".into()),
-                ),
-                (
-                    "7 字节 DS1307 (SSMMHH DW DDMMYY)",
-                    snap.bcd7_ds1307_hex
-                        .unwrap_or_else(|| "超出 BCD 年份范围".into()),
-                ),
-            ];
-            egui::Grid::new("tk_ts_out_grid")
-                .num_columns(3)
-                .spacing([14.0, 5.0])
-                .striped(true)
-                .show(ui, |ui| {
-                    for (k, v) in rows {
-                        ui.label(RichText::new(k).size(11.5).color(palette.color32(idx::MUTED)));
-                        ui.label(RichText::new(&v).monospace().size(12.0));
-                        if borderless_icon_btn(
-                            ui,
-                            palette,
-                            IconId::Copy,
-                            22.0,
-                            12.0,
-                            &format!("复制 {k}"),
-                            false,
-                            false,
-                        )
-                        .clicked()
-                        {
-                            copy_text_with_toast(ui, state, k, &v);
-                        }
-                        ui.end_row();
-                    }
-                });
-        });
-    } else {
-        let mut filter_idx = state
-            .settings
-            .ascii_filter_mode
-            .unwrap_or(0)
-            .clamp(0, 2) as usize;
-        palette.card_frame().show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.horizontal_wrapped(|ui| {
-                ui.add_sized(
-                    vec2(230.0, 28.0),
-                    egui::TextEdit::singleline(&mut state.ascii_query)
-                        .hint_text("搜索 DEC / HEX / 字符 / 名称（如 LF、0x0D）"),
-                );
-                if segmented_control(
-                    ui,
-                    palette,
-                    "tk_ascii_filter",
-                    &["全部 (128)", "控制字符 (33)", "可打印 (95)"],
-                    &mut filter_idx,
-                    27.0,
-                    88.0,
-                ) {
-                    state.settings.ascii_filter_mode = Some(filter_idx as i32);
-                    out.settings_changed = true;
-                }
-            });
-            ui.add_space(8.0);
-            let mode = match filter_idx {
-                1 => AsciiFilterMode::ControlOnly,
-                2 => AsciiFilterMode::PrintableOnly,
-                _ => AsciiFilterMode::All,
-            };
-            let entries = AsciiTableData::filter(Some(&state.ascii_query), mode);
-            egui::Grid::new("tk_ascii_grid")
-                .num_columns(6)
-                .spacing([14.0, 5.0])
-                .striped(true)
-                .show(ui, |ui| {
-                    for h in ["DEC", "HEX", "BIN", "符号", "C 转义", "中文说明"] {
-                        ui.label(
-                            RichText::new(h)
-                                .size(11.0)
-                                .strong()
-                                .color(palette.color32(idx::MUTED)),
-                        );
-                    }
-                    ui.end_row();
-                    for e in entries {
-                        ui.label(RichText::new(&e.dec).monospace().size(11.5));
-                        ui.label(
-                            RichText::new(&e.hex)
-                                .monospace()
-                                .strong()
-                                .size(11.5)
-                                .color(palette.color32(idx::TINT_TEXT)),
-                        );
-                        ui.label(
-                            RichText::new(&e.bin)
-                                .monospace()
-                                .size(11.0)
-                                .color(palette.color32(idx::MUTED)),
-                        );
-                        ui.label(RichText::new(&e.symbol).monospace().strong().size(12.0));
-                        ui.label(RichText::new(&e.c_escape).monospace().size(11.5));
-                        ui.label(RichText::new(&e.description_zh).size(11.5));
-                        ui.end_row();
-                    }
-                });
-        });
-    }
+    transition::tabs(ui, "time_body", sub_tab, |ui, page| match page {
+        0 => time::timestamp(ui, palette, state, out),
+        _ => time::ascii(ui, palette, state, out),
+    });
 }
 
 // =========================================================================
@@ -2434,7 +1735,7 @@ fn draw_tool_modbus_uart(
         .clamp(0, 1) as usize;
     palette.card_frame().show(ui, |ui| {
         ui.set_width(ui.available_width());
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             let (ir, _) = ui.allocate_exact_size(vec2(16.0, 16.0), Sense::hover());
             paint_icon(
                 ui,
@@ -2444,14 +1745,14 @@ fn draw_tool_modbus_uart(
                 palette.color32(idx::TINT_TEXT),
             );
             ui.label(RichText::new("串口与协议助手").size(13.0).strong());
-            ui.separator();
+            layout::before_tabs(ui, 308.);
             if segmented_control(
                 ui,
                 palette,
                 "tk_proto_subtab",
                 &["Modbus RTU / TCP", "UART 时序与波特率误差"],
                 &mut sub_tab,
-                27.0,
+                CONTROL_HEIGHT,
                 136.0,
             ) {
                 state.settings.protocol_uart_sub_tab = Some(sub_tab as i32);
@@ -2461,467 +1762,10 @@ fn draw_tool_modbus_uart(
     });
     ui.add_space(10.0);
 
-    if sub_tab == 0 {
-        let mut tr_idx = state
-            .settings
-            .modbus_transport_index
-            .unwrap_or(0)
-            .clamp(0, 1) as usize;
-        let transport = if tr_idx == 1 {
-            ModbusTransport::Tcp
-        } else {
-            ModbusTransport::Rtu
-        };
-        let fcs = [
-            (ModbusFunctionCode::ReadCoils, "01 读线圈"),
-            (ModbusFunctionCode::ReadDiscreteInputs, "02 读离散输入"),
-            (ModbusFunctionCode::ReadHoldingRegisters, "03 读保持寄存器"),
-            (ModbusFunctionCode::ReadInputRegisters, "04 读输入寄存器"),
-            (ModbusFunctionCode::WriteSingleCoil, "05 写单线圈"),
-            (ModbusFunctionCode::WriteSingleRegister, "06 写单寄存器"),
-            (ModbusFunctionCode::WriteMultipleCoils, "0F 写多线圈"),
-            (ModbusFunctionCode::WriteMultipleRegisters, "10 写多寄存器"),
-        ];
-        let fc_labels: Vec<&str> = fcs.iter().map(|(_, l)| *l).collect();
-
-        palette.card_frame().show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.horizontal_wrapped(|ui| {
-                ui.label(RichText::new("Modbus 报文构造").size(12.5).strong());
-                if segmented_control(
-                    ui,
-                    palette,
-                    "tk_mb_transport",
-                    &["Modbus RTU", "Modbus TCP"],
-                    &mut tr_idx,
-                    26.0,
-                    92.0,
-                ) {
-                    state.settings.modbus_transport_index = Some(tr_idx as i32);
-                    out.settings_changed = true;
-                }
-                ui.label("从站 ID:");
-                ui.add(egui::DragValue::new(&mut state.mb_slave_id).range(0..=247));
-                if transport == ModbusTransport::Tcp {
-                    ui.label("事务 ID:");
-                    ui.add(egui::DragValue::new(&mut state.mb_tx_id).range(0..=65535));
-                }
-                let mut cur_fc = state.mb_fc_idx.min(fcs.len() - 1);
-                if styled_combo(
-                    ui,
-                    palette,
-                    "tk_mb_fc",
-                    fc_labels[cur_fc],
-                    "功能码",
-                    &fc_labels,
-                    &mut cur_fc,
-                    148.0,
-                    26.0,
-                    true,
-                ) {
-                    state.mb_fc_idx = cur_fc;
-                }
-            });
-            ui.add_space(7.0);
-            let fc = fcs[state.mb_fc_idx.min(fcs.len() - 1)].0;
-            ui.horizontal_wrapped(|ui| {
-                ui.label("起始地址:");
-                ui.add_sized(
-                    vec2(84.0, 27.0),
-                    input::mono(&mut state.mb_start_addr),
-                );
-                match fc {
-                    ModbusFunctionCode::WriteSingleCoil => {
-                        rounded_checkbox(ui, palette, &mut state.mb_single_coil_on);
-                        ui.label("置 ON (0xFF00)");
-                    }
-                    ModbusFunctionCode::WriteSingleRegister => {
-                        ui.label("写入值:");
-                        ui.add_sized(
-                            vec2(92.0, 27.0),
-                            input::mono(&mut state.mb_single_val),
-                        );
-                    }
-                    ModbusFunctionCode::WriteMultipleCoils
-                    | ModbusFunctionCode::WriteMultipleRegisters => {
-                        ui.label("写入列表:");
-                        ui.add_sized(
-                            vec2(220.0, 27.0),
-                            input::mono(&mut state.mb_multi_vals),
-                        );
-                    }
-                    _ => {
-                        ui.label("数量:");
-                        ui.add_sized(
-                            vec2(68.0, 27.0),
-                            input::mono(&mut state.mb_quantity),
-                        );
-                    }
-                }
-            });
-
-            let req = ModbusBuildRequest {
-                transport,
-                slave_id: state.mb_slave_id,
-                function_code: fc,
-                start_address: ModbusHelper::try_parse_u16_token(Some(&state.mb_start_addr))
-                    .unwrap_or(0),
-                quantity: ModbusHelper::try_parse_u16_token(Some(&state.mb_quantity)).unwrap_or(1),
-                single_value: ModbusHelper::try_parse_u16_token(Some(&state.mb_single_val))
-                    .unwrap_or(0),
-                single_coil_on: state.mb_single_coil_on,
-                coil_values: ModbusHelper::try_parse_coil_values(Some(&state.mb_multi_vals))
-                    .unwrap_or_default(),
-                register_values: ModbusHelper::try_parse_register_values(Some(
-                    &state.mb_multi_vals,
-                ))
-                .unwrap_or_default(),
-                transaction_id: state.mb_tx_id,
-            };
-            let res = ModbusHelper::build_frame(&req);
-            ui.add_space(7.0);
-            if res.is_success {
-                palette.subcard_frame().show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label(
-                            RichText::new(&res.frame_hex)
-                                .monospace()
-                                .strong()
-                                .size(13.0)
-                                .color(palette.color32(idx::TINT_TEXT)),
-                        );
-                        if icon_text_button(
-                            ui,
-                            palette,
-                            ButtonKind::Subtle,
-                            Some(IconId::Copy),
-                            "复制帧",
-                            vec2(72.0, 24.0),
-                        )
-                        .clicked()
-                        {
-                            copy_text_with_toast(ui, state, "Modbus 帧", &res.frame_hex);
-                        }
-                        if icon_text_button(
-                            ui,
-                            palette,
-                            ButtonKind::Tinted,
-                            None,
-                            "送入下方反解",
-                            vec2(96.0, 24.0),
-                        )
-                        .clicked()
-                        {
-                            state.mb_decode_input = res.frame_hex.clone();
-                        }
-                    });
-                });
-            } else if let Some(err) = res.error_message {
-                ui.label(RichText::new(err).color(palette.color32(idx::ERR)));
-            }
-        });
-
-        ui.add_space(10.0);
-        palette.card_frame().show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.label(RichText::new("Modbus 报文粘贴反解树").size(12.5).strong());
-            ui.add_space(5.0);
-            ui.add_sized(
-                vec2(ui.available_width(), 30.0),
-                input::mono(&mut state.mb_decode_input)
-                    .hint_text("粘贴 Modbus RTU/TCP HEX 帧"),
-            );
-            ui.add_space(7.0);
-            let dec = ModbusHelper::decode_frame_hex(Some(&state.mb_decode_input), transport);
-            ui.horizontal_wrapped(|ui| {
-                pill_badge(
-                    ui,
-                    if dec.is_valid { "结构有效" } else { "解析失败" },
-                    palette.color32(if dec.is_valid {
-                        idx::OK_BG
-                    } else {
-                        idx::DANGER_BG
-                    }),
-                    if dec.is_valid {
-                        palette.ok_text_color()
-                    } else {
-                        palette.color32(idx::ERR)
-                    },
-                );
-                if let Some(crc_ok) = dec.crc_valid {
-                    pill_badge(
-                        ui,
-                        if crc_ok { "CRC16 通过" } else { "CRC16 错误" },
-                        palette.color32(if crc_ok {
-                            idx::OK_BG
-                        } else {
-                            idx::DANGER_BG
-                        }),
-                        if crc_ok {
-                            palette.ok_text_color()
-                        } else {
-                            palette.color32(idx::ERR)
-                        },
-                    );
-                }
-                if !dec.function_name_zh.is_empty() {
-                    ui.label(RichText::new(&dec.function_name_zh).strong());
-                }
-                if !dec.direction_hint.is_empty() {
-                    ui.label(
-                        RichText::new(&dec.direction_hint)
-                            .size(11.5)
-                            .color(palette.color32(idx::MUTED)),
-                    );
-                }
-            });
-            if let Some(err) = dec.error_message {
-                ui.label(RichText::new(err).color(palette.color32(idx::ERR)));
-            }
-            if !dec.fields.is_empty() {
-                ui.add_space(7.0);
-                egui::Grid::new("tk_mb_dec_grid")
-                    .num_columns(3)
-                    .spacing([14.0, 5.0])
-                    .striped(true)
-                    .show(ui, |ui| {
-                        for h in ["字段", "原始 HEX", "含义"] {
-                            ui.label(
-                                RichText::new(h)
-                                    .size(11.0)
-                                    .strong()
-                                    .color(palette.color32(idx::MUTED)),
-                            );
-                        }
-                        ui.end_row();
-                        for f in &dec.fields {
-                            ui.label(RichText::new(&f.name).strong());
-                            ui.label(
-                                RichText::new(&f.raw_hex)
-                                    .monospace()
-                                    .color(palette.color32(idx::TINT_TEXT)),
-                            );
-                            ui.label(&f.value_description);
-                            ui.end_row();
-                        }
-                    });
-            }
-        });
-    } else {
-        let mut baud = state.settings.uart_baud_rate.unwrap_or(115_200.0);
-        let mut data_bits = state.settings.uart_data_bits.unwrap_or(8);
-        let mut parity_idx = state
-            .settings
-            .uart_parity_index
-            .unwrap_or(0)
-            .clamp(0, 4) as usize;
-        let mut stop_idx = state
-            .settings
-            .uart_stop_bits_index
-            .unwrap_or(0)
-            .clamp(0, 2) as usize;
-        let mut frame_bytes = state.settings.uart_frame_bytes.unwrap_or(16);
-        let mut mcu_mhz = state.settings.mcu_clock_mhz.unwrap_or(72.0);
-        let mut ovs_idx = if state.settings.mcu_oversampling == Some(8) {
-            1
-        } else {
-            0
-        };
-
-        palette.card_frame().show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.label(
-                RichText::new("UART 字节耗时 / Modbus T3.5 / MCU 波特率误差")
-                    .size(12.5)
-                    .strong(),
-            );
-            ui.add_space(7.0);
-            ui.horizontal_wrapped(|ui| {
-                ui.label("波特率:");
-                if ui
-                    .add(
-                        egui::DragValue::new(&mut baud)
-                            .range(50.0..=12_000_000.0)
-                            .speed(100.0),
-                    )
-                    .changed()
-                {
-                    state.settings.uart_baud_rate = Some(baud);
-                    out.settings_changed = true;
-                }
-                ui.label("数据位:");
-                if ui
-                    .add(egui::DragValue::new(&mut data_bits).range(5..=8))
-                    .changed()
-                {
-                    state.settings.uart_data_bits = Some(data_bits);
-                    out.settings_changed = true;
-                }
-                ui.label("校验:");
-                if segmented_control(
-                    ui,
-                    palette,
-                    "tk_uart_par",
-                    &["N", "O", "E", "M", "S"],
-                    &mut parity_idx,
-                    25.0,
-                    26.0,
-                ) {
-                    state.settings.uart_parity_index = Some(parity_idx as i32);
-                    out.settings_changed = true;
-                }
-                ui.label("停止位:");
-                if segmented_control(
-                    ui,
-                    palette,
-                    "tk_uart_stp",
-                    &["1", "1.5", "2"],
-                    &mut stop_idx,
-                    25.0,
-                    32.0,
-                ) {
-                    state.settings.uart_stop_bits_index = Some(stop_idx as i32);
-                    out.settings_changed = true;
-                }
-                ui.label("帧长(B):");
-                if ui
-                    .add(egui::DragValue::new(&mut frame_bytes).range(1..=65536))
-                    .changed()
-                {
-                    state.settings.uart_frame_bytes = Some(frame_bytes);
-                    out.settings_changed = true;
-                }
-            });
-
-            let spec = UartFrameSpec {
-                baud_rate: baud,
-                data_bits,
-                parity: match parity_idx {
-                    1 => UartParityMode::Odd,
-                    2 => UartParityMode::Even,
-                    3 => UartParityMode::Mark,
-                    4 => UartParityMode::Space,
-                    _ => UartParityMode::None,
-                },
-                stop_bits: match stop_idx {
-                    1 => 1.5,
-                    2 => 2.0,
-                    _ => 1.0,
-                },
-                frame_bytes,
-            };
-            ui.add_space(9.0);
-            if let Ok(t) = UartTimingCalculator::try_calculate_timing(&spec) {
-                egui::Grid::new("tk_uart_res_grid")
-                    .num_columns(2)
-                    .spacing([14.0, 5.0])
-                    .striped(true)
-                    .show(ui, |ui| {
-                        let items = [
-                            ("每字节总位数", format!("{:.1} bits", t.bits_per_byte)),
-                            (
-                                "单比特 / 单字节耗时",
-                                format!("{:.2} µs / {:.2} µs", t.bit_duration_us, t.byte_duration_us),
-                            ),
-                            (
-                                "整帧传输耗时",
-                                format!("{:.3} ms ({frame_bytes} B)", t.frame_duration_ms),
-                            ),
-                            (
-                                "理论极限吞吐",
-                                format!(
-                                    "{:.1} B/s ({:.2} KiB/s)",
-                                    t.max_bytes_per_second,
-                                    t.max_bytes_per_second / 1024.0
-                                ),
-                            ),
-                            (
-                                "Modbus T1.5 / T3.5 推荐静默",
-                                format!(
-                                    "{:.1} µs / {:.1} µs",
-                                    t.recommended_modbus_t15_us, t.recommended_modbus_t35_us
-                                ),
-                            ),
-                            (
-                                "建议接收超时分帧 (RxTimeoutMs)",
-                                format!("{} ms", t.suggested_rx_timeout_ms),
-                            ),
-                        ];
-                        for (k, v) in items {
-                            ui.label(RichText::new(k).color(palette.color32(idx::MUTED)));
-                            ui.label(RichText::new(v).monospace().strong());
-                            ui.end_row();
-                        }
-                    });
-            }
-
-            ui.add_space(10.0);
-            ui.separator();
-            ui.add_space(7.0);
-            ui.horizontal_wrapped(|ui| {
-                ui.label(RichText::new("MCU 外设时钟 (MHz):").strong());
-                if ui
-                    .add(
-                        egui::DragValue::new(&mut mcu_mhz)
-                            .range(0.1..=1000.0)
-                            .speed(1.0),
-                    )
-                    .changed()
-                {
-                    state.settings.mcu_clock_mhz = Some(mcu_mhz);
-                    out.settings_changed = true;
-                }
-                ui.label("过采样:");
-                if segmented_control(
-                    ui,
-                    palette,
-                    "tk_mcu_ovs",
-                    &["16x", "8x"],
-                    &mut ovs_idx,
-                    25.0,
-                    44.0,
-                ) {
-                    state.settings.mcu_oversampling = Some(if ovs_idx == 1 { 8 } else { 16 });
-                    out.settings_changed = true;
-                }
-            });
-            ui.add_space(7.0);
-            let ovs = if ovs_idx == 1 { 8 } else { 16 };
-            if let Ok(m) =
-                UartTimingCalculator::try_evaluate_mcu_baud(mcu_mhz * 1_000_000.0, baud, ovs)
-            {
-                ui.horizontal_wrapped(|ui| {
-                    pill_badge(
-                        ui,
-                        m.rating_zh,
-                        palette.color32(if m.is_safe {
-                            idx::OK_BG
-                        } else {
-                            idx::DANGER_BG
-                        }),
-                        if m.is_safe {
-                            palette.ok_text_color()
-                        } else {
-                            palette.color32(idx::ERR)
-                        },
-                    );
-                    ui.label(
-                        RichText::new(format!(
-                            "实际波特率: {:.1} bps  |  误差: {:+.3}%  |  STM32 BRR: {} (整数 {} / 小数 {})",
-                            m.actual_baud_rate,
-                            m.error_percent,
-                            m.brr_register_hex(),
-                            m.brr_mantissa,
-                            m.brr_fraction
-                        ))
-                        .monospace()
-                        .size(12.0),
-                    );
-                });
-            }
-        });
-    }
+    transition::tabs(ui, "protocol_body", sub_tab, |ui, page| match page {
+        0 => protocol::modbus(ui, palette, state, out),
+        _ => protocol::uart(ui, palette, state, out),
+    });
 }
 
 // =========================================================================
@@ -2933,14 +1777,10 @@ fn draw_tool_hardware_net(
     state: &mut ToolkitViewState,
     out: &mut ToolkitViewOutput,
 ) {
-    let mut sub_tab = state
-        .settings
-        .hardware_net_sub_tab
-        .unwrap_or(0)
-        .clamp(0, 2) as usize;
+    let mut sub_tab = state.settings.hardware_net_sub_tab.unwrap_or(0).clamp(0, 2) as usize;
     palette.card_frame().show(ui, |ui| {
         ui.set_width(ui.available_width());
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             let (ir, _) = ui.allocate_exact_size(vec2(16.0, 16.0), Sense::hover());
             paint_icon(
                 ui,
@@ -2950,14 +1790,14 @@ fn draw_tool_hardware_net(
                 palette.color32(idx::TINT_TEXT),
             );
             ui.label(RichText::new("硬件与网络换算").size(13.0).strong());
-            ui.separator();
+            layout::before_tabs(ui, 362.);
             if segmented_control(
                 ui,
                 palette,
                 "tk_hw_subtab",
-                &["RGB565 色块", "ADC 分压反推", "IPv4 CIDR & MAC"],
+                &["RGB565 取色", "ADC 分压反推", "IPv4 CIDR & MAC"],
                 &mut sub_tab,
-                27.0,
+                CONTROL_HEIGHT,
                 104.0,
             ) {
                 state.settings.hardware_net_sub_tab = Some(sub_tab as i32);
@@ -2967,409 +1807,11 @@ fn draw_tool_hardware_net(
     });
     ui.add_space(10.0);
 
-    match sub_tab {
-        0 => {
-            palette.card_frame().show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.horizontal(|ui| {
-                    ui.label("颜色输入（#RRGGBB / R,G,B / 0xRGB565）:");
-                    ui.add_sized(
-                        vec2(200.0, 28.0),
-                        input::mono(&mut state.rgb_input),
-                    );
-                });
-                ui.add_space(10.0);
-                match HardwareNetworkConverter::try_parse_color_auto(Some(&state.rgb_input)) {
-                    Ok(res) => {
-                        state.rgb_error = None;
-                        ui.horizontal(|ui| {
-                            for (label, r, g, b) in [
-                                ("原始 RGB888", res.input_r, res.input_g, res.input_b),
-                                ("RGB565 还原预览", res.expanded_r, res.expanded_g, res.expanded_b),
-                            ] {
-                                ui.vertical(|ui| {
-                                    let (rect, _) =
-                                        ui.allocate_exact_size(vec2(120.0, 52.0), Sense::hover());
-                                    ui.painter().rect_filled(
-                                        rect,
-                                        CornerRadius::same(10),
-                                        Color32::from_rgb(r, g, b),
-                                    );
-                                    ui.painter().rect_stroke(
-                                        rect,
-                                        CornerRadius::same(10),
-                                        Stroke::new(1.0, palette.color32(idx::CONTROL_BORDER)),
-                                        egui::StrokeKind::Inside,
-                                    );
-                                    ui.label(
-                                        RichText::new(label)
-                                            .size(11.0)
-                                            .color(palette.color32(idx::MUTED)),
-                                    );
-                                });
-                            }
-                            ui.add_space(12.0);
-                            egui::Grid::new("tk_rgb_grid")
-                                .num_columns(3)
-                                .spacing([12.0, 5.0])
-                                .show(ui, |ui| {
-                                    for (k, v) in [
-                                        ("RGB565 值", res.hex565.as_str()),
-                                        ("大端字节 (BE)", res.big_endian_bytes_hex.as_str()),
-                                        ("小端字节 (LE)", res.little_endian_bytes_hex.as_str()),
-                                        ("C 宏定义", res.c_macro.as_str()),
-                                        ("还原 RGB888", res.expanded_rgb888_hex.as_str()),
-                                    ] {
-                                        ui.label(RichText::new(k).color(palette.color32(idx::MUTED)));
-                                        ui.label(RichText::new(v).monospace().strong());
-                                        if borderless_icon_btn(
-                                            ui,
-                                            palette,
-                                            IconId::Copy,
-                                            22.0,
-                                            12.0,
-                                            &format!("复制 {k}"),
-                                            false,
-                                            false,
-                                        )
-                                        .clicked()
-                                        {
-                                            copy_text_with_toast(ui, state, k, v);
-                                        }
-                                        ui.end_row();
-                                    }
-                                });
-                        });
-                    }
-                    Err(e) => {
-                        state.rgb_error = Some(e.clone());
-                        ui.label(RichText::new(e).color(palette.color32(idx::ERR)));
-                    }
-                }
-            });
-        }
-        1 => {
-            let mut bits = state.settings.adc_resolution_bits.unwrap_or(12);
-            let mut vref = state.settings.adc_vref.unwrap_or(3.3);
-            let mut div_on = state.settings.adc_divider_enabled.unwrap_or(false);
-            let mut r1 = state.settings.adc_r1_kohm.unwrap_or(10.0);
-            let mut r2 = state.settings.adc_r2_kohm.unwrap_or(10.0);
-
-            palette.card_frame().show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.horizontal_wrapped(|ui| {
-                    ui.label("分辨率(bit):");
-                    if ui
-                        .add(egui::DragValue::new(&mut bits).range(8..=24))
-                        .changed()
-                    {
-                        state.settings.adc_resolution_bits = Some(bits);
-                        out.settings_changed = true;
-                    }
-                    ui.label("Vref(V):");
-                    if ui
-                        .add(
-                            egui::DragValue::new(&mut vref)
-                                .range(0.1..=100.0)
-                                .speed(0.05),
-                        )
-                        .changed()
-                    {
-                        state.settings.adc_vref = Some(vref);
-                        out.settings_changed = true;
-                    }
-                    ui.label("启用分压:");
-                    if ios_switch_xs(ui, palette, &mut div_on).changed() {
-                        state.settings.adc_divider_enabled = Some(div_on);
-                        out.settings_changed = true;
-                    }
-                    if div_on {
-                        ui.label("R1上拉(kΩ):");
-                        if ui
-                            .add(
-                                egui::DragValue::new(&mut r1)
-                                    .range(0.01..=10000.0)
-                                    .speed(0.5),
-                            )
-                            .changed()
-                        {
-                            state.settings.adc_r1_kohm = Some(r1);
-                            out.settings_changed = true;
-                        }
-                        ui.label("R2下拉(kΩ):");
-                        if ui
-                            .add(
-                                egui::DragValue::new(&mut r2)
-                                    .range(0.01..=10000.0)
-                                    .speed(0.5),
-                            )
-                            .changed()
-                        {
-                            state.settings.adc_r2_kohm = Some(r2);
-                            out.settings_changed = true;
-                        }
-                    }
-                });
-                ui.add_space(7.0);
-                segmented_control(
-                    ui,
-                    palette,
-                    "tk_adc_mode",
-                    &["码值 → 电压", "引脚电压 → 码值", "输入电压 Vin → 码值"],
-                    &mut state.adc_mode,
-                    26.0,
-                    112.0,
-                );
-                ui.add_space(7.0);
-                let (r1_opt, r2_opt) = if div_on {
-                    (Some(r1 * 1000.0), Some(r2 * 1000.0))
-                } else {
-                    (None, None)
-                };
-                let adc_res = match state.adc_mode {
-                    0 => {
-                        ui.horizontal(|ui| {
-                            ui.label("ADC 原始码值:");
-                            ui.add_sized(
-                                vec2(140.0, 28.0),
-                                input::mono(&mut state.adc_raw_buf),
-                            );
-                        });
-                        state
-                            .adc_raw_buf
-                            .trim()
-                            .parse::<u64>()
-                            .map_err(|_| "请输入非负整数 ADC 码值".to_owned())
-                            .and_then(|raw| {
-                                HardwareNetworkConverter::try_adc_from_raw(
-                                    bits, vref, raw, r1_opt, r2_opt,
-                                )
-                            })
-                    }
-                    1 => {
-                        ui.horizontal(|ui| {
-                            ui.label("引脚电压 (V):");
-                            ui.add_sized(
-                                vec2(140.0, 28.0),
-                                input::mono(&mut state.adc_pin_v_buf),
-                            );
-                        });
-                        state
-                            .adc_pin_v_buf
-                            .trim()
-                            .parse::<f64>()
-                            .map_err(|_| "请输入合法引脚电压数值".to_owned())
-                            .and_then(|v| {
-                                HardwareNetworkConverter::try_adc_from_pin_voltage(
-                                    bits, vref, v, r1_opt, r2_opt,
-                                )
-                            })
-                    }
-                    _ => {
-                        ui.horizontal(|ui| {
-                            ui.label("分压前输入电压 Vin (V):");
-                            ui.add_sized(
-                                vec2(140.0, 28.0),
-                                input::mono(&mut state.adc_vin_buf),
-                            );
-                        });
-                        if !div_on {
-                            Err("按输入电压反推请先打开「启用分压」开关".into())
-                        } else {
-                            state
-                                .adc_vin_buf
-                                .trim()
-                                .parse::<f64>()
-                                .map_err(|_| "请输入合法输入电压数值".to_owned())
-                                .and_then(|v| {
-                                    HardwareNetworkConverter::try_adc_from_input_voltage(
-                                        bits,
-                                        vref,
-                                        v,
-                                        r1 * 1000.0,
-                                        r2 * 1000.0,
-                                    )
-                                })
-                        }
-                    }
-                };
-                ui.add_space(7.0);
-                match adc_res {
-                    Ok(r) => {
-                        egui::Grid::new("tk_adc_res_grid")
-                            .num_columns(2)
-                            .spacing([14.0, 5.0])
-                            .striped(true)
-                            .show(ui, |ui| {
-                                ui.label("原始码值");
-                                ui.label(
-                                    RichText::new(format!(
-                                        "{} ({}) · {:.2}% FS",
-                                        r.raw_dec, r.raw_hex, r.full_scale_percent
-                                    ))
-                                    .monospace()
-                                    .strong(),
-                                );
-                                ui.end_row();
-                                ui.label("1 LSB 步进");
-                                ui.label(
-                                    RichText::new(format!(
-                                        "{:.4} mV ({:.1} µV)",
-                                        r.lsb_mv, r.lsb_uv
-                                    ))
-                                    .monospace(),
-                                );
-                                ui.end_row();
-                                ui.label("ADC 引脚电压");
-                                ui.label(
-                                    RichText::new(format!(
-                                        "{:.4} V ({:.2} mV)",
-                                        r.pin_voltage_v, r.pin_voltage_mv
-                                    ))
-                                    .monospace()
-                                    .strong()
-                                    .color(palette.color32(idx::TINT_TEXT)),
-                                );
-                                ui.end_row();
-                                if let Some(vin) = r.input_voltage_v {
-                                    ui.label("分压前实际输入 Vin");
-                                    ui.label(
-                                        RichText::new(format!(
-                                            "{vin:.4} V (最大允许 {:.3} V)",
-                                            r.max_input_voltage_v.unwrap_or(0.0)
-                                        ))
-                                        .monospace()
-                                        .strong()
-                                        .color(palette.ok_text_color()),
-                                    );
-                                    ui.end_row();
-                                }
-                            });
-                    }
-                    Err(e) => {
-                        ui.label(RichText::new(e).color(palette.color32(idx::ERR)));
-                    }
-                }
-            });
-        }
-        _ => {
-            let mut prefix = state.settings.ip_cidr_prefix.unwrap_or(24);
-            palette.card_frame().show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.label(RichText::new("IPv4 CIDR 子网掩码分析").size(12.5).strong());
-                ui.add_space(5.0);
-                ui.horizontal(|ui| {
-                    ui.label("IPv4:");
-                    ui.add_sized(
-                        vec2(160.0, 28.0),
-                        input::mono(&mut state.ip_input),
-                    );
-                    ui.label("/");
-                    if ui
-                        .add(egui::DragValue::new(&mut prefix).range(0..=32))
-                        .changed()
-                    {
-                        state.settings.ip_cidr_prefix = Some(prefix);
-                        out.settings_changed = true;
-                    }
-                });
-                ui.add_space(7.0);
-                match HardwareNetworkConverter::try_analyze_ipv4(Some(&state.ip_input), prefix) {
-                    Ok(ip) => {
-                        egui::Grid::new("tk_ip_grid")
-                            .num_columns(2)
-                            .spacing([14.0, 5.0])
-                            .striped(true)
-                            .show(ui, |ui| {
-                                for (k, v) in [
-                                    (
-                                        "子网掩码 / 通配符",
-                                        format!("{}  /  {}", ip.subnet_mask, ip.wildcard_mask),
-                                    ),
-                                    (
-                                        "网络地址 / 广播地址",
-                                        format!(
-                                            "{}  /  {}",
-                                            ip.network_address, ip.broadcast_address
-                                        ),
-                                    ),
-                                    (
-                                        "可用主机范围",
-                                        format!(
-                                            "{} ~ {} ({} 个)",
-                                            ip.first_host, ip.last_host, ip.usable_host_count
-                                        ),
-                                    ),
-                                    (
-                                        "UInt32 (BE / LE)",
-                                        format!(
-                                            "{} / {}",
-                                            ip.uint32_big_endian_hex, ip.uint32_little_endian_hex
-                                        ),
-                                    ),
-                                ] {
-                                    ui.label(RichText::new(k).color(palette.color32(idx::MUTED)));
-                                    ui.label(RichText::new(v).monospace().strong());
-                                    ui.end_row();
-                                }
-                            });
-                    }
-                    Err(e) => {
-                        ui.label(RichText::new(e).color(palette.color32(idx::ERR)));
-                    }
-                }
-            });
-
-            ui.add_space(10.0);
-            palette.card_frame().show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.label(RichText::new("MAC 地址格式化与属性判定").size(12.5).strong());
-                ui.add_space(5.0);
-                ui.horizontal(|ui| {
-                    ui.label("MAC:");
-                    ui.add_sized(
-                        vec2(200.0, 28.0),
-                        input::mono(&mut state.mac_input),
-                    );
-                });
-                ui.add_space(7.0);
-                match HardwareNetworkConverter::try_convert_mac(Some(&state.mac_input)) {
-                    Ok(mac) => {
-                        egui::Grid::new("tk_mac_grid")
-                            .num_columns(2)
-                            .spacing([14.0, 5.0])
-                            .striped(true)
-                            .show(ui, |ui| {
-                                for (k, v) in [
-                                    (
-                                        "冒号 / 短横线 / Cisco点分",
-                                        format!(
-                                            "{}  |  {}  |  {}",
-                                            mac.colon_format, mac.dash_format, mac.dot_format
-                                        ),
-                                    ),
-                                    ("C 数组", mac.c_array.clone()),
-                                    (
-                                        "传输 / 管理类型",
-                                        format!(
-                                            "{} · {}",
-                                            mac.transmission_type_zh, mac.administration_type_zh
-                                        ),
-                                    ),
-                                ] {
-                                    ui.label(RichText::new(k).color(palette.color32(idx::MUTED)));
-                                    ui.label(RichText::new(v).monospace().strong());
-                                    ui.end_row();
-                                }
-                            });
-                    }
-                    Err(e) => {
-                        ui.label(RichText::new(e).color(palette.color32(idx::ERR)));
-                    }
-                }
-            });
-        }
-    }
+    transition::tabs(ui, "hardware_body", sub_tab, |ui, page| match page {
+        0 => rgb::draw(ui, palette, state),
+        1 => hardware::adc(ui, palette, state, out),
+        _ => hardware::network(ui, palette, state, out),
+    });
 }
 
 fn bit_width_from_idx(idx_val: i32) -> BitWidth {

@@ -2,18 +2,8 @@
 //! `Views/TemplateViewPanel.xaml(.cs)` matching `parity_audit/v185/05_template.png`.
 //!
 //! Layout & features:
-//! - Left 248px card (`协议模板`): `+` / Copy / Trash vector icons, iOS green toggle cards with
-//!   `BIN`/`ASCII` badge & framing/checksum summary, plus bottom `恢复默认 5 套` action.
-//! - Right 5 cards:
-//!   1. Interactive colored `帧结构解剖图` (clickable byte blocks `B0 帧头 Sync` / `B1 功能码` /
-//!      `B2 字节数` / `B3..N 载荷` / `尾-2B CRC` + canonical `规范示例帧` mono readout)
-//!   2. `帧边界与定界约定` (`IcoGear` + `启用并行仲裁` switch, 2-row wide layout)
-//!   3. `帧结构段链` (`IcoTemplate` + `+ 添加段` tinted CTA, rounded bordered table with reorder
-//!      chevrons, `styled_combo` kind picker, dynamic inline parameters & payload subfield editor)
-//!   4. `校验规则` (`IcoCheck`, 3-column `styled_combo` with auto standard-endianness matching)
-//!   5. `实时报文测试台` (`IcoPlay` + pass/err badge + `载入示例帧`, mono HEX input, colored
-//!      byte-segment badges & decoded physical value pills)
-//! - Fixed 54px bottom bar (`协议模板修改实时同步` | `返回调试` + blue `保存并返回`).
+//! Template names, enable switches and on-demand format details on the left.
+//! The editor keeps its frame diagram, fields, validation and test bench on the right.
 
 use egui::{
     Align, Align2, Color32, CornerRadius, FontFamily, FontId, Layout, Margin, Pos2, RichText,
@@ -23,7 +13,7 @@ use serialtool_core::framing::{
     FrameField, FrameTemplate, FrameTestResult, FrameTester, PayloadSubField,
 };
 use serialtool_ui::{
-    input,
+    input, widgets::CONTROL_HEIGHT,
     ButtonKind, IconId, Palette52, animate_bool_cubic, animate_hover, animate_pulse_seq,
     borderless_icon_btn, icon_text_button, idx, ios_switch, ios_switch_xs, lerp_color, lerp_f32,
     paint_icon, paint_icon_stroke, pill_badge, rounded_checkbox, scale_alpha, segmented_control,
@@ -31,11 +21,11 @@ use serialtool_ui::{
 };
 
 const FIELD_KINDS: &[(&str, &str)] = &[
-    ("addr", "地址/站号 (addr)"),
-    ("cmd", "命令/功能码 (cmd)"),
-    ("fixed", "固定常量 (fixed)"),
-    ("length", "长度域 (length)"),
-    ("data", "载荷数据 (data)"),
+    ("addr", "地址/站号"),
+    ("cmd", "命令/功能码"),
+    ("fixed", "固定常量"),
+    ("length", "长度域"),
+    ("data", "载荷数据"),
 ];
 
 const LENGTH_SCOPES: &[(&str, &str)] = &[
@@ -154,15 +144,9 @@ pub fn draw_template_studio_view(
         .show(ui, |ui| {
             ui.set_min_height(52.0);
             ui.horizontal_centered(|ui| {
-                let status_str = state
-                    .status_hint
-                    .as_deref()
-                    .unwrap_or("协议模板修改实时同步");
-                ui.label(
-                    RichText::new(status_str)
-                        .size(12.0)
-                        .color(palette.color32(idx::MUTED)),
-                );
+                if let Some(status) = state.status_hint.as_deref() {
+                    ui.label(RichText::new(status).size(12.0).color(palette.color32(idx::MUTED)));
+                }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = 8.0;
                     if icon_text_button(
@@ -226,7 +210,7 @@ pub fn draw_template_studio_view(
                     ui.set_min_size(ui.available_size());
                     ui.centered_and_justified(|ui| {
                         ui.label(
-                            RichText::new("暂无协议模板，请点击左侧「+」新建或恢复默认预设")
+                            RichText::new("暂无协议模板")
                                 .color(palette.color32(idx::MUTED)),
                         );
                     });
@@ -305,6 +289,54 @@ pub fn draw_template_studio_view(
     out
 }
 
+fn template_name(
+    ui: &mut Ui,
+    palette: &Palette52,
+    tpl: &FrameTemplate,
+    selected: bool,
+) -> egui::Response {
+    let name = if tpl.name.trim().is_empty() {
+        "未命名"
+    } else {
+        tpl.name.trim()
+    };
+    let (id, row) = ui.allocate_space(vec2(ui.available_width(), 24.));
+    let help = row.with_min_x(row.right() - 24.);
+    let label = row.with_max_x(help.left() - 3.);
+    let select = ui
+        .interact(row.with_max_x(help.left()), id, Sense::click())
+        .on_hover_cursor(egui::CursorIcon::PointingHand);
+    select.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), name));
+    let color = palette.color32(if selected { idx::TINT_TEXT } else { idx::TEXT });
+    serialtool_ui::widgets::control_text(
+        ui,
+        label,
+        Align::LEFT,
+        name,
+        FontId::proportional(12.5),
+        color,
+    );
+
+    let hint = ui.interact(help, id.with("details"), Sense::click());
+    let encoding = if tpl.format.eq_ignore_ascii_case("ascii") {
+        "ASCII"
+    } else {
+        "BIN"
+    };
+    let header = if tpl.header.trim().is_empty() {
+        "无"
+    } else {
+        tpl.header.trim()
+    };
+    let detail = format!(
+        "{name}\n{encoding} · {} · {}\n帧头  {header}",
+        framing_short_badge(tpl),
+        checksum_label(&tpl.checksum)
+    );
+    serialtool_ui::widgets::help_at(ui, palette, row, hint, name, &detail);
+    select
+}
+
 fn draw_template_list_card(
     ui: &mut Ui,
     palette: &Palette52,
@@ -336,6 +368,7 @@ fn draw_template_list_card(
                                 .strong()
                                 .color(palette.color32(idx::TEXT)),
                         );
+                        serialtool_ui::widgets::help_button(ui, palette, "协议模板", "点击「+」新建模板，也可以恢复默认预设。模板修改会实时同步。");
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             ui.spacing_mut().item_spacing.x = 2.0;
                             if borderless_icon_btn(
@@ -475,109 +508,9 @@ fn draw_template_list_card(
                                             {
                                                 out.templates_changed = true;
                                             }
-                                            ui.vertical(|ui| {
-                                                ui.spacing_mut().item_spacing.y = 4.0;
-                                                let is_ascii = templates[i]
-                                                    .format
-                                                    .eq_ignore_ascii_case("ascii");
-                                                let badge_text =
-                                                    if is_ascii { "ASCII" } else { "BIN" };
-                                                let (b_bg, b_fg) = if is_ascii {
-                                                    (
-                                                        palette.color32(idx::OK_BG),
-                                                        palette.ok_text_color(),
-                                                    )
-                                                } else {
-                                                    (
-                                                        palette.color32(idx::TINT_BG),
-                                                        palette.color32(idx::TINT_TEXT),
-                                                    )
-                                                };
-                                                // Row 1: Name + BIN/ASCII pill (flat RTL-free layout)
-                                                let row_w = ui.available_width();
-                                                let badge_w = if is_ascii { 38.0 } else { 28.0 };
-                                                let (r1, _) = ui.allocate_exact_size(
-                                                    vec2(row_w, 18.0),
-                                                    Sense::hover(),
-                                                );
-                                                let name_max_w = (row_w - badge_w - 6.0).max(40.0);
-                                                let name_col = if is_sel {
-                                                    palette.color32(idx::TINT_TEXT)
-                                                } else {
-                                                    palette.color32(idx::TEXT)
-                                                };
-                                                let truncated = truncate_label(
-                                                    ui,
-                                                    &templates[i].name,
-                                                    12.5,
-                                                    name_max_w,
-                                                );
-                                                ui.painter().text(
-                                                    Pos2::new(r1.left(), r1.center().y),
-                                                    Align2::LEFT_CENTER,
-                                                    truncated,
-                                                    FontId::new(12.5, FontFamily::Proportional),
-                                                    name_col,
-                                                );
-                                                let pill_r = egui::Rect::from_min_size(
-                                                    Pos2::new(
-                                                        r1.right() - badge_w,
-                                                        r1.center().y - 8.0,
-                                                    ),
-                                                    vec2(badge_w, 16.0),
-                                                );
-                                                ui.painter().rect_filled(
-                                                    pill_r,
-                                                    CornerRadius::same(5),
-                                                    b_bg,
-                                                );
-                                                ui.painter().text(
-                                                    pill_r.center(),
-                                                    Align2::CENTER_CENTER,
-                                                    badge_text,
-                                                    FontId::new(9.5, FontFamily::Proportional),
-                                                    b_fg,
-                                                );
-
-                                                // Row 2: Compact framing pill + header · checksum
-                                                let fm_tag = framing_short_badge(&templates[i]);
-                                                let meta_str = format!(
-                                                    "{} · {}",
-                                                    if templates[i].header.trim().is_empty() {
-                                                        "无头"
-                                                    } else {
-                                                        templates[i].header.trim()
-                                                    },
-                                                    checksum_short(&templates[i].checksum)
-                                                );
-                                                ui.horizontal(|ui| {
-                                                    ui.spacing_mut().item_spacing.x = 5.0;
-                                                    egui::Frame::new()
-                                                        .fill(palette.color32(idx::FILL))
-                                                        .corner_radius(CornerRadius::same(4))
-                                                        .inner_margin(Margin::symmetric(5, 1))
-                                                        .show(ui, |ui| {
-                                                            ui.label(
-                                                                RichText::new(fm_tag)
-                                                                    .size(10.0)
-                                                                    .color(
-                                                                        palette
-                                                                            .color32(idx::MUTED),
-                                                                    ),
-                                                            );
-                                                        });
-                                                    ui.label(
-                                                        RichText::new(meta_str)
-                                                            .monospace()
-                                                            .size(10.5)
-                                                            .color(palette.color32(idx::MUTED)),
-                                                    );
-                                                });
-                                            });
-                                        });
-                                    })
-                                    .response
-                                    .interact(Sense::click());
+                                            template_name(ui, palette, &templates[i], is_sel)
+                                        }).inner
+                                    }).inner;
                                 ui.ctx().data_mut(|d| d.insert_temp(hov_id, resp.hovered()));
                                 if resp.clicked() {
                                     state.selected_idx = i;
@@ -649,7 +582,7 @@ fn draw_anatomy_card(
         })
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
-            // Header row: `IcoLayers` `帧结构解剖图` `[示例 9 B · 上限 256 B]` | right `点击字节块可定位对应配置项`
+            // Frame diagram header
             ui.horizontal(|ui| {
                 let (ir, _) = ui.allocate_exact_size(vec2(15.0, 15.0), Sense::hover());
                 paint_icon(
@@ -660,7 +593,7 @@ fn draw_anatomy_card(
                     palette.color32(idx::MUTED),
                 );
                 ui.label(
-                    RichText::new("帧结构解剖图")
+                    RichText::new("帧结构")
                         .size(13.0)
                         .strong()
                         .color(palette.color32(idx::TEXT)),
@@ -680,11 +613,7 @@ fn draw_anatomy_card(
                     );
                 }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.label(
-                        RichText::new("点击字节块可定位对应配置项")
-                            .size(11.5)
-                            .color(palette.color32(idx::MUTED)),
-                    );
+                    serialtool_ui::widgets::help_button(ui, palette, "帧结构", "点击字节块定位对应的配置项。完善字段后可查看示例帧。");
                 });
             });
             ui.add_space(10.0);
@@ -710,7 +639,7 @@ fn draw_anatomy_card(
                             let (bg, border, fg) = anatomy_block_style(palette, "head");
                             let active = state.focused_target == AnatomyTarget::Boundary;
                             if draw_anatomy_block(
-                                ui, palette, &pos_str, "帧头 Sync", &sub, bg, border, fg, active,
+                                ui, palette, &pos_str, "帧头", &sub, bg, border, fg, active,
                                 84.0,
                             ) {
                                 state.focused_target = AnatomyTarget::Boundary;
@@ -741,9 +670,9 @@ fn draw_anatomy_card(
                                 } else if tpl.framing_mode == "fixed" && f.data_fixed_size > 0 {
                                     format!("固定 {}B", f.data_fixed_size)
                                 } else if tpl.framing_mode == "timeout" {
-                                    "由超时分帧定界".into()
+                                    "超时分帧".into()
                                 } else {
-                                    "由长度域定界".into()
+                                    "长度域定界".into()
                                 };
                                 (pos, sub, 126.0)
                             } else {
@@ -815,7 +744,7 @@ fn draw_anatomy_card(
                                 ui,
                                 palette,
                                 &format!("尾-{ftr_sz}B"),
-                                "帧尾 Tail",
+                                "帧尾",
                                 tpl.footer.trim(),
                                 bg,
                                 border,
@@ -834,13 +763,13 @@ fn draw_anatomy_card(
             ui.add_space(10.0);
             ui.horizontal(|ui| {
                 ui.label(
-                    RichText::new("规范示例帧:")
+                    RichText::new("示例帧")
                         .size(11.5)
                         .color(palette.color32(idx::MUTED)),
                 );
                 ui.label(
                     RichText::new(if sample.is_empty() {
-                        "（请完善字段后生成）"
+                        "暂无示例帧"
                     } else {
                         &sample
                     })
@@ -978,7 +907,7 @@ fn draw_boundary_card(
                     palette.color32(idx::MUTED),
                 );
                 ui.label(
-                    RichText::new("帧边界与定界约定")
+                    RichText::new("帧边界")
                         .size(13.0)
                         .strong()
                         .color(palette.color32(idx::TEXT)),
@@ -1013,8 +942,7 @@ fn draw_boundary_card(
                     if ui
                         .add_sized(
                             vec2(name_w, 30.0),
-                            egui::TextEdit::singleline(&mut tpl.name)
-                                .margin(Margin::symmetric(10, 6)),
+                            input::centered_text(&mut tpl.name),
                         )
                         .changed()
                     {
@@ -1095,15 +1023,15 @@ fn draw_boundary_card(
 
                 ui.vertical(|ui| {
                     ui.label(
-                        RichText::new("帧头 Sync (HEX)")
+                        RichText::new("帧头 (HEX)")
                             .size(11.5)
                             .color(palette.color32(idx::MUTED)),
                     );
                     if ui
                         .add_sized(
                             vec2(half_hex, 30.0),
-                            input::centered(&mut tpl.header)
-                                .hint_text("如 AA 55"),
+                            input::centered_value(ui, &mut tpl.header)
+                                .hint_text("AA 55"),
                         )
                         .changed()
                     {
@@ -1122,7 +1050,7 @@ fn draw_boundary_card(
                         if ui
                             .add_sized(
                                 vec2(half_hex, 30.0),
-                                input::centered(&mut s),
+                                input::centered_value(ui, &mut s),
                             )
                             .changed()
                             && let Ok(v) = s.trim().parse::<i32>()
@@ -1135,9 +1063,9 @@ fn draw_boundary_card(
                     ui.vertical(|ui| {
                         ui.label(
                             RichText::new(if tpl.framing_mode == "footer" {
-                                "帧尾 Tail (必填 · HEX)"
+                                "帧尾 (HEX) *"
                             } else {
-                                "帧尾 Tail (可选 · HEX)"
+                                "帧尾 (HEX)"
                             })
                             .size(11.5)
                             .color(palette.color32(idx::MUTED)),
@@ -1145,8 +1073,8 @@ fn draw_boundary_card(
                         if ui
                             .add_sized(
                                 vec2(half_hex, 30.0),
-                                input::centered(&mut tpl.footer)
-                                    .hint_text("可留空"),
+                                input::centered_value(ui, &mut tpl.footer)
+                                    .hint_text(if tpl.framing_mode == "footer" { "必填" } else { "可选" }),
                             )
                             .changed()
                         {
@@ -1186,7 +1114,7 @@ fn draw_boundary_card(
                     if ui
                         .add_sized(
                             vec2(max_w, 30.0),
-                            input::centered(&mut max_s),
+                            input::centered_value(ui, &mut max_s),
                         )
                         .changed()
                         && let Ok(v) = max_s.trim().parse::<i32>()
@@ -1228,16 +1156,12 @@ fn draw_field_chain_card(
                     palette.color32(idx::MUTED),
                 );
                 ui.label(
-                    RichText::new("帧结构段链")
+                    RichText::new("帧字段")
                         .size(13.0)
                         .strong()
                         .color(palette.color32(idx::TEXT)),
                 );
-                ui.label(
-                    RichText::new("帧头之后 → 校验之前，按通信字节序排列")
-                        .size(11.5)
-                        .color(palette.color32(idx::MUTED)),
-                );
+                serialtool_ui::widgets::help_button(ui, palette, "帧字段", "按通信字节序排列帧头之后、校验之前的字段。命令匹配值用于自动应答和字段曲线过滤。");
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if icon_text_button(
                         ui,
@@ -1245,7 +1169,7 @@ fn draw_field_chain_card(
                         ButtonKind::Tinted,
                         Some(IconId::Plus),
                         "添加段",
-                        vec2(76.0, 27.0),
+                        vec2(76.0, CONTROL_HEIGHT),
                     )
                     .clicked()
                     {
@@ -1416,8 +1340,8 @@ fn draw_field_chain_card(
                                                     let mut sz_s = f.size.to_string();
                                                     if ui
                                                         .add_sized(
-                                                            vec2(44.0, 26.0),
-                                                            input::centered(&mut sz_s),
+                                                            vec2(44.0, CONTROL_HEIGHT),
+                                                            input::centered_value(ui, &mut sz_s),
                                                         )
                                                         .changed()
                                                         && let Ok(v) = sz_s.trim().parse::<i32>()
@@ -1432,26 +1356,15 @@ fn draw_field_chain_card(
                                                     );
                                                     if ui
                                                         .add_sized(
-                                                            vec2(72.0, 26.0),
-                                                            input::centered(&mut f.match_hex)
+                                                            vec2(72.0, CONTROL_HEIGHT),
+                                                            input::centered_value(ui, &mut f.match_hex)
                                                                 .hint_text("任意"),
                                                         )
                                                         .changed()
                                                     {
                                                         changed = true;
                                                     }
-                                                    let hint = if f.kind == "cmd" {
-                                                        "用于自动应答与字段曲线过滤"
-                                                    } else if f.kind == "addr" {
-                                                        "站号/地址段"
-                                                    } else {
-                                                        "固定校验字节"
-                                                    };
-                                                    ui.label(
-                                                        RichText::new(hint)
-                                                            .size(11.0)
-                                                            .color(palette.color32(idx::MUTED)),
-                                                    );
+
                                                 }
                                                 "length" => {
                                                     ui.label(
@@ -1462,8 +1375,8 @@ fn draw_field_chain_card(
                                                     let mut sz_s = f.size.to_string();
                                                     if ui
                                                         .add_sized(
-                                                            vec2(40.0, 26.0),
-                                                            input::centered(&mut sz_s),
+                                                            vec2(40.0, CONTROL_HEIGHT),
+                                                            input::centered_value(ui, &mut sz_s),
                                                         )
                                                         .changed()
                                                         && let Ok(v) = sz_s.trim().parse::<i32>()
@@ -1486,7 +1399,7 @@ fn draw_field_chain_card(
                                                         } else {
                                                             "小端 LE"
                                                         },
-                                                        vec2(58.0, 25.0),
+                                                        vec2(58.0, CONTROL_HEIGHT),
                                                     )
                                                     .clicked()
                                                     {
@@ -1511,7 +1424,7 @@ fn draw_field_chain_card(
                                                         &scope_labels,
                                                         &mut sc_i,
                                                         98.0,
-                                                        26.0,
+                                                        28.0,
                                                         true,
                                                     ) {
                                                         f.length_scope =
@@ -1526,8 +1439,8 @@ fn draw_field_chain_card(
                                                     let mut off_s = f.length_offset.to_string();
                                                     if ui
                                                         .add_sized(
-                                                            vec2(44.0, 26.0),
-                                                            input::centered(&mut off_s),
+                                                            vec2(44.0, CONTROL_HEIGHT),
+                                                            input::centered_value(ui, &mut off_s),
                                                         )
                                                         .changed()
                                                         && let Ok(v) = off_s.trim().parse::<i32>()
@@ -1546,8 +1459,8 @@ fn draw_field_chain_card(
                                                         let mut ds = f.data_fixed_size.to_string();
                                                         if ui
                                                             .add_sized(
-                                                                vec2(56.0, 26.0),
-                                                                input::centered(&mut ds),
+                                                                vec2(56.0, CONTROL_HEIGHT),
+                                                                input::centered_value(ui, &mut ds),
                                                             )
                                                             .changed()
                                                             && let Ok(v) = ds.trim().parse::<i32>()
@@ -1574,9 +1487,9 @@ fn draw_field_chain_card(
                                                         pill_badge(
                                                             ui,
                                                             if framing_mode == "timeout" {
-                                                                "由超时分帧界定"
+                                                                "超时分帧"
                                                             } else {
-                                                                "由长度域界定"
+                                                                "长度域定界"
                                                             },
                                                             palette.color32(idx::FILL),
                                                             palette.color32(idx::MUTED),
@@ -1656,8 +1569,8 @@ fn draw_field_chain_card(
                                                     );
                                                     if ui
                                                         .add_sized(
-                                                            vec2(86.0, 24.0),
-                                                            egui::TextEdit::singleline(&mut sf.name)
+                                                            vec2(86.0, CONTROL_HEIGHT),
+                                                            input::centered_text(&mut sf.name)
                                                                 .hint_text("名称"),
                                                         )
                                                         .changed()
@@ -1677,7 +1590,7 @@ fn draw_field_chain_card(
                                                         SUBFIELD_TYPES,
                                                         &mut dt_i,
                                                         68.0,
-                                                        24.0,
+                                                        28.0,
                                                         false,
                                                     ) {
                                                         sf.data_type = SUBFIELD_TYPES[dt_i].into();
@@ -1718,10 +1631,10 @@ fn draw_field_chain_card(
                                                         if icon_text_button(
                                                             ui,
                                                             palette,
-                                                            ButtonKind::Pill,
+                                                            ButtonKind::Subtle,
                                                             None,
                                                             if sf.big_endian { "BE" } else { "LE" },
-                                                            vec2(34.0, 22.0),
+                                                            vec2(34.0, CONTROL_HEIGHT),
                                                         )
                                                         .clicked()
                                                         {
@@ -1746,8 +1659,8 @@ fn draw_field_chain_card(
                                                     }
                                                     if ui
                                                         .add_sized(
-                                                            vec2(50.0, 24.0),
-                                                            egui::TextEdit::singleline(&mut sf.unit)
+                                                            vec2(50.0, CONTROL_HEIGHT),
+                                                            input::centered_text(&mut sf.unit)
                                                                 .hint_text("单位"),
                                                         )
                                                         .changed()
@@ -1831,11 +1744,7 @@ fn draw_checksum_card(
                         .strong()
                         .color(palette.color32(idx::TEXT)),
                 );
-                ui.label(
-                    RichText::new("切换校验算法自动匹配标准字节序")
-                        .size(11.5)
-                        .color(palette.color32(idx::MUTED)),
-                );
+                serialtool_ui::widgets::help_button(ui, palette, "校验规则", "切换校验算法时会自动匹配标准字节序。");
             });
             ui.add_space(9.0);
 
@@ -1966,11 +1875,12 @@ fn draw_test_bench_card(
                     palette.color32(idx::MUTED),
                 );
                 ui.label(
-                    RichText::new("实时报文测试台")
+                    RichText::new("报文测试")
                         .size(13.0)
                         .strong()
                         .color(palette.color32(idx::TEXT)),
                 );
+                serialtool_ui::widgets::help_button(ui, palette, "报文测试", "粘贴或编辑原始 HEX 报文，实时查看解析与校验结果。");
 
                 // Vector-icon status badge (zero raw Unicode checkmark!)
                 let (b_bg, b_fg, b_ico, b_txt) = if res.ok {
@@ -2013,7 +1923,7 @@ fn draw_test_bench_card(
                         ButtonKind::Tinted,
                         Some(IconId::Refresh),
                         "载入示例帧",
-                        vec2(96.0, 27.0),
+                        vec2(96.0, CONTROL_HEIGHT),
                     )
                     .on_hover_text("根据当前模板结构与校验算法载入规范示例帧")
                     .clicked()
@@ -2030,7 +1940,7 @@ fn draw_test_bench_card(
                         ButtonKind::Subtle,
                         None,
                         "生成规范帧",
-                        vec2(78.0, 27.0),
+                        vec2(78.0, CONTROL_HEIGHT),
                     )
                     .clicked()
                     {
@@ -2042,7 +1952,7 @@ fn draw_test_bench_card(
                         ButtonKind::Ghost,
                         None,
                         "存为示例",
-                        vec2(64.0, 27.0),
+                        vec2(64.0, CONTROL_HEIGHT),
                     )
                     .clicked()
                     {
@@ -2056,9 +1966,9 @@ fn draw_test_bench_card(
             ui.add_space(8.0);
             ui.add_sized(
                 vec2(ui.available_width(), 32.0),
-                input::mono(&mut state.test_input)
+                input::data_line(ui, &mut state.test_input)
                     .margin(Margin::symmetric(10, 6))
-                    .hint_text("粘贴或编辑原始报文 HEX（如 AA 55 06 81 ...）实时验证解析与校验和"),
+                    .hint_text("原始报文 HEX"),
             );
 
             ui.add_space(8.0);
@@ -2070,7 +1980,7 @@ fn draw_test_bench_card(
                     if res.segments.is_empty() {
                         ui.label(
                             RichText::new(if res.ok {
-                                "等待输入原始报文 HEX…"
+                                "暂无解析结果"
                             } else {
                                 &res.error
                             })
@@ -2205,18 +2115,7 @@ fn checksum_label(ck: &str) -> &'static str {
         .map_or("无校验", |(_, l)| *l)
 }
 
-fn checksum_short(ck: &str) -> &'static str {
-    match ck {
-        "none" | "" => "无校验",
-        "xor" => "XOR8",
-        "sum8" => "Sum8",
-        "crc8" => "CRC8",
-        "crc16Modbus" => "CRC16-Modbus",
-        "crc16Ccitt" => "CRC16-CCITT",
-        "crc32" => "CRC32",
-        _ => "校验",
-    }
-}
+
 
 fn field_short_title(kind: &str) -> &'static str {
     match kind {
@@ -2299,33 +2198,4 @@ fn anatomy_block_style(palette: &Palette52, kind: &str) -> (Color32, Color32, Co
             palette.color32(idx::MUTED),
         ),
     }
-}
-
-fn truncate_label(ui: &mut Ui, text: &str, size: f32, max_w: f32) -> String {
-    let fid = FontId::new(size, FontFamily::Proportional);
-    let full_w = ui.fonts_mut(|f| {
-        f.layout_no_wrap(text.to_owned(), fid.clone(), Color32::WHITE)
-            .size()
-            .x
-    });
-    if full_w <= max_w {
-        return text.to_owned();
-    }
-    let mut out = String::new();
-    for ch in text.chars() {
-        let mut cand = out.clone();
-        cand.push(ch);
-        cand.push('…');
-        let w = ui.fonts_mut(|f| {
-            f.layout_no_wrap(cand, fid.clone(), Color32::WHITE)
-                .size()
-                .x
-        });
-        if w > max_w {
-            break;
-        }
-        out.push(ch);
-    }
-    out.push('…');
-    out
 }

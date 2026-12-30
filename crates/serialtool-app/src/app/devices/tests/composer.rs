@@ -77,7 +77,7 @@ fn connected_serial_paste_stays_in_focused_editor_while_receiving() {
     app.device.debug.is_connected = true;
     app.device.debug.selected_port_name = "COM_TEST".into();
     app.device.debug.tx_is_hex = false;
-    click(&mut app, &ctx, "输入要发送的文本");
+    click_main_composer(&mut app, &ctx);
     app.device.debug.rx_model.push_record(
         RxLineKind::Rx,
         Bytes::from_static(b"INCOMING"),
@@ -108,10 +108,43 @@ fn connected_serial_paste_stays_in_focused_editor_while_receiving() {
 
     app.device.debug.tx_is_hex = true;
     app.device.debug.tx_input.clear();
-    click(&mut app, &ctx, "输入要发送的 HEX");
+    click_main_composer(&mut app, &ctx);
     render_frame(&mut app, &ctx, vec![Event::Paste("41542b".into())]);
     assert_eq!(app.device.debug.tx_input, "41 54 2b");
     assert_eq!(app.device.debug.total_tx_bytes, 0);
+}
+
+#[test]
+fn scrollable_history_fits_long_previews_and_recalls_the_original() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (mut app, ctx) = test_app(StorageRoots::resolve_for_exe_dir(tmp.path()));
+    app.perf.set_mode(serialtool_ui::PerformanceMode::LowPower);
+    let debug = &mut app.device.debug;
+    for i in 0..12 {
+        debug.push_send_history(&format!("AT+{i}"), false);
+    }
+    let full = format!("AT+SET\r\n{}", "长命令".repeat(40));
+    debug.push_send_history(&full, false);
+    debug.tx_history_open = true;
+    for _ in 0..5 {
+        render_frame(&mut app, &ctx, vec![]);
+    }
+    let frame = render_frame(&mut app, &ctx, vec![]);
+    let (ink, clip) = frame
+        .shapes
+        .iter()
+        .find_map(|s| match &s.shape {
+            Shape::Text(t) if t.galley.text().starts_with("AT+SET") && t.galley.elided => {
+                assert_eq!(t.galley.rows.len(), 1);
+                Some((t.visual_bounding_rect(), s.clip_rect))
+            }
+            _ => None,
+        })
+        .expect("single-line history preview");
+    assert!(clip.expand(1.).contains_rect(ink));
+    click_at(&mut app, &ctx, ink.center(), PointerButton::Primary);
+    assert_eq!(app.device.debug.tx_input, full);
+    assert!(!app.device.debug.tx_history_open);
 }
 
 #[test]

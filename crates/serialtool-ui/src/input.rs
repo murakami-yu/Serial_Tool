@@ -10,31 +10,39 @@ use egui::{
 const MONO: &str = "serialtool::input::mono";
 const CENTERED_MARGIN: Margin = Margin::symmetric(4, 3);
 
-/// Data fields retain fixed-width digits and byte columns.
-pub fn mono(text: &mut dyn TextBuffer) -> TextEdit<'_> {
-    TextEdit::singleline(text).with_class(MONO)
+/// Short form values and masked credentials. Keep free text and file paths left-aligned.
+pub fn centered_text(text: &mut dyn TextBuffer) -> TextEdit<'_> {
+    TextEdit::singleline(text).align(Align2::CENTER_CENTER)
 }
 
-/// Leave room for digits in narrow columns without shrinking their type.
-pub fn centered(text: &mut dyn TextBuffer) -> TextEdit<'_> {
-    mono(text)
-        .align(Align2::CENTER_CENTER)
-        .margin(CENTERED_MARGIN)
-}
-
-/// Center numeric ink even when the font reserves extra space below the baseline.
-/// Use a stable sample so editing never moves the baseline. Shift the whole editor
-/// content (including selection and caret) without changing the field height.
 pub fn centered_value<'a>(ui: &egui::Ui, text: &'a mut dyn TextBuffer) -> TextEdit<'a> {
+    data_line(ui, text).align(Align2::CENTER_CENTER)
+}
+
+/// Reserve all five digits and a caret even with a wide fallback monospace font.
+pub fn port_width(ui: &egui::Ui) -> f32 {
+    let font = ui.style().drag_value_text_style.resolve(ui.style());
+    let digits = ui
+        .painter()
+        .layout_no_wrap("65535".into(), font, egui::Color32::WHITE);
+    digits.size().x.ceil() + CENTERED_MARGIN.sum().x + 2.0
+}
+
+/// Align the ink of fixed-width single-line editors. Measure a stable sample so
+/// the baseline stays put while typing, including when the field is empty.
+pub fn data_line<'a>(ui: &egui::Ui, text: &'a mut dyn TextBuffer) -> TextEdit<'a> {
+    let edit = TextEdit::singleline(text)
+        .with_class(MONO)
+        .margin(CENTERED_MARGIN);
     let Some(font) = ui.style().text_styles.get(&TextStyle::Name(MONO.into())) else {
-        return centered(text);
+        return edit;
     };
     let digits =
         ui.painter()
             .layout_no_wrap("0123456789".into(), font.clone(), egui::Color32::WHITE);
     let dy = ((digits.rect.center().y - digits.mesh_bounds.center().y).round() as i8)
         .clamp(-CENTERED_MARGIN.top, CENTERED_MARGIN.bottom);
-    centered(text).margin(Margin {
+    edit.margin(Margin {
         top: CENTERED_MARGIN.top + dy,
         bottom: CENTERED_MARGIN.bottom - dy,
         ..CENTERED_MARGIN
@@ -102,8 +110,10 @@ mod tests {
                 let mut password = "private".to_owned();
                 let mut data = "41 54\n00".to_owned();
                 let name = TextEdit::singleline(&mut name).show(ui);
-                let port = centered(&mut port).desired_width(64.).show(ui);
-                let secret = TextEdit::singleline(&mut password).password(true).show(ui);
+                let port = centered_value(ui, &mut port)
+                    .desired_width(port_width(ui).max(64.))
+                    .show(ui);
+                let secret = centered_text(&mut password).password(true).show(ui);
                 let data = mono_multiline(&mut data).desired_rows(4).show(ui);
                 assert_eq!(
                     name.galley.job.sections[0].format.font_id,
@@ -111,9 +121,29 @@ mod tests {
                 );
                 assert_eq!(port.galley.job.sections[0].format.font_id, numeric);
                 assert_eq!(data.galley.job.sections[0].format.font_id, numeric);
-                assert!(port.galley.size().x <= port.text_clip_rect.width());
+                assert!(
+                    port.galley.size().x <= port.text_clip_rect.width(),
+                    "{expected}: {} vs {}",
+                    port.galley.size().x,
+                    port.text_clip_rect.width()
+                );
                 assert!(!secret.galley.text().contains("private"));
-                for field in [name, port, secret] {
+                // Monospace fields compensate for the face's baseline offset, so
+                // measure visible digits instead of its asymmetric line box.
+                let origin = port.galley_pos.to_vec2() - egui::vec2(port.galley.rect.left(), 0.);
+                let digits = port.galley.mesh_bounds.translate(origin);
+                assert!(
+                    port.text_clip_rect.contains_rect(digits),
+                    "{expected}: {digits:?} in {:?}, frame {:?}",
+                    port.text_clip_rect,
+                    port.response.rect
+                );
+                let delta = digits.center() - port.response.rect.center();
+                assert!(
+                    delta.x.abs() <= 1. && delta.y.abs() <= 1.,
+                    "{expected}: {delta:?}"
+                );
+                for field in [name, secret] {
                     let center = field.galley_pos.y + field.galley.size().y * 0.5;
                     assert!((center - field.response.rect.center().y).abs() <= 1.);
                 }

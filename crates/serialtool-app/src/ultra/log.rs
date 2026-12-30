@@ -156,7 +156,7 @@ impl UltraLog {
             } else if d.is_connecting {
                 "正在连接…"
             } else {
-                "点击「配置连接」选择端口或网络地址"
+                "未连接"
             };
             ui.painter().text(
                 rect.center(),

@@ -114,12 +114,19 @@ function Invoke-CargoGate {
     }
 }
 
+function Assert-OfficialEndpoint([string]$Path) {
+    $expected = 'https://serialtool-intake.cor2m4tes.workers.dev'
+    $binary = [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes($Path))
+    if (!$binary.Contains($expected)) { throw '发布产物缺少官方日志与反馈地址' }
+}
+
 function Test-ReleaseApp([string]$Path, [string]$Label, [string]$Sha, [string]$Mode) {
     $dir = Join-Path ([IO.Path]::GetTempPath()) ('SerialTool-QA-' + [guid]::NewGuid().ToString('N'))
     New-Item -ItemType Directory -Path $dir | Out-Null
     $copy = Join-Path $dir 'SerialTool.exe'
     Copy-Item -LiteralPath $Path -Destination $copy
     if ((Get-Item -LiteralPath $copy).VersionInfo.ProductVersion -ne $Label) { throw '应用版本号不符' }
+    Assert-OfficialEndpoint $copy
     $arguments = @('--config-dir', ('"' + $dir + '\IsolatedConfig"'), $Mode, ('"' + $dir + '\screens"'))
     $proc = Start-Process -FilePath $copy -WorkingDirectory $dir -WindowStyle Hidden -ArgumentList $arguments -PassThru
     if (!$proc.WaitForExit(65000) -or $proc.ExitCode -ne 0) { throw "应用自检失败，详见 $dir" }

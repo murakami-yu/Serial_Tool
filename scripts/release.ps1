@@ -94,6 +94,9 @@ try {
         Write-Host "正在正常关闭旧版 $($process.ProcessName)"
         if (!$process.CloseMainWindow() -or !$process.WaitForExit(15000)) { throw '旧版仍在运行，未强制终止' }
     }
+    # Official builds never inherit private packaging settings. Tests provide their own loopback URLs.
+    $env:SERIALTOOL_FEEDBACK_ENDPOINT = $null
+    $env:SERIALTOOL_FEEDBACK_APP_KEY = $null
     $env:SERIALTOOL_RELEASE_LABEL = $label
     $env:SERIALTOOL_GIT_SHA = Invoke-Checked git rev-parse --short HEAD
     $gitIdentity = @()
@@ -132,7 +135,7 @@ try {
     if ($head -ne $remoteHead) { Invoke-Checked git push origin main }
     if (!$state.digest) {
         if (Test-Path -LiteralPath "$root\dist\$tag") { throw "待核对已有目录 dist\$tag" }
-        & "$PSScriptRoot\publish.ps1" -ReleaseLabel $label
+        & "$PSScriptRoot\publish.ps1" -ReleaseLabel $label -Official
         $state.digest = (Get-FileHash -LiteralPath $binary -Algorithm SHA256).Hash.ToLowerInvariant()
         [IO.File]::WriteAllText($pending, ($state | ConvertTo-Json), $utf8)
     }

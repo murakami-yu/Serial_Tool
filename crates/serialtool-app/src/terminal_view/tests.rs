@@ -105,6 +105,10 @@ impl Workspace {
         } else {
             rect.center()
         };
+        self.click_at(pos);
+    }
+
+    fn click_at(&mut self, pos: Pos2) {
         for pressed in [true, false] {
             self.frame(vec![
                 Event::PointerMoved(pos),
@@ -117,6 +121,259 @@ impl Workspace {
             ]);
         }
     }
+}
+
+#[test]
+fn new_session_menu_keeps_names_inside_and_help_separate_at_large_sizes() {
+    for size in ["13", "18"] {
+        let ctx = Context::default();
+        serialtool_ui::load_system_fonts_with_terminal_cjk(&ctx, "");
+        let mut palette = Palette52::default();
+        palette.ui_font_size = size.to_owned();
+        palette.apply_to_ctx(&ctx);
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(680., 420.));
+        let anchor = Rect::from_min_size(egui::pos2(610., 30.), vec2(28., 28.));
+        let mut open = true;
+        let mut time = 0.;
+        let mut frame = |click: Option<Pos2>| {
+            time += 0.1;
+            let mut input = RawInput {
+                time: Some(time),
+                screen_rect: Some(screen),
+                ..Default::default()
+            };
+            if let Some(pos) = click {
+                input.events.push(Event::PointerMoved(pos));
+                for pressed in [true, false] {
+                    input.events.push(Event::PointerButton {
+                        pos,
+                        pressed,
+                        button: PointerButton::Primary,
+                        modifiers: Modifiers::NONE,
+                    });
+                }
+            }
+            let mut picked = None;
+            let mut out = ctx.run_ui(input, |_| {
+                picked = session_menu::show(&ctx, &palette, anchor, &mut open);
+            });
+            out.textures_delta.clear();
+            (out, picked)
+        };
+        for _ in 0..6 {
+            frame(None);
+        }
+        let (start, _) = frame(None);
+        let menu = ctx
+            .memory(|m| m.area_rect(Id::NULL.with("term_new_session_menu")))
+            .unwrap();
+        assert!(screen.contains_rect(menu));
+        let labels = start
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                Shape::Text(t) => {
+                    let ink = t.visual_bounding_rect();
+                    assert!(!t.galley.elided && menu.contains_rect(ink));
+                    assert!(ink.right() < menu.right() - 30.);
+                    Some((t.galley.text(), ink.center()))
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            labels.iter().map(|l| l.0).collect::<Vec<_>>(),
+            ["SSH", "Telnet", "PowerShell", "命令提示符", "J-Link RTT"]
+        );
+        let help = egui::pos2(menu.right() - 21., labels[2].1.y);
+        assert!(frame(Some(help)).1.is_none());
+        let (shown, _) = frame(None);
+        let note = shown
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                Shape::Text(t) if t.galley.text().contains("PowerShell 7") => {
+                    Some(t.visual_bounding_rect())
+                }
+                _ => None,
+            })
+            .expect("help is visible after clicking the question mark");
+        assert!(
+            screen.contains_rect(note) && !menu.intersects(note),
+            "{menu:?} {note:?}"
+        );
+        assert!(matches!(
+            frame(Some(labels[0].1)).1,
+            Some(session_menu::Session::Ssh)
+        ));
+        assert!(!open);
+    }
+}
+
+#[test]
+fn session_forms_center_short_values_and_align_compound_rows() {
+    let mut ws = Workspace::new();
+    Palette52::default().apply_to_ctx(&ws.ctx);
+    let shows_start = |frame: &FullOutput| {
+        frame.shapes.iter().any(|s| {
+            matches!(&s.shape,
+            Shape::Text(t) if t.galley.text() == "启动终端")
+        })
+    };
+    assert!(shows_start(&ws.frame(vec![])));
+    for (kind, fields) in [
+        ("ssh", &["192.168.1.100", "22", "root", "密码"][..]),
+        ("telnet", &["192.168.1.100", "23"][..]),
+        ("rtt", &["STM32F407VG", "SWD", "4000", "0"][..]),
+    ] {
+        ws.state.ssh_dialog.open = kind == "ssh";
+        ws.state.telnet_dialog.open = kind == "telnet";
+        ws.state.rtt_dialog.open = kind == "rtt";
+        for _ in 0..12 {
+            ws.frame(vec![]);
+        }
+        let frame = ws.frame(vec![]);
+        assert!(!shows_start(&frame));
+        let control = |label: &str| {
+            let ink = frame
+                .shapes
+                .iter()
+                .rev()
+                .find_map(|s| match &s.shape {
+                    Shape::Text(t) if t.galley.text() == label => Some(t.visual_bounding_rect()),
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("missing {kind} {label}"));
+            let rect = frame
+                .shapes
+                .iter()
+                .find_map(|s| match &s.shape {
+                    Shape::Rect(r)
+                        if (r.rect.height() - SESSION_ROW_H).abs() <= 1.0
+                            && r.rect.contains_rect(ink) =>
+                    {
+                        Some(r.rect)
+                    }
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("missing {kind} editor for {label}"));
+            let delta = ink.center() - rect.center();
+            assert!(
+                delta.x.abs() <= 1.5 && delta.y.abs() <= 1.5,
+                "{kind} {label}: {delta:?}"
+            );
+            rect
+        };
+        let rects: Vec<_> = fields.iter().map(|s| control(s)).collect();
+        assert_eq!(rects[0].center().y, rects[1].center().y);
+        if let Some(last) = rects.get(3) {
+            assert!((last.right() - rects[1].right()).abs() <= 1.0);
+        }
+    }
+    ws.state.rtt_dialog.open = false;
+    assert!(shows_start(&ws.frame(vec![])));
+}
+
+#[test]
+fn saved_sessions_disable_empty_menu_and_allow_selecting_first_item() {
+    let mut ws = Workspace::new();
+    let labels = |ws: &mut Workspace, text: &str| {
+        for _ in 0..10 {
+            ws.frame(vec![]);
+        }
+        ws.frame(vec![])
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                Shape::Text(t) if t.galley.text() == text => {
+                    Some(t.visual_bounding_rect().center())
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    let empty = labels(&mut ws, "暂无已保存会话");
+    ws.click_at(empty[0]);
+    assert_eq!(labels(&mut ws, "暂无已保存会话").len(), 1);
+    ws.state.saved_sessions.push(SavedSessionDto {
+        name: "测试设备".into(),
+        ..Default::default()
+    });
+    let prompt = labels(&mut ws, "选择会话");
+    ws.click_at(prompt[0]);
+    let item = labels(&mut ws, "测试设备");
+    ws.click_at(item[0]);
+    assert_eq!(ws.state.selected_saved_idx, Some(0));
+}
+
+#[test]
+fn long_session_title_leaves_space_for_close_and_cmd_has_its_own_badge() {
+    let mut ws = Workspace::new();
+    ws.state.tabs[1].reconnect_spec = Some(ReconnectSpec::LocalShell("cmd.exe".into()));
+    let id = ws.add_ssh();
+    let title = "long-session".repeat(10);
+    ws.state.tabs[2].title = title.clone();
+    ws.frame(vec![]);
+    let frame = ws.frame(vec![]);
+    let close = ws
+        .ctx
+        .read_response(Id::unique(("term-close", id)))
+        .unwrap()
+        .rect;
+    assert!(frame.shapes.iter().any(|s| matches!(&s.shape,
+        Shape::Text(t) if t.galley.text() == "CMD")));
+    assert!(frame.shapes.iter().any(|s| matches!(&s.shape,
+        Shape::Text(t) if t.galley.text() == title && t.galley.elided
+            && t.visual_bounding_rect().right() < close.left())));
+    ws.click_at(close.center());
+    assert_eq!(ws.state.tabs.len(), 2);
+}
+
+#[test]
+fn tab_indicator_slides_reverses_and_respects_disabled_animations() {
+    let mut ws = Workspace::new();
+    let accent = Palette52::default().color32(idx::ACCENT);
+    let marker = |output: FullOutput| {
+        let markers: Vec<_> = output
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                Shape::Rect(r)
+                    if r.fill == accent
+                        && (r.rect.height() - 2.).abs() < 0.1
+                        && r.rect.width() > 50. =>
+                {
+                    Some(r.rect)
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(markers.len(), 1, "{markers:?}");
+        markers[0]
+    };
+    serialtool_ui::set_animations_enabled(&ws.ctx, false);
+    ws.state.active_tab_idx = 0;
+    let start = marker(ws.frame(vec![]));
+    serialtool_ui::set_animations_enabled(&ws.ctx, true);
+    ws.click_tab(1, false);
+    assert_eq!(ws.state.active_tab_idx, 1);
+    let first = marker(ws.frame(vec![]));
+    let next = marker(ws.frame(vec![]));
+    assert!(
+        start.left() < first.left() && first.left() < next.left(),
+        "start {start:?}, first {first:?}, next {next:?}"
+    );
+    ws.click_tab(0, false);
+    assert_eq!(ws.state.active_tab_idx, 0);
+    let reverse = marker(ws.frame(vec![]));
+    assert!(marker(ws.frame(vec![])).left() < reverse.left());
+    serialtool_ui::set_animations_enabled(&ws.ctx, false);
+    assert_eq!(marker(ws.frame(vec![])), start);
+    ws.state.active_tab_idx = 1;
+    let end = marker(ws.frame(vec![]));
+    assert!(next.left() < end.left());
+    assert_eq!(marker(ws.frame(vec![])), end);
+    assert!(ws.state.tabs[1].is_pending_start);
 }
 
 #[test]

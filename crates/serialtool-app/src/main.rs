@@ -120,10 +120,9 @@ fn main() {
     );
     if let Some(ref log) = app_log {
         log.info(&format!(
-            "Serial Tool v{} starting (sha={}, config={})",
+            "Serial Tool v{} starting (sha={})",
             release_label,
-            env!("SERIALTOOL_GIT_SHA"),
-            roots.config_dir.display()
+            env!("SERIALTOOL_GIT_SHA")
         ));
     }
 

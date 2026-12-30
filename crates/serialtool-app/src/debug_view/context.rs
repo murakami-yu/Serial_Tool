@@ -98,9 +98,9 @@ impl LogMenu {
             }
             ui.separator();
             let title = match hex {
-                Some(true) => "切换为文本显示 (ASCII)",
+                Some(true) => "切换为文本显示",
                 Some(false) => "切换为 HEX 显示",
-                None => "右键记录切换显示格式",
+                None => "切换显示格式",
             };
             if item(ui, p, IconId::Swap, title, "", hex.is_some()) {
                 action = Some(LogAction::ToggleHex);
@@ -179,7 +179,7 @@ pub(crate) fn send_menu(edit: &Response, p: &Palette52, text: &str, hex: &mut bo
         }
         ui.separator();
         let title = if *hex {
-            "切换为文本发送 (ASCII)"
+            "切换为文本发送"
         } else {
             "切换为 HEX 发送"
         };

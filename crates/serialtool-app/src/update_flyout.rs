@@ -73,13 +73,11 @@ impl UpdateFlyoutState {
     ) -> Self {
         let (msg_tx, msg_rx) = bounded(64);
         let recovery_notice = updated_from.map(|from| {
-            format!(
-                "已从 v{from} 完成原位更新至 v{current_version_label}，首帧确认与配置保护均已通过。"
-            )
+            format!("已从 v{from} 更新至 v{current_version_label}")
         });
         let norm = settings.normalized();
         let src_text = match norm.source_mode {
-            UpdateSourceMode::Auto => "自动（优先镜像）",
+            UpdateSourceMode::Auto => "自动",
             UpdateSourceMode::OfficialMirror => "官方镜像",
             UpdateSourceMode::GitHub => "GitHub",
         };
@@ -130,7 +128,7 @@ impl UpdateFlyoutState {
         self.restart_confirm_open = false;
         self.headline = "正在检查更新…".into();
         self.sub_status = match self.settings.source_mode {
-            UpdateSourceMode::Auto => "优先检测官方高速镜像，不可用时自动回退 GitHub".into(),
+            UpdateSourceMode::Auto => "正在检查更新源…".into(),
             UpdateSourceMode::OfficialMirror => "正在连接官方高速镜像…".into(),
             UpdateSourceMode::GitHub => "正在连接 GitHub Releases API…".into(),
         };
@@ -177,7 +175,7 @@ impl UpdateFlyoutState {
         self.downloaded_bytes = 0;
         self.total_bytes = cand.asset_size;
         self.headline = format!("正在下载 {}…", cand.tag_name);
-        self.sub_status = "流式下载并单遍校验 SHA-256 与 PE64 头".into();
+        self.sub_status = "正在下载并校验…".into();
 
         let cur_ver = AppSemVer::try_parse(Some(&self.current_version_label))
             .unwrap_or_else(|| AppSemVer::try_parse(Some("1.9.0")).expect("valid semver"));
@@ -282,8 +280,7 @@ impl UpdateFlyoutState {
                     self.staged_outcome = Some(dl);
                     self.phase = UpdatePhase::ReadyToRestart;
                     self.headline = "新版已下载并校验通过".into();
-                    self.sub_status =
-                        "SHA-256 与 PE64 头校验完成，点击「重启更新」立即原位替换".into();
+                    self.sub_status = "等待重启更新".into();
                 }
                 UpdateWorkerMsg::DownloadDone(Err(err)) => {
                     self.phase = UpdatePhase::Error;
@@ -484,11 +481,9 @@ pub fn draw_update_flyout(
                                             .strong()
                                             .color(palette.color32(idx::TEXT)),
                                     );
-                                    ui.label(
-                                        RichText::new(&state.sub_status)
-                                            .size(11.3)
-                                            .color(palette.color32(idx::MUTED)),
-                                    );
+                                    if !state.sub_status.is_empty() {
+                                        ui.label(RichText::new(&state.sub_status).size(11.3).color(palette.color32(idx::MUTED)));
+                                    }
                                 });
                             });
 
@@ -687,7 +682,7 @@ pub fn draw_update_flyout(
                             state.candidate = None;
                             state.phase = UpdatePhase::UpToDate;
                             state.headline = "已跳过该版本提醒".into();
-                            state.sub_status = "检测到更高版本时将自动恢复提醒".into();
+                            state.sub_status.clear();
                             out.settings_changed = true;
                         }
 
@@ -777,17 +772,9 @@ pub fn draw_update_flyout(
                                 .size(12.0)
                                 .color(palette.color32(idx::TEXT)),
                         );
-                        ui.label(
-                            RichText::new(" · 镜像 / GitHub")
-                                .size(11.0)
-                                .color(palette.color32(idx::MUTED)),
-                        );
+                        serialtool_ui::widgets::help_button(ui, palette, "更新下载源", "自动模式优先使用官方镜像。镜像不可用时改用 GitHub。");
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            let src_opts = [
-                                "自动（优先镜像）",
-                                "官方镜像 (cor2m4tes)",
-                                "GitHub Releases",
-                            ];
+                            let src_opts = ["自动选择", "官方镜像", "GitHub Releases"];
                             let mut src_idx = match state.settings.source_mode {
                                 UpdateSourceMode::OfficialMirror => 1,
                                 UpdateSourceMode::GitHub => 2,
@@ -798,11 +785,11 @@ pub fn draw_update_flyout(
                                 palette,
                                 "update_source_combo",
                                 src_opts[src_idx],
-                                "自动（优先镜像）",
+                                "自动选择",
                                 &src_opts,
                                 &mut src_idx,
                                 168.0,
-                                26.0,
+                                28.0,
                                 true,
                             ) {
                                 state.settings.source_mode = match src_idx {
@@ -838,7 +825,7 @@ pub fn draw_update_flyout(
                     ui.add_space(7.0);
                     ui.horizontal(|ui| {
                         ui.label(
-                            RichText::new("发现新版后台自动下载")
+                            RichText::new("后台自动下载")
                                 .size(12.0)
                                 .color(palette.color32(idx::TEXT)),
                         );
@@ -859,15 +846,11 @@ pub fn draw_update_flyout(
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 0.0;
                         ui.label(
-                            RichText::new("接收预览版 (Preview)")
+                            RichText::new("接收预览版")
                                 .size(12.0)
                                 .color(palette.color32(idx::TEXT)),
                         );
-                        ui.label(
-                            RichText::new(" · 尝鲜测试通道")
-                                .size(11.0)
-                                .color(palette.color32(idx::MUTED)),
-                        );
+                        serialtool_ui::widgets::help_button(ui, palette, "接收预览版", "开启后可接收测试中的预览版本。关闭后只接收正式版更新。");
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             if ios_switch_xs(ui, palette, &mut state.settings.include_prerelease)
                                 .changed()
