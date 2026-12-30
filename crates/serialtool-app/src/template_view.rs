@@ -20,6 +20,9 @@ use serialtool_ui::{
     styled_combo,
 };
 
+#[cfg(test)]
+mod tests;
+
 const FIELD_KINDS: &[(&str, &str)] = &[
     ("addr", "地址/站号"),
     ("cmd", "命令/功能码"),
@@ -58,6 +61,7 @@ pub enum AnatomyTarget {
     None,
     Boundary,
     Field(usize),
+    SubField(usize, usize),
     Checksum,
 }
 
@@ -71,6 +75,7 @@ pub struct TemplateStudioState {
     pub focused_target: AnatomyTarget,
     pub scroll_to_target: Option<AnatomyTarget>,
     pub focus_pulse_seq: u64,
+    reset_scroll: bool,
 }
 
 impl Default for TemplateStudioState {
@@ -83,6 +88,7 @@ impl Default for TemplateStudioState {
             focused_target: AnatomyTarget::None,
             scroll_to_target: None,
             focus_pulse_seq: 0,
+            reset_scroll: true,
         }
     }
 }
@@ -93,6 +99,8 @@ impl TemplateStudioState {
             self.selected_idx = 0;
             self.test_input.clear();
             self.last_synced_idx = usize::MAX;
+            self.focused_target = AnatomyTarget::None;
+            self.scroll_to_target = None;
             return;
         }
         if self.selected_idx >= templates.len() {
@@ -107,7 +115,56 @@ impl TemplateStudioState {
             };
             self.last_synced_idx = self.selected_idx;
             self.focused_target = AnatomyTarget::None;
+            self.scroll_to_target = None;
+            self.reset_scroll = true;
         }
+    }
+
+    fn jump_to(&mut self, target: AnatomyTarget) {
+        self.focused_target = target;
+        self.scroll_to_target = Some(target);
+        self.focus_pulse_seq = self.focus_pulse_seq.wrapping_add(1);
+    }
+
+    fn show_target(
+        &mut self,
+        ui: &Ui,
+        palette: &Palette52,
+        target: AnatomyTarget,
+        rect: egui::Rect,
+        pulse: f32,
+    ) {
+        if self.focused_target == target && pulse > 0.01 {
+            paint_card_pulse_glow(ui, palette, rect, pulse);
+        }
+        if self.scroll_to_target == Some(target) {
+            // A data field may contain more rows than fit. In that case show its controls first.
+            let align = if rect.height() > ui.clip_rect().height() {
+                Align::TOP
+            } else {
+                Align::Center
+            };
+            ui.scroll_to_rect(rect, Some(align));
+            self.scroll_to_target = None;
+        }
+    }
+
+    fn scroll_area(&self, ui: &Ui, area: ScrollArea, id: &'static str) -> ScrollArea {
+        if self.reset_scroll {
+            // A removed template can be replaced at the same index. Drop ongoing scroll animations too.
+            let scroll_id = ui.make_persistent_id(egui::IdSalt::new(id));
+            egui::scroll_area::State::default().store(ui.ctx(), scroll_id);
+        }
+        area.id_salt(id)
+    }
+
+    fn preview_strip(&self, ui: &Ui, id: &'static str) -> ScrollArea {
+        use egui::scroll_area::ScrollSource;
+        self.scroll_area(ui, ScrollArea::horizontal(), id)
+            .scroll_source(ScrollSource::SCROLL_BAR | ScrollSource::MOUSE_WHEEL)
+            .animated(false)
+            .auto_shrink([false, true])
+            .content_margin(Margin::symmetric(2, 0))
     }
 }
 
@@ -194,7 +251,7 @@ pub fn draw_template_studio_view(
             draw_template_list_card(ui, palette, templates, state, &mut out);
         });
 
-    // 3. Right 5-card studio scroll workspace
+    // 3. The diagram and the editor are siblings, each with its own clip and wheel target.
     egui::CentralPanel::default()
         .frame(
             egui::Frame::new().fill(bg).inner_margin(Margin {
@@ -205,6 +262,7 @@ pub fn draw_template_studio_view(
             }),
         )
         .show(ui, |ui| {
+            state.sync_test_input_from_template(templates);
             if templates.is_empty() {
                 palette.card_frame().show(ui, |ui| {
                     ui.set_min_size(ui.available_size());
@@ -217,73 +275,39 @@ pub fn draw_template_studio_view(
                 });
                 return;
             }
-            if state.selected_idx >= templates.len() {
-                state.selected_idx = templates.len() - 1;
-            }
-            state.sync_test_input_from_template(templates);
+            let tpl = &mut templates[state.selected_idx];
+            draw_anatomy_card(ui, palette, tpl, state);
+            ui.add_space(10.0);
 
-            ScrollArea::vertical()
-                .id_salt("tpl_studio_main_scroll")
+            state
+                .scroll_area(ui, ScrollArea::vertical(), "tpl_studio_main_scroll")
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
-                    let tpl = &mut templates[state.selected_idx];
-                    let pulse_intensity = animate_pulse_seq(
+                    let pulse = animate_pulse_seq(
                         ui.ctx(),
                         egui::Id::NULL.with("tpl_anatomy_jump_pulse"),
                         state.focus_pulse_seq,
                         0.68,
                     );
 
-                    draw_anatomy_card(ui, palette, tpl, state);
+                    let (changed, boundary) = draw_boundary_card(ui, palette, tpl, state);
+                    out.templates_changed |= changed;
+                    state.show_target(ui, palette, AnatomyTarget::Boundary, boundary, pulse);
                     ui.add_space(10.0);
 
-                    let bnd_resp = draw_boundary_card(ui, palette, tpl, state);
-                    if bnd_resp.0 {
-                        out.templates_changed = true;
-                    }
-                    if state.focused_target == AnatomyTarget::Boundary && pulse_intensity > 0.01 {
-                        paint_card_pulse_glow(ui, palette, bnd_resp.1, pulse_intensity);
-                    }
-                    if state.scroll_to_target == Some(AnatomyTarget::Boundary) {
-                        ui.scroll_to_rect(bnd_resp.1, Some(Align::TOP));
-                        state.scroll_to_target = None;
-                    }
+                    out.templates_changed |= draw_field_chain_card(ui, palette, tpl, state, pulse);
                     ui.add_space(10.0);
 
-                    let chain_resp = draw_field_chain_card(ui, palette, tpl, state);
-                    if chain_resp.0 {
-                        out.templates_changed = true;
-                    }
-                    if matches!(state.focused_target, AnatomyTarget::Field(_))
-                        && pulse_intensity > 0.01
-                    {
-                        paint_card_pulse_glow(ui, palette, chain_resp.1, pulse_intensity);
-                    }
-                    if matches!(state.scroll_to_target, Some(AnatomyTarget::Field(_))) {
-                        ui.scroll_to_rect(chain_resp.1, Some(Align::TOP));
-                        state.scroll_to_target = None;
-                    }
+                    let (changed, checksum) = draw_checksum_card(ui, palette, tpl, state);
+                    out.templates_changed |= changed;
+                    state.show_target(ui, palette, AnatomyTarget::Checksum, checksum, pulse);
                     ui.add_space(10.0);
 
-                    let ck_resp = draw_checksum_card(ui, palette, tpl, state);
-                    if ck_resp.0 {
-                        out.templates_changed = true;
-                    }
-                    if state.focused_target == AnatomyTarget::Checksum && pulse_intensity > 0.01 {
-                        paint_card_pulse_glow(ui, palette, ck_resp.1, pulse_intensity);
-                    }
-                    if state.scroll_to_target == Some(AnatomyTarget::Checksum) {
-                        ui.scroll_to_rect(ck_resp.1, Some(Align::TOP));
-                        state.scroll_to_target = None;
-                    }
-                    ui.add_space(10.0);
-
-                    if draw_test_bench_card(ui, palette, tpl, state) {
-                        out.templates_changed = true;
-                    }
+                    out.templates_changed |= draw_test_bench_card(ui, palette, tpl, state);
                     ui.add_space(6.0);
                 });
+            state.reset_scroll = false;
         });
 
     out
@@ -605,24 +629,40 @@ fn draw_anatomy_card(
                     palette.color32(idx::MUTED),
                 );
                 if let Err(ref err) = validation {
-                    pill_badge(
-                        ui,
-                        &format!("告警: {err}"),
-                        palette.color32(idx::DANGER_BG),
-                        palette.color32(idx::ERR),
-                    );
+                    egui::Frame::new()
+                        .fill(palette.color32(idx::DANGER_BG))
+                        .corner_radius(9)
+                        .inner_margin(Margin::symmetric(7, 2))
+                        .show(ui, |ui| {
+                            ui.set_max_width((ui.available_width() - 38.0).max(30.0));
+                            let warning = format!("告警: {err}").replace(['\r', '\n'], " ");
+                            ui.add(egui::Label::new(
+                                RichText::new(warning).size(11.0).color(palette.color32(idx::ERR)),
+                            ).truncate());
+                        });
                 }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    serialtool_ui::widgets::help_button(ui, palette, "帧结构", "点击字节块定位对应的配置项。完善字段后可查看示例帧。");
+                    serialtool_ui::widgets::help_button(ui, palette, "帧结构", "滚动或拖动横向查看，点击字段或子字段定位到配置行。「载荷 +偏移」从载荷首字节开始计数，不增加帧长。");
                 });
             });
-            ui.add_space(10.0);
+            ui.add_space(6.0);
 
-            // Interactive color-coded 3-line anatomy blocks matching `05_template.png`!
-            ScrollArea::horizontal()
-                .id_salt("tpl_anatomy_strip")
+            // Keep the bars below the content and accept ordinary wheels as well as horizontal ones.
+            let style = ui.style_mut();
+            style.always_scroll_the_only_direction = true;
+            style.spacing.scroll = egui::style::ScrollStyle::solid();
+            style.spacing.scroll.kinetic.rubber_band = false;
+            style.visuals.widgets.inactive.bg_fill = palette.color32(idx::MUTED);
+            style.visuals.widgets.hovered.bg_fill = palette.color32(idx::TINT_TEXT);
+            style.visuals.extreme_bg_color = palette.color32(idx::FILL);
+            state
+                .preview_strip(ui, "tpl_anatomy_strip")
                 .show(ui, |ui| {
-                    ui.horizontal(|ui| {
+                    let builder = egui::UiBuilder::new()
+                        .layout(Layout::left_to_right(Align::Min))
+                        .sense(Sense::click_and_drag());
+                    let row = ui.scope_builder(builder, |ui| {
+                        ui.set_min_height(ANATOMY_BLOCK_HEIGHT);
                         ui.spacing_mut().item_spacing.x = 6.0;
                         let mut byte_cursor: usize = 0;
 
@@ -642,9 +682,7 @@ fn draw_anatomy_card(
                                 ui, palette, &pos_str, "帧头", &sub, bg, border, fg, active,
                                 84.0,
                             ) {
-                                state.focused_target = AnatomyTarget::Boundary;
-                                state.scroll_to_target = Some(AnatomyTarget::Boundary);
-                                state.focus_pulse_seq = state.focus_pulse_seq.wrapping_add(1);
+                                state.jump_to(AnatomyTarget::Boundary);
                             }
                             byte_cursor += hdr_bytes.max(1);
                         }
@@ -700,16 +738,37 @@ fn draw_anatomy_card(
                             if draw_anatomy_block(
                                 ui, palette, &pos_str, &title, &sub, bg, border, fg, active, min_w,
                             ) {
-                                state.focused_target = AnatomyTarget::Field(fi);
-                                state.scroll_to_target = Some(AnatomyTarget::Field(fi));
-                                state.focus_pulse_seq = state.focus_pulse_seq.wrapping_add(1);
+                                state.jump_to(AnatomyTarget::Field(fi));
+                            }
+                            if f.kind == "data" {
+                                for (si, sf) in f.sub_fields.iter().enumerate() {
+                                    let target = AnatomyTarget::SubField(fi, si);
+                                    let pos = format!("载荷 +{}", sf.offset);
+                                    let name = if sf.name.trim().is_empty() {
+                                        format!("子字段 {}", si + 1)
+                                    } else {
+                                        sf.name.clone()
+                                    };
+                                    if draw_anatomy_block(
+                                        ui, palette, &pos, &name, &sf.data_type, bg, border, fg,
+                                        state.focused_target == target, 76.0,
+                                    ) {
+                                        state.jump_to(target);
+                                    }
+                                }
                             }
                         }
 
-                        // Checksum block
+                        // Both positions are relative to the end of the complete frame.
+                        let footer_len = if tpl.footer.trim().is_empty() {
+                            0
+                        } else {
+                            serialtool_core::hex::try_parse(Some(&tpl.footer))
+                                .map_or(1, |v| v.len().max(1))
+                        };
                         if tpl.checksum != "none" && !tpl.checksum.is_empty() {
                             let ck_sz = checksum_byte_len(&tpl.checksum);
-                            let pos_str = format!("尾-{ck_sz}B");
+                            let pos_str = format!("尾-{}B", ck_sz + footer_len);
                             let sub = format!(
                                 "{ck_sz}B · {}",
                                 if tpl.checksum_big_endian { "BE" } else { "LE" }
@@ -728,22 +787,18 @@ fn draw_anatomy_card(
                                 active,
                                 114.0,
                             ) {
-                                state.focused_target = AnatomyTarget::Checksum;
-                                state.scroll_to_target = Some(AnatomyTarget::Checksum);
-                                state.focus_pulse_seq = state.focus_pulse_seq.wrapping_add(1);
+                                state.jump_to(AnatomyTarget::Checksum);
                             }
                         }
 
                         // Footer block
-                        if !tpl.footer.trim().is_empty() {
-                            let ftr_sz = serialtool_core::hex::try_parse(Some(&tpl.footer))
-                                .map_or(1, |v| v.len().max(1));
+                        if footer_len > 0 {
                             let (bg, border, fg) = anatomy_block_style(palette, "footer");
                             let active = state.focused_target == AnatomyTarget::Boundary;
                             if draw_anatomy_block(
                                 ui,
                                 palette,
-                                &format!("尾-{ftr_sz}B"),
+                                &format!("尾-{footer_len}B"),
                                 "帧尾",
                                 tpl.footer.trim(),
                                 bg,
@@ -752,34 +807,61 @@ fn draw_anatomy_card(
                                 active,
                                 86.0,
                             ) {
-                                state.focused_target = AnatomyTarget::Boundary;
-                                state.scroll_to_target = Some(AnatomyTarget::Boundary);
-                                state.focus_pulse_seq = state.focus_pulse_seq.wrapping_add(1);
+                                state.jump_to(AnatomyTarget::Boundary);
                             }
                         }
                     });
+                    drag_preview(ui, &row.response);
                 });
 
-            ui.add_space(10.0);
+            ui.add_space(4.0);
             ui.horizontal(|ui| {
                 ui.label(
                     RichText::new("示例帧")
                         .size(11.5)
                         .color(palette.color32(idx::MUTED)),
                 );
-                ui.label(
-                    RichText::new(if sample.is_empty() {
-                        "暂无示例帧"
-                    } else {
-                        &sample
-                    })
-                    .monospace()
-                    .size(12.0)
-                    .color(palette.color32(idx::TEXT)),
-                );
+                // The sample may be thousands of bytes. Its width must not determine the diagram's end.
+                state
+                    .preview_strip(ui, "tpl_sample_strip")
+                    .show(ui, |ui| {
+                        let text = if sample.is_empty() {
+                            "暂无示例帧".to_owned()
+                        } else {
+                            sample.replace(['\r', '\n'], " ")
+                        };
+                        let label = ui.add(
+                            egui::Label::new(
+                                RichText::new(text)
+                                    .monospace()
+                                    .size(12.0)
+                                    .color(palette.color32(idx::TEXT)),
+                            )
+                            .extend()
+                            .selectable(false)
+                            .sense(Sense::click_and_drag()),
+                        );
+                        drag_preview(ui, &label);
+                    });
             });
         });
 }
+
+// ScrollArea's drag-only background starts on press, including pointer travel *before* the press.
+// A click-and-drag response waits for egui's drag threshold, leaving clicks on the blocks intact.
+fn drag_preview(ui: &Ui, response: &egui::Response) {
+    if response.dragged_by(egui::PointerButton::Primary) {
+        ui.set_cursor_icon(egui::CursorIcon::Grabbing);
+        let delta = if response.drag_started() {
+            response.total_drag_delta().unwrap_or_default()
+        } else {
+            response.drag_delta()
+        };
+        ui.scroll_with_delta(vec2(delta.x, 0.0));
+    }
+}
+
+const ANATOMY_BLOCK_HEIGHT: f32 = 62.0;
 
 #[allow(clippy::too_many_arguments)]
 fn draw_anatomy_block(
@@ -794,6 +876,8 @@ fn draw_anatomy_block(
     active: bool,
     min_w: f32,
 ) -> bool {
+    let title = title.replace(['\r', '\n'], " ");
+    let sub = sub.replace(['\r', '\n'], " ");
     let pos_fid = FontId::new(10.0, FontFamily::Monospace);
     let title_fid = FontId::new(12.5, FontFamily::Proportional);
     let sub_fid = FontId::new(10.5, FontFamily::Monospace);
@@ -813,8 +897,11 @@ fn draw_anatomy_block(
         w1.max(w2).max(w3)
     });
     let block_w = (text_w + 26.0).max(min_w);
-    let block_h = 62.0;
-    let (rect, resp) = ui.allocate_exact_size(vec2(block_w, block_h), Sense::click());
+    let (rect, resp) = ui.allocate_exact_size(vec2(block_w, ANATOMY_BLOCK_HEIGHT), Sense::click());
+    if !ui.is_rect_visible(rect) {
+        return false;
+    }
+    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
 
     let hov_t = animate_hover(ui.ctx(), resp.id.with("anat_hov"), resp.hovered());
     let act_t = animate_bool_cubic(ui.ctx(), resp.id.with("anat_act"), active, 0.16, 0.14);
@@ -930,8 +1017,9 @@ fn draw_boundary_card(
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 12.0;
                 let fmt_w = 170.0;
-                let fm_w = 344.0;
-                let name_w = (total_w - fmt_w - fm_w - 24.0).max(160.0);
+                let mode_width = if total_w < 700.0 { 72.0 } else { 82.0 };
+                let fm_w = 4.0 * mode_width + 16.0;
+                let name_w = (total_w - fmt_w - fm_w - 24.0).max(96.0);
 
                 ui.vertical(|ui| {
                     ui.label(
@@ -998,7 +1086,7 @@ fn draw_boundary_card(
                         &["长度域", "固定总长", "帧尾定界", "超时分帧"],
                         &mut fm_idx,
                         30.0,
-                        82.0,
+                        mode_width,
                     ) {
                         tpl.framing_mode = match fm_idx {
                             1 => "fixed",
@@ -1132,10 +1220,11 @@ fn draw_field_chain_card(
     ui: &mut Ui,
     palette: &Palette52,
     tpl: &mut FrameTemplate,
-    state: &TemplateStudioState,
-) -> (bool, egui::Rect) {
+    state: &mut TemplateStudioState,
+    pulse: f32,
+) -> bool {
     let mut changed = false;
-    let resp = palette
+    palette
         .card_frame()
         .inner_margin(Margin {
             left: 14,
@@ -1161,7 +1250,10 @@ fn draw_field_chain_card(
                         .strong()
                         .color(palette.color32(idx::TEXT)),
                 );
-                serialtool_ui::widgets::help_button(ui, palette, "帧字段", "按通信字节序排列帧头之后、校验之前的字段。命令匹配值用于自动应答和字段曲线过滤。");
+                serialtool_ui::widgets::help_button(
+                    ui, palette, "帧字段",
+                    "按报文字节顺序排列字段。读取载荷首字节时，在「载荷数据」添加子字段，名称填 cmd，类型选 u8，偏移填 0。\n\n名称不参与命令匹配。若要匹配命令或按命令筛选曲线，请添加「命令/功能码」段。长度含命令时选「命令+载荷」，校验选「仅载荷」时不含独立命令。",
+                );
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if icon_text_button(
                         ui,
@@ -1252,7 +1344,7 @@ fn draw_field_chain_card(
                         } else {
                             palette.color32(idx::PANEL)
                         };
-                        egui::Frame::new()
+                        let row = egui::Frame::new()
                             .fill(row_bg)
                             .stroke(Stroke::new(0.6, palette.color32(idx::SEPARATOR)))
                             .inner_margin(Margin::symmetric(8, 8))
@@ -1315,7 +1407,14 @@ fn draw_field_chain_card(
                                         true,
                                     ) {
                                         let next_k = FIELD_KINDS[k_idx].0;
+                                        // Only follow the kind change for the autogenerated label.
+                                        if f.label == field_short_title(&f.kind) {
+                                            f.label = field_short_title(next_k).into();
+                                        }
                                         f.kind = next_k.into();
+                                        if matches!(state.focused_target, AnatomyTarget::SubField(fi, _) if fi == i) {
+                                            state.focused_target = AnatomyTarget::Field(i);
+                                        }
                                         if next_k != "data" && f.size <= 0 {
                                             f.size = 1;
                                         }
@@ -1326,7 +1425,7 @@ fn draw_field_chain_card(
                                     let param_w = (ui.available_width() - 32.0).max(160.0);
                                     ui.allocate_ui_with_layout(
                                         vec2(param_w, 28.0),
-                                        Layout::left_to_right(Align::Center),
+                                        Layout::left_to_right(Align::Center).with_main_wrap(true),
                                         |ui| {
                                             ui.set_min_width(param_w);
                                             ui.spacing_mut().item_spacing.x = 6.0;
@@ -1346,7 +1445,7 @@ fn draw_field_chain_card(
                                                         .changed()
                                                         && let Ok(v) = sz_s.trim().parse::<i32>()
                                                     {
-                                                        f.size = v.clamp(1, 8);
+                                                        f.size = v.clamp(1, 4);
                                                         changed = true;
                                                     }
                                                     ui.label(
@@ -1411,10 +1510,11 @@ fn draw_field_chain_card(
                                                             .size(11.5)
                                                             .color(palette.color32(idx::MUTED)),
                                                     );
-                                                    let mut sc_i = LENGTH_SCOPES
-                                                        .iter()
-                                                        .position(|(k, _)| *k == f.length_scope)
-                                                        .unwrap_or(0);
+                                                    let mut sc_i = match f.length_scope.as_str() {
+                                                        "cmdAndPayload" | "cmdPayload" => 1,
+                                                        "total" | "full" => 2,
+                                                        _ => 0,
+                                                    };
                                                     if styled_combo(
                                                         ui,
                                                         palette,
@@ -1559,7 +1659,8 @@ fn draw_field_chain_card(
                                             ui.set_width(ui.available_width());
                                             let mut del_sub: Option<usize> = None;
                                             for (si, sf) in f.sub_fields.iter_mut().enumerate() {
-                                                ui.horizontal_wrapped(|ui| {
+                                                let target = AnatomyTarget::SubField(i, si);
+                                                let sub_row = ui.horizontal_wrapped(|ui| {
                                                     ui.spacing_mut().item_spacing.x = 5.0;
                                                     ui.label(
                                                         RichText::new(format!("#{}", si + 1))
@@ -1682,17 +1783,37 @@ fn draw_field_chain_card(
                                                         del_sub = Some(si);
                                                     }
                                                 });
+                                                let rect = sub_row.response.rect;
+                                                if state.focused_target == target {
+                                                    ui.painter().rect_stroke(
+                                                        rect.expand(2.0), 6,
+                                                        Stroke::new(1.4, palette.color32(idx::ACCENT)),
+                                                        egui::StrokeKind::Inside,
+                                                    );
+                                                }
+                                                state.show_target(ui, palette, target, rect, pulse);
                                             }
                                             if let Some(di) = del_sub {
                                                 f.sub_fields.remove(di);
+                                                if matches!(state.focused_target, AnatomyTarget::SubField(fi, _) if fi == i) {
+                                                    state.focused_target = AnatomyTarget::None;
+                                                }
                                                 changed = true;
                                             }
                                         });
                                 }
                             });
+                        state.show_target(
+                            ui, palette, AnatomyTarget::Field(i), row.response.rect, pulse,
+                        );
                     }
                 });
 
+            if (swap_pair.is_some() || remove_field_idx.is_some())
+                && matches!(state.focused_target, AnatomyTarget::Field(_) | AnatomyTarget::SubField(_, _))
+            {
+                state.focused_target = AnatomyTarget::None;
+            }
             if let Some((a, b)) = swap_pair {
                 tpl.fields.swap(a, b);
                 changed = true;
@@ -1702,7 +1823,7 @@ fn draw_field_chain_card(
                 changed = true;
             }
         });
-    (changed, resp.response.rect)
+    changed
 }
 
 fn draw_checksum_card(
@@ -2123,7 +2244,7 @@ fn field_short_title(kind: &str) -> &'static str {
         "cmd" => "功能码",
         "fixed" => "固定域",
         "length" => "字节数",
-        "data" => "寄存器数据",
+        "data" => "载荷数据",
         _ => "字段",
     }
 }

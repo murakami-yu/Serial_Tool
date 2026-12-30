@@ -1,5 +1,5 @@
 //! Diagnostic log scanner, unread crash detector, offline sanitized `.zip` exporter,
-//! and Cloudflare Worker direct-upload client (`/api/v1/health`, `/api/v1/feedback`, `/api/v1/logs`).
+//! and direct submission to separate feedback and diagnostic endpoints.
 //!
 //! 1:1 wire contract & host-scoped `X-SerialTool-App-Key` guard matching `DiagnosticSupportService.cs`.
 
@@ -29,6 +29,9 @@ const MAX_SESSION_LOG_FILES: usize = 20;
 mod attachments;
 pub use attachments::DiagnosticSelection;
 const FIRST_RUN_CRASH_LOOKBACK_DAYS: i64 = 7;
+pub const PRIVATE_FEEDBACK_URL: &str = "https://app.cor2m4tes.com/serial-tool-feedback";
+pub const LOGS_UNSUPPORTED: &str =
+    "此地址仅接收意见反馈，不支持诊断日志。请恢复默认地址或选择支持日志的服务。";
 
 #[derive(Debug, Clone, Default)]
 pub struct DiagnosticLogInventory {
@@ -62,9 +65,29 @@ pub struct DiagnosticServiceConfig {
     pub crash_log_dir: PathBuf,
     pub session_log_dirs: Vec<PathBuf>,
     pub built_in_endpoint_url: Option<String>,
+    /// Separate feedback intake for official packages. Legacy private relays serve both routes.
+    pub built_in_feedback_url: Option<String>,
     pub built_in_app_key: Option<String>,
     pub redaction_options: PrivacyRedactionOptions,
     pub max_upload_bytes: u64,
+}
+
+impl DiagnosticServiceConfig {
+    #[must_use]
+    pub fn dedicated_feedback(&self, base_url: &str) -> bool {
+        base_url == PRIVATE_FEEDBACK_URL
+            || base_url
+                .strip_prefix(PRIVATE_FEEDBACK_URL)
+                .is_some_and(|rest| rest.starts_with('/'))
+            || (DiagnosticEndpointValidator::try_normalize(self.built_in_feedback_url.as_deref())
+                .as_deref()
+                == Ok(base_url)
+                && DiagnosticEndpointValidator::try_normalize(
+                    self.built_in_endpoint_url.as_deref(),
+                )
+                .as_deref()
+                    != Ok(base_url))
+    }
 }
 
 pub struct DiagnosticSupportService {
@@ -128,6 +151,17 @@ impl DiagnosticSupportService {
             .and_then(|v| DiagnosticEndpointValidator::try_normalize(Some(&v)).ok())
     }
 
+    #[must_use]
+    pub fn feedback_endpoint(&self, settings: &FeedbackSettingsData) -> Option<String> {
+        if settings.submission_endpoint_url.as_deref().is_some_and(|s| !s.trim().is_empty()) {
+            return self.effective_endpoint(settings);
+        }
+        match &self.cfg.built_in_feedback_url {
+            Some(url) => DiagnosticEndpointValidator::try_normalize(Some(url)).ok(),
+            None => self.effective_endpoint(settings),
+        }
+    }
+
     /// Resolve effective `X-SerialTool-App-Key` with strict host-scope guard:
     /// NEVER sends the built-in app key to a third-party custom endpoint!
     #[must_use]
@@ -136,7 +170,12 @@ impl DiagnosticSupportService {
         settings: &FeedbackSettingsData,
         target_base_url: &str,
     ) -> Option<String> {
-        if let Some(ref custom_key) = settings.submission_app_key {
+        if self.cfg.dedicated_feedback(target_base_url) {
+            return None;
+        }
+        if self.effective_endpoint(settings).as_deref() == Some(target_base_url)
+            && let Some(ref custom_key) = settings.submission_app_key
+        {
             let trimmed = custom_key.trim();
             if !trimmed.is_empty() {
                 return Some(trimmed.to_string());
@@ -146,6 +185,9 @@ impl DiagnosticSupportService {
             self.cfg.built_in_endpoint_url.as_deref(),
             self.cfg.built_in_app_key.as_deref(),
         ) && same_origin(built_in_url, target_base_url)
+            && (settings.submission_endpoint_url.is_none()
+                || DiagnosticEndpointValidator::try_normalize(Some(built_in_url)).as_deref()
+                    == Ok(target_base_url))
         {
             let trimmed = built_in_key.trim();
             if !trimmed.is_empty() {
@@ -300,6 +342,8 @@ impl DiagnosticSupportService {
                 Err(err) => {
                     return EndpointHealthResult {
                         is_reachable: false,
+                        supports_feedback: None,
+                        supports_logs: None,
                         service_name: None,
                         service_version: None,
                         max_upload_bytes: None,
@@ -313,6 +357,8 @@ impl DiagnosticSupportService {
                 None => {
                     return EndpointHealthResult {
                         is_reachable: false,
+                        supports_feedback: None,
+                        supports_logs: None,
                         service_name: None,
                         service_version: None,
                         max_upload_bytes: None,
@@ -328,6 +374,8 @@ impl DiagnosticSupportService {
             Err(message) => {
                 return EndpointHealthResult {
                     is_reachable: false,
+                    supports_feedback: None,
+                    supports_logs: None,
                     service_name: None,
                     service_version: None,
                     max_upload_bytes: None,
@@ -335,27 +383,51 @@ impl DiagnosticSupportService {
                 };
             }
         };
-        let resp = client
-            .get(&url)
-            .timeout(Duration::from_secs(10))
-            .header(USER_AGENT, format!("SerialTool/{app_version}"))
-            .header(DirectSubmissionProtocol::APP_VERSION_HEADER, app_version)
-            .send()
-            .await;
-
-        match resp {
-            Ok(r) => {
-                let status = r.status().as_u16();
-                let body = r.text().await.unwrap_or_default();
-                DirectSubmissionProtocol::parse_health_response(status, Some(&body))
+        // Discover public receiver capabilities without credentials. Only answer an
+        // authentication challenge at the exact saved target, never at a draft URL.
+        let request = || {
+            client
+                .get(&url)
+                .timeout(Duration::from_secs(10))
+                .header(USER_AGENT, format!("SerialTool/{app_version}"))
+                .header(DirectSubmissionProtocol::APP_VERSION_HEADER, app_version)
+        };
+        let mut probe = request();
+        let mut anonymous = true;
+        loop {
+            match probe.send().await {
+                Ok(r) => {
+                    let status = r.status().as_u16();
+                    let body = r.text().await.unwrap_or_default();
+                    let mut result =
+                        DirectSubmissionProtocol::parse_health_response(status, Some(&body));
+                    if self.cfg.dedicated_feedback(&base_url) {
+                        result.supports_logs = Some(false);
+                    }
+                    if anonymous
+                        && matches!(status, 401 | 403)
+                        && result.supports_logs != Some(false)
+                        && self.effective_endpoint(settings).as_deref() == Some(&base_url)
+                        && let Some(key) = self.resolve_app_key_for_endpoint(settings, &base_url)
+                    {
+                        anonymous = false;
+                        probe = request().header(DirectSubmissionProtocol::APP_KEY_HEADER, key);
+                        continue;
+                    }
+                    return result;
+                }
+                Err(e) => {
+                    return EndpointHealthResult {
+                        is_reachable: false,
+                        supports_feedback: None,
+                        supports_logs: None,
+                        service_name: None,
+                        service_version: None,
+                        max_upload_bytes: None,
+                        message: format!("连接测试失败：{e}"),
+                    };
+                }
             }
-            Err(e) => EndpointHealthResult {
-                is_reachable: false,
-                service_name: None,
-                service_version: None,
-                max_upload_bytes: None,
-                message: format!("连接测试失败：{e}"),
-            },
         }
     }
 
@@ -366,7 +438,20 @@ impl DiagnosticSupportService {
         draft: &FeedbackDraft,
         env: &DiagnosticEnvironmentInfo,
     ) -> DirectSubmissionResult {
-        let Some(base_url) = self.effective_endpoint(settings) else {
+        let now = Utc::now();
+        let id = DirectSubmissionProtocol::generate_submission_id("FB", now.year(), now.month(), now.day());
+        self.submit_feedback_with_id(settings, draft, env, id).await
+    }
+
+    /// Reuse the original request ID only for an unchanged manual retry.
+    pub async fn submit_feedback_with_id(
+        &self,
+        settings: &FeedbackSettingsData,
+        draft: &FeedbackDraft,
+        env: &DiagnosticEnvironmentInfo,
+        submission_id: String,
+    ) -> DirectSubmissionResult {
+        let Some(base_url) = self.feedback_endpoint(settings) else {
             return DirectSubmissionResult {
                 success: false,
                 submission_id: None,
@@ -390,14 +475,7 @@ impl DiagnosticSupportService {
             };
         }
 
-        let now = Utc::now();
-        let submission_id = DirectSubmissionProtocol::generate_submission_id(
-            "FB",
-            now.year(),
-            now.month(),
-            now.day(),
-        );
-        // The relay already uses the structured title as the Issue heading.
+        // Keep the structured title out of the Markdown body.
         let mut body = draft.clone();
         body.title.clear();
         let (markdown, _) = DiagnosticReportBuilder::build_feedback_markdown(
@@ -482,14 +560,40 @@ impl DiagnosticSupportService {
             .header("Content-Type", "application/json")
             .body(json_body);
 
+        // The dedicated receiver never needs a Worker key or a reader credential.
+        let mut dedicated = self.cfg.dedicated_feedback(&base_url);
         if let Some(key) = self.resolve_app_key_for_endpoint(settings, &base_url) {
-            req = req.header(DirectSubmissionProtocol::APP_KEY_HEADER, key);
+            // A custom alias for the new receiver must not inherit the old relay's key.
+            let mut attach_key = true;
+            if self.custom_relay(settings) {
+                let health = self
+                    .test_endpoint(settings, Some(&base_url), clean_ver)
+                    .await;
+                dedicated = health
+                    .service_name
+                    .as_deref()
+                    .is_some_and(|name| name.eq_ignore_ascii_case("serialtool-feedback"));
+                attach_key = !dedicated && health.supports_logs != Some(false);
+            }
+            if attach_key {
+                req = req.header(DirectSubmissionProtocol::APP_KEY_HEADER, key);
+            }
         }
 
         match req.send().await {
             Ok(r) => {
                 let status = r.status().as_u16();
                 let body = r.text().await.unwrap_or_default();
+                if dedicated && (200..300).contains(&status) {
+                    let receipt = serde_json::from_str::<serde_json::Value>(&body).unwrap_or_default();
+                    if !matches!(status, 200 | 201)
+                        || receipt["ok"] != true
+                        || receipt["submissionId"].as_str() != Some(submission_id.as_str())
+                        || receipt["receivedAt"].as_str().is_none_or(|s| DateTime::parse_from_rfc3339(s).is_err())
+                    {
+                        return DirectSubmissionProtocol::parse_submission_response(status, None, &submission_id);
+                    }
+                }
                 DirectSubmissionProtocol::parse_submission_response(
                     status,
                     Some(&body),
@@ -508,7 +612,16 @@ impl DiagnosticSupportService {
         }
     }
 
-    /// Pack sanitized diagnostic `.zip` and upload via `POST /api/v1/logs` (`multipart/form-data`: `metadata` + `bundle`).
+    fn custom_relay(&self, settings: &FeedbackSettingsData) -> bool {
+        settings
+            .submission_endpoint_url
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty())
+            || self.cfg.built_in_endpoint_url.is_none()
+            || self.cfg.built_in_feedback_url == self.cfg.built_in_endpoint_url
+    }
+
+    /// Pack sanitized diagnostic ZIP and upload via multipart POST to /api/v1/logs.
     /// Always cleans up the temporary `.zip` after upload completes or fails.
     pub async fn submit_logs_direct(
         &self,
@@ -528,6 +641,26 @@ impl DiagnosticSupportService {
             };
         };
 
+        // A legacy POST-only or authenticated relay need not expose public health.
+        // Only a known or explicitly advertised restriction blocks log submission.
+        if self.cfg.dedicated_feedback(&base_url)
+            || (self.custom_relay(settings)
+                && self
+                    .test_endpoint(settings, Some(&base_url), &env.app_version)
+                    .await
+                    .supports_logs
+                    == Some(false))
+        {
+            return DirectSubmissionResult {
+                success: false,
+                submission_id: None,
+                issue_number: None,
+                bundle_uploaded: false,
+                http_status_code: 0,
+                message: LOGS_UNSUPPORTED.into(),
+                error_detail: Some("logs_unsupported".into()),
+            };
+        }
         let now = Utc::now();
         let submission_id = DirectSubmissionProtocol::generate_submission_id(
             "LOG",

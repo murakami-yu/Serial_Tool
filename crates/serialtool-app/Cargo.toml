@@ -19,7 +19,9 @@ crossbeam-channel.workspace = true
 # Without clipboard, egui-winit silently falls back to an app-local string.
 eframe = { workspace = true, features = ["default_fonts", "accesskit", "clipboard"] }
 egui.workspace = true
+encoding_rs.workspace = true
 image.workspace = true
+memchr.workspace = true
 png.workspace = true
 raw-window-handle.workspace = true
 serde.workspace = true
@@ -31,7 +33,6 @@ serialtool-ui.workspace = true
 tokio.workspace = true
 
 [dev-dependencies]
-encoding_rs.workspace = true
 russh.workspace = true
 tempfile.workspace = true
 zip.workspace = true

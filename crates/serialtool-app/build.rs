@@ -14,16 +14,20 @@ fn main() {
         .map(|s| s.trim().trim_start_matches(['v', 'V']).to_string())
         .filter(|s| !s.is_empty());
 
-    // publish.ps1 supplies a label for both previews and stable packages. Keep
-    // unlabeled development builds opt-in and allow private package overrides.
-    let feedback_endpoint = std::env::var("SERIALTOOL_FEEDBACK_ENDPOINT")
+    // Private packages preserve the historical shared endpoint. Ordinary local
+    // builds get private feedback intake too, while log upload stays opt-in.
+    let private_endpoint = std::env::var("SERIALTOOL_FEEDBACK_ENDPOINT")
         .ok()
         .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
+        .filter(|s| !s.is_empty());
+    let log_endpoint = private_endpoint.clone()
         .or_else(|| release_label.as_ref().map(|_| {
             "https://serialtool-intake.cor2m4tes.workers.dev".to_owned()
         }))
         .unwrap_or_default();
+    let feedback_endpoint = private_endpoint.unwrap_or_else(||
+        "https://app.cor2m4tes.com/serial-tool-feedback".to_owned()
+    );
     println!("cargo:rustc-env=SERIALTOOL_LABELED_BUILD={}", release_label.is_some());
     let release_label = release_label.unwrap_or_else(|| pkg_ver.clone());
     let feedback_app_key = std::env::var("SERIALTOOL_FEEDBACK_APP_KEY")
@@ -41,6 +45,7 @@ fn main() {
     // Cargo exports rustc-env to tests too. Keep the packaged value separate from
     // the platform client's optional runtime fallback, especially for mock clients.
     println!("cargo:rustc-env=SERIALTOOL_BUILTIN_FEEDBACK_ENDPOINT={feedback_endpoint}");
+    println!("cargo:rustc-env=SERIALTOOL_BUILTIN_LOG_ENDPOINT={log_endpoint}");
     println!("cargo:rustc-env=SERIALTOOL_FEEDBACK_APP_KEY={feedback_app_key}");
     println!("cargo:rustc-env=SERIALTOOL_GIT_SHA={git_sha}");
 

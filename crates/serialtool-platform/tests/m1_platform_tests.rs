@@ -242,6 +242,7 @@ fn m1_diagnostic_unread_crash_and_sanitized_zip_export() {
         crash_log_dir: crash_dir,
         session_log_dirs: vec![],
         built_in_endpoint_url: None,
+        built_in_feedback_url: None,
         built_in_app_key: None,
         redaction_options: PrivacyRedactionOptions {
             machine_name: Some("WORK-PC".into()),
@@ -342,6 +343,7 @@ fn m1_diagnostic_loopback_worker_health_feedback_logs_and_host_scoped_key() {
         crash_log_dir: crash_dir,
         session_log_dirs: vec![],
         built_in_endpoint_url: Some(base_url.clone()),
+        built_in_feedback_url: None,
         built_in_app_key: Some("BUILTIN_SECRET_KEY".into()),
         redaction_options: PrivacyRedactionOptions::default(),
         max_upload_bytes: SubmissionUploadLimits::DEFAULT_MAX_UPLOAD_BYTES,

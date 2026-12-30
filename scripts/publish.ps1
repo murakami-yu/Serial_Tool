@@ -1,7 +1,7 @@
 ﻿# Serial Tool Rust 单文件 Release 打包脚本（官方发布入口）
 # 参数说明：
 #   -ReleaseLabel        可选预发布/正式包标签（如 "1.9.0-rc.1"），注入编译期 SERIALTOOL_RELEASE_LABEL 并决定 dist/v<标签>/ 目录名
-#   -FeedbackEndpointUrl 可选覆盖内建 Cloudflare Worker 直传地址（亦支持环境变量 SERIALTOOL_FEEDBACK_ENDPOINT 或 gitignore 的 scripts/publish.local.ps1）
+#   -FeedbackEndpointUrl 可选覆盖两页内建地址（亦支持环境变量 SERIALTOOL_FEEDBACK_ENDPOINT 或 gitignore 的 scripts/publish.local.ps1）
 #   -FeedbackAppKey      可选覆盖内建 X-SerialTool-App-Key（亦支持环境变量 SERIALTOOL_FEEDBACK_APP_KEY）
 #   -Renderer            可选图形后端：glow（默认）或 wgpu
 # 产物：dist/v<pkgLabel>/SerialTool.exe + dist/LATEST.txt（不覆盖已有版本目录，重打包自动追加 _yyyyMMdd_HHmmss 后缀）

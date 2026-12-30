@@ -135,6 +135,9 @@ pub struct DirectSubmissionResult {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EndpointHealthResult {
     pub is_reachable: bool,
+    /// Older dual-purpose relays do not advertise a capability flag.
+    pub supports_logs: Option<bool>,
+    pub supports_feedback: Option<bool>,
     pub service_name: Option<String>,
     pub service_version: Option<String>,
     pub max_upload_bytes: Option<u64>,
@@ -312,6 +315,8 @@ impl DirectSubmissionProtocol {
         let mut service_version: Option<String> = None;
         let mut max_upload_bytes: Option<u64> = None;
         let mut issues_enabled: Option<bool> = None;
+        let mut supports_logs = None;
+        let mut supports_feedback = None;
         let mut server_message: Option<String> = None;
         let mut has_json = false;
 
@@ -335,6 +340,10 @@ impl DirectSubmissionProtocol {
                     }
                 } else if k.eq_ignore_ascii_case("issuesEnabled") {
                     issues_enabled = v.as_bool();
+                } else if k.eq_ignore_ascii_case("supportsLogs") {
+                    supports_logs = v.as_bool();
+                } else if k.eq_ignore_ascii_case("supportsFeedback") {
+                    supports_feedback = v.as_bool();
                 } else if k.eq_ignore_ascii_case("message") {
                     server_message = v
                         .as_str()
@@ -343,10 +352,19 @@ impl DirectSubmissionProtocol {
             }
         }
 
+        // The first version of the private receiver only exposed its name.
+        if service_name
+            .as_deref()
+            .is_some_and(|s| s.eq_ignore_ascii_case("serialtool-feedback"))
+        {
+            supports_logs = Some(false);
+        }
         if !is_2xx {
             let err_msg = server_message.unwrap_or_else(|| map_health_http_status_message(status_code));
             return EndpointHealthResult {
                 is_reachable: false,
+                supports_feedback,
+                supports_logs,
                 service_name,
                 service_version,
                 max_upload_bytes,
@@ -366,6 +384,8 @@ impl DirectSubmissionProtocol {
             };
             return EndpointHealthResult {
                 is_reachable: false,
+                supports_feedback,
+                supports_logs,
                 service_name,
                 service_version,
                 max_upload_bytes,
@@ -399,6 +419,8 @@ impl DirectSubmissionProtocol {
 
         EndpointHealthResult {
             is_reachable: true,
+            supports_feedback,
+            supports_logs,
             service_name,
             service_version,
             max_upload_bytes,

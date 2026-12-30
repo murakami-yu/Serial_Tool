@@ -21,7 +21,7 @@ use serialtool_core::diagnostics::{
 };
 use serialtool_platform::diagnostic_client::{
     DiagnosticLogInventory, DiagnosticSelection, DiagnosticServiceConfig, DiagnosticSupportService,
-    UnreadCrashSummary,
+    LOGS_UNSUPPORTED, PRIVATE_FEEDBACK_URL, UnreadCrashSummary,
 };
 use serialtool_ui::{
     ButtonKind, EaseKind, IconId, Palette52, animate_entrance, animate_scalar, borderless_icon_btn,
@@ -38,8 +38,16 @@ const FEEDBACK_CATEGORIES: &[(FeedbackCategory, &str)] = &[
 ];
 
 #[derive(Debug)]
+struct HealthRequest {
+    generation: u64,
+    tab: usize,
+    target: String,
+    pending: bool,
+}
+
+#[derive(Debug)]
 enum SupportWorkerMsg {
-    HealthDone(EndpointHealthResult),
+    HealthDone(HealthRequest, EndpointHealthResult),
     SubmitLogsDone(u64, LogSubmissionDraft, DirectSubmissionResult),
     SubmitFeedbackDone(u64, FeedbackDraft, DirectSubmissionResult),
 }
@@ -53,6 +61,8 @@ pub struct SupportFlyoutState {
     pub server_config_open: bool,
     pub endpoint_input: String,
     pub endpoint_test_msg: Option<(String, bool)>,
+    probe_generation: u64,
+    logs_unsupported_url: Option<String>,
 
     // Log inventory & unread crash status
     pub inventory: DiagnosticLogInventory,
@@ -109,6 +119,8 @@ impl SupportFlyoutState {
             server_config_open: false,
             endpoint_input,
             endpoint_test_msg: None,
+            probe_generation: 0,
+            logs_unsupported_url: None,
             inventory: DiagnosticLogInventory::default(),
             unread_crash,
             log_title: String::new(),
@@ -193,9 +205,55 @@ impl SupportFlyoutState {
 
     #[must_use]
     pub fn effective_endpoint(&self) -> Option<String> {
+        self.endpoint_for_tab(self.active_tab)
+    }
+
+    fn endpoint_for_tab(&self, tab: usize) -> Option<String> {
+        self.resolve_endpoint(tab, &self.settings)
+    }
+
+    fn resolve_endpoint(&self, tab: usize, settings: &FeedbackSettingsData) -> Option<String> {
         DiagnosticSupportService::new(self.service_cfg.clone())
             .ok()
-            .and_then(|s| s.effective_endpoint(&self.settings))
+            .and_then(|s| {
+                if tab == 1 {
+                    s.feedback_endpoint(settings)
+                } else {
+                    s.effective_endpoint(settings)
+                }
+            })
+    }
+
+    fn endpoint_pending(&self) -> bool {
+        self.endpoint_input.trim()
+            != self
+                .settings
+                .submission_endpoint_url
+                .as_deref()
+                .unwrap_or_default()
+    }
+
+    fn probe_endpoint(&self) -> Result<String, String> {
+        if self.endpoint_input.trim().is_empty() {
+            let target = if self.endpoint_pending() {
+                self.resolve_endpoint(self.active_tab, &FeedbackSettingsData::default())
+            } else {
+                self.effective_endpoint()
+            };
+            target.ok_or_else(|| "尚未配置有效的提交服务器地址。".into())
+        } else {
+            DiagnosticEndpointValidator::try_normalize(Some(&self.endpoint_input))
+        }
+    }
+
+    fn invalidate_probe(&mut self) {
+        self.probe_generation = self.probe_generation.wrapping_add(1);
+        self.endpoint_test_msg = None;
+    }
+
+    fn logs_unsupported(&self, target: &str) -> bool {
+        self.service_cfg.dedicated_feedback(target)
+            || self.logs_unsupported_url.as_deref() == Some(target)
     }
 
     #[must_use]
@@ -277,37 +335,46 @@ impl SupportFlyoutState {
         if self.worker.is_some() {
             return;
         }
-        self.endpoint_test_msg = None;
+        self.invalidate_probe();
+        let target = match self.probe_endpoint() {
+            Ok(url) => url,
+            Err(message) => {
+                self.endpoint_test_msg = Some((message, true));
+                return;
+            }
+        };
+        let request = HealthRequest {
+            generation: self.probe_generation,
+            tab: self.active_tab,
+            target,
+            pending: self.endpoint_pending(),
+        };
         let settings = self.settings.clone();
-        let candidate = self.endpoint_input.trim().to_owned();
         let ver = self.current_version_label.clone();
         self.start_worker(
             ctx,
             "正在测试提交服务器连通性…",
             move |rt, svc| {
-                SupportWorkerMsg::HealthDone(rt.block_on(svc.test_endpoint(
-                    &settings,
-                    Some(&candidate),
-                    &ver,
-                )))
+                let health = rt.block_on(svc.test_endpoint(&settings, Some(&request.target), &ver));
+                SupportWorkerMsg::HealthDone(request, health)
             },
         );
     }
 
-    fn ready_to_submit(&mut self) -> bool {
+    fn ready_to_submit(&mut self, tab: usize) -> bool {
         if self.worker.is_some() {
             return false;
         }
-        if self.endpoint_input.trim()
-            != self
-                .settings
-                .submission_endpoint_url
-                .as_deref()
-                .unwrap_or_default()
-            || self.effective_endpoint().is_none()
-        {
+        let target = self.endpoint_for_tab(tab);
+        if self.endpoint_pending() || target.is_none() {
             self.server_config_open = true;
-            self.status_banner = Some(("请先保存有效的提交地址，或选择恢复默认。".into(), true));
+            self.endpoint_test_msg =
+                Some(("请先保存有效的提交地址，或选择恢复默认。".into(), true));
+            return false;
+        }
+        if tab == 0 && target.is_some_and(|url| self.logs_unsupported(&url)) {
+            self.server_config_open = true;
+            self.endpoint_test_msg = Some((LOGS_UNSUPPORTED.into(), true));
             return false;
         }
         self.sync_drafts();
@@ -315,7 +382,7 @@ impl SupportFlyoutState {
     }
 
     pub fn trigger_submit_logs(&mut self, ctx: &egui::Context, env: DiagnosticEnvironmentInfo) {
-        if !self.ready_to_submit() {
+        if !self.ready_to_submit(0) {
             return;
         }
         if self.dumps_need_confirmation() {
@@ -340,14 +407,15 @@ impl SupportFlyoutState {
     }
 
     pub fn trigger_submit_feedback(&mut self, ctx: &egui::Context, env: DiagnosticEnvironmentInfo) {
-        if !self.ready_to_submit() {
+        if !self.ready_to_submit(1) {
             return;
         }
         let settings = self.settings.clone();
         let draft = self.build_feedback_draft();
         let revision = self.drafts.revision[1];
+        let id = self.feedback_request_id(&env);
         self.start_worker(ctx, "正在提交意见反馈…", move |rt, svc| {
-            let result = rt.block_on(svc.submit_feedback_direct(&settings, &draft, &env));
+            let result = rt.block_on(svc.submit_feedback_with_id(&settings, &draft, &env, id));
             SupportWorkerMsg::SubmitFeedbackDone(revision, draft, result)
         });
     }
@@ -398,8 +466,40 @@ impl SupportFlyoutState {
         self.busy_label = None;
         match msg {
             Err(message) => self.status_banner = Some((message, true)),
-            Ok(SupportWorkerMsg::HealthDone(h)) => {
-                self.endpoint_test_msg = Some((h.message, !h.is_reachable));
+            Ok(SupportWorkerMsg::HealthDone(request, h)) => {
+                if request.generation == self.probe_generation
+                    && request.tab == self.active_tab
+                    && request.pending == self.endpoint_pending()
+                    && self.probe_endpoint().as_ref() == Ok(&request.target)
+                {
+                    if h.supports_logs == Some(false) {
+                        self.logs_unsupported_url = Some(request.target.clone());
+                    } else if h.is_reachable
+                        && self.logs_unsupported_url.as_ref() == Some(&request.target)
+                    {
+                        self.logs_unsupported_url = None;
+                    }
+                    let page = if request.tab == 1 {
+                        "意见反馈"
+                    } else {
+                        "提交日志"
+                    };
+                    let pending = if request.pending {
+                        "（地址未保存）"
+                    } else {
+                        ""
+                    };
+                    let error = match request.tab {
+                        0 if self.logs_unsupported(&request.target) => Some(LOGS_UNSUPPORTED),
+                        1 if h.supports_feedback == Some(false) => Some("此地址不支持意见反馈。"),
+                        _ => None,
+                    };
+                    let message = error.unwrap_or(&h.message);
+                    self.endpoint_test_msg = Some((
+                        format!("{page}{pending} · {message}"),
+                        error.is_some() || !h.is_reachable,
+                    ));
+                }
             }
             Ok(SupportWorkerMsg::SubmitLogsDone(version, sent, res)) => {
                 let unchanged =
@@ -415,6 +515,9 @@ impl SupportFlyoutState {
                 }
             }
             Ok(SupportWorkerMsg::SubmitFeedbackDone(version, sent, res)) => {
+                if res.success || res.http_status_code == 409 {
+                    self.forget_feedback_id();
+                }
                 let unchanged =
                     self.drafts.revision[1] == version && self.build_feedback_draft() == sent;
                 self.status_banner = Some(submission_status(res.message, res.success, unchanged));
@@ -572,6 +675,7 @@ pub fn draw_support_flyout(
 
                     // Dual tab switcher with exact icons (`提交日志` | `意见反馈`)
                     let tab_w = ((inner_w - 6.0) * 0.5).max(120.0);
+                    let previous_tab = state.active_tab;
                     segmented_control_icons(
                         ui,
                         palette,
@@ -585,6 +689,9 @@ pub fn draw_support_flyout(
                         tab_w,
                         true,
                     );
+                    if previous_tab != state.active_tab {
+                        state.invalidate_probe();
+                    }
                     ui.add_space(9.0);
 
                     // Both pages share a single position, including their footers. Reversing
@@ -824,22 +931,27 @@ fn draw_server_config_drawer(
     state: &mut SupportFlyoutState,
     out: &mut SupportFlyoutOutput,
 ) {
-    let eff = state.effective_endpoint();
+    let eff = state.probe_endpoint().ok();
     palette
         .subcard_frame()
         .inner_margin(Margin::symmetric(11, 9))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
-                ui.label(RichText::new("提交服务器地址").size(11.5).strong());
+                let heading = if state.active_tab == 1 { "意见反馈服务" } else { "诊断日志服务" };
+                ui.label(RichText::new(heading).size(11.5).strong());
                 serialtool_ui::widgets::help_button(
                     ui,
                     palette,
                     "提交服务器",
-                    "配置中转地址后可免登录提交。离线时仍可导出诊断包或复制反馈。",
+                    "自定义地址对两页生效。测试使用当前输入，留空时测试本页默认地址。修改后请先保存再提交。",
                 );
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let (txt, bg, fg) = if eff.is_some() {
+                    let (txt, bg, fg) = if state.endpoint_pending() {
+                        ("地址未保存", palette.color32(idx::WARN_BG), palette.color32(idx::WARN))
+                    } else if state.active_tab == 0 && eff.as_deref().is_some_and(|url| state.logs_unsupported(url)) {
+                        ("不支持日志", palette.color32(idx::WARN_BG), palette.color32(idx::WARN))
+                    } else if eff.is_some() {
                         (
                             "已配置直传",
                             palette.color32(idx::OK_BG),
@@ -856,18 +968,17 @@ fn draw_server_config_drawer(
                 });
             });
             ui.add_space(5.0);
-            ui.add_sized(
+            if ui.add_sized(
                 vec2(ui.available_width(), 28.0),
                 egui::TextEdit::singleline(&mut state.endpoint_input)
+                    .id(Id::unique("support_endpoint_input"))
                     .align(Align2::LEFT_CENTER)
                     .hint_text(
-                        state
-                            .service_cfg
-                            .built_in_endpoint_url
-                            .as_deref()
-                            .unwrap_or("https://…"),
+                        eff.as_deref().unwrap_or("https://…"),
                     ),
-            );
+            ).changed() {
+                state.invalidate_probe();
+            }
             ui.add_space(6.0);
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
@@ -881,6 +992,7 @@ fn draw_server_config_drawer(
                 )
                 .clicked()
                 {
+                    state.invalidate_probe();
                     let trimmed = state.endpoint_input.trim();
                     if trimmed.is_empty() {
                         state.settings.submission_endpoint_url = None;
@@ -891,7 +1003,9 @@ fn draw_server_config_drawer(
                     } else {
                         match DiagnosticEndpointValidator::try_normalize(Some(trimmed)) {
                             Ok(norm) => {
-                                if state.settings.submission_endpoint_url.as_deref() != Some(&norm)
+                                if DiagnosticEndpointValidator::try_normalize(
+                                    state.settings.submission_endpoint_url.as_deref(),
+                                ).as_ref() != Ok(&norm)
                                 {
                                     state.settings.submission_app_key = None;
                                 }
@@ -934,6 +1048,7 @@ fn draw_server_config_drawer(
                     )
                     .clicked()
                     {
+                        state.invalidate_probe();
                         state.endpoint_input.clear();
                         state.settings.submission_endpoint_url = None;
                         state.settings.submission_app_key = None;
@@ -961,6 +1076,18 @@ fn draw_logs_tab(
     env: &DiagnosticEnvironmentInfo,
     out: &mut SupportFlyoutOutput,
 ) {
+    if state.endpoint_pending() {
+        ui.colored_label(
+            palette.color32(idx::WARN),
+            "提交地址尚未保存，请先保存或恢复默认。",
+        );
+    } else if state
+        .endpoint_for_tab(0)
+        .as_deref()
+        .is_some_and(|url| state.logs_unsupported(url))
+    {
+        ui.colored_label(palette.color32(idx::WARN), LOGS_UNSUPPORTED);
+    }
     // Conditional unread crash banner
     if let Some(ref uc) = state.unread_crash.clone() {
         egui::Frame::new()
@@ -1463,8 +1590,17 @@ fn draw_log_scope_row(
 }
 
 fn draw_feedback_tab(ui: &mut Ui, palette: &Palette52, state: &mut SupportFlyoutState) {
+    let notice = match state.endpoint_for_tab(1).as_deref() {
+        _ if state.endpoint_pending() => "提交地址尚未保存，请先保存或恢复默认，再提交反馈。",
+        Some(PRIVATE_FEEDBACK_URL) =>
+            "反馈私密保存在官方 VPS，默认保留 30 天。请勿填写敏感信息。",
+        Some("https://serialtool-intake.cor2m4tes.workers.dev") =>
+            "此地址会公开发布反馈，请勿填写私密信息。",
+        Some(_) => "反馈将发往自定义服务，可能公开。请勿填写私密信息。",
+        None => "请先配置反馈服务，或复制 Markdown 离线保存。",
+    };
     ui.label(
-        RichText::new("官方服务会公开发布反馈，请勿填写私密信息。")
+        RichText::new(notice)
             .size(11.5)
             .color(palette.color32(idx::WARN)),
     );

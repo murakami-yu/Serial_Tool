@@ -1,12 +1,13 @@
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
-use serialtool_core::diagnostics::FeedbackCategory;
+use chrono::{Datelike, Utc};
+use serialtool_core::diagnostics::{DiagnosticEnvironmentInfo, DirectSubmissionProtocol, FeedbackCategory};
 use serialtool_platform::local_drafts;
 
 use super::SupportFlyoutState;
 
-// Only these six fields can reach disk. Never serialize SupportFlyoutState,
+// Only text, category and a pending receipt identifier can reach disk. Never serialize SupportFlyoutState,
 // attachment paths, the configured service, or consent flags.
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 struct Texts {
@@ -16,6 +17,14 @@ struct Texts {
     fb_desc: String,
     fb_expected: String,
     fb_category: FeedbackCategory,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    retry: Option<Retry>,
+}
+
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+struct Retry {
+    id: String,
+    context_hash: String,
 }
 
 impl Texts {
@@ -34,6 +43,7 @@ pub(super) struct DraftStore {
     path: Option<PathBuf>,
     last: Option<Texts>,
     dirty: bool,
+    retry: Option<Retry>,
     pub(super) revision: [u64; 2],
 }
 
@@ -59,6 +69,7 @@ impl SupportFlyoutState {
                 self.fb_desc = t.fb_desc;
                 self.fb_expected = t.fb_expected;
                 self.fb_category = t.fb_category;
+                self.drafts.retry = t.retry;
             }
             Ok(None) => {}
             Err(_) => {
@@ -82,7 +93,28 @@ impl SupportFlyoutState {
             fb_desc: self.fb_desc.clone(),
             fb_expected: self.fb_expected.clone(),
             fb_category: self.fb_category,
+            retry: self.drafts.retry.clone(),
         }
+    }
+
+    // Text edits invalidate the saved ID in sync_drafts. Never save a destination,
+    // environment snapshot or consent, and never resend on startup.
+    pub(super) fn feedback_request_id(&mut self, env: &DiagnosticEnvironmentInfo) -> String {
+        let context = format!("{:?}|{:?}|{:?}", self.endpoint_for_tab(1), env.app_version,
+            self.fb_include_env.then_some(env));
+        let context_hash = serialtool_core::sha256_hex_bytes(context.as_bytes());
+        if let Some(retry) = &self.drafts.retry && retry.context_hash == context_hash {
+            return retry.id.clone();
+        }
+        let now = Utc::now();
+        let id = DirectSubmissionProtocol::generate_submission_id("FB", now.year(), now.month(), now.day());
+        self.drafts.retry = Some(Retry { id: id.clone(), context_hash });
+        self.sync_drafts();
+        id
+    }
+
+    pub(super) fn forget_feedback_id(&mut self) {
+        self.drafts.retry = None;
     }
 
     // Called after rendering edits and after processing a reply, even when
@@ -99,7 +131,10 @@ impl SupportFlyoutState {
                 || self.fb_expected != t.fb_expected
                 || self.fb_category != t.fb_category
         });
-        if log_changed || feedback_changed {
+        if feedback_changed {
+            store.retry = None;
+        }
+        if log_changed || feedback_changed || store.last.as_ref().is_some_and(|t| t.retry != store.retry) {
             store.revision[0] += u64::from(log_changed);
             store.revision[1] += u64::from(feedback_changed);
             store.dirty = true;

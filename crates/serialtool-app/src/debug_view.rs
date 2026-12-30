@@ -12,6 +12,7 @@
 pub(crate) mod context;
 mod rx_layout;
 mod rx_selection;
+mod reader;
 use context::{LogAction, LogMenu};
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
@@ -943,6 +944,11 @@ pub fn resolve_multi_frame_flex_columns(
 }
 
 pub struct DebugViewState {
+    pub(crate) reader: reader::Reader,
+    pub(crate) drop_body: Rect,
+    pub(crate) drop_exclusion: Rect,
+    was_reading: bool,
+    live_anchor: Option<(u64, usize, f32)>,
     // Sidebar geometry & card order
     pub sidebar_collapsed: bool,
     pub sidebar_card_order: Vec<String>,
@@ -1079,6 +1085,11 @@ impl DebugViewState {
     #[must_use]
     pub fn new(default_log_path: PathBuf) -> Self {
         Self {
+            reader: Default::default(),
+            drop_body: Rect::NOTHING,
+            drop_exclusion: Rect::NOTHING,
+            was_reading: false,
+            live_anchor: None,
             sidebar_collapsed: false,
             sidebar_card_order: DEFAULT_SIDEBAR_CARDS.iter().map(|s| (*s).to_owned()).collect(),
             show_right_drawer: true,
@@ -1664,15 +1675,19 @@ pub fn draw_debug_view(
     templates: &[FrameTemplate],
 ) -> DebugViewOutput {
     let mut out = DebugViewOutput::default();
-    state.refresh_rx_rows();
+    state.reader.prepare(ui.ctx());
+    state.drop_body = Rect::NOTHING;
+    state.drop_exclusion = Rect::NOTHING;
+    if !state.reader.active() {
+        state.refresh_rx_rows();
 
-    // Ctrl+F toggles Find bar
-    if ui.input(|i| i.modifiers.ctrl && !i.modifiers.shift && i.key_pressed(Key::F)) {
-        state.rx_model.find_open = !state.rx_model.find_open;
-        state.focus_find = state.rx_model.find_open;
-    } else if ui.input(|i| i.key_pressed(Key::Escape)) && !egui::Popup::is_any_open(ui.ctx()) {
-        state.rx_model.find_open = false;
-        state.focus_find = false;
+        if ui.input(|i| i.modifiers.ctrl && !i.modifiers.shift && i.key_pressed(Key::F)) {
+            state.rx_model.find_open = !state.rx_model.find_open;
+            state.focus_find = state.rx_model.find_open;
+        } else if ui.input(|i| i.key_pressed(Key::Escape)) && !egui::Popup::is_any_open(ui.ctx()) {
+            state.rx_model.find_open = false;
+            state.focus_find = false;
+        }
     }
 
     // 0. Dedicated full-width 30px bottom StatusBar (`MainWindow.xaml` lines 3425-3490)
@@ -4167,6 +4182,11 @@ fn draw_rx_card(
         .inner_margin(Margin::same(0))
         .show(ui, |ui| {
             ui.set_min_size(ui.available_size());
+            if state.reader.active() {
+                state.was_reading = true;
+                state.drop_body = state.reader.draw(ui, palette).intersect(ui.clip_rect());
+                return;
+            }
 
             // Keep a single row when there is room for the filter and both actions.
             egui::Frame::new()
@@ -4197,6 +4217,30 @@ fn draw_rx_card(
                             },
                         );
 
+                        let open = if ui.available_width() > 500. {
+                            icon_text_button(
+                                ui,
+                                palette,
+                                ButtonKind::Ghost,
+                                Some(IconId::Folder),
+                                "打开日志",
+                                vec2(80., 27.),
+                            )
+                        } else {
+                            borderless_icon_btn(
+                                ui,
+                                palette,
+                                IconId::Folder,
+                                25.,
+                                15.,
+                                "打开日志  ·  TXT / LOG / MD / DAT / BIN / HEX",
+                                false,
+                                false,
+                            )
+                        };
+                        if open.clicked() {
+                            state.reader.open(ui.ctx(), None);
+                        }
                         let (d1, _) = ui.allocate_exact_size(vec2(8.0, 16.0), Sense::hover());
                         ui.painter().line_segment(
                             [Pos2::new(d1.center().x, d1.top()), Pos2::new(d1.center().x, d1.bottom())],
@@ -4543,6 +4587,8 @@ fn draw_rx_card(
 
             state.refresh_rx_rows();
 
+            state.reader.notice(ui, palette);
+            state.drop_body = ui.available_rect_before_wrap().intersect(ui.clip_rect());
             // Main Rx log area (takes 100% remaining card height — bottom status bar is now global!)
             let list_h = ui.available_height().max(80.0);
             let area = ui.interact(
@@ -4551,6 +4597,11 @@ fn draw_rx_card(
                 Sense::click_and_drag(),
             );
             let held = state.rx_selection.active() || state.log_menu.all;
+            let returning = std::mem::take(&mut state.was_reading);
+            let opening = std::mem::take(&mut state.reader.keep_live_selection);
+            if (returning || opening) && held {
+                area.request_focus();
+            }
             let capture_row = state.log_menu.begin(&area);
             let primary = egui::PointerButton::Primary;
             // Freeze the rows on press, before egui's drag threshold. A fast
@@ -4567,6 +4618,7 @@ fn draw_rx_card(
             } else if state.log_menu.selected.is_none() {
                 state.rx_selection.clear();
             }
+            let scrolled_up = state.log_menu.can_scroll_down;
             state.log_menu.can_scroll_down = false;
 
             if state.rx_model.records.is_empty() {
@@ -4598,7 +4650,12 @@ fn draw_rx_card(
                                     .strong()
                                     .color(palette.color32(idx::TEXT)),
                             );
-
+                            ui.add_space(4.);
+                            ui.label(
+                                RichText::new("拖入日志文件阅读")
+                                    .size(12.)
+                                    .color(palette.color32(idx::MUTED)),
+                            );
                         });
                     },
                 );
@@ -4630,7 +4687,9 @@ fn draw_rx_card(
                                     .color(palette.color32(idx::MUTED)),
                             );
                             ui.add_space(10.0);
-                            if tinted_button(ui, palette, "清除过滤", vec2(88.0, 30.0)).clicked() {
+                            let clear_filter = tinted_button(ui, palette, "清除过滤", vec2(88.0, 30.0));
+                            state.drop_exclusion = clear_filter.rect;
+                            if clear_filter.clicked() {
                                 state.rx_model.clear_filter();
                             }
                         });
@@ -4648,7 +4707,25 @@ fn draw_rx_card(
                     .auto_shrink([false, false])
                     .stick_to_bottom(model.auto_scroll && !model.paused && state.scroll_to_row.is_none());
 
-                if let Some(target) = state.scroll_to_row.take() {
+                if returning
+                    && !held
+                    && (!model.auto_scroll || scrolled_up)
+                    && let Some((id, part, dy)) = state.live_anchor
+                {
+                    let top = model.visible_rows.partition_point(|r| r.line_id < id);
+                    let y = if model
+                        .visible_rows
+                        .get(top + part)
+                        .is_some_and(|r| r.line_id == id)
+                    {
+                        layout.rect(Pos2::ZERO, 0., top + part).top() + dy
+                    } else {
+                        state.hot_hint =
+                            Some(("原位置已移出实时缓存，已回到首条记录".into(), false));
+                        0.
+                    };
+                    scroll_area = scroll_area.vertical_scroll_offset(y);
+                } else if let Some(target) = state.scroll_to_row.take() {
                     let column = model.find_matches.get(model.current_find_idx)
                         .filter(|(index, _)| *index == target)
                         .map_or(0, |(_, hit)| hit.primary_start);
@@ -4668,7 +4745,18 @@ fn draw_rx_card(
                         state.rx_selection.update(start, pos, |p| layout.hit(origin, p));
                     }
 
-                    for r_idx in layout.visible(viewport) {
+                    let visible = layout.visible(viewport);
+                    state.live_anchor = model.visible_rows.get(visible.start).map(|row| {
+                        let first = model
+                            .visible_rows
+                            .partition_point(|r| r.line_id < row.line_id);
+                        (
+                            row.line_id,
+                            visible.start - first,
+                            viewport.top() - layout.rect(Pos2::ZERO, 0., visible.start).top(),
+                        )
+                    });
+                    for r_idx in visible {
                         let row = &model.visible_rows[r_idx];
                         let rect = layout.rect(origin, viewport.width(), r_idx);
                         let painter = ui.painter_at(rect);
@@ -4722,6 +4810,7 @@ fn draw_rx_card(
                         painter.galley(at, galley, palette.color32(idx::RX));
                     }
                 });
+                state.drop_body = state.drop_body.intersect(scroll.inner_rect);
                 state.log_menu.can_scroll_down = scroll.content_size.y
                     - scroll.inner_rect.height() - scroll.state.clamped_offset().y > 1.;
             }

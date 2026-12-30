@@ -549,6 +549,30 @@ pub struct SerialToolApp {
     frame_times_ms: VecDeque<f64>,
 }
 
+fn startup_update_settings(storage: &ConfigStorage, label: &str) -> serialtool_core::config::UpdateSettingsData {
+    let loaded = storage.load_update_settings();
+    let mut settings = loaded.value;
+    // A portable local trial can start with an empty configuration even after
+    // being copied elsewhere. Preserve explicit preferences and release defaults.
+    if loaded.used_default && label.split_once('+').is_some_and(|(_, meta)| meta.starts_with("local.")) {
+        settings.auto_check_on_startup = false;
+    }
+    settings
+}
+
+#[test]
+fn local_build_disables_first_run_update_check_without_overriding_preferences() {
+    let tmp = tempfile::tempdir().unwrap();
+    let storage = ConfigStorage::new(StorageRoots::resolve_with_fallback(tmp.path(), tmp.path()));
+    let trial = "1.9.4+local.template.vps";
+    assert!(!startup_update_settings(&storage, trial).auto_check_on_startup);
+    for version in ["1.9.4", "1.9.5-preview.1", "1.9.4+other"] {
+        assert!(startup_update_settings(&storage, version).auto_check_on_startup);
+    }
+    storage.save_update_settings(&Default::default()).unwrap();
+    assert!(startup_update_settings(&storage, trial).auto_check_on_startup);
+}
+
 impl SerialToolApp {
     pub fn new(
         cc: &eframe::CreationContext<'_>,
@@ -561,7 +585,7 @@ impl SerialToolApp {
         let send_frames = storage.load_send_frames().value;
         let auto_replies = storage.load_auto_replies().value;
         let field_plots = storage.load_field_plots().value;
-        let update_settings = storage.load_update_settings().value;
+        let update_settings = startup_update_settings(&storage, env!("SERIALTOOL_RELEASE_LABEL"));
         let feedback_settings = storage.load_feedback_settings().value;
 
         let mut perf = PerformanceProfile::probe_current_host();
@@ -580,6 +604,11 @@ impl SerialToolApp {
         let hwnd_raw = extract_hwnd(cc);
         #[cfg(windows)]
         let hook_state = Arc::new(WindowHookState::new());
+        #[cfg(windows)]
+        {
+            let ctx = cc.egui_ctx.clone();
+            let _ = hook_state.files.repaint.set(Box::new(move || ctx.request_repaint()));
+        }
         #[cfg(windows)]
         let subclass_guard = if hwnd_raw != 0 {
             opts.ui_heartbeat.set_window(hwnd_raw);
@@ -656,7 +685,12 @@ impl SerialToolApp {
             opts.startup_args.updated_from.as_deref(),
         );
 
-        let built_in_ep = env!("SERIALTOOL_BUILTIN_FEEDBACK_ENDPOINT").trim();
+        let built_in_ep = env!("SERIALTOOL_BUILTIN_LOG_ENDPOINT").trim();
+        let feedback_ep = env!("SERIALTOOL_BUILTIN_FEEDBACK_ENDPOINT").trim();
+        // An unlabelled local build may still supply a shared mock at runtime.
+        // Never silently redirect an invalid explicit URL to a production server.
+        let shared_runtime = built_in_ep.is_empty()
+            && std::env::var("SERIALTOOL_FEEDBACK_ENDPOINT").is_ok_and(|s| !s.trim().is_empty());
         let built_in_key = env!("SERIALTOOL_FEEDBACK_APP_KEY").trim();
         let default_session_log_dir = opts.roots.logs_dir.join("sessions");
         let initial_session_log_dir = device
@@ -677,6 +711,7 @@ impl SerialToolApp {
             app_log_dir: opts.roots.logs_dir.join("app"),
             crash_log_dir: opts.crash_dir.clone(),
             session_log_dirs,
+            built_in_feedback_url: (!shared_runtime).then(|| feedback_ep.to_owned()),
             built_in_endpoint_url: if built_in_ep.is_empty() {
                 None
             } else {
@@ -2259,14 +2294,19 @@ impl eframe::App for SerialToolApp {
                 }
             } else if self.active_view == AppView::Debug
                 && !egui::Popup::is_any_open(ctx)
-                && self.device.debug.is_connecting
-                && !self.device.debug.rx_model.find_open
+                && self.terminal.pending_host_key.is_none()
                 && !self.device.debug.quick_color_pop.open
                 && !self.device.debug.filter_help_open
                 && !self.device.debug.tx_history_open
                 && !self.device.debug.baud_combo.is_open
             {
-                self.cancel_pending_connect();
+                if self.device.debug.reader.escape(ctx) {
+                    ctx.input_mut(|i| {
+                        i.consume_key(egui::Modifiers::NONE, Key::Escape);
+                    });
+                } else if !self.device.debug.rx_model.find_open && self.device.debug.is_connecting {
+                    self.cancel_pending_connect();
+                }
             }
         }
 
@@ -2642,6 +2682,13 @@ impl eframe::App for SerialToolApp {
                 &mut self.terminal,
             );
         }
+        #[cfg(windows)]
+        {
+            let area = self.reader_target(&ctx);
+            if let Some(drop) = self.hook_state.files.publish(area) {
+                self.device.debug.reader.open(&ctx, Some(drop.file));
+            }
+        }
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
@@ -2661,6 +2708,42 @@ impl eframe::App for SerialToolApp {
 }
 
 impl SerialToolApp {
+    #[cfg(windows)]
+    fn reader_target(
+        &self,
+        ctx: &Context,
+    ) -> Option<serialtool_platform::windows::wndproc::DropArea> {
+        let debug = &self.device.debug;
+        if self.ultra.open
+            || self.active_view != AppView::Debug
+            || self.mode_transition.is_some()
+            || self.flyout_ctrl.active_flyout() != ActiveFlyout::None
+            || egui::Popup::is_any_open(ctx)
+            || self.pending_device_removal.is_some()
+            || self.terminal.pending_host_key.is_some()
+            || debug.view_transitioning
+            || debug.quick_color_pop.open
+            || debug.filter_help_open
+            || debug.tx_history_open
+            || debug.baud_combo.is_open
+            || !debug.drop_body.is_positive()
+        {
+            return None;
+        }
+        let scale = ctx.pixels_per_point();
+        let pixels = |r: egui::Rect| {
+            [r.left(), r.top(), r.right(), r.bottom()].map(|c| (c * scale).round() as i32)
+        };
+        let mut body = debug.drop_body;
+        // Floating scroll bars overlay their viewport.
+        body.max.x -= ctx.global_style().spacing.scroll.bar_width;
+        Some(serialtool_platform::windows::wndproc::DropArea {
+            device: self.session_id(),
+            pixels: pixels(body),
+            exclude: pixels(debug.drop_exclusion),
+        })
+    }
+
     fn hwnd_for_dialog(&self) -> isize {
         #[cfg(windows)]
         {
@@ -2791,6 +2874,7 @@ impl SerialToolApp {
 
                 let render_active_view = |app: &mut Self, ui: &mut Ui| match app.active_view {
                     AppView::Debug => {
+                        app.device.debug.reader.owner=app.hwnd_for_dialog();
                         app.device.debug.view_transitioning = view_animating;
                         let device_name = app.device.display_name();
                         let dbg_out = draw_debug_view(
@@ -2895,6 +2979,7 @@ impl SerialToolApp {
             self.terminal.cancel_preedit();
         }
         if self.active_view == AppView::Debug {
+            self.device.debug.reader.close();
             if !self.ultra.open {
                 self.pending_device_removal = None;
             }

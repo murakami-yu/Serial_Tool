@@ -31,6 +31,10 @@ try {
     try { Assert-OfficialEndpoint $fake } catch { $rejected = $true }
     Assert-ReleaseTest $rejected '缺少官方地址时应中止发布'
     [IO.File]::WriteAllText($fake, 'https://serialtool-intake.cor2m4tes.workers.dev', $utf8)
+    $rejected = $false
+    try { Assert-OfficialEndpoint $fake } catch { $rejected = $true }
+    Assert-ReleaseTest $rejected '仅有日志服务时应中止发布'
+    [IO.File]::AppendAllText($fake, ' https://app.cor2m4tes.com/serial-tool-feedback', $utf8)
     Assert-OfficialEndpoint $fake
     $line = '**当前公开版本：v1.9.4** [下载](/v1.9.4/SerialTool.exe)'
     [IO.File]::WriteAllText("$root\README.md", "$line`n`n## 功能", $utf8)

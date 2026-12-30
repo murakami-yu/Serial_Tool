@@ -5,6 +5,7 @@ use egui::{Event, PointerButton, Pos2, RawInput, Rect, Shape, vec2};
 mod auto_connect;
 mod composer;
 mod menus;
+mod reader;
 mod resources;
 mod sidebar;
 mod ssh;

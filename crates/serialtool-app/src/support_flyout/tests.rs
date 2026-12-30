@@ -241,6 +241,313 @@ fn real_fields_tabs_close_and_title_only_clipboard_are_independent() {
 
 const TIMEOUT: Duration = Duration::from_secs(10);
 
+fn probe_panel(root: &Path) -> (Panel, TcpListener) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let mut panel = Panel::new(root);
+    let url = format!("http://{}/inbox", listener.local_addr().unwrap());
+    panel.state.settings.submission_endpoint_url = Some(url.clone());
+    panel.state.endpoint_input = url;
+    panel.state.server_config_open = true;
+    (panel, listener)
+}
+
+// Hold responses until after the edit, save or page switch. Only record request
+// lines, never print the body's contents or authorization headers.
+fn drive_probe(panel: &mut Panel, listener: &TcpListener, body: &str) -> Vec<String> {
+    serve_requests(panel, listener, |_, keyed| {
+        assert!(!keyed, "unexpected app key");
+        (200, body)
+    })
+}
+
+fn serve_requests<'a>(
+    panel: &mut Panel,
+    listener: &TcpListener,
+    mut reply: impl FnMut(&str, bool) -> (u16, &'a str),
+) -> Vec<String> {
+    let deadline = Instant::now() + TIMEOUT;
+    let mut seen = vec![];
+    while panel.state.worker.is_some() && !panel.state.pump() {
+        assert!(Instant::now() < deadline);
+        if let Ok((mut socket, _)) = listener.accept() {
+            socket.set_nonblocking(false).unwrap();
+            socket.set_read_timeout(Some(TIMEOUT)).unwrap();
+            let mut buf = [0; 8192];
+            let mut request = Vec::new();
+            let head = loop {
+                let n = socket.read(&mut buf).unwrap();
+                assert_ne!(n, 0);
+                request.extend_from_slice(&buf[..n]);
+                if let Some(end) = request.windows(4).position(|w| w == b"\r\n\r\n") {
+                    let head = std::str::from_utf8(&request[..end]).unwrap();
+                    let len: usize = head
+                        .to_ascii_lowercase()
+                        .lines()
+                        .find_map(|line| line.strip_prefix("content-length: ")?.parse().ok())
+                        .unwrap_or_default();
+                    if request.len() >= end + 4 + len {
+                        break head;
+                    }
+                }
+            };
+            let line = head.lines().next().unwrap();
+            seen.push(line.to_owned());
+            let lower = head.to_ascii_lowercase();
+            let keyed = lower.contains("x-serialtool-app-key:");
+            assert!(!keyed || lower.contains("x-serialtool-app-key: synthetic-test-key"));
+            let (status, body) = reply(line, keyed);
+            let _ = write!(
+                socket,
+                "HTTP/1.1 {status} Test\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            );
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    seen
+}
+
+const FEEDBACK_ONLY: &str =
+    r#"{"ok":true,"service":"serialtool-feedback","supportsLogs":false,"supportsFeedback":true}"#;
+const BOTH: &str = r#"{"ok":true,"service":"serialtool-intake"}"#;
+
+#[test]
+fn probe_keyed_legacy_and_post_only_custom_servers_still_accept_logs() {
+    let tmp = tempfile::tempdir().unwrap();
+    for health in [401, 404, 405] {
+        let (mut panel, listener) = probe_panel(tmp.path());
+        panel.state.settings.submission_app_key = Some("synthetic-test-key".into());
+        seed(&mut panel.state);
+        assert!(panel.press("保存").1.settings_changed);
+        let legacy = |line: &str, keyed: bool| {
+            if line.starts_with("GET ") {
+                if health == 401 && keyed {
+                    (200, BOTH)
+                } else {
+                    (health, "{}")
+                }
+            } else {
+                assert!(keyed && line.starts_with("POST /inbox/api/v1/logs "));
+                (201, r#"{"ok":true,"issueNumber":17,"bundleUploaded":true}"#)
+            }
+        };
+        panel.state.trigger_submit_logs(&panel.ctx, environment());
+        let seen = serve_requests(&mut panel, &listener, legacy);
+        assert_eq!(
+            seen.iter().filter(|line| line.starts_with("POST ")).count(),
+            1,
+            "{health}: {seen:?}"
+        );
+        assert!(panel.state.log_title.is_empty());
+        panel.state.trigger_health_check(&panel.ctx);
+        serve_requests(&mut panel, &listener, legacy);
+        assert_eq!(
+            panel.state.endpoint_test_msg.as_ref().unwrap().1,
+            health != 401
+        );
+    }
+}
+
+#[test]
+fn probe_saved_key_is_not_sent_to_an_edited_target_or_feedback_receiver() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (mut panel, listener) = probe_panel(tmp.path());
+    panel.state.settings.submission_app_key = Some("synthetic-test-key".into());
+    seed(&mut panel.state);
+    panel.state.endpoint_input.push_str("/other");
+    panel.state.trigger_health_check(&panel.ctx);
+    let seen = serve_requests(&mut panel, &listener, |_, keyed| {
+        assert!(!keyed);
+        (401, "{}")
+    });
+    assert_eq!(seen, ["GET /inbox/other/api/v1/health HTTP/1.1"]);
+    assert!(
+        panel
+            .state
+            .endpoint_test_msg
+            .as_ref()
+            .unwrap()
+            .0
+            .contains("未保存")
+    );
+    panel.state.trigger_submit_logs(&panel.ctx, environment());
+    assert!(panel.state.worker.is_none());
+    panel.state.endpoint_input = panel
+        .state
+        .settings
+        .submission_endpoint_url
+        .clone()
+        .unwrap();
+    panel.state.trigger_submit_logs(&panel.ctx, environment());
+    assert_eq!(
+        drive_probe(&mut panel, &listener, FEEDBACK_ONLY),
+        ["GET /inbox/api/v1/health HTTP/1.1"]
+    );
+    assert!(!panel.state.log_desc.is_empty());
+}
+
+#[test]
+fn probe_late_result_cannot_replace_newly_saved_address_or_cross_tabs() {
+    let tmp = tempfile::tempdir().unwrap();
+    for change in ["save", "switch", "restore", "edit", "undo-edit"] {
+        let (mut panel, listener) = probe_panel(tmp.path());
+        panel.tab(1);
+        panel.state.trigger_health_check(&panel.ctx);
+        match change {
+            "save" => {
+                panel.state.endpoint_input = "http://127.0.0.1:2/b".into();
+                assert!(panel.press("保存").1.settings_changed);
+            }
+            "switch" => {
+                panel.tab(0);
+                panel.tab(1);
+            }
+            "restore" => {
+                assert!(panel.press("恢复默认").1.settings_changed);
+            }
+            "undo-edit" => {
+                let previous = panel.state.endpoint_input.clone();
+                panel.edit("support_endpoint_input", "x");
+                assert_ne!(panel.state.endpoint_input, previous);
+                panel.state.endpoint_input = previous;
+            }
+            _ => panel.state.endpoint_input.push_str("/changed"),
+        }
+        let before = panel.state.endpoint_test_msg.clone();
+        drive_probe(&mut panel, &listener, BOTH);
+        assert_eq!(panel.state.endpoint_test_msg, before, "{change}");
+    }
+}
+
+#[test]
+fn probe_named_or_explicit_feedback_only_blocks_logs_before_any_submission() {
+    let tmp = tempfile::tempdir().unwrap();
+    for health in [
+        r#"{"ok":true,"service":"serialtool-feedback"}"#,
+        r#"{"ok":true,"supportsLogs":false}"#,
+    ] {
+        let (mut panel, listener) = probe_panel(tmp.path());
+        seed(&mut panel.state);
+        panel.state.trigger_submit_logs(&panel.ctx, environment());
+        assert_eq!(
+            drive_probe(&mut panel, &listener, health),
+            ["GET /inbox/api/v1/health HTTP/1.1"]
+        );
+        assert!(
+            panel
+                .state
+                .status_banner
+                .as_ref()
+                .unwrap()
+                .0
+                .contains("不支持")
+        );
+        assert!(!panel.state.log_desc.is_empty());
+    }
+}
+
+#[test]
+fn probe_default_and_custom_routes_keep_their_own_credentials_and_capabilities() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (mut panel, listener) = probe_panel(tmp.path());
+    let addr = listener.local_addr().unwrap();
+    panel.state.service_cfg.built_in_endpoint_url = Some(format!("http://{addr}/logs"));
+    panel.state.service_cfg.built_in_feedback_url = Some(format!("http://{addr}/feedback/"));
+    panel.state.service_cfg.built_in_app_key = Some("synthetic-test-key".into());
+    panel.state.settings.submission_app_key = Some("synthetic-test-key".into());
+    assert!(panel.press("恢复默认").1.settings_changed);
+    assert!(panel.state.settings.submission_app_key.is_none());
+    seed(&mut panel.state);
+    panel.tab(1);
+    panel.state.trigger_health_check(&panel.ctx);
+    assert_eq!(
+        drive_probe(&mut panel, &listener, FEEDBACK_ONLY),
+        ["GET /feedback/api/v1/health HTTP/1.1"]
+    );
+    assert!(!panel.state.endpoint_test_msg.as_ref().unwrap().1);
+    panel.tab(0);
+    assert!(panel.state.endpoint_test_msg.is_none());
+    panel.state.trigger_submit_logs(&panel.ctx, environment());
+    let seen = serve_requests(&mut panel, &listener, |_, keyed| {
+        assert!(keyed);
+        (201, r#"{"ok":true,"issueNumber":17,"bundleUploaded":true}"#)
+    });
+    assert_eq!(seen, ["POST /logs/api/v1/logs HTTP/1.1"]);
+    assert!(panel.state.log_title.is_empty() && !panel.state.fb_title.is_empty());
+    panel.state.endpoint_input = format!("http://{addr}/feedback");
+    assert!(panel.press("保存").1.settings_changed);
+    panel.state.trigger_submit_logs(&panel.ctx, environment());
+    assert!(panel.state.worker.is_none());
+    assert!(
+        panel
+            .state
+            .endpoint_test_msg
+            .as_ref()
+            .unwrap()
+            .0
+            .contains("不支持")
+    );
+    assert!(listener.accept().is_err());
+    // The official target is recognized statically. Do not open a network connection.
+    let cfg = &panel.state.service_cfg;
+    let url = DiagnosticEndpointValidator::try_normalize(Some(
+        "https://APP.COR2M4TES.COM:443/serial-tool-feedback/",
+    ))
+    .unwrap();
+    assert!(cfg.dedicated_feedback(&url));
+}
+
+#[test]
+fn probe_feedback_only_never_receives_a_log_post() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (mut panel, listener) = probe_panel(tmp.path());
+    seed(&mut panel.state);
+    panel.state.trigger_health_check(&panel.ctx);
+    drive_probe(&mut panel, &listener, FEEDBACK_ONLY);
+    let log_health = panel.state.endpoint_test_msg.clone().unwrap();
+    panel.state.trigger_submit_logs(&panel.ctx, environment());
+    let seen = drive_probe(&mut panel, &listener, FEEDBACK_ONLY);
+    assert!(seen.iter().all(|line| line.starts_with("GET ")), "{seen:?}");
+    assert!(
+        log_health.1 && log_health.0.contains("不支持"),
+        "{log_health:?}"
+    );
+    assert!(!panel.state.log_title.is_empty());
+    panel.tab(1);
+    panel.state.trigger_health_check(&panel.ctx);
+    drive_probe(&mut panel, &listener, FEEDBACK_ONLY);
+    assert!(!panel.state.endpoint_test_msg.as_ref().unwrap().1);
+}
+
+#[test]
+fn probe_unsaved_clear_tests_default_but_cannot_submit() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (mut panel, listener) = probe_panel(tmp.path());
+    seed(&mut panel.state);
+    panel.tab(1);
+    panel.state.service_cfg.built_in_feedback_url =
+        Some(format!("http://{}/default", listener.local_addr().unwrap()));
+    panel.state.endpoint_input.clear();
+    panel.state.trigger_health_check(&panel.ctx);
+    let seen = drive_probe(&mut panel, &listener, FEEDBACK_ONLY);
+    assert_eq!(seen, ["GET /default/api/v1/health HTTP/1.1"]);
+    assert!(
+        panel
+            .state
+            .endpoint_test_msg
+            .as_ref()
+            .unwrap()
+            .0
+            .contains("未保存")
+    );
+    panel
+        .state
+        .trigger_submit_feedback(&panel.ctx, environment());
+    assert!(panel.state.worker.is_none());
+    assert!(!panel.state.fb_desc.is_empty());
+}
+
 // Hold the response until the caller has edited the actual form. Bind the
 // socket ourselves and supply no other destination or authentication.
 fn begin(panel: &mut Panel, tab: usize) -> (Vec<u8>, crossbeam_channel::Sender<u16>) {
@@ -254,6 +561,21 @@ fn begin(panel: &mut Panel, tab: usize) -> (Vec<u8>, crossbeam_channel::Sender<u
     let (captured, request) = bounded(1);
     let (send, status) = bounded(1);
     let worker = std::thread::spawn(move || {
+        if tab == 0 {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream.set_read_timeout(Some(TIMEOUT)).unwrap();
+            let mut buf = [0; 4096];
+            let n = stream.read(&mut buf).unwrap();
+            let health = String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase();
+            assert!(health.starts_with("get /api/v1/health "));
+            assert!(!health.contains("x-serialtool-app-key"));
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{BOTH}",
+                BOTH.len()
+            )
+            .unwrap();
+        }
         let (mut stream, _) = listener.accept().unwrap();
         stream.set_read_timeout(Some(TIMEOUT)).unwrap();
         let mut buf = [0; 8192];
@@ -684,4 +1006,150 @@ fn redaction_switch_and_archive_failure_respect_the_selected_privacy_scope() {
     let (_, reply) = begin(&mut p, 0);
     finish(&mut p, reply, 202);
     assert!(!p.state.log_title.is_empty());
+}
+
+#[test]
+fn old_shared_settings_and_separate_receivers_do_not_fall_back_to_each_other() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut panel = state(tmp.path());
+    panel.settings = FeedbackSettingsData::from_json_str(r#"{"SubmissionEndpointUrl":null}"#).unwrap();
+    panel.service_cfg.built_in_feedback_url = Some("http://127.0.0.1:2/serial-tool-feedback".into());
+    assert_eq!(panel.endpoint_for_tab(0).unwrap(), "http://127.0.0.1:1");
+    assert_eq!(panel.endpoint_for_tab(1).unwrap(), "http://127.0.0.1:2/serial-tool-feedback");
+    panel.settings.submission_endpoint_url = Some("http://127.0.0.1:3/".into());
+    for tab in 0..=1 {
+        assert_eq!(panel.endpoint_for_tab(tab).unwrap(), "http://127.0.0.1:3");
+    }
+    panel.settings.submission_endpoint_url = Some("invalid".into());
+    assert!(panel.endpoint_for_tab(0).is_none() && panel.endpoint_for_tab(1).is_none());
+    panel.settings.submission_endpoint_url = None;
+    panel.service_cfg.built_in_feedback_url = Some("invalid".into());
+    assert!(panel.endpoint_for_tab(1).is_none());
+    assert!(panel.endpoint_for_tab(0).is_some());
+}
+
+#[cfg(windows)]
+#[test]
+fn retry_remembers_only_unchanged_intent_even_across_restart() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut first = state(tmp.path());
+    seed(&mut first);
+    let id = first.feedback_request_id(&environment());
+    drop(first);
+    let mut restored = state(tmp.path());
+    restored.log_desc.push('!');
+    restored.sync_drafts();
+    assert_eq!(restored.feedback_request_id(&environment()), id);
+    restored.fb_include_env = true;
+    let with_env = restored.feedback_request_id(&environment());
+    assert_ne!(with_env, id);
+    let mut restored = state(tmp.path());
+    assert!(!restored.fb_include_env);
+    let before = restored.feedback_request_id(&environment());
+    assert_ne!(before, with_env);
+    restored.fb_title.push('!');
+    restored.sync_drafts();
+    let changed = restored.feedback_request_id(&environment());
+    assert_ne!(before, changed);
+    restored.settings.submission_endpoint_url = Some("http://127.0.0.1:2".into());
+    assert_ne!(restored.feedback_request_id(&environment()), changed);
+}
+
+// The Python integration fixture owns the only permitted port. Reader credentials
+// stay in the fixture. No remote URL can be supplied to this test.
+#[test]
+#[ignore = "run server/vps-feedback/test_inbox.py --rust to start the isolated receiver"]
+fn vps_feedback_loopback_only() {
+    let port = std::env::var("SERIALTOOL_TEST_INBOX_PORT")
+        .unwrap()
+        .parse::<u16>()
+        .unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let mut panel = Panel::new(tmp.path());
+    panel.state.service_cfg.built_in_feedback_url =
+        Some(format!("http://127.0.0.1:{port}/serial-tool-feedback"));
+    panel.state.service_cfg.built_in_app_key = Some("synthetic-worker-key".into());
+    panel.state.settings.submission_app_key = Some("synthetic-legacy-key".into());
+    panel.tab(1);
+    panel.state.trigger_health_check(&panel.ctx);
+    let wait = |panel: &mut Panel| {
+        let deadline = Instant::now() + TIMEOUT;
+        while !panel.state.pump() {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+    wait(&mut panel);
+    let health = panel.state.endpoint_test_msg.as_ref().unwrap();
+    assert!(!health.1 && health.0.contains("serialtool-feedback"));
+    for (i, &(category, _)) in FEEDBACK_CATEGORIES.iter().enumerate() {
+        seed(&mut panel.state);
+        panel.state.fb_category = category;
+        panel.state.fb_include_env = i % 2 == 1;
+        panel
+            .state
+            .fb_desc
+            .push_str(" DEV-WORKSTATION 192.168.20.30");
+        if i == 0 {
+            panel.state.fb_title.clear();
+            panel.state.fb_expected.clear();
+            panel.state.fb_desc = r"打开 C:\Temp\demo.txt 后串口断开，发送键失效。".into();
+        } else if i == 1 {
+            panel.state.fb_desc = r"打开 C:\Temp\demo.txt 后 RX/TX 计数停止更新。".into();
+        } else if i == 2 {
+            panel.state.fb_desc = r"打开 D:\tmp\demo.txt 后点击发送/接收按钮会崩溃。".into();
+        } else if i == 4 {
+            // A custom alias with a leftover key. The receiver must see neither a
+            // keyed request nor a log POST, even with no manual capability test.
+            let alias = panel
+                .state
+                .service_cfg
+                .built_in_feedback_url
+                .take()
+                .unwrap();
+            panel.state.settings.submission_endpoint_url = Some(alias.clone());
+            panel.state.endpoint_input = alias;
+            panel.state.settings.submission_app_key = Some("synthetic-legacy-key".into());
+            panel.state.trigger_submit_logs(&panel.ctx, environment());
+            wait(&mut panel);
+            assert!(
+                panel
+                    .state
+                    .status_banner
+                    .as_ref()
+                    .unwrap()
+                    .0
+                    .contains("不支持")
+            );
+            assert!(!panel.state.log_desc.is_empty());
+        }
+        panel
+            .state
+            .trigger_submit_feedback(&panel.ctx, environment());
+        wait(&mut panel);
+        if i == 0 {
+            // The harness simulates a lost response after the first commit.
+            assert!(panel.state.status_banner.as_ref().unwrap().1);
+            assert!(!panel.state.fb_desc.is_empty());
+            let cfg = panel.state.service_cfg.clone();
+            drop(panel);
+            panel = Panel::new(tmp.path());
+            panel.state.service_cfg = cfg;
+            panel.tab(1);
+            assert_eq!(
+                panel.state.fb_desc,
+                r"打开 C:\Temp\demo.txt 后串口断开，发送键失效。"
+            );
+            panel
+                .state
+                .trigger_submit_feedback(&panel.ctx, environment());
+            wait(&mut panel);
+        }
+        assert!(!panel.state.status_banner.as_ref().unwrap().1);
+        assert!(
+            panel.state.fb_title.is_empty()
+                && panel.state.fb_desc.is_empty()
+                && !panel.state.log_title.is_empty()
+        );
+    }
 }

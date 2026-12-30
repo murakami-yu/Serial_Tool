@@ -78,6 +78,8 @@ cargo test -p serialtool-backends --test category_c_tests hardware_com4_cancella
 powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -File .\scripts\test-release.ps1
 ```
 
+如需只发布手工核对并暂存的客户端改动，使用 `发布预览版.cmd -StagedOnly`。该模式只额外暂存自动生成的 README 预览链接，遇到未暂存改动或未跟踪文件时停止。
+
 两个入口都会执行工作区构建、测试、独立临时配置下的界面自检，在检测到 COM4 的 CH340 时执行对应硬件测试。验证后推送主分支，打包并检查版本与提交号，创建标签、上传附件、回下载校验 SHA-256，再同步本机知识库。提交后的发布进度记录在 `target/release-<Preview 或 Stable>.pending.json`。网络中断后保留该文件、源码与构建产物，重新启动同一入口即可续发。遇到源码变化或校验失败时先核对原因。
 
 ### 仅在本地打包
@@ -100,8 +102,9 @@ powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -File .\scripts\test-rel
 - 版本号自动读取自根目录 `Cargo.toml` 中的 `[workspace.package].version`（`-ReleaseLabel` 可覆盖注入编译期 `SERIALTOOL_RELEASE_LABEL` 与输出目录名）。
 - 输出路径为 `dist/v<版本号或标签>/SerialTool.exe`（重复发布同版本号或标签时自动追加 `_yyyyMMdd_HHmmss` 后缀，不覆盖历史产物），并在 `dist/LATEST.txt` 记录最新输出目录。
 - 默认采用 `glow`（OpenGL）渲染后端与 `opt-level = "s"` + `lto = true` + `strip = "symbols"` 优化配置，单文件体积约 16 MiB。
-- 发布脚本打包的预览版与正式版均会注入 `SERIALTOOL_RELEASE_LABEL`，默认内置官方日志与反馈服务。未指定标签的普通 Cargo 构建保留手动配置方式。
-- 两个一键发布入口均使用 `publish.ps1 -Official`，忽略本地私有打包配置，验证产物含有 `https://serialtool-intake.cor2m4tes.workers.dev`。测试使用回环地址，无需向官方服务提交。
+- 新源码的意见反馈默认直达 `https://app.cor2m4tes.com/serial-tool-feedback`。未指定标签的普通 Cargo 构建也采用该默认值，日志仍需手动配置。这类构建如未设置打包覆盖，可在运行时用 `SERIALTOOL_FEEDBACK_ENDPOINT` 指向两页共用的本地服务。无效的显式设置会阻止提交。
+- 发布脚本注入 `SERIALTOOL_RELEASE_LABEL`。两个一键发布入口均使用 `publish.ps1 -Official`，隔离私有打包配置，验证产物含有上述反馈地址及日志地址 `https://serialtool-intake.cor2m4tes.workers.dev`。已发布的 v1.9.4 仍使用原服务。先单独完成服务部署和健康检查，再发布新客户端。
+- VPS 收件服务及离线联调使用 Python 3.12+ 标准库。仅运行合成数据测试，禁止在真实服务试投。客户端不需要管理员读取凭据。
 - 仅在本地独立打包时，可通过 `-FeedbackEndpointUrl` / `-FeedbackAppKey` 或环境变量 `SERIALTOOL_FEEDBACK_ENDPOINT` / `SERIALTOOL_FEEDBACK_APP_KEY` 覆盖打包配置。本地参数可放在 Git 忽略的 `scripts/publish.local.ps1` 中。用户在应用中保存的自定义地址优先于包内地址。
 
 ## 5. 多设备验证和官方镜像
@@ -131,7 +134,7 @@ powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -File .\scripts\test-rel
 | `crates/serialtool-app/` | 桌面主程序与五视图 UI（调试 / 终端 / 图表 / 模板 / 工具）及 UI 回归测试 |
 | `tools/serialtool-cli/` | 串口扫描、基准测试与升级演练无头 CLI |
 | `fixtures/config_v185/` | v1.8.5 脱敏配置兼容测试夹具（11 份 JSON） |
-| `server/` | Cloudflare Workers 免登录日志与反馈直传中转服务端 |
+| `server/` | Cloudflare Workers 日志中转和旧版反馈兼容服务 |
 | `scripts/` | 单文件打包、官方镜像发布和辅助脚本 |
 | `Docs/` | 架构设计、帧解析指导与界面决策文档 |
 | `legacy/` | 早期原型代码归档（不纳入当前 Cargo Workspace 构建） |

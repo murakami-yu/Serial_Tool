@@ -4,6 +4,7 @@ param(
     [Parameter(Mandatory)][ValidateSet('Preview','Stable')][string]$Channel,
     [string]$Version,
     [string]$Title,
+    [switch]$StagedOnly,
     [switch]$DryRun
 )
 $ErrorActionPreference = 'Stop'
@@ -75,6 +76,9 @@ try {
     $displayName = "Serial Tool $tag — $Title"
     $binary = "$root\dist\$tag\SerialTool.exe"
     $extra = @(Invoke-Checked git -c core.quotepath=false ls-files --others --exclude-standard)
+    if ($StagedOnly -and (!$preview -or $extra -or (Invoke-Checked git diff --name-only))) {
+        throw '仅暂存区模式限预览版。请先核对清单，确保没有未暂存的源码改动。'
+    }
     $unknown = @($extra -notmatch '^(发布(预览|正式)版\.cmd|(crates|tools)/.+\.(rs|toml)|Docs/.+\.md|scripts/(release|release-tools|test-release)\.ps1)$')
     if ($unknown) { throw "发现未纳入发布范围的新文件，请检查后再发布：$unknown" }
     Write-Host "当前工作区 $workspace · 正式版 $stableTag · 本次$kind $tag" -ForegroundColor Cyan
@@ -108,8 +112,13 @@ try {
         Set-ReleaseFiles $tag $preview $workspace
         New-Item -ItemType Directory -Force -Path "$root\target" | Out-Null
         [IO.File]::WriteAllText($notesFile, $notes, $utf8)
-        Invoke-Checked git add --update '--' .
-        if ($extra) { Invoke-Checked git add '--' @extra }
+        if ($StagedOnly) {
+            # Preview metadata only. All source changes have already been reviewed and staged.
+            Invoke-Checked git add '--' README.md
+        } else {
+            Invoke-Checked git add --update '--' .
+            if ($extra) { Invoke-Checked git add '--' @extra }
+        }
         Invoke-Checked git diff --cached --check
         $tree = Invoke-Checked git write-tree
         Invoke-CargoGate build --workspace --locked

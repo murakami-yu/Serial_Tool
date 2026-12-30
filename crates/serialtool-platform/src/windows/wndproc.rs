@@ -8,6 +8,8 @@
 
 use std::ffi::c_void;
 use std::sync::Arc;
+mod file_drop;
+pub use file_drop::{DropArea, FileDrop, local_disk_path};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
@@ -52,6 +54,7 @@ const DBT_DEVICEREMOVECOMPLETE: usize = 0x8004;
 
 /// Shared lock-free state updated each frame by the custom titlebar and read by the WndProc hook.
 pub struct WindowHookState {
+    pub files: file_drop::FileDrops,
     /// Physical client-pixel rect of the maximize button `[left, top, right, bottom]`.
     max_btn_left: AtomicI32,
     max_btn_top: AtomicI32,
@@ -78,6 +81,7 @@ impl WindowHookState {
     #[must_use]
     pub fn new() -> Self {
         Self {
+            files: Default::default(),
             max_btn_left: AtomicI32::new(0),
             max_btn_top: AtomicI32::new(0),
             max_btn_right: AtomicI32::new(0),
@@ -150,6 +154,7 @@ impl WindowSubclassGuard {
             SetWindowSubclass(hwnd, Some(subclass_proc), SUBCLASS_ID, raw_ptr as usize).as_bool()
         };
         if ok {
+            unsafe { windows::Win32::UI::Shell::DragAcceptFiles(hwnd, true) };
             // winit has already calculated the initial client area before the app is created.
             // Recalculate once, without moving, resizing or activating the window.
             let _ = unsafe {
@@ -244,6 +249,14 @@ unsafe extern "system" fn subclass_proc(
     if ref_data != 0 {
         let state = unsafe { &*(ref_data as *const WindowHookState) };
         match msg {
+            windows::Win32::UI::WindowsAndMessaging::WM_DROPFILES => {
+                unsafe { state.files.receive(wparam) };
+                return LRESULT(0);
+            }
+            windows::Win32::UI::WindowsAndMessaging::WM_SIZE
+            | windows::Win32::UI::WindowsAndMessaging::WM_DPICHANGED => {
+                state.files.publish(None);
+            }
             WM_NCCALCSIZE if wparam.0 != 0 && lparam.0 != 0 => {
                 // SAFETY: with TRUE wParam, Win32 supplies writable NCCALCSIZE_PARAMS
                 // for this call. Do not hold a reference while the next handler runs.

@@ -377,6 +377,7 @@ pub(crate) fn make_test_diag_cfg(
         crash_log_dir: crash_dir,
         session_log_dirs: vec![sess_dir],
         built_in_endpoint_url: built_in_url,
+        built_in_feedback_url: None,
         built_in_app_key: built_in_key,
         redaction_options: PrivacyRedactionOptions {
             machine_name: Some("DEV-WORKSTATION".into()),
@@ -584,17 +585,31 @@ fn b_diag_04_feedback_settings_backward_compatible_json_preserves_unknown_fields
 #[test]
 fn b_diag_packaged_support_uses_builtin_server_until_overridden() {
     let label = env!("SERIALTOOL_RELEASE_LABEL");
-    let endpoint = env!("SERIALTOOL_BUILTIN_FEEDBACK_ENDPOINT");
+    let endpoint = env!("SERIALTOOL_BUILTIN_LOG_ENDPOINT");
+    let feedback = env!("SERIALTOOL_BUILTIN_FEEDBACK_ENDPOINT");
+    assert!(!feedback.is_empty());
+    if endpoint.is_empty() {
+        assert_eq!(feedback, "https://app.cor2m4tes.com/serial-tool-feedback");
+    }
     if env!("SERIALTOOL_LABELED_BUILD") == "true" {
         assert!(!endpoint.is_empty(), "package missing feedback endpoint");
         if std::env::var("SERIALTOOL_FEEDBACK_ENDPOINT").ok().is_none_or(|s| s.trim().is_empty()) {
             assert_eq!(endpoint, "https://serialtool-intake.cor2m4tes.workers.dev");
+            assert_eq!(feedback, "https://app.cor2m4tes.com/serial-tool-feedback");
+        } else {
+            assert_eq!(feedback, endpoint);
         }
     }
     let dir = tempfile::tempdir().unwrap();
-    let cfg = make_test_diag_cfg(dir.path(), Some(endpoint.to_owned()), None);
+    let mut cfg = make_test_diag_cfg(dir.path(), Some(endpoint.to_owned()), None);
+    cfg.built_in_feedback_url = (!feedback.is_empty()).then(|| feedback.into());
     let mut support = SupportFlyoutState::new(FeedbackSettingsData::default(), cfg, label.into());
     let default = support.effective_endpoint();
+    support.active_tab = 1;
+    if !feedback.is_empty() {
+        assert_eq!(support.effective_endpoint().as_deref(), Some(feedback));
+    }
+    support.active_tab = 0;
     if !endpoint.is_empty() {
         assert!(default.is_some(), "packaged feedback endpoint must be valid");
     }
@@ -602,6 +617,40 @@ fn b_diag_packaged_support_uses_builtin_server_until_overridden() {
     assert_eq!(support.effective_endpoint().as_deref(), Some("https://private.example.com"));
     support.settings.submission_endpoint_url = None;
     assert_eq!(support.effective_endpoint(), default);
+}
+
+#[test]
+fn vps_requires_durable_matching_receipt_and_does_not_forward_worker_keys() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    rt.block_on(async {
+        for (status, body) in [
+            ("201 Created", r#"{"ok":true,"submissionId":"FB-20010101-BBBBBB","receivedAt":"2026-12-30T00:00:00Z"}"#),
+            ("200 OK", r#"{"ok":true,"submissionId":"FB-20010101-AAAAAA"}"#),
+            ("202 Accepted", r#"{"ok":true,"submissionId":"FB-20010101-AAAAAA","receivedAt":"2026-12-30T00:00:00Z"}"#),
+            ("503 Unavailable", r#"{"ok":false,"error":"unavailable"}"#),
+        ] {
+            let cap = Arc::new(Mutex::new(Vec::new()));
+            let url = spawn_mock_http_server(status, body.into(), cap.clone()).await;
+            let dir = tempfile::tempdir().unwrap();
+            let mut cfg = make_test_diag_cfg(dir.path(), Some("http://127.0.0.1:1".into()), Some("test".into()));
+            cfg.built_in_feedback_url = Some(url);
+            let svc = DiagnosticSupportService::new(cfg).unwrap();
+            let draft = FeedbackDraft {
+                category: FeedbackCategory::Other,
+                title: "合成标题".into(),
+                description: String::new(),
+                expected_outcome: String::new(),
+                include_environment_info: false,
+            };
+            let res = svc.submit_feedback_with_id(
+                &FeedbackSettingsData::default(), &draft, &sample_env_info(), "FB-20010101-AAAAAA".into(),
+            ).await;
+            assert!(!res.success);
+            let captured = cap.lock().unwrap();
+            assert_eq!(captured.len(), 1);
+            assert!(!captured[0].to_ascii_lowercase().contains("x-serialtool-app-key"));
+        }
+    });
 }
 
 #[test]
@@ -707,6 +756,8 @@ fn b_diag_08_host_scoped_app_key_never_leaks_to_third_party_endpoint() {
         "built-in app key MUST NEVER leak to another origin!"
     );
     settings.submission_app_key = Some("CUSTOM-KEY".into());
+    settings.submission_endpoint_url = Some("https://custom.example.com".into());
+    assert!(svc.resolve_app_key_for_endpoint(&settings, "https://custom.example.com/other").is_none());
     assert_eq!(
         svc.resolve_app_key_for_endpoint(&settings, "https://custom.example.com").as_deref(),
         Some("CUSTOM-KEY")

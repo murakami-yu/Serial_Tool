@@ -152,6 +152,8 @@ fn main() {
 
     let native_options = eframe::NativeOptions {
         viewport: app_viewport()
+            // The main HWND handles WM_DROPFILES, which retains the actual release point.
+            .with_drag_and_drop(false)
             .with_title(format!("Serial Tool v{release_label}"))
             .with_inner_size([1360.0, 820.0])
             .with_min_inner_size([960.0, 620.0])

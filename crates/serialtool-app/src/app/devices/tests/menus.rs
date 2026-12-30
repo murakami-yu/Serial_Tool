@@ -245,6 +245,51 @@ fn debug_drag_backwards_preserves_unicode_and_continuation_lines() {
 }
 
 #[test]
+fn reader_restores_live_selection_after_ring_rollover() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (mut app, ctx) = test_app(StorageRoots::resolve_for_exe_dir(tmp.path()));
+    app.perf.set_mode(serialtool_ui::PerformanceMode::LowPower);
+    app.device.debug.rx_model.set_show_timestamp(false);
+    push(&mut app.device, b"TARGET");
+    render_frame(&mut app, &ctx, vec![]);
+    let out = render_frame(&mut app, &ctx, vec![]);
+    drag_text(
+        &mut app,
+        &ctx,
+        cursor(&out, "← TARGET", 2),
+        cursor(&out, "← TARGET", 8),
+    );
+    // A failed open always renders at least one live frame after the reader
+    // releases the composer. Losing that frame's focus used to clear the selection.
+    app.device.debug.reader.open(&ctx, Some(Err("invalid")));
+    let start = Instant::now();
+    while app.device.debug.reader.busy() {
+        render_frame(&mut app, &ctx, vec![]);
+        assert!(start.elapsed() < Duration::from_secs(5));
+    }
+    assert_copied(render_frame(&mut app, &ctx, vec![Event::Copy]), "TARGET");
+    let path = tmp.path().join("data.txt");
+    std::fs::write(&path, "FILE").unwrap();
+    app.device.debug.reader.open(&ctx, Some(Ok(path)));
+    let start = Instant::now();
+    while app.device.debug.reader.busy() {
+        render_frame(&mut app, &ctx, vec![]);
+        assert!(start.elapsed() < Duration::from_secs(5));
+    }
+    assert!(app.device.debug.reader.active());
+    for _ in 0..500 {
+        push(&mut app.device, b"INCOMING");
+    }
+    push(&mut app.device, b"LATEST");
+    click(&mut app, &ctx, "返回实时");
+    render_frame(&mut app, &ctx, vec![]);
+    assert_copied(render_frame(&mut app, &ctx, vec![Event::Copy]), "TARGET");
+    let body = app.device.debug.drop_body;
+    click_at(&mut app, &ctx, body.center(), PointerButton::Primary);
+    assert!(ui_frame(&mut app, &ctx, vec![], "← LATEST").is_some());
+}
+
+#[test]
 fn debug_selection_survives_eviction_and_deselect_resumes_follow() {
     let tmp = tempfile::tempdir().unwrap();
     let (mut app, ctx) = test_app(StorageRoots::resolve_for_exe_dir(tmp.path()));

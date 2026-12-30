@@ -115,9 +115,10 @@ function Invoke-CargoGate {
 }
 
 function Assert-OfficialEndpoint([string]$Path) {
-    $expected = 'https://serialtool-intake.cor2m4tes.workers.dev'
     $binary = [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes($Path))
-    if (!$binary.Contains($expected)) { throw '发布产物缺少官方日志与反馈地址' }
+    foreach ($expected in @('https://serialtool-intake.cor2m4tes.workers.dev', 'https://app.cor2m4tes.com/serial-tool-feedback')) {
+        if (!$binary.Contains($expected)) { throw "发布产物缺少官方地址 $expected" }
+    }
 }
 
 function Test-ReleaseApp([string]$Path, [string]$Label, [string]$Sha, [string]$Mode) {

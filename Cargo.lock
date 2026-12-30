@@ -4371,6 +4371,7 @@ dependencies = [
  "egui",
  "encoding_rs",
  "image",
+ "memchr",
  "png 0.17.16",
  "raw-window-handle",
  "russh",
