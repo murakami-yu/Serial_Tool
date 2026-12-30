@@ -1,12 +1,12 @@
 # Serial Tool
 
-Windows 10/11 专用通用串口与多协议调试工具，基于纯 Rust 原生桌面引擎打造，采用单窗口五视图架构，集成串口与网络收发调试、协议帧解析、VT 终端仿真、时序波形与字段实时曲线以及内置嵌入式开发工具箱能力。
+Windows 10/11 专用通用串口与多协议调试工具，基于纯 Rust 原生桌面引擎打造，采用单窗口六视图架构，集成串口与网络收发调试、协议帧解析、VT 终端仿真、时序波形与字段实时曲线以及内置嵌入式开发工具箱能力。
 
 发行版为免安装自包含单文件程序（`SerialTool.exe`，约 15 MB），零外部运行时依赖，兼容 v1.8.5 全部配置文件，双击即用。
 
 **当前公开版本：v1.9.4** · [官方高速镜像下载 (Windows x64)](https://app.cor2m4tes.com/serial-tool/latest/SerialTool.exe) · [GitHub Releases 下载](https://github.com/murakami-yu/Serial_Tool/releases/download/v1.9.4/SerialTool.exe) · [版本说明](https://github.com/murakami-yu/Serial_Tool/releases/tag/v1.9.4) · [构建说明](BUILDING.md)
 
-**预览版 [v1.9.5-preview.1](https://github.com/murakami-yu/Serial_Tool/releases/tag/v1.9.5-preview.1)** · [下载 Windows x64 单文件](https://github.com/murakami-yu/Serial_Tool/releases/download/v1.9.5-preview.1/SerialTool.exe) · 也可在应用更新设置中开启「接收预览版」，使用自动或 GitHub 更新源。
+**预览版 [v1.9.5-preview.2](https://github.com/murakami-yu/Serial_Tool/releases/tag/v1.9.5-preview.2)** · [下载 Windows x64 单文件](https://github.com/murakami-yu/Serial_Tool/releases/download/v1.9.5-preview.2/SerialTool.exe) · 也可在应用更新设置中开启「接收预览版」，使用自动或 GitHub 更新源。
 
 ## 功能
 
@@ -14,7 +14,10 @@ Windows 10/11 专用通用串口与多协议调试工具，基于纯 Rust 原生
 - **进入 Ultra Mode 自动连接串口**。每次进入时，各可见窗格按当前设置尝试打开已选的可用串口。已连接或正在连接的设备保持原状。未选端口、端口缺失、TCP、SSH 和后台隐藏的设备会跳过。按 Esc 可取消选中设备的连接尝试。手动断开后，切换窗格或排版不会重新连接。
 - **窗口与顶栏**。普通模式和 Ultra Mode 均可拖动窗口四边或四角调整大小。切换模式后，反馈与诊断日志、版本与在线更新、外观与资源管理、窗口置顶仍在右上角。
 - **收发格式与发送操作**。Ultra Mode 在设备标题栏和发送框上方分别提供 ASCII / HEX 切换。长消息按窗格宽度换行，复制保留原始内容。各设备独立保留收发格式、发送草稿和历史，支持定时发送、Enter 发送和 Shift+Enter 换行。调试页与 Ultra Mode 的接收区均可右键复制、全选、查找、切换显示格式、回到底部或清空接收。主调试页发送框保留右键编辑菜单。
-- **只读日志阅读**。在普通调试页点「打开日志」或将单个本地 TXT、LOG、MD、DAT、BIN 或 HEX 文件拖到接收正文。文本和 Intel HEX 按原文阅读，BIN 默认显示实际文件字节，DAT 自动判断。可切换文本与 HEX、选择编码，用 Ctrl+F 在文件内定位，拖选后按 Ctrl+C 复制。大文件分段显示，Ctrl+A 只选择本页。阅读期间设备仍按原设置收发，点击「返回实时」回到实时接收。
+- **独立阅读与编辑**。点「阅读」（Alt+6）打开单个本地 TXT、LOG、DAT、BIN 或 HEX 文件，也能拖到阅读页或普通调试页的接收正文。调试页仍显示实时收件。「返回调试」、切页或切设备都保留当前文档，原有连接、定时发送与记录继续运行。
+- **连续滚动与全文查找**。Ctrl+Home / End 定位首尾，Ctrl+F 查找，Enter 和 Shift+Enter 往后或往前查找。文本按原文编辑，Ctrl+A 选择全文，Ctrl+C / X / V 复制、剪切和粘贴，Ctrl+Z / Y 撤销和重做。超长行的显示折行不会写进文件。
+- **编辑文件字节**。BIN 默认按原始字节打开，DAT 和 HEX 自动判断内容。文本视图支持 UTF-8、GBK、UTF-16LE / BE，切换编码只改变对字节的解释。HEX 视图输入两位十六进制数字覆盖一个字节，也可替换选区。偏移和 ASCII 只供查看。Intel HEX 按原文编辑，不会自动重算校验和。
+- **保存修改**。Ctrl+S 保存，Ctrl+Shift+S 另存为，Ctrl+W 关闭文件。修改不会自动写入磁盘。打开其他文件、关闭文件或退出前会询问是否保存。文件被占用或已在外部修改时，请另存到新的本地文件。
 - **选中并复制日志**。调试接收区、Ultra Mode 分屏接收区和合并时间线均可拖选文字、HEX 字节或多条记录，按 Ctrl+C 或右键选择「复制」。长报文按可用宽度自动换行，复制时只保留原文换行。选中期间当前视图暂停自动滚动，后台继续收数。单击日志区或按 Esc 取消选择后恢复原来的跟随状态。
 - **跨应用粘贴**。打开串口后也可以从其他程序复制文字，用 Ctrl+V 粘贴到发送框、过滤框等输入框。主调试发送框也可右键粘贴。粘贴多行内容时不会自动发送。
 - **串口打开失败**。连接按钮下方会显示失败原因和处理建议。侧栏收起时，可在接收区或合并时间线查看并复制错误信息。
@@ -27,8 +30,8 @@ Windows 10/11 专用通用串口与多协议调试工具，基于纯 Rust 原生
 - **多会话终端与 SEGGER RTT**：内置原生 `alacritty_terminal` VT100/xterm 终端，支持主连接透传监控、本地 PowerShell / CMD（ConPTY）、SSH（密码、OpenSSH/PEM 私钥、Keyboard-Interactive 认证与主机指纹 TOFU 校验）、Telnet（RFC 854 IAC 协商）及 J-Link SEGGER RTT 会话，支持连接中一键取消、多标签管理、会话收藏、UTF-8 / GB18030 编码切换、中文 IME 光标跟随、滚回搜索、实时时间戳、连续实时日志与滚回导出。
 - **调试页 SSH 直达终端**。当前设备的 SSH 连接成功后自动进入「终端」的「主连接」标签，可直接输入命令，无需再次登录。退出正在查看的 SSH 会话后自动回到「调试」，终端历史仍可查看。也可在「调试」手动断开主连接。后台设备和 Ultra Mode 保持当前视图，串口与 TCP 主连接保留只读监控。中文输入时，拼音预览与命令行对齐，选词确认后才发送。
 - **时序波形与字段实时曲线**：提供逻辑分析仪式 UART 8N1 逐位方波时序图（支持手动波特率重解码与帧错误检出）以及协议帧字段实时物理量曲线，支持悬停十字游标与锚点差值测量（时间差、等效频率与幅值差），支持导出 CSV 与 2x 高清 PNG。
-- **内置嵌入式开发工具箱**：顶栏一键切入（`Alt+5`）的纯独立第五视图，提供 7 大常用嵌入式开发工具（ASCII / UTF-8 / GBK 文本与 HEX / C 数组 / Base64 互转、16 种常用校验和与 Rocksoft 自定义 CRC、8–64 位四进制同步与交互式位图/位段提取、IEEE-754 浮点四字节序与位域解剖、时间戳 / 6–7 字节 BCD RTC 互转与 128 项 ASCII 速查表、Modbus RTU/TCP 帧构造反解与 UART 耗时/T3.5/MCU 波特率误差计算、RGB565 颜色/ADC 分压/IPv4 CIDR 与 MAC 字节换算），统一支持一键复制与界面偏好记忆。
-- **外观定制与性能模式**：采用 Windows 11 DWM 原生圆角无边框主窗与顺滑交互动画，顶栏原地切换「调试 / 终端 / 图表 / 模板 / 工具」五视图。右上角图钉可开关窗口置顶，默认关闭。「外观预设」提供粒子消散、滑入滑出、淡入淡出、缩放过渡和百叶窗五种 Ultra Mode 切换效果。内置 6 套主题预设、52 项支持透明通道（`#AARRGGBB`）的全元素实时调色与全局字体字号联动，并提供自动 / 标准 / 省电三档性能配置。
+- **内置嵌入式开发工具箱**：顶栏一键切入（`Alt+5`）的纯独立第六视图，提供 7 大常用嵌入式开发工具（ASCII / UTF-8 / GBK 文本与 HEX / C 数组 / Base64 互转、16 种常用校验和与 Rocksoft 自定义 CRC、8–64 位四进制同步与交互式位图/位段提取、IEEE-754 浮点四字节序与位域解剖、时间戳 / 6–7 字节 BCD RTC 互转与 128 项 ASCII 速查表、Modbus RTU/TCP 帧构造反解与 UART 耗时/T3.5/MCU 波特率误差计算、RGB565 颜色/ADC 分压/IPv4 CIDR 与 MAC 字节换算），统一支持一键复制与界面偏好记忆。
+- **外观定制与性能模式**：采用 Windows 11 DWM 原生圆角无边框主窗与顺滑交互动画，顶栏原地切换「调试 / 终端 / 图表 / 模板 / 工具 / 阅读」六视图。右上角图钉可开关窗口置顶，默认关闭。「外观预设」提供粒子消散、滑入滑出、淡入淡出、缩放过渡和百叶窗五种 Ultra Mode 切换效果。内置 6 套主题预设、52 项支持透明通道（`#AARRGGBB`）的全元素实时调色与全局字体字号联动，并提供自动 / 标准 / 省电三档性能配置。
 - **多源在线自更新与运行诊断**：内置支持自由切换下载源的在线更新引擎（`自动（优先官方镜像 app.cor2m4tes.com，失败自动回退 GitHub）` / `仅官方镜像` / `仅 GitHub Releases`），配合 ETag 条件请求、流式 SHA-256 与 PE64 校验、原子单文件替换及首帧启动失败自动回滚保护。运行日志按天滚动，窗口持续无响应时仅写文字日志。崩溃转储最多保留最近 1 份，上限 8 MiB。
 - **反馈与诊断日志**。仅在主动提交时上传。两页文字与反馈类别分别加密保存在本机，重启后可继续填写。提交期间仍能编辑，成功后只清除已提交且未继续编辑的草稿。可逐份选择会话日志，预览或复制摘要时核对附件清单。恢复草稿不会恢复附件授权。离线时可导出 `.zip` 诊断包、复制摘要或 Markdown、打开日志目录。
 - **反馈的存放位置**。已发布的 v1.9.4 默认经 [Worker](server/cloudflare-worker/) 将意见反馈发布为公开 Issue。本分支改为直达官方 VPS 私有收件服务，默认保留 30 天，失败时保留草稿供手动重试。旧程序不会自动切换。诊断日志和附件仍经原服务写入私有仓库。自行保存的服务器地址对两页都生效，提交前请确认其隐私规则。
@@ -67,7 +70,7 @@ Windows 10/11 专用通用串口与多协议调试工具，基于纯 Rust 原生
 | [`crates/serialtool-platform/`](crates/serialtool-platform/) | Windows 系统抽象（SetupAPI/SERIALCOMM 串口枚举、ConPTY、DWM、WndProc、原生对话框、原子配置、自更新与诊断日志） |
 | [`crates/serialtool-backends/`](crates/serialtool-backends/) | 统一 `BusBackend` 通信后端（Serial、TCP、SSH、Telnet、J-Link RTT、ConPTY）、`ConnectCancelToken` 与后台会话 actor |
 | [`crates/serialtool-ui/`](crates/serialtool-ui/) | 52 项调色盘、矢量图标、动画引擎、控件库、标题栏、波形/曲线画布与外观浮层 |
-| [`crates/serialtool-app/`](crates/serialtool-app/) | 桌面主程序、Ultra Mode 同屏监控与五视图协调器（调试 / 终端 / 图表 / 模板 / 工具）及回归测试 |
+| [`crates/serialtool-app/`](crates/serialtool-app/) | 桌面主程序、Ultra Mode 同屏监控与六视图协调器（调试 / 终端 / 图表 / 模板 / 工具 / 阅读）及回归测试 |
 | [`tools/serialtool-cli/`](tools/serialtool-cli/) | 无头自检、串口扫描、性能基准与升级演练 CLI |
 | [`fixtures/config_v185/`](fixtures/config_v185/) | v1.8.5 脱敏配置兼容基线样例（11 份 JSON） |
 | [`server/`](server/) | Cloudflare 日志中转和旧版反馈兼容服务 |

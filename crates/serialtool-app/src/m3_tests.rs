@@ -2434,6 +2434,7 @@ fn debug_tab_switch_back_preserves_three_column_layout_and_right_drawer_width() 
                                     &mut tpl_state,
                                 );
                             }
+                            AppView::Reader => {}
                             AppView::Tools => {
                                 let _ = draw_toolkit_view(ui, pal, &mut tk_state);
                             }

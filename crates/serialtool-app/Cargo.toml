@@ -31,10 +31,10 @@ serialtool-core.workspace = true
 serialtool-platform.workspace = true
 serialtool-ui.workspace = true
 tokio.workspace = true
+tempfile.workspace = true
 
 [dev-dependencies]
 russh.workspace = true
-tempfile.workspace = true
 zip.workspace = true
 
 [target.'cfg(windows)'.build-dependencies]

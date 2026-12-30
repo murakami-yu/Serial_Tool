@@ -4,6 +4,7 @@ mod app;
 mod ultra;
 mod connect_manager;
 mod debug_view;
+mod reader;
 mod flyout_guard;
 #[cfg(test)]
 mod m2_tests;

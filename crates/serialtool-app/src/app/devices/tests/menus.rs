@@ -261,27 +261,27 @@ fn reader_restores_live_selection_after_ring_rollover() {
     );
     // A failed open always renders at least one live frame after the reader
     // releases the composer. Losing that frame's focus used to clear the selection.
-    app.device.debug.reader.open(&ctx, Some(Err("invalid")));
+    app.reader.open(&ctx, Some(Err("invalid")));
     let start = Instant::now();
-    while app.device.debug.reader.busy() {
+    while app.reader.busy() {
         render_frame(&mut app, &ctx, vec![]);
         assert!(start.elapsed() < Duration::from_secs(5));
     }
     assert_copied(render_frame(&mut app, &ctx, vec![Event::Copy]), "TARGET");
     let path = tmp.path().join("data.txt");
     std::fs::write(&path, "FILE").unwrap();
-    app.device.debug.reader.open(&ctx, Some(Ok(path)));
+    app.reader.open(&ctx, Some(Ok(path)));
     let start = Instant::now();
-    while app.device.debug.reader.busy() {
+    while app.reader.busy() {
         render_frame(&mut app, &ctx, vec![]);
         assert!(start.elapsed() < Duration::from_secs(5));
     }
-    assert!(app.device.debug.reader.active());
+    assert_eq!(app.active_view, AppView::Reader);
     for _ in 0..500 {
         push(&mut app.device, b"INCOMING");
     }
     push(&mut app.device, b"LATEST");
-    click(&mut app, &ctx, "返回实时");
+    click(&mut app, &ctx, "返回调试");
     render_frame(&mut app, &ctx, vec![]);
     assert_copied(render_frame(&mut app, &ctx, vec![Event::Copy]), "TARGET");
     let body = app.device.debug.drop_body;

@@ -1,6 +1,6 @@
 //! Custom frameless 44px `AppTitleBar` faithfully matching `src/SerialTool.App/Controls/AppTitleBar.xaml`:
 //! - Left: Exact `IcoAppS1` + `IcoAppS1Arrows` 23×23 logo + `Serial Tool` (13.5 SemiBold) + `通用串口调试工具 · v1.9.0` (11.5 Muted)
-//! - Center: 5-view `WinSwitcher` segmented control WITH exact `Icons.xaml` icons (`IcoDebug`, `IcoTerminal`,
+//! - Center: 6-view `WinSwitcher` segmented control WITH exact `Icons.xaml` icons (`IcoDebug`, `IcoTerminal`,
 //!   `IcoWaveform`, `IcoTemplate`, `IcoTools`) + 2-char labels (active icon tinted `Accent` blue!)
 //! - Right: Cross-view connection/REC pill OR `发送工具` tinted toggle (`IcoSidebarRight` + bg activity dot),
 //!   Feedback (`IcoFeedback`), Update (`IcoUpdate`), Palette (`IcoPalette`) 30×30 icon buttons, thin vertical
@@ -16,7 +16,7 @@ use crate::icons::{IconId, paint_app_logo, paint_icon};
 use crate::palette::{Palette52, idx};
 use crate::widgets::{borderless_icon_btn, segmented_control_icons, status_dot};
 
-/// Five primary views of Serial Tool v1.9.0 (`Alt+1..5`).
+/// Primary views (Alt+1 through Alt+6).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AppView {
     Debug = 0,
@@ -24,25 +24,28 @@ pub enum AppView {
     Chart = 2,
     Template = 3,
     Tools = 4,
+    Reader = 5,
 }
 
 impl AppView {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::Debug,
         Self::Terminal,
         Self::Chart,
         Self::Template,
         Self::Tools,
+        Self::Reader,
     ];
 
-    pub const LABELS: [&'static str; 5] = ["调试", "终端", "图表", "模板", "工具"];
+    pub const LABELS: [&'static str; 6] = ["调试", "终端", "图表", "模板", "工具", "阅读"];
 
-    pub const NAV_ITEMS: [(Option<IconId>, &'static str); 5] = [
+    pub const NAV_ITEMS: [(Option<IconId>, &'static str); 6] = [
         (Some(IconId::Debug), "调试"),
         (Some(IconId::Terminal), "终端"),
         (Some(IconId::Waveform), "图表"),
         (Some(IconId::Template), "模板"),
         (Some(IconId::Tools), "工具"),
+        (Some(IconId::Folder), "阅读"),
     ];
 
     #[must_use]
@@ -52,6 +55,7 @@ impl AppView {
             2 => Self::Chart,
             3 => Self::Template,
             4 => Self::Tools,
+            5 => Self::Reader,
             _ => Self::Debug,
         }
     }
@@ -60,7 +64,7 @@ impl AppView {
     #[must_use]
     pub const fn bg_token_index(self) -> usize {
         match self {
-            Self::Debug => idx::MAIN_BG,
+            Self::Debug | Self::Reader => idx::MAIN_BG,
             Self::Terminal => idx::TERMINAL_BG,
             Self::Chart => idx::CHART_BG,
             Self::Template => idx::TEMPLATE_BG,
@@ -471,7 +475,7 @@ pub fn draw_title_bar(
                 });
             });
 
-            // 3) Center 5-view segmented pill switcher WITH exact icons (`WinSwitcher` in AppTitleBar.xaml!)
+            // 3) Center 6-view segmented pill switcher WITH exact icons (`WinSwitcher` in AppTitleBar.xaml!)
             if slide < 1. {
                 let seg_rect = Rect::from_center_size(full_rect.center() + normal_shift, vec2(396., 32.));
                 interactive_rects.push(seg_rect);
@@ -490,7 +494,7 @@ pub fn draw_title_bar(
                         &items,
                         &mut idx_sel,
                         31.0,
-                        75.0,
+                        62.0,
                         true,
                     );
                     if changed {

@@ -295,7 +295,6 @@ impl SerialToolApp {
     }
 
     pub(super) fn change_mode(&mut self, ctx: &Context, enter: bool) {
-        self.device.debug.reader.close();
         self.flyout_ctrl.close_all();
         egui::Popup::close_all(ctx);
         ctx.memory_mut(|m| m.stop_text_input());
@@ -363,7 +362,6 @@ impl SerialToolApp {
     fn select_device(&mut self, ctx: &Context, slot: usize) {
         if let Some(i) = self.parked.iter().position(|d| d.session.slot == slot) {
             let debug = &mut self.device.debug;
-            debug.reader.close();
             debug.baud_combo.close();
             debug.quick_color_pop.open = false;
             debug.filter_help_open = false;

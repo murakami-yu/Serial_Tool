@@ -500,6 +500,7 @@ pub struct SerialToolApp {
 
     // Shell state
     active_view: AppView,
+    reader: crate::reader::Reader,
     flyout_ctrl: FlyoutController,
     is_maximized: bool,
     is_pinned: bool,
@@ -792,6 +793,7 @@ impl SerialToolApp {
             dwm_border_ok,
             wndproc_installed,
             active_view: AppView::Debug,
+            reader: Default::default(),
             flyout_ctrl: FlyoutController::new(),
             is_maximized: false,
             is_pinned: false,
@@ -2106,6 +2108,7 @@ impl SerialToolApp {
             AppView::Chart => "图表",
             AppView::Template => "模板",
             AppView::Tools => "工具",
+            AppView::Reader => "阅读",
         };
         let conn = if self.device.debug.is_connected {
             self.device.debug.main_link_badge()
@@ -2209,6 +2212,10 @@ impl SerialToolApp {
             return;
         }
 
+        if self.reader.guard_close(ctx, true) {
+            self.flyout_ctrl.close_all();
+            return;
+        }
         // Flush configs & logs, stop cyclic timers, and cleanly release all ports/sessions BEFORE spawning helper
         self.device.debug.tx_cyclic = false;
         for f in &mut self.device.debug.send_frames {
@@ -2263,6 +2270,10 @@ impl eframe::App for SerialToolApp {
     fn logic(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
         // 1. UI heartbeat for CrashLogger 5s hang watchdog
         self.ui_heartbeat.beat();
+        if ctx.input(|i| i.viewport().close_requested()) && self.reader.guard_close(ctx, false) {
+            ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+            self.flyout_ctrl.close_all();
+        }
 
         // 1b. Controlled crash & UI hang test triggers (`--enable-crash-test`)
         if is_crash_test_enabled() {
@@ -2283,7 +2294,15 @@ impl eframe::App for SerialToolApp {
 
         // 1c. Escape dismisses active flyout / nested menu, or aborts in-flight Debug connection
         if ctx.input(|i| i.key_pressed(Key::Escape)) {
-            if self.flyout_ctrl.on_escape() {
+            let file_action = self.active_view == AppView::Reader
+                || (self.active_view == AppView::Debug
+                    && (self.reader.busy() || self.reader.message.is_some()));
+            if self.reader.modal() || (file_action && !self.ultra.open
+                && self.flyout_ctrl.active_flyout() == ActiveFlyout::None
+                && !egui::Popup::is_any_open(ctx) && self.terminal.pending_host_key.is_none()) {
+                self.reader.escape(ctx);
+                ctx.input_mut(|i| { i.consume_key(egui::Modifiers::NONE, Key::Escape); });
+            } else if self.flyout_ctrl.on_escape() {
                 self.palette_flyout_state.custom_font_size_open =
                     self.flyout_ctrl.is_nested_font_menu_open();
             } else if self.ultra.open {
@@ -2300,11 +2319,7 @@ impl eframe::App for SerialToolApp {
                 && !self.device.debug.tx_history_open
                 && !self.device.debug.baud_combo.is_open
             {
-                if self.device.debug.reader.escape(ctx) {
-                    ctx.input_mut(|i| {
-                        i.consume_key(egui::Modifiers::NONE, Key::Escape);
-                    });
-                } else if !self.device.debug.rx_model.find_open && self.device.debug.is_connecting {
+                if !self.device.debug.rx_model.find_open && self.device.debug.is_connecting {
                     self.cancel_pending_connect();
                 }
             }
@@ -2359,14 +2374,15 @@ impl eframe::App for SerialToolApp {
         // Service terminal tabs and every device, including hidden panes.
         need_repaint |= self.service_devices(ctx);
 
-        // 6. Alt+1..5 view switcher shortcuts
-        if !self.ultra.open && ctx.input(|i| i.modifiers.alt) {
+        // 6. Alt+1..6 view switcher shortcuts
+        if !self.ultra.open && !self.reader.modal() && ctx.input(|i| i.modifiers.alt) {
             for (k, v) in [
                 (Key::Num1, AppView::Debug),
                 (Key::Num2, AppView::Terminal),
                 (Key::Num3, AppView::Chart),
                 (Key::Num4, AppView::Template),
                 (Key::Num5, AppView::Tools),
+                (Key::Num6, AppView::Reader),
             ] {
                 if ctx.input(|i| i.key_pressed(k)) && self.active_view != v {
                     self.set_active_view(ctx, v);
@@ -2388,6 +2404,19 @@ impl eframe::App for SerialToolApp {
 
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+
+        self.reader.owner = self.hwnd_for_dialog();
+        self.reader.poll(&ctx);
+        match self.reader.take_action() {
+            Some(crate::reader::Action::Read) => {
+                if self.ultra.open { self.change_mode(&ctx, false); }
+                self.set_active_view(&ctx, AppView::Reader);
+            }
+            Some(crate::reader::Action::Debug) => self.set_active_view(&ctx, AppView::Debug),
+            Some(crate::reader::Action::Exit) => ctx.send_viewport_cmd(ViewportCommand::Close),
+            Some(crate::reader::Action::Update) => self.execute_restart_update(&ctx),
+            None => {}
+        }
 
         // First-frame confirmation & metrics
         if !self.first_frame_recorded {
@@ -2488,7 +2517,7 @@ impl eframe::App for SerialToolApp {
             self.is_maximized = !self.is_maximized;
             ctx.send_viewport_cmd(ViewportCommand::Maximized(self.is_maximized));
         }
-        if tb_out.close {
+        if tb_out.close && !self.reader.guard_close(&ctx, false) {
             ctx.send_viewport_cmd(ViewportCommand::Close);
         }
 
@@ -2686,9 +2715,15 @@ impl eframe::App for SerialToolApp {
         {
             let area = self.reader_target(&ctx);
             if let Some(drop) = self.hook_state.files.publish(area) {
-                self.device.debug.reader.open(&ctx, Some(drop.file));
+                self.reader.open(&ctx, Some(drop.file));
             }
         }
+        if self.active_view == AppView::Debug && !self.ultra.open && !self.reader.modal()
+            && self.flyout_ctrl.active_flyout() == ActiveFlyout::None
+        {
+            self.reader.show_status(&ctx, &self.palette);
+        }
+        self.reader.confirm(ui);
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
@@ -2714,19 +2749,22 @@ impl SerialToolApp {
         ctx: &Context,
     ) -> Option<serialtool_platform::windows::wndproc::DropArea> {
         let debug = &self.device.debug;
+        let in_reader = self.active_view == AppView::Reader;
         if self.ultra.open
-            || self.active_view != AppView::Debug
+            || self.reader.modal()
+            || (!in_reader && self.active_view != AppView::Debug)
             || self.mode_transition.is_some()
             || self.flyout_ctrl.active_flyout() != ActiveFlyout::None
             || egui::Popup::is_any_open(ctx)
             || self.pending_device_removal.is_some()
             || self.terminal.pending_host_key.is_some()
-            || debug.view_transitioning
+            || (!in_reader && (debug.view_transitioning
             || debug.quick_color_pop.open
             || debug.filter_help_open
             || debug.tx_history_open
             || debug.baud_combo.is_open
-            || !debug.drop_body.is_positive()
+            || !debug.drop_body.is_positive()))
+            || (in_reader && !self.reader.area.is_positive())
         {
             return None;
         }
@@ -2734,6 +2772,11 @@ impl SerialToolApp {
         let pixels = |r: egui::Rect| {
             [r.left(), r.top(), r.right(), r.bottom()].map(|c| (c * scale).round() as i32)
         };
+        if in_reader {
+            return Some(serialtool_platform::windows::wndproc::DropArea {
+                device: u64::MAX, pixels: pixels(self.reader.area), exclude: [0; 4],
+            });
+        }
         let mut body = debug.drop_body;
         // Floating scroll bars overlay their viewport.
         body.max.x -= ctx.global_style().spacing.scroll.bar_width;
@@ -2874,7 +2917,6 @@ impl SerialToolApp {
 
                 let render_active_view = |app: &mut Self, ui: &mut Ui| match app.active_view {
                     AppView::Debug => {
-                        app.device.debug.reader.owner=app.hwnd_for_dialog();
                         app.device.debug.view_transitioning = view_animating;
                         let device_name = app.device.display_name();
                         let dbg_out = draw_debug_view(
@@ -2932,6 +2974,12 @@ impl SerialToolApp {
                             app.set_active_view(&ctx, AppView::Debug);
                         }
                     }
+                    AppView::Reader => {
+                        let enabled = app.flyout_ctrl.active_flyout() == ActiveFlyout::None
+                            && app.terminal.pending_host_key.is_none() && !app.reader.modal();
+                        app.reader.draw(ui, &app.palette, enabled);
+                        if view_animating { app.reader.area = egui::Rect::NOTHING; }
+                    }
                     AppView::Tools => {
                         let tools = Self::toolkit_state(&mut app.toolkit, &app.storage);
                         let tk_out = draw_toolkit_view(ui, &app.palette, tools);
@@ -2979,7 +3027,7 @@ impl SerialToolApp {
             self.terminal.cancel_preedit();
         }
         if self.active_view == AppView::Debug {
-            self.device.debug.reader.close();
+            self.device.debug.was_reading = next == AppView::Reader;
             if !self.ultra.open {
                 self.pending_device_removal = None;
             }
@@ -3009,6 +3057,10 @@ impl SerialToolApp {
                 },
             );
         }
+        if next == AppView::Reader || self.active_view == AppView::Reader {
+            ctx.memory_mut(|m| m.stop_text_input());
+            self.reader.on_switch(next == AppView::Reader);
+        }
         self.active_view = next;
         self.sync_dwm_colors();
     }
@@ -3018,6 +3070,9 @@ impl SerialToolApp {
     }
 
     fn handle_debug_output(&mut self, ctx: &Context, out: crate::debug_view::DebugViewOutput) {
+        if out.open_document {
+            self.reader.open(ctx, None);
+        }
         if out.refresh_ports {
             self.refresh_ports();
         }

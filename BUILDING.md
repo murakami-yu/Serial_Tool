@@ -107,7 +107,9 @@ powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -File .\scripts\test-rel
 - VPS 收件服务及离线联调使用 Python 3.12+ 标准库。仅运行合成数据测试，禁止在真实服务试投。客户端不需要管理员读取凭据。
 - 仅在本地独立打包时，可通过 `-FeedbackEndpointUrl` / `-FeedbackAppKey` 或环境变量 `SERIALTOOL_FEEDBACK_ENDPOINT` / `SERIALTOOL_FEEDBACK_APP_KEY` 覆盖打包配置。本地参数可放在 Git 忽略的 `scripts/publish.local.ps1` 中。用户在应用中保存的自定义地址优先于包内地址。
 
-## 5. 多设备验证和官方镜像
+## 5. 阅读、多设备验证和官方镜像
+
+使用 `cargo test --locked -p serialtool-app reader` 检查独立阅读页。客户端验证使用隔离的 `--config-dir` 和临时合成文件。在调试接收正文和阅读页分别拖入 TXT、LOG、DAT、BIN、HEX。核对全文查找、编辑后切页、未保存保护，以及保存、另存、重新打开后的字节。避免在真实日志上做写入测试。
 
 用独立临时 `--config-dir` 验证 Ultra Mode。设备 1 继续使用原有配置文件，设备 2～4 的参数、所有设备的别名和分屏布局保存在同目录的 `ultra.json`。使用 `cargo test --locked -p serialtool-app ultra::` 回放拖拽、调节分隔条、发送目标与日志回看。手工联调时，在「调试」下拉菜单和 Ultra Mode 中按需添加设备，分别连接四个 TCP 回环服务。退出再进入 Ultra Mode，确认连接和分屏保持。删除一台新增设备后，检查其余三路仍可独立收发。
 
@@ -131,7 +133,7 @@ powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -File .\scripts\test-rel
 | `crates/serialtool-platform/` | Windows 系统层（SetupAPI/SERIALCOMM 枚举、ConPTY、DWM、WndProc、原生文件/目录对话框、原子配置、自更新事务、AppLog 与 CrashLogger） |
 | `crates/serialtool-backends/` | 统一 `BusBackend` 通信后端（Serial、TCP、SSH、Telnet、SEGGER RTT、ConPTY）、`ConnectCancelToken` 与后台会话 actor |
 | `crates/serialtool-ui/` | 52 项调色盘、矢量图标、动画系统、控件库、无边框标题栏、波形/曲线画布与外观浮层 |
-| `crates/serialtool-app/` | 桌面主程序与五视图 UI（调试 / 终端 / 图表 / 模板 / 工具）及 UI 回归测试 |
+| `crates/serialtool-app/` | 桌面主程序与六视图 UI（调试 / 终端 / 图表 / 模板 / 工具 / 阅读）及 UI 回归测试 |
 | `tools/serialtool-cli/` | 串口扫描、基准测试与升级演练无头 CLI |
 | `fixtures/config_v185/` | v1.8.5 脱敏配置兼容测试夹具（11 份 JSON） |
 | `server/` | Cloudflare Workers 日志中转和旧版反馈兼容服务 |

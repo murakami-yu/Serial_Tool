@@ -12,7 +12,6 @@
 pub(crate) mod context;
 mod rx_layout;
 mod rx_selection;
-mod reader;
 use context::{LogAction, LogMenu};
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
@@ -944,10 +943,9 @@ pub fn resolve_multi_frame_flex_columns(
 }
 
 pub struct DebugViewState {
-    pub(crate) reader: reader::Reader,
     pub(crate) drop_body: Rect,
     pub(crate) drop_exclusion: Rect,
-    was_reading: bool,
+    pub(crate) was_reading: bool,
     live_anchor: Option<(u64, usize, f32)>,
     // Sidebar geometry & card order
     pub sidebar_collapsed: bool,
@@ -1085,7 +1083,6 @@ impl DebugViewState {
     #[must_use]
     pub fn new(default_log_path: PathBuf) -> Self {
         Self {
-            reader: Default::default(),
             drop_body: Rect::NOTHING,
             drop_exclusion: Rect::NOTHING,
             was_reading: false,
@@ -1552,6 +1549,7 @@ impl SidebarCardDragState {
 /// Actions emitted by `draw_debug_view` for the coordinator (`SerialToolApp`) to execute.
 #[derive(Debug, Clone, Default)]
 pub struct DebugViewOutput {
+    pub open_document: bool,
     pub device_menu: Option<egui::Response>,
     pub toggle_connect: bool,
     pub cancel_connect: bool,
@@ -1675,10 +1673,9 @@ pub fn draw_debug_view(
     templates: &[FrameTemplate],
 ) -> DebugViewOutput {
     let mut out = DebugViewOutput::default();
-    state.reader.prepare(ui.ctx());
     state.drop_body = Rect::NOTHING;
     state.drop_exclusion = Rect::NOTHING;
-    if !state.reader.active() {
+    {
         state.refresh_rx_rows();
 
         if ui.input(|i| i.modifiers.ctrl && !i.modifiers.shift && i.key_pressed(Key::F)) {
@@ -4182,11 +4179,6 @@ fn draw_rx_card(
         .inner_margin(Margin::same(0))
         .show(ui, |ui| {
             ui.set_min_size(ui.available_size());
-            if state.reader.active() {
-                state.was_reading = true;
-                state.drop_body = state.reader.draw(ui, palette).intersect(ui.clip_rect());
-                return;
-            }
 
             // Keep a single row when there is room for the filter and both actions.
             egui::Frame::new()
@@ -4233,13 +4225,13 @@ fn draw_rx_card(
                                 IconId::Folder,
                                 25.,
                                 15.,
-                                "打开日志  ·  TXT / LOG / MD / DAT / BIN / HEX",
+                                "打开日志  ·  TXT / LOG / DAT / BIN / HEX",
                                 false,
                                 false,
                             )
                         };
                         if open.clicked() {
-                            state.reader.open(ui.ctx(), None);
+                            out.open_document = true;
                         }
                         let (d1, _) = ui.allocate_exact_size(vec2(8.0, 16.0), Sense::hover());
                         ui.painter().line_segment(
@@ -4587,7 +4579,6 @@ fn draw_rx_card(
 
             state.refresh_rx_rows();
 
-            state.reader.notice(ui, palette);
             state.drop_body = ui.available_rect_before_wrap().intersect(ui.clip_rect());
             // Main Rx log area (takes 100% remaining card height — bottom status bar is now global!)
             let list_h = ui.available_height().max(80.0);
@@ -4598,8 +4589,7 @@ fn draw_rx_card(
             );
             let held = state.rx_selection.active() || state.log_menu.all;
             let returning = std::mem::take(&mut state.was_reading);
-            let opening = std::mem::take(&mut state.reader.keep_live_selection);
-            if (returning || opening) && held {
+            if (returning || out.open_document) && held {
                 area.request_focus();
             }
             let capture_row = state.log_menu.begin(&area);
@@ -4652,7 +4642,7 @@ fn draw_rx_card(
                             );
                             ui.add_space(4.);
                             ui.label(
-                                RichText::new("拖入日志文件阅读")
+                                RichText::new("拖入文件，在「阅读」页打开")
                                     .size(12.)
                                     .color(palette.color32(idx::MUTED)),
                             );
