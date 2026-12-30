@@ -21,7 +21,8 @@
 | `socket2` | 0.5 | MIT OR Apache-2.0 | `serialtool-backends` | TCP `TCP_NODELAY` 与 KeepAlive 套接字参数配置 |
 | `libloading` | 0.8 | ISC | `serialtool-backends`、`serialtool-platform` | 运行时动态加载 64 位 SEGGER J-Link DLL 与 `dbghelp.dll` |
 | `encoding_rs` | 0.8 | (Apache-2.0 OR MIT) AND BSD-3-Clause | `serialtool-core` | UTF-8 / GB18030 / GBK 流式文本解码与编码转换 |
-| `regex` / `fancy-regex` | 1.x / 0.14 | MIT OR Apache-2.0 / MIT | `serialtool-core` | 接收查找正则引擎与带步数/时间预算的 ReDoS 防护 |
+| `regex` / `fancy-regex` | 1.x / 0.14 | MIT OR Apache-2.0 / MIT | `serialtool-core`、`serialtool-app`（仅 `regex`） | 接收查找正则引擎与带步数/时间预算的 ReDoS 防护。独立阅读页用 `regex` 做文本过滤和查找 |
+| `regex-syntax` | 0.8 | MIT OR Apache-2.0 | `serialtool-app` | 分析阅读页正则的匹配长度和安全分块边界 |
 | `serde` / `serde_json` | 1.x | MIT OR Apache-2.0 | 全工作区 | v1.8.5 兼容 `Config/*.json` 配置序列化、未知字段透传与诊断/更新 JSON 协议 |
 | `bytes` / `memchr` | 1.x / 2.x | MIT / Unlicense OR MIT | `serialtool-backends`、`serialtool-platform`、`serialtool-app` | 零拷贝字节缓冲与 Telnet IAC / 分帧高速扫描 |
 | `chrono` | 0.4 | MIT OR Apache-2.0 | `serialtool-core`、`serialtool-platform`、`serialtool-app` | 本地时间戳格式化、RTC/时间戳换算与按天滚动日志命名 |

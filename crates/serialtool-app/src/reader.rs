@@ -2,8 +2,10 @@
 mod document;
 mod editor;
 mod file;
+mod scan;
 #[cfg(test)]
 mod tests;
+mod tools;
 mod view;
 use crossbeam_channel::{Receiver, Sender, bounded};
 use document::Document;
@@ -27,7 +29,7 @@ type Reply = Result<Option<Outcome>>;
 enum Outcome {
     Open(Origin, Document),
     View(Document),
-    Found(Range<u64>),
+    Analysis(scan::Output),
     Saved(Origin),
     Copy(String, bool),
     Paste(Document, u64),
@@ -70,7 +72,7 @@ impl Worker {
 enum Operation {
     Open,
     View,
-    Search,
+    Scan,
     Save,
     Copy,
     Paste,
@@ -89,6 +91,7 @@ impl Drop for Pending {
 enum Intent {
     Open(Origin, Document),
     Close,
+    Lock,
     Exit,
     Update,
 }
@@ -110,7 +113,9 @@ pub(crate) struct Reader {
     after_save: Option<Intent>,
     pub message: Option<&'static str>,
     action: Option<Action>,
+    tools: tools::Tools,
     query: String,
+    popup: bool,
     find: bool,
     focus_find: bool,
     focus_body: bool,
@@ -127,6 +132,8 @@ impl Default for Reader {
             after_save: None,
             message: None,
             action: None,
+            tools: tools::Tools::default(),
+            popup: false,
             query: String::new(),
             find: false,
             focus_find: false,
@@ -135,8 +142,15 @@ impl Default for Reader {
     }
 }
 impl Reader {
-    pub fn busy(&self) -> bool {
+    pub fn file_busy(&self) -> bool {
         self.pending.is_some()
+    }
+    #[cfg(test)]
+    pub fn busy(&self) -> bool {
+        self.pending.is_some() || self.tools.pending.is_some()
+    }
+    pub fn dropdown_open(&self) -> bool {
+        self.popup
     }
     pub fn modal(&self) -> bool {
         self.prompt.is_some()
@@ -175,13 +189,21 @@ impl Reader {
         }
         self.pending = None;
         self.message = None;
-        if self.worker.is_none() {
-            self.worker = Worker::start()
+        self.pending = Self::start_job(&mut self.worker, ctx, status, job);
+        if self.pending.is_none() {
+            self.message = Some("无法启动文件任务")
         }
-        let Some(w) = &self.worker else {
-            self.message = Some("无法启动文件任务");
-            return;
-        };
+    }
+    fn start_job(
+        worker: &mut Option<Worker>,
+        ctx: &Context,
+        status: Operation,
+        job: impl FnOnce(&AtomicBool, &AtomicU8) -> Reply + Send + 'static,
+    ) -> Option<Pending> {
+        if worker.is_none() {
+            *worker = Worker::start()
+        }
+        let w = worker.as_ref()?;
         let _ = w.queued.try_recv();
         let stop = Arc::new(AtomicBool::new(false));
         let progress = Arc::new(AtomicU8::new(0));
@@ -194,19 +216,18 @@ impl Reader {
                 stop: stop.clone(),
                 reply,
             })
-            .is_ok()
+            .is_err()
         {
-            self.pending = Some(Pending {
-                rx,
-                stop,
-                status,
-                progress,
-            })
-        } else {
-            self.worker = None;
-            self.message = Some("文件任务不可用，请重试")
+            *worker = None;
+            return None;
         }
         ctx.request_repaint();
+        Some(Pending {
+            rx,
+            stop,
+            status,
+            progress,
+        })
     }
     pub fn open(&mut self, ctx: &Context, path: Option<Result<PathBuf>>) {
         if self.modal() || self.saving() {
@@ -234,6 +255,10 @@ impl Reader {
     }
     fn save(&mut self, ctx: &Context, as_new: bool, chosen: Option<PathBuf>) {
         let Some(ed) = &self.editor else { return };
+        if !ed.editing {
+            self.after_save = None;
+            return;
+        }
         if ed.high.is_some() {
             self.message = Some("请补全 HEX 字节，或按 Esc 取消该半字节");
             self.action = Some(Action::Read);
@@ -282,23 +307,11 @@ impl Reader {
             )?)))
         })
     }
-    fn search(&mut self, ctx: &Context, back: bool) {
-        let Some(ed) = &self.editor else { return };
-        let query = self.query.clone();
-        let from =
-            ed.hit.as_ref().map_or(
-                ed.cursor(),
-                |hit| if back { hit.start } else { hit.start + 1 },
-            );
-        let doc = ed.doc().clone();
-        self.run(ctx, Operation::Search, move |cancel, progress| {
-            Ok(Some(Outcome::Found(
-                doc.find(&query, from, back, cancel, progress)?,
-            )))
-        })
-    }
     fn paste_large(&mut self, ctx: &Context, text: String) {
         let Some(ed) = &self.editor else { return };
+        if !ed.editable() {
+            return;
+        }
         let doc = ed.doc().clone();
         let mut range = ed.selection();
         self.run(ctx, Operation::Paste, move |cancel, progress| {
@@ -314,6 +327,13 @@ impl Reader {
     }
     fn copy(&mut self, ctx: &Context, cut: bool) {
         let Some(ed) = &mut self.editor else { return };
+        if cut && !ed.editable() {
+            return;
+        }
+        if !ed.selection_safe() {
+            self.message = Some("选区包含隐藏行，请定位原文后复制");
+            return;
+        }
         let r = ed.selection();
         if r.is_empty() {
             return;
@@ -350,7 +370,17 @@ impl Reader {
     }
     fn complete(&mut self, ctx: &Context, intent: Intent) {
         self.message = None;
+        if !matches!(intent, Intent::Lock) {
+            self.tools = tools::Tools::default();
+            self.popup = false;
+        }
         match intent {
+            Intent::Lock => {
+                if let Some(e) = &mut self.editor {
+                    e.lock()
+                }
+                self.focus_body = true;
+            }
             Intent::Open(origin, doc) => {
                 self.editor = Some(Editor::new(origin, doc));
                 self.find = false;
@@ -394,7 +424,7 @@ impl Reader {
         }
         ctx.request_repaint();
     }
-    pub fn confirm(&mut self, ui: &mut Ui) {
+    pub fn confirm(&mut self, ui: &mut Ui, p: &Palette52) {
         if self.prompt.is_none() {
             return;
         }
@@ -402,7 +432,11 @@ impl Reader {
         let result =
             egui::Modal::new(egui::Id::NULL.with("document-confirm")).show(ui.ctx(), |ui| {
                 ui.set_max_width(395.);
-                ui.strong("保存文档修改？");
+                ui.strong(if matches!(self.prompt, Some(Intent::Lock)) {
+                    "切回只读前保存修改？"
+                } else {
+                    "保存文档修改？"
+                });
                 if let Some(ed) = &self.editor {
                     ui.add(egui::Label::new(ed.origin.name()).truncate());
                 }
@@ -410,7 +444,8 @@ impl Reader {
                 ui.add_space(7.);
                 ui.horizontal(|ui| {
                     for (i, label) in ["保存", "放弃修改", "取消"].iter().enumerate() {
-                        if ui.button(*label).clicked() {
+                        let kind = [ButtonKind::Primary, ButtonKind::Subtle, ButtonKind::Ghost][i];
+                        if icon_text_button(ui, p, kind, None, label, vec2(72., 28.)).clicked() {
                             choice = Some(i)
                         }
                     }
@@ -428,7 +463,7 @@ impl Reader {
             self.decide(ctx, 2);
             return;
         }
-        if self.saving() {
+        if self.saving() || self.popup {
             return;
         }
         if self.pending.take().is_some() || self.message.take().is_some() {
@@ -440,8 +475,13 @@ impl Reader {
         {
             return;
         }
-        if self.find {
+        if self.tools.list {
+            self.tools.list = false;
+        } else if self.find {
             self.find = false;
+            self.focus_body = true
+        } else if self.tools.filter_open {
+            self.close_filter();
             self.focus_body = true
         } else {
             self.action = Some(Action::Debug)
@@ -449,6 +489,9 @@ impl Reader {
         ctx.request_repaint();
     }
     pub fn poll(&mut self, ctx: &Context) {
+        if self.pending.is_none() && !self.modal() {
+            self.poll_scan(ctx);
+        }
         let Some(p) = &self.pending else { return };
         let result = match p.rx.try_recv() {
             Ok(v) => v,
@@ -474,12 +517,7 @@ impl Reader {
                     self.focus_body = true;
                 }
             }
-            Ok(Some(Outcome::Found(hit))) => {
-                if let Some(ed) = &mut self.editor {
-                    ed.select_hit(hit);
-                    self.focus_find = true;
-                }
-            }
+            Ok(Some(Outcome::Analysis(_))) => unreachable!(),
             Ok(Some(Outcome::Copy(text, cut))) => {
                 ctx.copy_text(text);
                 if cut
@@ -521,6 +559,9 @@ impl Reader {
 
 #[cfg(test)]
 impl Reader {
+    pub(crate) fn allow_edits(&mut self) {
+        self.editor.as_mut().unwrap().enable()
+    }
     pub(crate) fn selection_text(&self) -> Option<String> {
         let ed = self.editor.as_ref()?;
         ed.doc().copy(ed.selection()).ok()

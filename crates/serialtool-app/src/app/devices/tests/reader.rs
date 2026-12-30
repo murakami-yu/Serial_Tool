@@ -216,6 +216,7 @@ fn reader_is_global_editable_and_narrow_navigation_is_clickable() {
     let original = "a".repeat(8191) + "跨页\r\nEND";
     std::fs::write(&p, &original).unwrap();
     open(&mut app, &ctx, p.clone());
+    app.reader.allow_edits();
     let ctrl = egui::Modifiers::CTRL | egui::Modifiers::COMMAND;
     render_frame(&mut app, &ctx, vec![key(Key::End, ctrl)]);
     render_frame(
@@ -265,6 +266,7 @@ fn reader_ime_cut_paste_undo_redo_shortcuts_and_exit_guard() {
     let path = tmp.path().join("edited.txt");
     std::fs::write(&path, "原始\r\nN").unwrap();
     open(&mut app, &ctx, path.clone());
+    app.reader.allow_edits();
     let ctrl = egui::Modifiers::CTRL | egui::Modifiers::COMMAND;
     render_frame(&mut app, &ctx, vec![key(Key::A, ctrl)]);
     render_frame(
@@ -318,6 +320,7 @@ fn reader_keeps_find_caret_scroll_and_changes_when_device_changes() {
     let path = tmp.path().join("edited.log");
     std::fs::write(&path, "line\n".repeat(2000) + "needle").unwrap();
     open(&mut app, &ctx, path);
+    app.reader.allow_edits();
     render_frame(&mut app, &ctx, vec![Event::Text("edit".into())]);
     let ctrl = egui::Modifiers::CTRL | egui::Modifiers::COMMAND;
     render_frame(&mut app, &ctx, vec![key(Key::F, ctrl)]);
@@ -340,4 +343,73 @@ fn reader_keeps_find_caret_scroll_and_changes_when_device_changes() {
     assert_eq!(app.reader.current(), Some(state));
     assert!(app.reader.dirty());
     assert_eq!(app.reader.selection_text().unwrap(), "needle");
+}
+
+#[test]
+fn reader_readonly_shortcuts_keep_search_input_and_clipboard_separate() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (mut app, ctx) = test_app(StorageRoots::resolve_for_exe_dir(tmp.path()));
+    app.perf.set_mode(serialtool_ui::PerformanceMode::LowPower);
+    let path = tmp.path().join("input.txt");
+    let original = "word WORD word";
+    std::fs::write(&path, original).unwrap();
+    open(&mut app, &ctx, path.clone());
+    let ctrl = egui::Modifiers::CTRL | egui::Modifiers::COMMAND;
+    let shift = egui::Modifiers::SHIFT;
+    let drain = |app: &mut SerialToolApp| {
+        let now = Instant::now();
+        while app.reader.busy() {
+            render_frame(app, &ctx, vec![]);
+            std::thread::sleep(Duration::from_millis(1));
+            assert!(now.elapsed() < Duration::from_secs(5))
+        }
+        render_frame(app, &ctx, vec![]);
+    };
+    let none = egui::Modifiers::NONE;
+    render_frame(&mut app, &ctx, vec![key(Key::A, ctrl)]);
+    let out = render_frame(
+        &mut app,
+        &ctx,
+        vec![
+            Event::Cut,
+            Event::Paste("replace".into()),
+            Event::Ime(egui::ImeEvent::Commit("编辑".into())),
+            Event::Text("88".into()),
+            key(Key::Delete, none),
+            key(Key::Backspace, none),
+            key(Key::Enter, none),
+            key(Key::Z, ctrl),
+            key(Key::S, ctrl),
+        ],
+    );
+    assert!(
+        !out.platform_output
+            .commands
+            .iter()
+            .any(|cmd| matches!(cmd, egui::OutputCommand::CopyText(_)))
+    );
+    assert_eq!(app.reader.selection_text().as_deref(), Some(original));
+    assert!(!app.reader.dirty() && !app.reader.busy());
+    render_frame(&mut app, &ctx, vec![key(Key::F, ctrl)]);
+    drain(&mut app);
+    assert_eq!(app.reader.current().unwrap().2, original);
+    render_frame(&mut app, &ctx, vec![Event::Paste("word".into())]);
+    drain(&mut app);
+    assert_eq!(app.reader.current().unwrap().2, "word");
+    assert_eq!(app.reader.selection_text().as_deref(), Some("word"));
+    for (k, m, expected) in [
+        (Key::F3, none, 9),
+        (Key::F3, shift, 4),
+        (Key::Enter, shift, 14),
+        (Key::Enter, none, 4),
+    ] {
+        render_frame(&mut app, &ctx, vec![key(k, m)]);
+        drain(&mut app);
+        assert_eq!(app.reader.current().unwrap().0, expected, "{k:?} {m:?}");
+    }
+    app.reader.escape(&ctx);
+    render_frame(&mut app, &ctx, vec![]);
+    assert!(!app.reader.dirty());
+    assert_eq!(app.device.debug.total_tx_bytes, 0);
+    assert_eq!(std::fs::read_to_string(path).unwrap(), original);
 }

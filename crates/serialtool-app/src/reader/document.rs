@@ -28,8 +28,11 @@ pub(super) struct Document {
 struct Anchor {
     byte: u64,
     row: u64,
+    logical: u64,
 }
 pub(super) struct Line {
+    pub row: u64,
+    pub number: u64,
     pub start: u64,
     pub end: u64,
     pub next: u64,
@@ -46,7 +49,7 @@ impl Line {
     }
 }
 
-fn character(b: &[u8], codec: usize) -> (char, usize, bool) {
+pub(super) fn character(b: &[u8], codec: usize) -> (char, usize, bool) {
     if codec < 2 && b[0] < 128 {
         return (b[0] as char, 1, false);
     }
@@ -227,7 +230,7 @@ impl Document {
         progress: &AtomicU8,
     ) -> Result<()> {
         let mut anchors = Vec::new();
-        let (mut at, mut row, limit, tail) = if let Some((old, range)) = &edit {
+        let (mut at, mut row, mut logical, limit, tail) = if let Some((old, range)) = &edit {
             let i = old
                 .anchors
                 .partition_point(|a| a.byte < range.start)
@@ -238,13 +241,14 @@ impl Document {
             (
                 base.byte,
                 base.row,
+                base.logical,
                 old.anchors.get(j).map_or(self.bytes.len, |a| {
                     self.bytes.len - (old.bytes.len - a.byte)
                 }),
                 j,
             )
         } else {
-            (self.start, 0, self.bytes.len, 0)
+            (self.start, 0, 1, self.bytes.len, 0)
         };
         let mut eol = None;
         let mut ended = true;
@@ -254,7 +258,11 @@ impl Document {
                 (at.saturating_mul(100) / self.bytes.len.max(1)) as u8,
                 Ordering::Relaxed,
             );
-            anchors.push(Anchor { byte: at, row });
+            anchors.push(Anchor {
+                byte: at,
+                row,
+                logical,
+            });
             let buf = self.bytes.read(at..limit.min(at + STRIDE + 1024))?;
             let mut i = 0;
             while i < buf.len() && i < STRIDE as usize {
@@ -263,6 +271,7 @@ impl Document {
                     eol = s.eol
                 }
                 ended = s.eol.is_some();
+                logical += u64::from(ended);
                 i += s.total;
                 row += 1;
             }
@@ -277,6 +286,7 @@ impl Document {
             anchors.extend(old.anchors[tail..].iter().map(|a| Anchor {
                 byte: at + (a.byte - first.byte),
                 row: row + (a.row - first.row),
+                logical: logical + (a.logical - first.logical),
             }));
             self.rows = row + (old.rows - first.row);
         } else {
@@ -286,6 +296,7 @@ impl Document {
             anchors.push(Anchor {
                 byte: self.start,
                 row: 0,
+                logical: 1,
             })
         }
         self.anchors = Arc::new(anchors);
@@ -375,6 +386,8 @@ impl Document {
                     }
                 }));
                 out.push(Line {
+                    row: first + i as u64,
+                    number: first + i as u64 + 1,
                     start,
                     end,
                     next: end,
@@ -384,7 +397,7 @@ impl Document {
                 })
             }
             if bytes.is_empty() {
-                out.push(Line::empty(0))
+                out.push(Line::empty(0, 0, 1))
             }
             return Ok(out);
         }
@@ -392,6 +405,7 @@ impl Document {
             .anchors
             .partition_point(|a| a.row <= first)
             .saturating_sub(1);
+        let mut logical = self.anchors[j].logical;
         while let Some(a) = self.anchors.get(j) {
             let b = self.chunk(j)?;
             let mut i = 0;
@@ -400,7 +414,7 @@ impl Document {
                 let split = split(&b[i..], self.codec);
                 if row >= first {
                     let base = a.byte + i as u64;
-                    let mut line = Line::empty(base);
+                    let mut line = Line::empty(base, row, logical);
                     let mut k = i;
                     while k < i + split.body {
                         let (c, len, bad) = character(&b[k..], self.codec);
@@ -420,13 +434,14 @@ impl Document {
                         return Ok(out);
                     }
                 }
+                logical += u64::from(split.eol.is_some());
                 i += split.total;
                 row += 1;
             }
             j += 1;
         }
         if first + (out.len() as u64) < self.rows {
-            out.push(Line::empty(self.bytes.len))
+            out.push(Line::empty(self.bytes.len, self.rows - 1, logical))
         }
         Ok(out)
     }
@@ -487,79 +502,49 @@ impl Document {
         }
         Ok(text.replace("\r\n", "\n").replace('\r', "\n"))
     }
-    pub fn find(
+    // Each anchor is on both a character and a visual row boundary. In
+    // particular a CRLF or surrogate pair can never straddle these chunks.
+    pub(super) fn chunks(&self, mut f: impl FnMut(u64, &[u8]) -> Result<()>) -> Result<()> {
+        for (j, a) in self.anchors.iter().enumerate() {
+            f(a.byte, &self.chunk(j)?)?;
+        }
+        Ok(())
+    }
+    pub(super) fn fragments(
         &self,
-        query: &str,
-        from: u64,
-        back: bool,
         cancel: &AtomicBool,
-        progress: &AtomicU8,
-    ) -> Result<Range<u64>> {
-        if query.is_empty() {
-            return Err("请输入查找内容");
-        }
-        let needle = self.insert_data(query)?;
-        let n = needle.len() as u64;
-        if n > 1024 * 1024 {
-            return Err("查找内容过长");
-        }
-        let f = memchr::memmem::Finder::new(&needle);
-        let rev = memchr::memmem::FinderRev::new(&needle);
-        let len = self.bytes.len;
-        let from = from.clamp(self.start, len);
-        let mut slices = [from..len, self.start..from];
-        if back {
-            slices.reverse()
-        }
-        let mut done = 0u64;
-        for interval in slices {
-            let (mut lo, mut hi) = (interval.start, interval.end);
-            while lo < hi {
-                check(cancel)?;
-                progress.store(
-                    (done.saturating_mul(100) / len.max(1)) as u8,
-                    Ordering::Relaxed,
-                );
-                let (start, end) = if back {
-                    (lo.max(hi.saturating_sub(256 * 1024)), hi)
-                } else {
-                    (lo, hi.min(lo + 256 * 1024))
-                };
-                let bytes = self.bytes.read(start..len.min(end + n - 1))?;
-                let mut slice = 0..bytes.len();
-                while let Some(i) = if back {
-                    rev.rfind(&bytes[slice.clone()])
-                } else {
-                    f.find(&bytes[slice.clone()])
-                } {
-                    check(cancel)?;
-                    let x = i + slice.start;
-                    let pos = start + x as u64;
-                    if self.hex
-                        || self.codec == 0
-                        || (self.codec >= 2 && (pos - self.start) % 2 == 0)
-                        || (self.codec == 1
-                            && self.snap(pos)? == pos
-                            && self.snap(pos + n)? == pos + n)
-                    {
-                        return Ok(pos..pos + n);
-                    }
-                    if back {
-                        slice.end = x + needle.len() - 1
-                    } else {
-                        slice.start = x + 1
-                    }
-                }
-                done += end - start;
-                if back { hi = start } else { lo = end }
+        mut visit: impl FnMut(u64, u64, &[u8], u64, bool) -> Result<()>,
+    ) -> Result<()> {
+        let mut row = 0;
+        self.chunks(|at, data| {
+            check(cancel)?;
+            let mut i = 0;
+            while i < data.len() {
+                let s = split(&data[i..], self.codec);
+                let end = at + (i + s.total) as u64;
+                visit(
+                    row,
+                    at + i as u64,
+                    &data[i..i + s.body],
+                    end,
+                    s.eol.is_some() || end == self.bytes.len,
+                )?;
+                i += s.total;
+                row += 1;
             }
+            Ok(())
+        })?;
+        if row < self.rows {
+            visit(row, self.bytes.len, &[], self.bytes.len, true)?;
         }
-        Err("未找到匹配内容")
+        Ok(())
     }
 }
 impl Line {
-    fn empty(start: u64) -> Self {
+    fn empty(start: u64, row: u64, number: u64) -> Self {
         Self {
+            row,
+            number,
             start,
             end: start,
             next: start,

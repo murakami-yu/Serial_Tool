@@ -5,6 +5,8 @@ impl Reader {
     pub fn on_switch(&mut self, enter: bool) {
         self.focus_body = enter;
         self.focus_find = false;
+        self.popup = false;
+        self.tools.focus_filter = false;
         if let Some(e) = &mut self.editor {
             e.preedit.clear()
         }
@@ -30,7 +32,7 @@ impl Reader {
                 let progress = job.progress.load(Ordering::Relaxed);
                 let label = match job.status {
                     Operation::Open | Operation::View => format!("打开并建立索引  {progress}%"),
-                    Operation::Search => format!("全文查找  {progress}%"),
+                    Operation::Scan => format!("全文查找  {progress}%"),
                     Operation::Save => "正在安全保存…".into(),
                     Operation::Copy => "准备复制…".into(),
                     Operation::Paste => format!("粘贴并建立索引  {progress}%"),
@@ -38,7 +40,10 @@ impl Reader {
                 ui.colored_label(p.color32(idx::ACCENT), label);
                 ui.ctx()
                     .request_repaint_after(std::time::Duration::from_millis(120));
-                if !self.saving() && ui.small_button("取消").clicked() {
+                if !self.saving()
+                    && icon_text_button(ui, p, ButtonKind::Ghost, None, "取消", vec2(42., 24.))
+                        .clicked()
+                {
                     self.pending = None;
                 }
             } else if let Some(msg) = self.message {
@@ -50,7 +55,9 @@ impl Reader {
                     }),
                     msg,
                 );
-                if ui.small_button("关闭").clicked() {
+                if borderless_icon_btn(ui, p, IconId::Xmark, 24., 12., "关闭提示", false, false)
+                    .clicked()
+                {
                     self.message = None
                 }
             }
@@ -62,7 +69,8 @@ impl Reader {
         if self.dirty() && self.message == Some("已保存") {
             self.message = None
         }
-        let ready = enabled && !egui::Popup::is_any_open(&ctx);
+        let ready = enabled && !self.popup && !egui::Popup::is_any_open(&ctx);
+        self.popup = false;
         let mut choose = false;
         let mut debug = false;
         egui::Frame::new()
@@ -120,37 +128,19 @@ impl Reader {
                                 )
                                 .clicked();
                                 ui.add_space(6.);
-                                ui.weak("可直接编辑文本与字节，保存后才会写入文件");
+                                ui.weak("默认只读 · 启用编辑后可修改文本与字节");
                             });
                         } else {
                             let mut save = None;
                             let mut close = false;
+                            let mut toggle = false;
                             let mut change = None;
                             let mut find = None;
                             let mut undo = None;
-                            let busy = self.busy();
-                            if ready && !busy {
-                                ctx.input_mut(|i| {
-                                    if i.consume_key(
-                                        egui::Modifiers::CTRL | egui::Modifiers::SHIFT,
-                                        Key::S,
-                                    ) {
-                                        save = Some(true)
-                                    }
-                                    if i.consume_key(egui::Modifiers::CTRL, Key::S) {
-                                        save = Some(false)
-                                    }
-                                    if i.consume_key(egui::Modifiers::CTRL, Key::F) {
-                                        self.find = true;
-                                        self.focus_find = true;
-                                    }
-                                    if i.consume_key(egui::Modifiers::CTRL, Key::W) {
-                                        close = true
-                                    }
-                                });
-                            }
-                            let dirty = self.dirty();
+                            let busy = self.pending.is_some() || !enabled;
                             let ed = self.editor.as_ref().unwrap();
+                            let editing = ed.editing;
+                            let can_edit = ed.editable() && !self.tools.only();
                             let name = ed.origin.name();
                             let doc = ed.doc();
                             let size = doc.bytes.len;
@@ -162,23 +152,53 @@ impl Reader {
                                 .path
                                 .extension()
                                 .is_some_and(|s| s.eq_ignore_ascii_case("hex"));
-                            let can_undo = ed.can_undo();
-                            let can_redo = ed.can_redo();
+                            let can_undo = can_edit && ed.can_undo();
+                            let can_redo = can_edit && ed.can_redo();
+                            let dirty = ed.dirty();
+                            if ready && !busy {
+                                ctx.input_mut(|i| {
+                                    let ctrl = egui::Modifiers::CTRL;
+                                    let shift = egui::Modifiers::SHIFT;
+                                    if editing && i.consume_key(ctrl | shift, Key::S) {
+                                        save = Some(true)
+                                    }
+                                    if editing && i.consume_key(ctrl, Key::S) {
+                                        save = Some(false)
+                                    }
+                                    if i.consume_key(ctrl, Key::F) {
+                                        self.open_find(true);
+                                    }
+                                    if i.consume_key(ctrl, Key::W) {
+                                        close = true
+                                    }
+                                    if i.consume_key(shift, Key::F3) {
+                                        find = Some(true)
+                                    } else if i.consume_key(egui::Modifiers::NONE, Key::F3) {
+                                        find = Some(false)
+                                    }
+                                    if find.is_some() && !self.find {
+                                        self.open_find(false)
+                                    }
+                                });
+                            }
                             ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 6.;
                                 let (rect, _) =
-                                    ui.allocate_exact_size(vec2(20., 25.), Sense::hover());
+                                    ui.allocate_exact_size(vec2(20., 28.), Sense::hover());
                                 paint_icon(
                                     ui,
                                     rect.center(),
-                                    18.,
-                                    IconId::Edit,
+                                    16.,
+                                    if editing { IconId::Edit } else { IconId::Lock },
                                     p.color32(idx::ACCENT),
                                 );
-                                let title_width = (ui.available_width() - 605.).clamp(80., 440.);
+                                let title_width = (ui.available_width()
+                                    - if editing { 665. } else { 485. })
+                                .clamp(80., 460.);
                                 ui.scope(|ui| {
                                     ui.set_max_width(title_width);
                                     ui.add(
-                                        egui::Label::new(RichText::new(&name).size(15.).strong())
+                                        egui::Label::new(RichText::new(&name).size(14.).strong())
                                             .truncate(),
                                     )
                                     .on_hover_text(&name);
@@ -189,29 +209,42 @@ impl Reader {
                                         "未保存",
                                         p.color32(idx::WARN_BG),
                                         p.color32(idx::WARN),
-                                    );
-                                } else if readonly {
-                                    ui.label("只读文件 · 可另存");
+                                    )
+                                } else if editing {
+                                    pill_badge(
+                                        ui,
+                                        if self.tools.only() {
+                                            "仅看匹配"
+                                        } else {
+                                            "编辑中"
+                                        },
+                                        p.color32(idx::TINT_BG),
+                                        p.color32(idx::TINT_TEXT),
+                                    )
                                 } else {
-                                    ui.weak("可编辑");
-                                };
+                                    pill_badge(
+                                        ui,
+                                        "只读",
+                                        p.color32(idx::FILL),
+                                        p.color32(idx::MUTED),
+                                    )
+                                }
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                     debug =
-                                        tinted_button(ui, p, "返回调试", vec2(76., 28.)).clicked();
+                                        tinted_button(ui, p, "返回调试", vec2(80., 28.)).clicked();
                                     ui.separator();
                                     ui.add_enabled_ui(!busy, |ui| {
-                                        close = close
-                                            || borderless_icon_btn(
-                                                ui,
-                                                p,
-                                                IconId::Xmark,
-                                                28.,
-                                                14.,
-                                                "关闭文件  Ctrl+W",
-                                                false,
-                                                false,
-                                            )
-                                            .clicked();
+                                        close |= borderless_icon_btn(
+                                            ui,
+                                            p,
+                                            IconId::Xmark,
+                                            28.,
+                                            14.,
+                                            "关闭文件  Ctrl+W",
+                                            false,
+                                            true,
+                                        )
+                                        .clicked();
                                         choose = icon_text_button(
                                             ui,
                                             p,
@@ -221,38 +254,72 @@ impl Reader {
                                             vec2(88., 28.),
                                         )
                                         .clicked();
-                                        if icon_text_button(
-                                            ui,
-                                            p,
-                                            ButtonKind::Ghost,
-                                            Some(IconId::Export),
-                                            "另存为",
-                                            vec2(78., 28.),
-                                        )
-                                        .on_hover_text("Ctrl+Shift+S")
-                                        .clicked()
-                                        {
-                                            save = Some(true)
-                                        }
-                                        if icon_text_button(
-                                            ui,
-                                            p,
-                                            ButtonKind::Primary,
-                                            Some(IconId::Save),
-                                            "保存",
-                                            vec2(74., 28.),
-                                        )
-                                        .on_hover_text("Ctrl+S")
-                                        .clicked()
-                                        {
-                                            save = Some(false)
+                                        if editing {
+                                            toggle = icon_text_button(
+                                                ui,
+                                                p,
+                                                ButtonKind::Subtle,
+                                                Some(IconId::Lock),
+                                                "切回只读",
+                                                vec2(88., 28.),
+                                            )
+                                            .clicked();
+                                            if icon_text_button(
+                                                ui,
+                                                p,
+                                                ButtonKind::Ghost,
+                                                Some(IconId::Export),
+                                                "另存为",
+                                                vec2(78., 28.),
+                                            )
+                                            .on_hover_text("Ctrl+Shift+S · 保存完整文档")
+                                            .clicked()
+                                            {
+                                                save = Some(true)
+                                            }
+                                            if icon_text_button(
+                                                ui,
+                                                p,
+                                                ButtonKind::Primary,
+                                                Some(IconId::Save),
+                                                "保存",
+                                                vec2(74., 28.),
+                                            )
+                                            .on_hover_text("Ctrl+S · 保存完整文档")
+                                            .clicked()
+                                            {
+                                                save = Some(false)
+                                            }
+                                        } else {
+                                            toggle = icon_text_button(
+                                                ui,
+                                                p,
+                                                ButtonKind::Primary,
+                                                Some(IconId::Edit),
+                                                "启用编辑",
+                                                vec2(96., 28.),
+                                            )
+                                            .on_hover_text("仅允许当前文档修改")
+                                            .clicked();
                                         }
                                     });
                                 });
                             });
+                            if toggle {
+                                if editing {
+                                    self.request(&ctx, Intent::Lock)
+                                } else {
+                                    self.editor.as_mut().unwrap().enable();
+                                    if self.tools.only() {
+                                        self.original()
+                                    }
+                                    self.focus_body = true;
+                                }
+                            }
                             ui.separator();
                             ui.add_enabled_ui(!busy, |ui| {
                                 ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 5.;
                                     let mut fmt = usize::from(hex);
                                     if segmented_control(
                                         ui,
@@ -260,139 +327,132 @@ impl Reader {
                                         "document_format",
                                         &["文本", "HEX"],
                                         &mut fmt,
-                                        26.,
+                                        28.,
                                         52.,
                                     ) {
                                         change = Some((fmt == 1, codec))
                                     }
                                     if !hex {
                                         let mut next = codec;
-                                        egui::ComboBox::from_id_salt("document_encoding")
-                                            .width(94.)
-                                            .selected_text(CODECS[codec].name())
-                                            .show_ui(ui, |ui| {
-                                                for (i, enc) in CODECS.iter().enumerate() {
-                                                    ui.selectable_value(&mut next, i, enc.name());
-                                                }
-                                            })
-                                            .response
-                                            .on_hover_text("按指定编码解释字节，不转码");
-                                        if next != codec {
+                                        if tools::combo(
+                                            ui,
+                                            p,
+                                            "document_encoding",
+                                            &CODECS.map(|enc| enc.name()),
+                                            &mut next,
+                                            109.,
+                                            &mut self.popup,
+                                        ) {
                                             change = Some((false, next))
                                         }
                                     }
                                     ui.separator();
-                                    if ui
-                                        .add_enabled(
-                                            can_undo,
-                                            egui::Button::new("撤销").frame(false),
-                                        )
-                                        .on_hover_text("Ctrl+Z")
-                                        .clicked()
+                                    if editing {
+                                        for (redo, allowed, label, tip) in [
+                                            (false, can_undo, "撤销", "Ctrl+Z"),
+                                            (true, can_redo, "重做", "Ctrl+Y"),
+                                        ] {
+                                            if ui
+                                                .add_enabled_ui(allowed, |ui| {
+                                                    icon_text_button(
+                                                        ui,
+                                                        p,
+                                                        ButtonKind::Ghost,
+                                                        None,
+                                                        label,
+                                                        vec2(44., 26.),
+                                                    )
+                                                    .on_hover_text(tip)
+                                                    .clicked()
+                                                })
+                                                .inner
+                                            {
+                                                undo = Some(redo)
+                                            }
+                                        }
+                                        ui.separator();
+                                    }
+                                    for (end, label, tip) in
+                                        [(false, "开头", "Ctrl+Home"), (true, "末尾", "Ctrl+End")]
                                     {
-                                        undo = Some(false)
-                                    }
-                                    if ui
-                                        .add_enabled(
-                                            can_redo,
-                                            egui::Button::new("重做").frame(false),
-                                        )
-                                        .on_hover_text("Ctrl+Y")
-                                        .clicked()
-                                    {
-                                        undo = Some(true)
-                                    }
-                                    ui.separator();
-                                    if ui.button("开头").on_hover_text("Ctrl+Home").clicked() {
-                                        let ed = self.editor.as_mut().unwrap();
-                                        ed.move_to(ed.doc().start, false);
-                                        self.focus_body = true;
-                                    }
-                                    if ui.button("末尾").on_hover_text("Ctrl+End").clicked() {
-                                        self.editor.as_mut().unwrap().move_to(size, false);
-                                        self.focus_body = true;
-                                    }
-                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                         if icon_text_button(
                                             ui,
                                             p,
-                                            ButtonKind::Ghost,
-                                            Some(IconId::Search),
-                                            "查找",
-                                            vec2(70., 26.),
+                                            ButtonKind::Subtle,
+                                            None,
+                                            label,
+                                            vec2(46., 26.),
                                         )
-                                        .on_hover_text("Ctrl+F")
+                                        .on_hover_text(tip)
                                         .clicked()
                                         {
-                                            self.find = !self.find;
-                                            self.focus_find = self.find;
-                                            self.focus_body = !self.find
+                                            if let Err(msg) =
+                                                self.editor.as_mut().unwrap().move_edge(end, false)
+                                            {
+                                                self.message = Some(msg)
+                                            }
+                                            self.focus_body = true;
+                                        }
+                                    }
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        let toggle = |ui: &mut Ui, on, icon, label| {
+                                            icon_text_button(
+                                                ui,
+                                                p,
+                                                if on {
+                                                    ButtonKind::Tinted
+                                                } else {
+                                                    ButtonKind::Ghost
+                                                },
+                                                Some(icon),
+                                                label,
+                                                vec2(70., 28.),
+                                            )
+                                        };
+                                        if toggle(ui, self.find, IconId::Search, "查找")
+                                            .on_hover_text("Ctrl+F · F3 / Shift+F3")
+                                            .clicked()
+                                        {
+                                            if self.find {
+                                                self.find = false;
+                                                self.tools.list = false;
+                                                self.focus_body = true
+                                            } else {
+                                                self.open_find(true)
+                                            }
+                                        }
+                                        if toggle(
+                                            ui,
+                                            self.tools.filter_open,
+                                            IconId::Filter,
+                                            "过滤",
+                                        )
+                                        .on_hover_text("按实际行或原始字节过滤")
+                                        .clicked()
+                                        {
+                                            if self.tools.filter_open {
+                                                self.close_filter();
+                                                self.focus_body = true
+                                            } else {
+                                                self.tools.filter_open = true;
+                                                self.tools.focus_filter = true;
+                                                self.focus_body = false
+                                            }
                                         }
                                         ui.weak(format!("{size} B"));
                                     });
                                 });
-                                if self.find {
-                                    ui.horizontal(|ui| {
-                                        let res = ui.add(
-                                            egui::TextEdit::singleline(&mut self.query)
-                                                .id_salt("doc-query")
-                                                .desired_width(
-                                                    (ui.available_width() - 205.).max(90.),
-                                                )
-                                                .hint_text(if hex {
-                                                    "输入 HEX 字节，例如 AA 55"
-                                                } else {
-                                                    "全文查找，区分大小写"
-                                                }),
-                                        );
-                                        if self.focus_find {
-                                            res.request_focus();
-                                            self.focus_find = false;
-                                            self.focus_body = false
-                                        }
-                                        if res.changed() {
-                                            self.editor.as_mut().unwrap().hit = None;
-                                            self.message = None;
-                                        }
-                                        if (res.lost_focus() || ui.memory(|m| m.has_focus(res.id)))
-                                            && ui.input(|i| i.key_pressed(Key::Enter))
-                                        {
-                                            find = Some(ui.input(|i| i.modifiers.shift))
-                                        }
-                                        if ui.button("上一处").clicked() {
-                                            find = Some(true)
-                                        }
-                                        if ui.button("下一处").clicked() {
-                                            find = Some(false)
-                                        }
-                                        if borderless_icon_btn(
-                                            ui,
-                                            p,
-                                            IconId::Xmark,
-                                            24.,
-                                            12.,
-                                            "关闭查找",
-                                            false,
-                                            false,
-                                        )
-                                        .clicked()
-                                        {
-                                            self.find = false;
-                                            self.focus_body = true;
-                                        }
-                                    });
-                                }
+                                self.tools_ui(ui, p, hex, find);
                             });
                             self.notice(ui, p);
                             ui.separator();
                             if let Some(redo) = undo {
                                 self.editor.as_mut().unwrap().undo(redo);
                                 self.focus_body = true;
+                                self.sync_scan(&ctx);
                             }
                             if let Some((hex, codec)) = change {
                                 self.change_view(&ctx, hex, codec)
-                            } else if let Some(back) = find {
-                                self.search(&ctx, back)
                             } else if let Some(as_new) = save {
                                 self.save(&ctx, as_new, None)
                             }
@@ -400,11 +460,16 @@ impl Reader {
                             let (rect, _) = ui
                                 .allocate_exact_size(vec2(ui.available_width(), h), Sense::hover());
                             self.area = rect.intersect(ui.clip_rect());
-                            let input = ready && !self.busy() && !egui::Popup::is_any_open(&ctx);
+                            let input = ready
+                                && self.pending.is_none()
+                                && !self.popup
+                                && !self.modal()
+                                && !egui::Popup::is_any_open(&ctx);
                             if let Err(e) = self.canvas(ui, p, rect, input) {
                                 ctx.request_repaint();
                                 self.message = Some(e)
                             }
+                            self.sync_scan(&ctx);
                             ui.separator();
                             let ed = self.editor.as_ref().unwrap();
                             ui.horizontal(|ui| {
@@ -422,6 +487,22 @@ impl Reader {
                                         p.color32(idx::WARN),
                                         format!("{hi:X}_  等待第二位，Esc 取消"),
                                     );
+                                } else if self.tools.only() {
+                                    ui.weak(if ed.editing {
+                                        "仅看匹配 · 定位原文后可编辑 · 保存完整文档"
+                                    } else {
+                                        "只读 · 仅看匹配 · Ctrl+F 查找"
+                                    });
+                                } else if !ed.editing {
+                                    ui.weak(if hex {
+                                        "只读 · HEX 按原始字节查找 · Ctrl+F"
+                                    } else if checksum {
+                                        "只读 · Intel HEX 原文 · 不自动更新校验和"
+                                    } else {
+                                        "只读 · Ctrl+F 查找 · F3 下一处"
+                                    });
+                                } else if readonly {
+                                    ui.weak("源文件只读 · 请另存为");
                                 } else if hex {
                                     ui.weak("输入两位 HEX 覆盖字节 · Delete 删除 · ASCII 仅展示");
                                 } else {
@@ -491,17 +572,33 @@ impl Reader {
             });
             for event in ui.input(|i| i.events.clone()) {
                 match event {
-                    Event::Cut => self.copy(&ctx, true),
+                    Event::Key {
+                        key: Key::A,
+                        pressed: true,
+                        modifiers,
+                        ..
+                    } if modifiers.command || modifiers.ctrl => {
+                        self.editor.as_mut().unwrap().select_all();
+                        if self.tools.only() && !self.editor.as_ref().unwrap().selection_safe() {
+                            self.message = Some("选区跨越隐藏行，请定位原文后全选复制")
+                        }
+                    }
                     Event::Copy => self.copy(&ctx, false),
+                    _ if self.tools.only()
+                        && self.editor.as_ref().unwrap().projection.is_none() => {}
+                    Event::Cut => self.copy(&ctx, true),
                     Event::Paste(text) if text.len() > 256 * 1024 => self.paste_large(&ctx, text),
                     e => {
                         self.editor.as_mut().unwrap().event(e, visible)?;
                     }
                 }
-                if self.busy() {
+                if self.pending.is_some() {
                     break;
                 }
             }
+        }
+        if response.clicked() || response.drag_started() {
+            self.tools.cancel_jump()
         }
         let mut command = None;
         response.context_menu(|ui| {
@@ -509,14 +606,22 @@ impl Reader {
                 .iter()
                 .enumerate()
             {
-                if ui.button(*label).clicked() {
+                let e = self.editor.as_ref().unwrap();
+                let allowed = match index {
+                    0 => !e.selection().is_empty() && e.selection_safe(),
+                    1 => e.editable() && !self.tools.only() && !e.selection().is_empty(),
+                    2 => !self.tools.only(),
+                    3 => e.editable() && !self.tools.only() && e.can_undo(),
+                    _ => e.editable() && !self.tools.only() && e.can_redo(),
+                };
+                if ui.add_enabled(allowed, egui::Button::new(*label)).clicked() {
                     command = Some(index);
                     ui.close()
                 }
             }
         });
         if let Some(cmd) = command
-            && !self.busy()
+            && self.pending.is_none()
         {
             match cmd {
                 0 | 1 => self.copy(&ctx, cmd == 1),
@@ -527,6 +632,16 @@ impl Reader {
         }
         let ed = self.editor.as_mut().unwrap();
         let hex = ed.doc().hex;
+        if ed.rows() == 0 {
+            ui.painter().text(
+                rect.center(),
+                Align2::CENTER_CENTER,
+                "没有匹配的行，请调整或清空过滤",
+                FontId::proportional(14.),
+                p.color32(idx::MUTED),
+            );
+            return Ok(());
+        }
         let offset_width = if hex {
             format!("{:08X}", ed.doc().bytes.len).len()
         } else {
@@ -539,7 +654,7 @@ impl Reader {
             .x;
         let margin = offset_width as f32 * char_w + 28.;
         let text_area = clip.with_min_x(clip.left() + margin);
-        let max_top = (ed.doc().rows as f64 - rows as f64).max(0.);
+        let max_top = (ed.rows() as f64 - rows as f64).max(0.);
         if response.hovered() {
             ctx.set_cursor_icon(egui::CursorIcon::Text);
             let delta = ui.input(|i| i.smooth_scroll_delta);
@@ -551,7 +666,7 @@ impl Reader {
         }
         let show_cursor = ed.reveal;
         if ed.reveal {
-            let row = ed.doc().row_of(ed.cursor())? as f64;
+            let row = ed.display_row(ed.doc().row_of(ed.cursor())?) as f64;
             if row < ed.top {
                 ed.top = row
             } else if row + 1. > ed.top + rows as f64 {
@@ -564,7 +679,7 @@ impl Reader {
         if max_top > 0. {
             let track = rect.with_min_x(clip.right() + 2.).with_max_y(clip.bottom());
             let thumb =
-                (track.height() * rows / ed.doc().rows as f32).clamp(20., track.height().max(20.));
+                (track.height() * rows / ed.rows() as f32).clamp(20., track.height().max(20.));
             let travel = (track.height() - thumb).max(1.);
             let top = track.top() + travel * (ed.top / max_top) as f32;
             let bar = ui.interact(
@@ -711,7 +826,14 @@ impl Reader {
         }
         let cursor = ed.cursor();
         let selection = ed.selection();
-        let marked = ed.hit.is_some();
+        let mark = ed.hit.clone().or_else(|| {
+            self.tools
+                .current
+                .and_then(|i| self.tools.hits.get(i))
+                .filter(|_| ed.selection().is_empty())
+        });
+        let original_rows = ed.doc().rows;
+        let editable = ed.editable() && !self.tools.only();
         let end = ed.doc().bytes.len;
         let cursor_row = if hex {
             Some((cursor / 16).min(ed.doc().rows - 1))
@@ -723,7 +845,14 @@ impl Reader {
         for (i, line) in ed.visible(first, count)?.iter().enumerate() {
             let y = y0 + i as f32 * line_h;
             let g = &galleys[i];
-            let num = first + i as u64;
+            let num = line.row;
+            if self.tools.rows.as_ref().is_some_and(|r| r.contains(num)) && !self.tools.only() {
+                paint.rect_filled(
+                    Rect::from_min_size(egui::pos2(clip.left(), y), vec2(clip.width(), line_h)),
+                    0.,
+                    p.color32(idx::FILTER_MATCH_ROW_BG),
+                );
+            }
             let active = cursor_row.map_or_else(
                 || {
                     cursor >= line.start
@@ -744,27 +873,54 @@ impl Reader {
                 if hex {
                     format!("{:08X}", line.start)
                 } else {
-                    (num + 1).to_string()
+                    line.number.to_string()
                 },
-                FontId::monospace(size - 1.),
+                FontId::monospace(size),
                 p.color32(if active { idx::ACCENT } else { idx::MUTED }),
             );
-            if !selection.is_empty() && selection.start < line.next && selection.end > line.start {
-                let lo = x + x_at(g, line.column(selection.start), hex);
-                let hi = if !hex && selection.end > line.end {
+            let draw_range = |r: &std::ops::Range<u64>, color, outline: bool| {
+                let lo = x + x_at(g, line.column(r.start), hex);
+                let hi = if !hex && r.end > line.end {
                     x + g.size().x + char_w
                 } else {
-                    x + x_at(g, line.column(selection.end), hex)
+                    x + x_at(g, line.column(r.end), hex)
                 };
-                painter.rect_filled(
-                    Rect::from_min_max(egui::pos2(lo, y), egui::pos2(hi.max(lo + 2.), y + line_h)),
-                    2.,
-                    p.color32(if marked {
-                        idx::FIND_CURRENT_BG
-                    } else {
-                        idx::SELECTED
-                    }),
+                let bounds = Rect::from_min_max(
+                    egui::pos2(lo, y + 0.5),
+                    egui::pos2(hi.max(lo + 2.5), y + line_h - 0.5),
                 );
+                painter.rect_filled(bounds, 2., color);
+                if outline {
+                    painter.rect_stroke(
+                        bounds,
+                        2.,
+                        Stroke::new(1.25, p.color32(idx::FIND_CURRENT_BORDER)),
+                        egui::StrokeKind::Inside,
+                    );
+                }
+            };
+            let last = if line.next == end && num + 1 == original_rows {
+                end + 1
+            } else {
+                line.next
+            };
+            for hit in self.tools.hits.visible(line.start..last) {
+                if mark.as_ref() != Some(&hit) {
+                    draw_range(&hit, p.color32(idx::FIND_MATCH_BG), false);
+                }
+            }
+            if let Some(hit) = &mark
+                && hit.start < last
+                && (hit.end > line.start || hit.start >= line.start)
+            {
+                draw_range(hit, p.color32(idx::FIND_CURRENT_BG), true);
+            }
+            if mark.is_none()
+                && !selection.is_empty()
+                && selection.start < line.next
+                && selection.end > line.start
+            {
+                draw_range(&selection, p.color32(idx::SELECTED), false);
             }
             painter.galley(
                 egui::pos2(x, y + (line_h - g.size().y) * 0.5),
@@ -781,7 +937,7 @@ impl Reader {
         }
         if let Some(caret) = caret {
             painter.rect_filled(caret, 0., p.color32(idx::ACCENT));
-            if !hex {
+            if !hex && editable {
                 if !ed.preedit.is_empty() {
                     let g = paint.layout_no_wrap(ed.preedit.clone(), font, p.color32(idx::TEXT));
                     painter.rect_filled(

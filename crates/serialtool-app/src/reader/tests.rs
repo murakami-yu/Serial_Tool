@@ -20,11 +20,33 @@ fn load(p: &Path) -> Editor {
     let o = Origin::open(p).unwrap();
     let (codec, hex) = o.detect().unwrap();
     let d = doc(&o, hex, codec);
-    Editor::new(o, d)
+    let mut ed = Editor::new(o, d);
+    ed.enable();
+    ed
 }
 fn search(d: &Document, q: &str, from: u64, back: bool) -> Range<u64> {
-    d.find(q, from, back, &AtomicBool::new(false), &AtomicU8::new(0))
-        .unwrap()
+    let h = scan::analyze(
+        d,
+        &Default::default(),
+        &scan::Query {
+            text: q.into(),
+            case: true,
+            ..Default::default()
+        },
+        None,
+        &AtomicBool::new(false),
+        &AtomicU8::new(0),
+    )
+    .unwrap()
+    .hits
+    .unwrap();
+    let i = h.lower(from);
+    h.get(if back {
+        (i + h.len - 1) % h.len
+    } else {
+        i % h.len
+    })
+    .unwrap()
 }
 fn raw(e: &Editor) -> Vec<u8> {
     e.doc().bytes.read(0..e.doc().bytes.len).unwrap()
@@ -298,6 +320,7 @@ fn replacing_close_cancel_and_exit_never_silently_discard() {
     let mut r = Reader::default();
     r.open(&ctx, Some(Ok(p.clone())));
     drain(&mut r, &ctx);
+    r.allow_edits();
     r.editor.as_mut().unwrap().input("X", false).unwrap();
     r.open(&ctx, Some(Ok(tmp.path().join("a.md"))));
     drain(&mut r, &ctx);
@@ -320,6 +343,7 @@ fn replacing_close_cancel_and_exit_never_silently_discard() {
     r.open(&ctx, Some(Ok(p)));
     drain(&mut r, &ctx);
     assert_eq!(raw(r.editor.as_ref().unwrap()), b"XONE");
+    r.allow_edits();
     r.editor.as_mut().unwrap().input("Y", false).unwrap();
     r.request(&ctx, Intent::Close);
     r.decide(&ctx, 1);
@@ -336,6 +360,7 @@ fn reader_async_paste_save_as_cancel_and_disk_conflict() {
     let ctx = Context::default();
     r.open(&ctx, Some(Ok(p.clone())));
     drain(&mut r, &ctx);
+    r.allow_edits();
     r.paste_large(&ctx, "cancel".repeat(128 * 1024));
     r.escape(&ctx);
     assert!(!r.busy());
@@ -356,6 +381,8 @@ fn reader_async_paste_save_as_cancel_and_disk_conflict() {
         fs::read(&new).unwrap(),
         format!("{draft}original").as_bytes()
     );
+    assert!(!r.editor.as_ref().unwrap().editing);
+    r.allow_edits();
     r.editor.as_mut().unwrap().input("修改", false).unwrap();
     fs::write(&new, b"other application").unwrap();
     assert!(r.guard_close(&ctx, false));
@@ -369,4 +396,493 @@ fn reader_async_paste_save_as_cancel_and_disk_conflict() {
         raw(r.editor.as_ref().unwrap()),
         format!("{draft}修改original").as_bytes()
     );
+}
+
+fn run_scan(d: &Document, include: &str, exclude: &str, q: scan::Query) -> scan::Output {
+    scan::analyze(
+        d,
+        &scan::Filter {
+            include: include.into(),
+            exclude: exclude.into(),
+        },
+        &q,
+        None,
+        &AtomicBool::new(false),
+        &AtomicU8::default(),
+    )
+    .unwrap()
+}
+fn query(s: &str) -> scan::Query {
+    scan::Query {
+        text: s.into(),
+        scoped: true,
+        ..Default::default()
+    }
+}
+
+#[test]
+fn readonly_all_formats_block_mutations_and_reset_on_reopen() {
+    use egui::{Event, ImeEvent, Modifiers};
+    let tmp = tempfile::tempdir().unwrap();
+    let mut r = Reader::default();
+    let ctx = Context::default();
+    for ext in ["TXT", "log", "DaT", "Bin", "HEX"] {
+        let path = tmp.path().join(format!("first.{ext}"));
+        fs::write(&path, b"ABC123").unwrap();
+        r.open(&ctx, Some(Ok(path.clone())));
+        drain(&mut r, &ctx);
+        let ed = r.editor.as_mut().unwrap();
+        assert!(!ed.editing);
+        ed.select_all();
+        for event in [
+            Event::Text("98".into()),
+            Event::Ime(ImeEvent::Commit("中文".into())),
+            Event::Paste("FF".into()),
+        ] {
+            ed.event(event, 8).unwrap()
+        }
+        for key in [
+            Key::Delete,
+            Key::Enter,
+            Key::Backspace,
+            Key::Tab,
+            Key::Z,
+            Key::Y,
+        ] {
+            let _ = ed.key(key, Modifiers::NONE, 4);
+        }
+        assert!(ed.edit(vec![1], true).is_err());
+        assert!(ed.input("A", false).is_err());
+        assert!(ed.high.is_none());
+        r.paste_large(&ctx, "AA".repeat(90000));
+        r.copy(&ctx, true);
+        r.save(&ctx, true, Some(tmp.path().join("forbidden.log")));
+        assert!(!r.busy() && !r.dirty() && !tmp.path().join("forbidden.log").exists());
+        assert_eq!(raw(r.editor.as_ref().unwrap()), b"ABC123");
+        r.allow_edits();
+        let e = r.editor.as_mut().unwrap();
+        e.input("99", true).unwrap();
+        let draft = raw(e);
+        r.request(&ctx, Intent::Lock);
+        assert!(r.modal());
+        r.decide(&ctx, 2);
+        assert!(r.editor.as_ref().unwrap().editing && r.dirty());
+        assert_eq!(raw(r.editor.as_ref().unwrap()), draft);
+        r.request(&ctx, Intent::Lock);
+        r.decide(&ctx, 1);
+        assert!(!r.dirty() && !r.editor.as_ref().unwrap().editing);
+        assert_eq!(raw(r.editor.as_ref().unwrap()), b"ABC123");
+        r.allow_edits();
+        r.editor.as_mut().unwrap().input("99", true).unwrap();
+        let saved = raw(r.editor.as_ref().unwrap());
+        r.request(&ctx, Intent::Lock);
+        r.decide(&ctx, 0);
+        drain(&mut r, &ctx);
+        assert!(!r.dirty() && !r.editor.as_ref().unwrap().editing);
+        assert_eq!(fs::read(&path).unwrap(), saved);
+        r.editor.as_mut().unwrap().undo(false);
+        assert_eq!(raw(r.editor.as_ref().unwrap()), saved);
+        r.allow_edits();
+        r.open(&ctx, Some(Ok(path)));
+        drain(&mut r, &ctx);
+        assert!(!r.editor.as_ref().unwrap().editing)
+    }
+}
+
+#[test]
+fn chinese_case_word_regex_crlf_and_zero_width_are_byte_aligned() {
+    let tmp = tempfile::tempdir().unwrap();
+    let p = tmp.path().join("words.log");
+    let text = "RX 温度=10\r\nTX 温度=22\r\nrx 温度=32\rRX 温度上限=50\n";
+    for codec in 0..4 {
+        let bytes = match codec {
+            0 => text.as_bytes().to_vec(),
+            1 => encoding_rs::GBK.encode(text).0.into_owned(),
+            2 => text.encode_utf16().flat_map(u16::to_le_bytes).collect(),
+            _ => text.encode_utf16().flat_map(u16::to_be_bytes).collect(),
+        };
+        fs::write(&p, bytes).unwrap();
+        let d = doc(&Origin::open(&p).unwrap(), false, codec);
+        let run = |q| run_scan(&d, "", "", q).hits.unwrap();
+        let insensitive = run(query("Rx"));
+        assert_eq!(insensitive.len, 3);
+        let mut q = query("RX");
+        q.case = true;
+        assert_eq!(run(q).len, 2);
+        let mut q = query("温度");
+        q.word = true;
+        assert_eq!(run(q).len, 3);
+        let mut q = query(r"温度=\d+\nTX");
+        q.regex = true;
+        let h = run(q.clone());
+        assert_eq!(h.len, 1);
+        assert_eq!(d.copy(h.get(0).unwrap()).unwrap(), "温度=10\nTX");
+        q.text = "^".into();
+        let starts = run(q.clone());
+        assert_eq!(starts.len, 5);
+        for i in 0..5 {
+            assert!(starts.get(i).unwrap().is_empty());
+        }
+        q.text = "[".into();
+        assert!(run_scan(&d, "rx", "", q).hits.is_err());
+        let output = run_scan(&d, "rx", "上限", query("温度"));
+        let rows = output.rows.unwrap();
+        assert_eq!((rows.total, rows.matched, rows.len), (5, 2, 2));
+        assert_eq!(output.hits.unwrap().len, 2);
+        let mut q = query(r"10\n.*rx");
+        q.regex = true;
+        assert_eq!(run_scan(&d, "RX", "", q).hits.unwrap().len, 0);
+        assert_eq!(run_scan(&d, "RX", "", query("10\nrx")).hits.unwrap().len, 0);
+    }
+}
+
+#[test]
+fn filter_whole_wrapped_lines_byte_boundaries_and_high_density() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("huge.txt");
+    let mut bytes = b"skip\r\n".to_vec();
+    bytes.resize(262142, b'a');
+    bytes.extend_from_slice("跨块匹配".as_bytes());
+    bytes.resize(4 * 1024 * 1024, b'a');
+    bytes.extend_from_slice(b" final\nskip\nfinal");
+    fs::write(&path, &bytes).unwrap();
+    let e = load(&path);
+    let d = e.doc();
+    let out = run_scan(d, "跨块匹配", "skip", query("final"));
+    let rows = out.rows.unwrap();
+    assert_eq!((rows.matched, rows.total), (1, 4));
+    assert_eq!(rows.len, d.rows - 3);
+    assert_eq!(out.hits.unwrap().len, 1);
+    let hits = run_scan(d, "", "", query("跨块")).hits.unwrap();
+    assert_eq!(hits.get(0), Some(262142..262148));
+    let hits = run_scan(d, "", "", query("a")).hits.unwrap();
+    assert_eq!(
+        hits.len,
+        bytes.iter().filter(|&&b| b == b'a' || b == b'A').count() as u64
+    );
+    assert_eq!(hits.lower(20000), 19994);
+    assert_eq!(hits.visible(100..201).count(), 101);
+    let mut e = load(&path);
+    e.project(Some(rows.clone()));
+    assert_eq!(e.visible(0, 3).unwrap()[0].number, 2);
+    e.top = 100.;
+    e.project(None);
+    assert_eq!(e.top, 101.);
+    assert_eq!(e.doc().line(d.rows - 1).unwrap().number, 4);
+    assert!(
+        scan::analyze(
+            d,
+            &Default::default(),
+            &query("a"),
+            None,
+            &AtomicBool::new(true),
+            &AtomicU8::new(0)
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn hex_filter_byte_only_cross_rows_chunks_and_hidden_gap() {
+    let tmp = tempfile::tempdir().unwrap();
+    let p = tmp.path().join("packet.bin");
+    let mut buf = vec![0u8; 262150];
+    buf[15] = 0xaa;
+    buf[16] = 0x55;
+    buf[32..48].fill(0xbc);
+    buf[31] = 0xcd;
+    buf[48] = 0xef;
+    buf[262143] = 0xaa;
+    buf[262144] = 0x55;
+    fs::write(&p, &buf).unwrap();
+    let e = load(&p);
+    let out = run_scan(e.doc(), "aa 55", "", query("AA55"));
+    let rows = out.rows.unwrap();
+    assert_eq!(rows.matched, 4);
+    assert!(rows.contains(0) && rows.contains(1) && rows.contains(16383) && rows.contains(16384));
+    let hits = out.hits.unwrap();
+    assert_eq!(hits.len, 2);
+    assert_eq!(hits.get(1), Some(262143..262145));
+    assert_eq!(hits.visible(16..32).count(), 1);
+    for q in ["A", "GG", "A 2 F"] {
+        assert!(run_scan(e.doc(), "", "", query(q)).hits.is_err());
+    }
+    assert_eq!(
+        run_scan(e.doc(), "", "bc", query("CD EF"))
+            .hits
+            .unwrap()
+            .len,
+        0
+    );
+    assert_eq!(
+        run_scan(e.doc(), "", "bc", query("CD BC"))
+            .hits
+            .unwrap()
+            .len,
+        0
+    );
+    assert_eq!(
+        run_scan(e.doc(), "", "", query("00 00 00 10"))
+            .hits
+            .unwrap()
+            .len,
+        0
+    );
+    assert_eq!(
+        run_scan(e.doc(), "", "", query("2E 2E")).hits.unwrap().len,
+        0
+    );
+}
+
+#[test]
+fn projected_selection_cannot_copy_or_damage_hidden_text_save_and_recount() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ctx = Context::default();
+    let p = tmp.path().join("s.txt");
+    let copy = tmp.path().join("copy.txt");
+    let original = "RX 123\r\nTX secret\nRX 123\rRX drop 123\r\n";
+    fs::write(&p, original).unwrap();
+    let mut r = Reader::default();
+    r.open(&ctx, Some(Ok(p.clone())));
+    drain(&mut r, &ctx);
+    r.allow_edits();
+    r.find = true;
+    r.query = "123".into();
+    r.tools.filter_open = true;
+    r.tools.filter.include = "rx".into();
+    r.tools.filter.exclude = "drop".into();
+    let refresh = |r: &mut Reader| {
+        r.sync_scan(&ctx);
+        drain(r, &ctx);
+    };
+    refresh(&mut r);
+    assert_eq!(r.tools.hits.len, 2);
+    assert_eq!(r.editor.as_mut().unwrap().rows(), 2);
+    let e = r.editor.as_mut().unwrap();
+    e.move_to(0, false);
+    e.move_to(23, true);
+    assert!(!e.selection_safe());
+    assert!(e.input("BAD", true).is_err());
+    r.copy(&ctx, true);
+    r.copy(&ctx, false);
+    assert!(r.message.is_some());
+    assert!(!r.dirty());
+    r.original();
+    assert!(r.editor.as_ref().unwrap().selection().is_empty());
+    r.tools.highlight = false;
+    refresh(&mut r);
+    let e = r.editor.as_mut().unwrap();
+    for (back, idx) in [(false, 0), (true, 1), (false, 0), (false, 1)] {
+        r.tools.navigate(e, back);
+        assert_eq!(r.tools.current, Some(idx));
+    }
+    r.tools.go(e, 0);
+    r.query = "absent".into();
+    refresh(&mut r);
+    assert!(r.editor.as_ref().unwrap().selection().is_empty());
+    assert_eq!(r.tools.hits.len, 0);
+    r.query = "123".into();
+    refresh(&mut r);
+    r.tools.go(r.editor.as_mut().unwrap(), 0);
+    r.original();
+    r.editor.as_mut().unwrap().input("456", false).unwrap();
+    refresh(&mut r);
+    assert_eq!(r.tools.hits.len, 1);
+    r.editor.as_mut().unwrap().undo(false);
+    refresh(&mut r);
+    assert_eq!(r.tools.hits.len, 2);
+    r.editor.as_mut().unwrap().undo(true);
+    refresh(&mut r);
+    assert_eq!(r.tools.hits.len, 1);
+    r.tools.full = true;
+    refresh(&mut r);
+    assert_eq!(r.tools.hits.len, 2);
+    r.tools.full = false;
+    r.tools.highlight = false;
+    refresh(&mut r);
+    r.save(&ctx, false, None);
+    drain(&mut r, &ctx);
+    let expected = original.replacen("123", "456", 1);
+    assert_eq!(fs::read(&p).unwrap(), expected.as_bytes());
+    r.save(&ctx, true, Some(copy.clone()));
+    drain(&mut r, &ctx);
+    assert_eq!(fs::read(&copy).unwrap(), expected.as_bytes());
+    assert!(!r.editor.as_ref().unwrap().editing);
+    r.close_filter();
+    refresh(&mut r);
+    assert_eq!(r.tools.hits.len, 2);
+    assert_eq!(r.query, "123");
+    assert!(!r.dirty());
+}
+
+#[test]
+fn stale_scans_do_not_jump_between_documents_or_views() {
+    let tmp = tempfile::tempdir().unwrap();
+    let p = tmp.path().join("a.log");
+    let other = tmp.path().join("b.log");
+    fs::write(&p, "rx\r\n".repeat(100000) + "final marker").unwrap();
+    fs::write(&other, "new").unwrap();
+    let ctx = Context::default();
+    let mut r = Reader::default();
+    r.open(&ctx, Some(Ok(p)));
+    drain(&mut r, &ctx);
+    r.find = true;
+    for s in ["rx", "r", "xx", "final", "marker"] {
+        r.query = s.to_string();
+        r.sync_scan(&ctx);
+    }
+    drain(&mut r, &ctx);
+    assert_eq!(r.tools.hits.len, 1);
+    assert_eq!(r.tools.hits.get(0), Some(400006..400012));
+    r.query = "72 78".into();
+    r.change_view(&ctx, true, 0);
+    drain(&mut r, &ctx);
+    r.sync_scan(&ctx);
+    drain(&mut r, &ctx);
+    assert!(!r.editor.as_ref().unwrap().editing);
+    assert_eq!(r.tools.hits.len, 100000);
+    r.query = "78".into();
+    r.sync_scan(&ctx);
+    r.open(&ctx, Some(Ok(other)));
+    drain(&mut r, &ctx);
+    assert!(r.query.is_empty() && !r.find && !r.tools.filter_open);
+    assert_eq!(r.tools.hits.len, 0);
+    assert_eq!(raw(r.editor.as_ref().unwrap()), b"new");
+}
+
+// The previous fixed lookahead discarded BEGIN before END arrived. The
+// expression spans a chunk boundary, and only the long pair can match.
+#[test]
+fn regex_over_one_mib_keeps_original_offsets() {
+    let tmp = tempfile::tempdir().unwrap();
+    let p = tmp.path().join("long.log");
+    let mut q = query(r"BEGIN.*END");
+    q.regex = true;
+    let start = 256 * 1024 - 12;
+    let payload = (1 << 20) + (128 << 10);
+    let text = format!(
+        "{}BEGIN{}END\r\nnext",
+        "z".repeat(start),
+        "x".repeat(payload)
+    );
+    fs::write(&p, &text).unwrap();
+    let e = load(&p);
+    let hits = run_scan(e.doc(), "", "", q).hits.unwrap();
+    assert!(!hits.incomplete);
+    assert_eq!(
+        hits.get(0),
+        Some(start as u64..(start + payload + 8) as u64)
+    );
+    assert_eq!(hits.len, 1);
+}
+
+#[test]
+fn unbounded_regex_reports_uncertainty_without_affecting_short_matches() {
+    let tmp = tempfile::tempdir().unwrap();
+    let p = tmp.path().join("large.log");
+    let payload = "x".repeat(3 << 20);
+    fs::write(&p, format!("BEGIN{payload}END\nsafe BUY12\n")).unwrap();
+    let e = load(&p);
+    let scan = |s: &str, filter: &str| {
+        let mut q = query(s);
+        q.regex = true;
+        run_scan(e.doc(), filter, "", q).hits.unwrap()
+    };
+    let missing = scan("BEGIN.*END", "");
+    assert_eq!(missing.len, 0);
+    assert!(missing.incomplete);
+    let partial = scan("BEGIN.*END|BUY", "");
+    assert_eq!(partial.len, 1);
+    assert!(partial.incomplete);
+    // The large hidden band cannot contaminate an exact filtered result.
+    let scoped = scan("BEGIN.*END|BUY", "safe");
+    assert_eq!(scoped.len, 1);
+    assert!(!scoped.incomplete);
+    for s in [r"BUY\d+", r"(?s)BUY.{2}", r"^BEGIN", r"(?-u:[0-9]+)"] {
+        let short = scan(s, "");
+        assert_eq!(short.len, 1, "{s}");
+        assert!(!short.incomplete, "{s}");
+    }
+    let normal = run_scan(e.doc(), "", "", query("BUY")).hits.unwrap();
+    assert!(!normal.incomplete);
+    assert_eq!(normal.len, 1);
+    let bytes = doc(&Origin::open(&p).unwrap(), true, 0);
+    let raw = run_scan(&bytes, "", "", query("42 55 59")).hits.unwrap();
+    assert_eq!(raw.get(0), normal.get(0));
+    assert!(!raw.incomplete);
+}
+
+#[test]
+fn regex_boundaries_respect_line_breaks_multibyte_and_true_eof() {
+    let tmp = tempfile::tempdir().unwrap();
+    let p = tmp.path().join("marks.log");
+    let line = format!("{}跨界\r\n", "a".repeat(262141));
+    fs::write(&p, line.repeat(11) + "最后").unwrap();
+    let e = load(&p);
+    let scan = |s: &str| {
+        let mut q = query(s);
+        q.regex = true;
+        run_scan(e.doc(), "", "", q).hits.unwrap()
+    };
+    for s in [r"^a.*跨界$", r"跨界\n", r"跨.{1,2}$", r"^a"] {
+        let h = scan(s);
+        assert!(!h.incomplete, "{s}");
+        assert_eq!(h.len, 11, "{s}");
+    }
+    let end = scan(r"最后\z");
+    assert_eq!(
+        end.get(0),
+        Some((11 * line.len()) as u64..(11 * line.len() + 6) as u64)
+    );
+    assert!(!end.incomplete);
+}
+
+#[test]
+fn filter_and_find_combo_frames_share_one_column_at_each_scale() {
+    let tmp = tempfile::tempdir().unwrap();
+    let p = tmp.path().join("frames.log");
+    fs::write(&p, b"12 34").unwrap();
+    let palette = Palette52::default();
+    let ctx = Context::default();
+    let mut reader = Reader::default();
+    reader.editor = Some(load(&p));
+    reader.find = true;
+    reader.tools.filter_open = true;
+    reader.tools.filter.include = "12".into();
+    for scale in [1., 1.25, 1.5, 1.75, 2.] {
+        for width in [904., 1001., 1304.] {
+            let mut expected = None;
+            for hex in [false, true] {
+                let mut input = egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(width, 620.))),
+                    ..Default::default()
+                };
+                input
+                    .viewports
+                    .get_mut(&input.viewport_id)
+                    .unwrap()
+                    .native_pixels_per_point = Some(scale);
+                let mut output = ctx.run_ui(input, |ui| reader.tools_ui(ui, &palette, hex, None));
+                output.textures_delta.clear();
+                let frames: Vec<_> = output
+                    .shapes
+                    .iter()
+                    .filter_map(|s| {
+                        if let egui::Shape::Rect(r) = &s.shape
+                            && r.stroke.width > 0.
+                            && (r.rect.width() - 106.).abs() < 0.1
+                            && (r.rect.height() - 28.).abs() < 0.1
+                        {
+                            Some((r.rect.left(), r.rect.right()))
+                        } else {
+                            None
+                        }
+                    })
+                    .collect();
+                assert_eq!(frames.len(), 2, "{width} at {scale}x, hex={hex}");
+                assert_eq!(frames[0], frames[1]);
+                assert_eq!(*expected.get_or_insert(frames[0]), frames[0]);
+            }
+        }
+    }
 }

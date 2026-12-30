@@ -109,7 +109,7 @@ powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -File .\scripts\test-rel
 
 ## 5. 阅读、多设备验证和官方镜像
 
-使用 `cargo test --locked -p serialtool-app reader` 检查独立阅读页。客户端验证使用隔离的 `--config-dir` 和临时合成文件。在调试接收正文和阅读页分别拖入 TXT、LOG、DAT、BIN、HEX。核对全文查找、编辑后切页、未保存保护，以及保存、另存、重新打开后的字节。避免在真实日志上做写入测试。
+使用 `cargo test --locked -p serialtool-app reader` 检查独立阅读页。客户端验证使用隔离的 `--config-dir` 和临时合成文件。在调试接收正文和阅读页分别拖入 TXT、LOG、DAT、BIN、HEX。检查默认只读、启用编辑与切回保护、过滤叠加查找、结果定位、编辑和撤销后的重新计数。对照窄窗深色和普通浅色下调试与阅读页的下拉菜单。逐字节核对过滤期间保存及另存的完整文件，包括隐藏行。避免在真实日志上做写入测试。
 
 用独立临时 `--config-dir` 验证 Ultra Mode。设备 1 继续使用原有配置文件，设备 2～4 的参数、所有设备的别名和分屏布局保存在同目录的 `ultra.json`。使用 `cargo test --locked -p serialtool-app ultra::` 回放拖拽、调节分隔条、发送目标与日志回看。手工联调时，在「调试」下拉菜单和 Ultra Mode 中按需添加设备，分别连接四个 TCP 回环服务。退出再进入 Ultra Mode，确认连接和分屏保持。删除一台新增设备后，检查其余三路仍可独立收发。
 

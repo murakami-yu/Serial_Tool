@@ -2296,8 +2296,9 @@ impl eframe::App for SerialToolApp {
         if ctx.input(|i| i.key_pressed(Key::Escape)) {
             let file_action = self.active_view == AppView::Reader
                 || (self.active_view == AppView::Debug
-                    && (self.reader.busy() || self.reader.message.is_some()));
-            if self.reader.modal() || (file_action && !self.ultra.open
+                    && (self.reader.file_busy() || self.reader.message.is_some()));
+            let reader_menu = self.active_view == AppView::Reader && self.reader.dropdown_open();
+            if self.reader.modal() || (file_action && !reader_menu && !self.ultra.open
                 && self.flyout_ctrl.active_flyout() == ActiveFlyout::None
                 && !egui::Popup::is_any_open(ctx) && self.terminal.pending_host_key.is_none()) {
                 self.reader.escape(ctx);
@@ -2723,7 +2724,7 @@ impl eframe::App for SerialToolApp {
         {
             self.reader.show_status(&ctx, &self.palette);
         }
-        self.reader.confirm(ui);
+        self.reader.confirm(ui, &self.palette);
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
@@ -2764,7 +2765,7 @@ impl SerialToolApp {
             || debug.tx_history_open
             || debug.baud_combo.is_open
             || !debug.drop_body.is_positive()))
-            || (in_reader && !self.reader.area.is_positive())
+            || (in_reader && (self.reader.dropdown_open() || !self.reader.area.is_positive()))
         {
             return None;
         }
